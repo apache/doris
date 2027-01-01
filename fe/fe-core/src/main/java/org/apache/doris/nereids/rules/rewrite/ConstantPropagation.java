@@ -32,6 +32,7 @@ import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
+import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -596,6 +597,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
                     .flatMap(uniform -> concretizeBeFloatingExpression(uniform, constants, context));
         }
         if (!((expression instanceof Add || expression instanceof Subtract || expression instanceof Multiply
+                || expression instanceof Divide
                 || expression instanceof Abs) && expression.getDataType().isFloatLikeType())
                 && !(expression instanceof Cast && expression.getDataType().isFloatLikeType())) {
             return Optional.empty();

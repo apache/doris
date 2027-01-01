@@ -72,6 +72,9 @@ public class GroupingSetsTest extends TestWithFeService {
         createTable("CREATE TABLE t_decimal_narrow (id INT NOT NULL, a DECIMAL(38,37) NULL, "
                 + "v DECIMAL(38,38) NOT NULL) ENGINE=OLAP DUPLICATE KEY(id) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        createTable("CREATE TABLE t_decimal_float_midpoint (id INT NOT NULL, a DECIMAL(26,25) NOT NULL) "
+                + "ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1')");
     }
 
     @Test
@@ -316,6 +319,17 @@ public class GroupingSetsTest extends TestWithFeService {
                 node -> node instanceof LogicalUnion).get();
         Assertions.assertTrue(matchingUnion.getLogicalProperties().getTrait()
                 .isUniformAndNotNull(matchingUnion.getOutput().get(0)));
+    }
+
+    @Test
+    public void testUnionKeepsIdenticalFloatWideningUniform() {
+        String branch = "SELECT id, CAST(CAST(a AS FLOAT) AS DOUBLE) x FROM t_decimal_float_midpoint "
+                + "WHERE a = CAST(1.0000000596046447753906251 AS DECIMAL(26,25))";
+        Plan plan = PlanChecker.from(connectContext).analyze(
+                "SELECT id, x, COUNT(*) FROM (" + branch + " UNION ALL " + branch + ") u GROUP BY id").getPlan();
+        LogicalUnion union = (LogicalUnion) plan.collectFirst(node -> node instanceof LogicalUnion).get();
+        Assertions.assertTrue(union.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(union.getOutput().get(1)), plan.treeString());
     }
 
     @Test

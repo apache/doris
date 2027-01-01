@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.CompoundPredicate;
+import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
@@ -1597,15 +1598,15 @@ public class ExpressionUtils {
         } else if (expr instanceof Alias) {
             result = checkConstantExpr(((Alias) expr).child(), context, known, false);
         } else if (context.isPresent()) {
-            // Verified descendants replace their original trees before checking constancy or folding.
-            Expression prepared = withVerifiedChildren(expr, known);
-            if (prepared.isConstant()) {
-                if (!alreadyProven && hasUnprovenBeDecimalCast(expr, context, known)) {
-                    // Keep the symbolic uniform value for non-null proofs, but do not publish FE-rounded BE casts.
-                    result = Optional.empty();
-                } else if (known.containsKey(expr)) {
-                    result = known.get(expr);
-                } else {
+            if (!alreadyProven && hasUnprovenBeDecimalCast(expr, context, known)) {
+                // Keep the symbolic uniform value for non-null proofs, but do not publish FE-rounded BE casts.
+                result = Optional.empty();
+            } else if (known.containsKey(expr)) {
+                result = known.get(expr);
+            } else {
+                // Proof can populate known descendants; rebuild only after it has finished.
+                Expression prepared = withVerifiedChildren(expr, known);
+                if (prepared.isConstant()) {
                     Expression evalExpr = FoldConstantRule.evaluate(prepared, context.get());
                     if (evalExpr instanceof Literal) {
                         result = Optional.of((Literal) evalExpr);
@@ -1662,6 +1663,11 @@ public class ExpressionUtils {
                 && expr.getDataType().isFloatLikeType()) {
             Optional<Literal> input = checkConstantExpr(expr.child(0), context, known, false);
             return input.isPresent() && input.get() instanceof DecimalV3Literal;
+        }
+        if (expr instanceof Cast && expr.child(0).getDataType().isFloatType()
+                && expr.getDataType().isDoubleType()) {
+            // Widening a symbolic FLOAT is total and preserves its already rounded value.
+            return canKeepSymbolicUniform(expr.child(0), context, known);
         }
         if ((expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply)
                 && expr.getDataType().isFloatLikeType()) {
@@ -1850,7 +1856,8 @@ public class ExpressionUtils {
         if (!(folded instanceof FloatLiteral || folded instanceof DoubleLiteral)) {
             return Optional.empty();
         }
-        double value = ((Literal) folded).getDouble();
+        // FloatLiteral's decimal string is shorter than its stored binary32 value near wide integers.
+        double value = ((Number) ((Literal) folded).getValue()).doubleValue();
         if (!Double.isFinite(value)) {
             return Optional.empty();
         }
@@ -1877,7 +1884,9 @@ public class ExpressionUtils {
         if (expr instanceof Literal) {
             return Optional.of(expr);
         }
-        if (!((expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply || expr instanceof Abs)
+        // Division is admitted only to the final-value proof; zero divisors never yield a finite float there.
+        if (!((expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply || expr instanceof Divide
+                || expr instanceof Abs)
                 && expr.getDataType().isFloatLikeType())
                 && !(expr instanceof Cast && expr.getDataType().isFloatLikeType())) {
             return Optional.empty();

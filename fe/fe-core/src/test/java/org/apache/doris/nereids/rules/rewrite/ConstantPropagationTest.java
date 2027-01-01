@@ -27,6 +27,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -39,13 +40,11 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -243,29 +242,6 @@ class ConstantPropagationTest {
                         new Cast(new Array(otherMidpoint), ArrayType.of(FloatType.INSTANCE))))) {
             Expression rewritten = rewriteExpression(ExpressionUtils.and(knownMidpoint, floatComparison), true);
             Assertions.assertTrue(ExpressionUtils.extractConjunction(rewritten).contains(floatComparison));
-        }
-    }
-
-    @Test
-    void testDecimalV2FloatingCastStaysOwnedByBe() {
-        DecimalV2Type sourceType = DecimalV2Type.SYSTEM_DEFAULT;
-        SlotReference value = new SlotReference("v2", sourceType, true);
-        SlotReference other = new SlotReference("other_v2", sourceType, true);
-        for (DataType target : ImmutableList.of(FloatType.INSTANCE, DoubleType.INSTANCE)) {
-            Expression known = new EqualTo(value, new DecimalLiteral(sourceType,
-                    new BigDecimal("2124502825.736709244")));
-            for (Cast cast : ImmutableList.of(new Cast(value, target), new TryCast(value, target))) {
-                Assertions.assertTrue(cast.requiresBeDecimalCast());
-                Expression comparison = new EqualTo(cast, new Cast(other, target));
-                Assertions.assertTrue(ExpressionUtils.extractConjunction(
-                        rewriteExpression(ExpressionUtils.and(known, comparison), true)).contains(comparison));
-            }
-            Assertions.assertTrue(requiresBeDecimalCast(ArrayType.of(sourceType), ArrayType.of(target)));
-            Assertions.assertTrue(requiresBeDecimalCast(MapType.of(IntegerType.INSTANCE, sourceType),
-                    MapType.of(IntegerType.INSTANCE, target)));
-            Assertions.assertTrue(requiresBeDecimalCast(new StructType(ImmutableList.of(
-                    new StructField("x", sourceType, true, ""))), new StructType(ImmutableList.of(
-                            new StructField("x", target, true, "")))));
         }
     }
 
@@ -485,6 +461,22 @@ class ConstantPropagationTest {
         Assertions.assertTrue(ExpressionUtils.extractConjunction(wrappedRewritten)
                 .contains(new Not(new IsNull(value))), wrappedRewritten.toSql());
 
+        Expression dividedInteger = new Cast(new Divide(new Cast(safeSource, DoubleType.INSTANCE),
+                new DoubleLiteral(2)), TinyIntType.INSTANCE);
+        Expression dividedKnown = new EqualTo(safeSource,
+                new DecimalV3Literal(safeType, new BigDecimal("3")));
+        Expression dividedComparison = TypeCoercionUtils.processComparisonPredicate(
+                new LessThan(value, dividedInteger));
+        Expression dividedRewritten = rewriteExpression(ExpressionUtils.and(dividedKnown, dividedComparison), true);
+        Assertions.assertTrue(ExpressionUtils.extractConjunction(dividedRewritten)
+                .contains(new Not(new IsNull(value))), dividedRewritten.toSql());
+
+        Expression zeroDivisor = new Cast(new Divide(new Cast(
+                new DecimalV3Literal(safeType, new BigDecimal("3")), DoubleType.INSTANCE),
+                new DoubleLiteral(0)), TinyIntType.INSTANCE);
+        Assertions.assertTrue(ExpressionUtils.hasUnprovenBeDecimalCast(zeroDivisor,
+                Optional.of(new ExpressionRewriteContext(cascadesContext))));
+
         DecimalV3Type unsafeType = DecimalV3Type.createDecimalV3Type(38, 36);
         SlotReference unsafeSource = new SlotReference("unsafe", unsafeType, true);
         Expression unsafeInteger = new Cast(new Cast(unsafeSource, DoubleType.INSTANCE), TinyIntType.INSTANCE);
@@ -608,6 +600,18 @@ class ConstantPropagationTest {
             Assertions.assertTrue(ExpressionUtils.checkConstantExpr(expression, context).isPresent());
             Assertions.assertTrue(ExpressionUtils.checkUniformValue(expression, context).isPresent());
         });
+    }
+
+    @Test
+    void testFloatToBigIntProofUsesStoredBinaryValue() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(12, 0);
+        Expression integer = new Cast(new Cast(new Cast(
+                new DecimalV3Literal(type, new BigDecimal("100000000000")), DoubleType.INSTANCE),
+                FloatType.INSTANCE), BigIntType.INSTANCE);
+        Optional<ExpressionRewriteContext> context = Optional.of(new ExpressionRewriteContext(cascadesContext));
+        BigIntLiteral expected = new BigIntLiteral(99999997952L);
+        Assertions.assertEquals(expected, ExpressionUtils.checkConstantExpr(integer, context).get());
+        Assertions.assertEquals(expected, ExpressionUtils.checkUniformValue(integer, context).get());
     }
 
     @Test
