@@ -224,24 +224,28 @@ class ConstantPropagationTest {
         }
     }
 
+    private static boolean requiresBeDecimalCast(DataType source, DataType target) {
+        return new Cast(new SlotReference("source", source), target).requiresBeDecimalCast();
+    }
+
     @Test
     void testNestedDecimalCastIsNotSafeForConstantReplacement() {
         DecimalV3Type decimal = DecimalV3Type.createDecimalV3Type(38, 37);
         for (DataType target : ImmutableList.of(DoubleType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT)) {
-            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(decimal, target));
-            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+            Assertions.assertTrue(requiresBeDecimalCast(decimal, target));
+            Assertions.assertTrue(requiresBeDecimalCast(
                     ArrayType.of(decimal), ArrayType.of(target)));
-            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+            Assertions.assertTrue(requiresBeDecimalCast(
                     MapType.of(IntegerType.INSTANCE, decimal), MapType.of(IntegerType.INSTANCE, target)));
-            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+            Assertions.assertTrue(requiresBeDecimalCast(
                     MapType.of(decimal, IntegerType.INSTANCE), MapType.of(target, IntegerType.INSTANCE)));
-            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+            Assertions.assertTrue(requiresBeDecimalCast(
                     new StructType(ImmutableList.of(new StructField("x", ArrayType.of(decimal), true, ""))),
                     new StructType(ImmutableList.of(new StructField("x", ArrayType.of(target), true, "")))));
         }
-        Assertions.assertFalse(ConstantPropagation.hasUnsafeDecimalCast(
+        Assertions.assertFalse(requiresBeDecimalCast(
                 ArrayType.of(decimal), ArrayType.of(decimal)));
-        Assertions.assertFalse(ConstantPropagation.hasUnsafeDecimalCast(
+        Assertions.assertFalse(requiresBeDecimalCast(
                 MapType.of(IntegerType.INSTANCE, decimal), MapType.of(IntegerType.INSTANCE, decimal)));
     }
 

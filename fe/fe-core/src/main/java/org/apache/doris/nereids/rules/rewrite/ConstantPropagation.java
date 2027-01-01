@@ -56,11 +56,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
-import org.apache.doris.nereids.types.ArrayType;
-import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.MapType;
-import org.apache.doris.nereids.types.StructField;
-import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.ImmutableEqualSet;
 import org.apache.doris.nereids.util.ImmutableEqualSet.Builder;
@@ -221,7 +216,10 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         for (Expression expr : oldGroupByExprs) {
             Expression newExpr
                     = replaceConstants(expr, false, rewriteContext, childEqualTrait.first, childEqualTrait.second);
-            if (!newExpr.isConstant()) {
+            if (newExpr.isConstant() && TypeCoercionUtils.hasDecimalV3Type(expr.getDataType())) {
+                // Keep the BE decimal value available to casts above aggregation, even when it is uniform.
+                newGroupByExprs.add(expr);
+            } else if (!newExpr.isConstant()) {
                 newGroupByExprs.add(newExpr);
             }
         }
@@ -259,6 +257,10 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             // agg output need contains group by expression
             Expression replacedExpr = replaceConstants(expr, false, rewriteContext,
                     childEqualTrait.first, childEqualTrait.second);
+            if (newGroupByExprSet.contains(expr) && TypeCoercionUtils.hasDecimalV3Type(expr.getDataType())) {
+                // A retained decimal key must not be rematerialized as an FE literal above aggregation.
+                replacedExpr = expr;
+            }
             Expression newOutputExpr = newGroupByExprSet.contains(expr) ? expr : replacedExpr;
             if (newOutputExpr instanceof NamedExpression) {
                 newOutputExprs.add((NamedExpression) newOutputExpr);
@@ -587,8 +589,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return false;
         }
 
-        if (expression instanceof Cast && hasUnsafeDecimalCast(
-                expression.child(0).getDataType(), expression.getDataType())) {
+        if (expression instanceof Cast && ((Cast) expression).requiresBeDecimalCast()) {
             // Replacing nested decimal values can also change rounding or hide a runtime cast failure.
             return false;
         }
@@ -615,33 +616,6 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         return true;
     }
 
-    @VisibleForTesting
-    static boolean hasUnsafeDecimalCast(DataType source, DataType target) {
-        if (source.isDecimalV3Type()) {
-            return target.isFloatLikeType() || target.isDecimalV2Type();
-        }
-        if (source instanceof ArrayType && target instanceof ArrayType) {
-            return hasUnsafeDecimalCast(((ArrayType) source).getItemType(), ((ArrayType) target).getItemType());
-        }
-        if (source instanceof MapType && target instanceof MapType) {
-            return hasUnsafeDecimalCast(((MapType) source).getKeyType(), ((MapType) target).getKeyType())
-                    || hasUnsafeDecimalCast(((MapType) source).getValueType(), ((MapType) target).getValueType());
-        }
-        if (source instanceof StructType && target instanceof StructType) {
-            List<StructField> sourceFields = ((StructType) source).getFields();
-            List<StructField> targetFields = ((StructType) target).getFields();
-            if (sourceFields.size() != targetFields.size()) {
-                return true;
-            }
-            for (int i = 0; i < sourceFields.size(); i++) {
-                if (hasUnsafeDecimalCast(sourceFields.get(i).getDataType(), targetFields.get(i).getDataType())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     private Pair<ImmutableEqualSet<Slot>, Map<Slot, Literal>> getChildEqualSetAndConstants(
             LogicalPlan plan, ExpressionRewriteContext context) {
         if (plan.children().size() == 1) {
@@ -665,6 +639,10 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         for (Map.Entry<Slot, Optional<Expression>> entry : uniformValues.entrySet()) {
             Expression expr = entry.getValue().isPresent() ? entry.getValue().get() : null;
             if (expr == null || !expr.isConstant()) {
+                continue;
+            }
+            if (expr.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+                // A uniform expression must not publish FE-rounded values for BE-owned decimal casts.
                 continue;
             }
             if (!expr.isLiteral()) {

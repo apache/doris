@@ -18,8 +18,10 @@
 package org.apache.doris.nereids.trees.plans;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.rewrite.ConstantPropagation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.utframe.TestWithFeService;
@@ -52,6 +54,9 @@ public class GroupingSetsTest extends TestWithFeService {
         createTable("CREATE TABLE t_decimal (id INT NOT NULL, v DECIMAL(38,37) NOT NULL) "
                 + "ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1')");
+        createTable("CREATE TABLE t_decimal_pair (id INT NOT NULL, a DECIMAL(38,37) NOT NULL, "
+                + "v DECIMAL(38,37) NOT NULL) ENGINE=OLAP DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
     }
 
     @Test
@@ -163,6 +168,40 @@ public class GroupingSetsTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
                 "SELECT " + key + ", SUM(IF(" + key + ", 1, 0)) FROM t_decimal GROUP BY " + key)
                 .getPlan());
+    }
+
+    @Test
+    public void testUniformDecimalGroupKeepsBeCasts() {
+        for (String groupBy : new String[] {"a, v, id", "CAST(a AS DOUBLE), CAST(v AS DOUBLE), id"}) {
+            PlanChecker checker = PlanChecker.from(connectContext).analyze(
+                    "SELECT CAST(a AS DOUBLE) = CAST(v AS DOUBLE), COUNT(*) "
+                            + "FROM t_decimal_pair WHERE a = 3 AND id = 1 GROUP BY " + groupBy);
+            LogicalAggregate<?> original = (LogicalAggregate<?>) checker.getPlan().collectFirst(
+                    node -> node instanceof LogicalAggregate).get();
+            Plan plan = checker.applyCustom(new ConstantPropagation()).getPlan();
+            LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan.collectFirst(
+                    node -> node instanceof LogicalAggregate).get();
+            Assertions.assertEquals(2, aggregate.getGroupByExpressions().size(), plan.treeString());
+            Assertions.assertEquals(original.getGroupByExpressions().subList(0, 2),
+                    aggregate.getGroupByExpressions(), plan.treeString());
+        }
+    }
+
+    @Test
+    public void testUnionDoesNotPublishFeRoundedDecimalCast() {
+        Plan projection = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(a AS DOUBLE) x FROM t_decimal_pair WHERE a = 3").getPlan();
+        Assertions.assertFalse(projection.getLogicalProperties().getTrait()
+                .isUniformAndHasConstValue(projection.getOutput().get(0)));
+
+        Plan plan = PlanChecker.from(connectContext).analyze(
+                "SELECT x, v, COUNT(*) FROM ("
+                        + "SELECT CAST(a AS DOUBLE) x, v FROM t_decimal_pair WHERE a = 3 "
+                        + "UNION ALL SELECT CAST(3 AS DOUBLE) x, v FROM t_decimal_pair"
+                        + ") u GROUP BY x, v").getPlan();
+        LogicalUnion union = (LogicalUnion) plan.collectFirst(node -> node instanceof LogicalUnion).get();
+        Assertions.assertFalse(union.getLogicalProperties().getTrait()
+                .isUniformAndHasConstValue(union.getOutput().get(0)));
     }
 
     // grouping sets

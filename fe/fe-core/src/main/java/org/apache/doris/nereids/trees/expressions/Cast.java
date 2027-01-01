@@ -57,7 +57,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     protected final boolean isStrict;
     // Comparison-inserted casts retain the source range when folding an out-of-domain literal.
     protected final boolean isComparisonCoercion;
-    // An unresolved bound needs the source range after folding; GROUP BY matches it separately.
+    // An unresolved bound needs the source range after folding; its cast stays distinct from an explicit cast.
     protected final boolean deferredComparisonRange;
 
     protected final DataType targetType;
@@ -127,6 +127,37 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
             return false;
         }
         return sourceType.isTimeType() && targetType.isDateLikeType();
+    }
+
+    public boolean requiresBeDecimalCast() {
+        return containsBeDecimalCast(child().getDataType(), targetType);
+    }
+
+    private static boolean containsBeDecimalCast(DataType source, DataType target) {
+        if (source.isDecimalV3Type()) {
+            // FE and BE may round DecimalV3 to floating point differently; BE also owns V2 cast errors.
+            return target.isFloatLikeType() || target.isDecimalV2Type();
+        }
+        if (source instanceof ArrayType && target instanceof ArrayType) {
+            return containsBeDecimalCast(((ArrayType) source).getItemType(), ((ArrayType) target).getItemType());
+        }
+        if (source instanceof MapType && target instanceof MapType) {
+            return containsBeDecimalCast(((MapType) source).getKeyType(), ((MapType) target).getKeyType())
+                    || containsBeDecimalCast(((MapType) source).getValueType(), ((MapType) target).getValueType());
+        }
+        if (source instanceof StructType && target instanceof StructType) {
+            List<StructField> sourceFields = ((StructType) source).getFields();
+            List<StructField> targetFields = ((StructType) target).getFields();
+            if (sourceFields.size() != targetFields.size()) {
+                return true;
+            }
+            for (int i = 0; i < sourceFields.size(); i++) {
+                if (containsBeDecimalCast(sourceFields.get(i).getDataType(), targetFields.get(i).getDataType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override

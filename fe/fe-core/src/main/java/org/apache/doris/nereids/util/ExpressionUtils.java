@@ -1561,6 +1561,10 @@ public class ExpressionUtils {
             replaceMap.put(slot, childTrait.getUniformValue(slot).get());
         }
         Expression constantExpr = replace(expr, replaceMap);
+        if (constantExpr.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+            // A uniform projection must not publish FE-rounded decimal casts to UNION or aggregation.
+            return Optional.empty();
+        }
         return constantExpr.isConstant() ? Optional.of(constantExpr) : Optional.empty();
     }
 
