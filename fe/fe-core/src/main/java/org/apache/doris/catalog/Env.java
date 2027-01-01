@@ -266,6 +266,7 @@ import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
+import org.apache.doris.service.arrowflight.DorisFlightSqlService;
 import org.apache.doris.statistics.AnalysisManager;
 import org.apache.doris.statistics.FollowerColumnSender;
 import org.apache.doris.statistics.StatisticsAutoCollector;
@@ -6815,6 +6816,9 @@ public class Env {
      */
     public void setMutableConfigWithCallback(String key, String value) throws ConfigException {
         ConfigBase.setMutableConfig(key, value);
+        if ("arrow_flight_ticket_lifetime_seconds".equals(key) && Config.arrow_flight_sql_port != -1) {
+            DorisFlightSqlService.warnIfTicketLifetimeExceedsTokenRetention();
+        }
         if ("ldap_default_roles".equals(key)) {
             getAuth().getLdapManager().refresh(true, null);
         }

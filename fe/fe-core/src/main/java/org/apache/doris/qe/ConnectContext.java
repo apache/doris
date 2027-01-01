@@ -1152,6 +1152,15 @@ public class ConnectContext {
         flightSqlEndpointsLocations.clear();
     }
 
+    void prepareFlightSqlRemoteResult() {
+        // Reject before OUTFILE cleanup or dispatch if this follower has not replayed a signing token.
+        // Ticket issuance reads the latest snapshot again after execution and schema retrieval.
+        if (getEnv().getTokenManager().getSnapshot() == null) {
+            throw new IllegalStateException("Flight signing token is not ready");
+        }
+        setReturnResultFromLocal(false);
+    }
+
     public void setReturnResultFromLocal(boolean returnResultFromLocal) {
         this.returnResultFromLocal = returnResultFromLocal;
     }

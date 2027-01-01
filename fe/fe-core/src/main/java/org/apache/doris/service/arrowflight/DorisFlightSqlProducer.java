@@ -20,7 +20,9 @@
 
 package org.apache.doris.service.arrowflight;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.Version;
 import org.apache.doris.common.util.DebugUtil;
@@ -95,7 +97,6 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -293,14 +294,17 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                                 .toRuntimeException();
                     }
 
+                    Env env = connectContext.getEnv();
+                    FlightTicketSigner signer = new FlightTicketSigner(env.getTokenManager().getSnapshot(),
+                            env.getClusterId(), System.currentTimeMillis(),
+                            Config.arrow_flight_ticket_lifetime_seconds);
                     List<FlightEndpoint> endpoints = Lists.newArrayList();
                     for (FlightSqlEndpointsLocation endpointLoc : connectContext.getFlightSqlEndpointsLocations()) {
                         TUniqueId tid = endpointLoc.getFinstId();
-                        // Ticket contains the IP and Brpc Port of the Doris BE node where the query result is located.
-                        final ByteString handle = ByteString.copyFromUtf8(
-                                DebugUtil.printId(tid) + "&" + endpointLoc.getResultInternalServiceAddr().hostname + "&"
-                                        + endpointLoc.getResultInternalServiceAddr().port + "&"
-                                        + Base64.getEncoder().encodeToString(query.getBytes(StandardCharsets.UTF_8)));
+                        String ticketBody = DebugUtil.printId(tid) + "&"
+                                + endpointLoc.getResultInternalServiceAddr().hostname + "&"
+                                + endpointLoc.getResultInternalServiceAddr().port;
+                        final ByteString handle = ByteString.copyFromUtf8(signer.sign(ticketBody));
                         TicketStatementQuery ticketStatement = TicketStatementQuery.newBuilder()
                                 .setStatementHandle(handle).build();
                         Ticket ticket = new Ticket(Any.pack(ticketStatement).toByteArray());
