@@ -65,6 +65,13 @@ class IvmAggMaxProcessorTest extends IvmAggProcessorTestBase {
         Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, ex.getFailureReason());
         Assertions.assertTrue(ex.getMessage().contains("MAX over type TIMEV2"),
                 "unexpected message: " + ex.getMessage());
+
+        IvmException nestedEx = Assertions.assertThrows(IvmException.class,
+                () -> processor.supportsOriginalFunction(
+                        new Max(slot("arr_t", ArrayType.of(TimeV2Type.SYSTEM_DEFAULT)))));
+        Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, nestedEx.getFailureReason());
+        Assertions.assertTrue(nestedEx.getMessage().contains("MAX over type ARRAY<TIMEV2"),
+                "unexpected message: " + nestedEx.getMessage());
     }
 
     @Test

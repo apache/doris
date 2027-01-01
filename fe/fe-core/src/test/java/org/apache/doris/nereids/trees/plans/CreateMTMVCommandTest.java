@@ -526,6 +526,55 @@ public class CreateMTMVCommandTest extends TestWithFeService {
         MTMV minTimeAutoMv = getMtmv("mtmv_min_timediff_auto");
         Assertions.assertEquals(RefreshMethod.AUTO, minTimeAutoMv.getRefreshInfo().getRefreshMethod());
         Assertions.assertFalse(minTimeAutoMv.isIvm());
+
+        // With ivm_use_full_keys=true, an unprojected TIMEV2 group key must materialize as an encoded
+        // VARCHAR(32) hidden key column (not TIMEV2) so both CREATE and incremental refresh planning succeed.
+        String mvTimeFullKeys = "CREATE MATERIALIZED VIEW mtmv_group_by_timediff_full_keys\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1', 'ivm_use_full_keys' = 'true')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base GROUP BY timediff(dt1, dt2);";
+        createMtmv(mvTimeFullKeys);
+        MTMV fullKeysMv = getMtmv("mtmv_group_by_timediff_full_keys");
+        Assertions.assertTrue(fullKeysMv.isIvm());
+        Column hiddenTimeKey = fullKeysMv.getFullSchema().stream()
+                .filter(c -> c.getName().startsWith(Column.IVM_KEY_COL_PREFIX))
+                .findFirst()
+                .orElse(null);
+        Assertions.assertNotNull(hiddenTimeKey, "expected hidden identity key column under ivm_use_full_keys");
+        Assertions.assertTrue(hiddenTimeKey.isKey());
+        Assertions.assertEquals(PrimitiveType.VARCHAR, hiddenTimeKey.getDataType());
+        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
+        Config.enable_feature_changelog = true;
+        try {
+            String fullKeysIncrExplain = getSQLPlanOrErrorMsg(
+                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_group_by_timediff_full_keys INCREMENTAL WITH ALL STREAMS",
+                    true);
+            Assertions.assertTrue(fullKeysIncrExplain.contains("PLAN FRAGMENT"),
+                    "expected incremental refresh plan for ivm_use_full_keys TIMEV2 group key, got: "
+                            + fullKeysIncrExplain);
+        } finally {
+            Config.enable_feature_changelog = originalEnableFeatureChangelog;
+        }
+
+        // Composite MIN/MAX arguments containing TIMEV2 (e.g. ARRAY<TIMEV2>) must also be rejected
+        // on REFRESH INCREMENTAL and fall back cleanly on REFRESH AUTO.
+        String mvMinArrayTime = "CREATE MATERIALIZED VIEW mtmv_min_array_time_incr\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, array_size(MIN(array(sec_to_time(k)))) AS sz FROM mtmv_time_base GROUP BY k;";
+        assertCreateMtmvFails(mvMinArrayTime, "is not incrementally maintainable");
+
+        String mvMinArrayTimeAuto = "CREATE MATERIALIZED VIEW mtmv_min_array_time_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, array_size(MIN(array(sec_to_time(k)))) AS sz FROM mtmv_time_base GROUP BY k;";
+        createMtmv(mvMinArrayTimeAuto);
+        MTMV minArrayTimeAutoMv = getMtmv("mtmv_min_array_time_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, minArrayTimeAutoMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(minArrayTimeAutoMv.isIvm());
     }
 
     @Test

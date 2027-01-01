@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -132,9 +133,9 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
      */
     protected void validateSupportedValueType(AggregateFunction function) {
         DataType valueType = function.child(0).getDataType();
-        // OLAP storage does not support persisting TIME/TIMEV2 columns (including the hidden top-K,
-        // bound, and carrier columns materialized by IVM).
-        if (valueType.isTimeType()) {
+        // OLAP storage does not support persisting TIME/TIMEV2 columns (directly or nested inside
+        // composite hidden top-K, bound, and carrier columns materialized by IVM).
+        if (IvmUtil.containsTimeType(valueType)) {
             throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
                     "IVM: " + function.getName().toUpperCase(Locale.ROOT)
                             + " over type " + valueType.toSql()

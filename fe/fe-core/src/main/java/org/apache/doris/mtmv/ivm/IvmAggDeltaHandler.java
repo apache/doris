@@ -487,8 +487,10 @@ class IvmAggDeltaHandler {
                 if (deltaKey == null) {
                     continue;
                 }
+                Expression deltaKeyExpr = IvmUtil.isIvmHiddenColumn(mvKey.getName())
+                        ? IvmUtil.encodePersistableHiddenKey(deltaKey) : deltaKey;
                 addedMvSlots.add(mvKey.getExprId());
-                conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+                conjuncts.add(new NullSafeEqual(mvKey, deltaKeyExpr));
             }
         }
         // When an aggregate MV defines explicit KEY, PARTITION BY, or HASH distribution columns,

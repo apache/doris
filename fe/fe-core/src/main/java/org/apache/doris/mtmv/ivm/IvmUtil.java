@@ -42,7 +42,12 @@ import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 
@@ -79,6 +84,54 @@ public class IvmUtil {
     // truncated to this length so chained MVs never produce a column name exceeding the column
     // name length limit.
     public static final int IVM_KEY_EMBEDDED_NAME_MAX_LENGTH = 200;
+    // Bounded VARCHAR length for persisting TIME/TIMEV2 hidden identity keys under ivm_use_full_keys.
+    // TIMEV2(6) formats to at most 17 bytes ("-838:59:59.999999"), and VARCHAR(32) is an eligible OLAP key type.
+    public static final int IVM_HIDDEN_TIME_KEY_VARCHAR_LENGTH = 32;
+
+    /**
+     * Returns true if {@code type} is a TIME/TIMEV2 type or recursively contains one inside
+     * ARRAY, MAP, or STRUCT fields (which OLAP storage / protobuf schema serialization cannot persist).
+     */
+    public static boolean containsTimeType(DataType type) {
+        if (type == null) {
+            return false;
+        }
+        if (type.isTimeType()) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsTimeType(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            MapType mapType = (MapType) type;
+            return containsTimeType(mapType.getKeyType()) || containsTimeType(mapType.getValueType());
+        }
+        if (type instanceof StructType) {
+            for (StructField field : ((StructType) type).getFields()) {
+                if (containsTimeType(field.getDataType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Encodes an unprojected identity key expression into an OLAP-persistable representation when
+     * its type is or contains TIME/TIMEV2 (which OLAP tables cannot store). Scalar TIME/TIMEV2 maps
+     * losslessly to VARCHAR(32) via BE's exact scale-preserving time formatter (and remains an eligible
+     * UNIQUE KEY column); composite types containing TIME/TIMEV2 map to STRING.
+     */
+    public static Expression encodePersistableHiddenKey(Expression keyExpr) {
+        DataType type = keyExpr.getDataType();
+        if (type.isTimeType()) {
+            return new Cast(keyExpr, VarcharType.createVarcharType(IVM_HIDDEN_TIME_KEY_VARCHAR_LENGTH));
+        }
+        if (containsTimeType(type)) {
+            return new Cast(keyExpr, StringType.INSTANCE);
+        }
+        return keyExpr;
+    }
 
     public static boolean isIvmHiddenColumn(String columnName) {
         return columnName != null && columnName.startsWith(Column.IVM_HIDDEN_COLUMN_PREFIX);

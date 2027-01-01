@@ -531,7 +531,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     private Alias materializeHiddenKey(Slot keySlot) {
         String hiddenName = Column.IVM_KEY_COL_PREFIX + (++sinkKeyCounter) + "_"
                 + IvmUtil.sanitizeIvmKeyName(keySlot.getName()) + "_COL__";
-        Alias alias = new Alias(keySlot, hiddenName);
+        Alias alias = new Alias(IvmUtil.encodePersistableHiddenKey(keySlot), hiddenName);
         rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), keySlot.getExprId());
         return alias;
     }
