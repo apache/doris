@@ -42,6 +42,62 @@ namespace io {
 
 bvar::Adder<uint64_t> s3_file_buffer_allocated("s3_file_buffer_allocated");
 
+UploadBufferInflightLimiter* UploadBufferInflightLimiter::compaction() {
+    static UploadBufferInflightLimiter limiter(
+            [] { return config::compaction_s3_upload_max_inflight_parts; });
+    return &limiter;
+}
+
+static int64_t compaction_upload_inflight_parts(void*) {
+    return UploadBufferInflightLimiter::compaction()->inflight();
+}
+static int64_t compaction_upload_waiting_writers(void*) {
+    return UploadBufferInflightLimiter::compaction()->waiters();
+}
+bvar::PassiveStatus<int64_t> s3_compaction_upload_inflight_parts(
+        "s3_compaction_upload_inflight_parts", compaction_upload_inflight_parts, nullptr);
+bvar::PassiveStatus<int64_t> s3_compaction_upload_waiting_writers(
+        "s3_compaction_upload_waiting_writers", compaction_upload_waiting_writers, nullptr);
+
+UploadBufferInflightLimiter::Permit UploadBufferInflightLimiter::acquire(int64_t* wait_us) {
+    std::unique_lock lock(_mutex);
+    auto has_permit = [this] {
+        auto limit = _limit();
+        return limit <= 0 || _inflight < limit;
+    };
+    auto start = std::chrono::steady_clock::now();
+    ++_waiters;
+    // A release wakes one waiter. The timeout is for a limit raised while writers wait.
+    while (!_cv.wait_for(lock, std::chrono::seconds(1), has_permit)) {
+    }
+    --_waiters;
+    ++_inflight;
+    if (wait_us != nullptr) {
+        *wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+    }
+    return Permit(this);
+}
+
+void UploadBufferInflightLimiter::_release() {
+    {
+        std::lock_guard lock(_mutex);
+        --_inflight;
+    }
+    _cv.notify_one();
+}
+
+int64_t UploadBufferInflightLimiter::inflight() const {
+    std::lock_guard lock(_mutex);
+    return _inflight;
+}
+
+int64_t UploadBufferInflightLimiter::waiters() const {
+    std::lock_guard lock(_mutex);
+    return _waiters;
+}
+
 template <typename Allocator = Allocator<false>>
 struct Memory : boost::noncopyable, Allocator {
     Memory() = default;
@@ -111,8 +167,8 @@ Status UploadFileBuffer::append_data(const Slice& data) {
  */
 static Status submit_upload_buffer(std::shared_ptr<FileBuffer> buffer) {
     TEST_SYNC_POINT_RETURN_WITH_VALUE("UploadFileBuffer::submit", Status::OK(), buffer.get());
-    return ExecEnv::GetInstance()->obj_storage_upload_thread_pool()->submit_func(
-            [buf = std::move(buffer)]() { buf->execute_async(); });
+    auto* pool = static_cast<UploadFileBuffer*>(buffer.get())->upload_thread_pool();
+    return pool->submit_func([buf = std::move(buffer)]() { buf->execute_async(); });
 }
 
 std::ostream& operator<<(std::ostream& os, const BufferType& value) {
@@ -246,9 +302,12 @@ Status FileBufferBuilder::build(std::shared_ptr<FileBuffer>* buf) {
     OperationState state(_sync_after_complete_task, _is_cancelled);
 
     if (_type == BufferType::UPLOAD) {
-        RETURN_IF_CATCH_EXCEPTION(*buf = std::make_shared<UploadFileBuffer>(
+        std::shared_ptr<UploadFileBuffer> upload_buf;
+        RETURN_IF_CATCH_EXCEPTION(upload_buf = std::make_shared<UploadFileBuffer>(
                                           std::move(_upload_cb), std::move(state), _offset,
                                           std::move(_alloc_holder_cb)));
+        upload_buf->set_upload_thread_pool(_upload_thread_pool);
+        *buf = std::move(upload_buf);
         return Status::OK();
     }
     if (_type == BufferType::DOWNLOAD) {

@@ -26,17 +26,21 @@
 #include <aws/s3/model/HeadObjectRequest.h>
 #include <aws/s3/model/PutObjectRequest.h>
 #include <aws/s3/model/UploadPartRequest.h>
+#include <fmt/format.h>
 #include <gen_cpp/Status_types.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <any>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -61,12 +65,14 @@
 #include "runtime/exec_env.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
+#include "util/thread.h"
 #include "util/threadpool.h"
 #include "util/uuid_generator.h"
 
@@ -1640,6 +1646,465 @@ TEST_F(S3FileWriterTest, test_empty_file) {
     EXPECT_EQ(mock_client->upload_part_count, 0);
     ASSERT_EQ(mock_client->objects.count(file_path), 1);
     EXPECT_TRUE(mock_client->objects.at(file_path).empty());
+}
+
+namespace {
+
+constexpr int kPoolThreads = 4;
+
+std::string current_pool_thread_name() {
+    auto* thread = Thread::current_thread();
+    return thread == nullptr ? std::string("<none>") : thread->name();
+}
+
+template <typename Pred>
+bool wait_until(Pred pred) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
+// Records the pool thread that serves every upload and complete call. An upload of a path
+// that contains `gate_marker` blocks until release().
+class PoolRecordingMockClient : public io::SimpleMockObjStorageClient {
+public:
+    ObjStorageResponse put_object(const ObjStoragePath& opts, std::string_view stream) override {
+        _on_upload(opts);
+        return SimpleMockObjStorageClient::put_object(opts, stream);
+    }
+
+    ObjStorageUploadResult upload_part(const ObjStoragePath& opts, const std::string& upload_id,
+                                       std::string_view stream, int part_num) override {
+        _on_upload(opts);
+        if (fail_upload_part) {
+            return {.resp = {.status = {TStatusCode::IO_ERROR, "injected upload_part error"},
+                             .http_code = 500}};
+        }
+        return SimpleMockObjStorageClient::upload_part(opts, upload_id, stream, part_num);
+    }
+
+    ObjStorageResponse complete_multipart_upload(
+            const ObjStoragePath& opts, const std::string& upload_id,
+            const std::vector<ObjStorageCompletedPart>& completed_parts) override {
+        {
+            std::lock_guard lock(_record_mutex);
+            _complete_threads.push_back(current_pool_thread_name());
+        }
+        return SimpleMockObjStorageClient::complete_multipart_upload(opts, upload_id,
+                                                                     completed_parts);
+    }
+
+    void release() {
+        {
+            std::lock_guard lock(_record_mutex);
+            _released = true;
+        }
+        _cv.notify_all();
+    }
+
+    std::vector<std::string> upload_threads() {
+        std::lock_guard lock(_record_mutex);
+        return _upload_threads;
+    }
+    std::vector<std::string> complete_threads() {
+        std::lock_guard lock(_record_mutex);
+        return _complete_threads;
+    }
+
+    std::string gate_marker;
+    std::chrono::milliseconds upload_latency {0};
+    std::atomic<bool> fail_upload_part {false};
+    std::atomic<int> concurrent_uploads {0};
+    std::atomic<int> peak_concurrent_uploads {0};
+    std::atomic<int> blocked_uploads {0};
+
+private:
+    void _on_upload(const ObjStoragePath& opts) {
+        {
+            std::lock_guard lock(_record_mutex);
+            _upload_threads.push_back(current_pool_thread_name());
+        }
+        int now = ++concurrent_uploads;
+        int peak = peak_concurrent_uploads.load();
+        while (now > peak && !peak_concurrent_uploads.compare_exchange_weak(peak, now)) {
+        }
+        if (upload_latency.count() > 0) {
+            std::this_thread::sleep_for(upload_latency);
+        }
+        if (!gate_marker.empty() && opts.path.native().find(gate_marker) != std::string::npos) {
+            ++blocked_uploads;
+            std::unique_lock lock(_record_mutex);
+            _cv.wait(lock, [this] { return _released; });
+            --blocked_uploads;
+        }
+        --concurrent_uploads;
+    }
+
+    std::mutex _record_mutex;
+    std::condition_variable _cv;
+    bool _released = false;
+    std::vector<std::string> _upload_threads;
+    std::vector<std::string> _complete_threads;
+};
+
+std::unique_ptr<ObjStorageFileWriter> make_writer(const std::string& path, bool background,
+                                                  const std::shared_ptr<ObjStorageClient>& client) {
+    io::FileWriterOptions opts;
+    opts.background_write = background;
+    io::FileWriterPtr file_writer;
+    auto st = obj_fs->create_file(path, &file_writer, &opts);
+    EXPECT_TRUE(st.ok()) << st;
+    std::unique_ptr<ObjStorageFileWriter> writer(
+            static_cast<ObjStorageFileWriter*>(file_writer.release()));
+    auto holder = std::make_shared<ObjStorageClientHolder>(ObjStorageClientConfig {});
+    holder->_client = client;
+    writer->_obj_client = holder;
+    return writer;
+}
+
+bool all_start_with(const std::vector<std::string>& names, const std::string& prefix) {
+    return !names.empty() && std::all_of(names.begin(), names.end(), [&](const auto& name) {
+        return name.starts_with(prefix);
+    });
+}
+
+std::unique_ptr<ThreadPool> build_pool(const std::string& name, int threads) {
+    std::unique_ptr<ThreadPool> pool;
+    EXPECT_TRUE(ThreadPoolBuilder(name)
+                        .set_min_threads(threads)
+                        .set_max_threads(threads)
+                        .build(&pool)
+                        .ok());
+    return pool;
+}
+
+} // namespace
+
+// Runs every test with load pools of kPoolThreads threads, so that a test can take all of them.
+class S3FileWriterPoolTest : public S3FileWriterTest {
+protected:
+    void SetUp() override {
+        _saved_enable_file_cache = config::enable_file_cache;
+        _saved_enable_separate = config::enable_separate_compaction_s3_upload_pool;
+        _saved_max_inflight = config::compaction_s3_upload_max_inflight_parts;
+        config::enable_file_cache = false;
+        config::enable_separate_compaction_s3_upload_pool = true;
+        config::compaction_s3_upload_max_inflight_parts = 0;
+        auto* env = ExecEnv::GetInstance();
+        _saved_upload_pool = std::exchange(env->_obj_storage_upload_thread_pool,
+                                           build_pool("TestLoadUpload", kPoolThreads));
+        _saved_close_pool = std::exchange(env->_non_block_close_thread_pool,
+                                          build_pool("TestLoadClose", kPoolThreads));
+    }
+
+    void TearDown() override {
+        auto* env = ExecEnv::GetInstance();
+        env->_compaction_obj_storage_upload_thread_pool.reset();
+        env->_compaction_non_block_close_thread_pool.reset();
+        env->_obj_storage_upload_thread_pool = std::move(_saved_upload_pool);
+        env->_non_block_close_thread_pool = std::move(_saved_close_pool);
+        config::enable_file_cache = _saved_enable_file_cache;
+        config::enable_separate_compaction_s3_upload_pool = _saved_enable_separate;
+        config::compaction_s3_upload_max_inflight_parts = _saved_max_inflight;
+    }
+
+    void install_compaction_pools(int upload_threads, int close_threads) {
+        auto* env = ExecEnv::GetInstance();
+        env->_compaction_obj_storage_upload_thread_pool =
+                build_pool("TestCompactionUpload", upload_threads);
+        env->_compaction_non_block_close_thread_pool =
+                build_pool("TestCompactionClose", close_threads);
+    }
+
+    bool _saved_enable_file_cache = false;
+    bool _saved_enable_separate = true;
+    int64_t _saved_max_inflight = 0;
+    std::unique_ptr<ThreadPool> _saved_upload_pool;
+    std::unique_ptr<ThreadPool> _saved_close_pool;
+};
+
+TEST_F(S3FileWriterPoolTest, background_writers_use_compaction_pools) {
+    install_compaction_pools(kPoolThreads, kPoolThreads);
+    std::string part(config::s3_write_buffer_size, 'x');
+
+    struct Result {
+        bool background;
+        std::vector<std::string> uploads;
+        std::vector<std::string> completes;
+    };
+    // full_parts == 0 writes a small file with one PutObject, otherwise a multipart upload
+    // whose last part is submitted by close.
+    auto run = [&](const std::string& path, bool background, int full_parts) {
+        auto client = std::make_shared<PoolRecordingMockClient>();
+        auto writer = make_writer(path, background, client);
+        for (int i = 0; i < full_parts; ++i) {
+            EXPECT_TRUE(writer->append(part).ok());
+        }
+        EXPECT_TRUE(writer->append(Slice("tail", 4)).ok());
+        EXPECT_TRUE(writer->close(true).ok());
+        EXPECT_TRUE(writer->close().ok());
+        EXPECT_EQ(client->put_object_count, full_parts == 0 ? 1 : 0);
+        EXPECT_EQ(client->upload_part_count, full_parts == 0 ? 0 : full_parts + 1);
+        return Result {writer->is_background_write(), client->upload_threads(),
+                       client->complete_threads()};
+    };
+
+    auto load = run("load_seg.dat", false, 2);
+    EXPECT_FALSE(load.background);
+    EXPECT_TRUE(all_start_with(load.uploads, "TestLoadUpload"));
+    EXPECT_TRUE(all_start_with(load.completes, "TestLoadClose"));
+    auto small_load = run("load_small.dat", false, 0);
+    EXPECT_TRUE(all_start_with(small_load.uploads, "TestLoadUpload"));
+
+    auto compaction = run("compaction_seg.dat", true, 2);
+    EXPECT_TRUE(compaction.background);
+    EXPECT_TRUE(all_start_with(compaction.uploads, "TestCompactionUpload"));
+    EXPECT_TRUE(all_start_with(compaction.completes, "TestCompactionClose"));
+    auto small_compaction = run("compaction_small.dat", true, 0);
+    EXPECT_TRUE(all_start_with(small_compaction.uploads, "TestCompactionUpload"));
+
+    // Turned off: a background writer is an ordinary writer.
+    config::enable_separate_compaction_s3_upload_pool = false;
+    auto off = run("compaction_seg_off.dat", true, 2);
+    EXPECT_FALSE(off.background);
+    EXPECT_TRUE(all_start_with(off.uploads, "TestLoadUpload"));
+    EXPECT_TRUE(all_start_with(off.completes, "TestLoadClose"));
+}
+
+// Tools and unit tests create only the load pools.
+TEST_F(S3FileWriterPoolTest, background_writer_uses_load_pools_when_compaction_pools_absent) {
+    config::compaction_s3_upload_max_inflight_parts = 1;
+    auto client = std::make_shared<PoolRecordingMockClient>();
+    auto writer = make_writer("compaction_no_pool.dat", true, client);
+    std::string part(config::s3_write_buffer_size, 'y');
+    EXPECT_TRUE(writer->append(part).ok());
+    EXPECT_TRUE(writer->append(part).ok());
+    EXPECT_TRUE(writer->append(Slice("tail", 4)).ok());
+    EXPECT_TRUE(writer->close(true).ok());
+    EXPECT_TRUE(writer->close().ok());
+    EXPECT_TRUE(writer->is_background_write());
+    EXPECT_EQ(client->upload_part_count, 3);
+    EXPECT_TRUE(all_start_with(client->upload_threads(), "TestLoadUpload"));
+    EXPECT_TRUE(all_start_with(client->complete_threads(), "TestLoadClose"));
+    EXPECT_TRUE(wait_until(
+            [] { return io::UploadBufferInflightLimiter::compaction()->inflight() == 0; }));
+}
+
+TEST_F(S3FileWriterPoolTest, rowset_writer_context_marks_background_writes) {
+    auto options_for = [](DataWriteType type, FileType file_type) {
+        RowsetWriterContext ctx;
+        ctx.write_type = type;
+        return ctx.get_file_writer_options(file_type);
+    };
+    bool saved_index_only = config::enable_file_cache_write_index_file_only;
+    Defer restore {[&] { config::enable_file_cache_write_index_file_only = saved_index_only; }};
+    for (bool index_only : {false, true}) {
+        config::enable_file_cache_write_index_file_only = index_only;
+        for (auto file_type : {FileType::SEGMENT_FILE, FileType::INVERTED_INDEX_FILE}) {
+            EXPECT_TRUE(options_for(DataWriteType::TYPE_COMPACTION, file_type).background_write);
+            EXPECT_TRUE(options_for(DataWriteType::TYPE_SCHEMA_CHANGE, file_type).background_write);
+            EXPECT_FALSE(options_for(DataWriteType::TYPE_DIRECT, file_type).background_write);
+        }
+    }
+}
+
+TEST_F(S3FileWriterPoolTest, inflight_limiter_blocks_at_limit) {
+    std::atomic<int64_t> limit {2};
+    io::UploadBufferInflightLimiter limiter([&] { return limit.load(); });
+    auto p1 = limiter.acquire();
+    auto p2 = limiter.acquire();
+    EXPECT_EQ(limiter.inflight(), 2);
+    EXPECT_EQ(limiter.waiters(), 0);
+
+    std::atomic<bool> acquired {false};
+    int64_t wait_us = 0;
+    std::thread t([&] {
+        auto p3 = limiter.acquire(&wait_us);
+        acquired = true;
+    });
+    ASSERT_TRUE(wait_until([&] { return limiter.waiters() == 1; }));
+    EXPECT_FALSE(acquired.load());
+    p1.reset();
+    t.join();
+    EXPECT_TRUE(acquired.load());
+    EXPECT_GT(wait_us, 0);
+    EXPECT_EQ(limiter.inflight(), 1);
+    EXPECT_EQ(limiter.waiters(), 0);
+
+    // A limit raised while a writer waits lets it go on without any release.
+    limit = 1;
+    std::atomic<bool> acquired2 {false};
+    std::thread t2([&] {
+        auto p = limiter.acquire();
+        acquired2 = true;
+    });
+    ASSERT_TRUE(wait_until([&] { return limiter.waiters() == 1; }));
+    EXPECT_FALSE(acquired2.load());
+    limit = 0;
+    t2.join();
+    EXPECT_TRUE(acquired2.load());
+
+    // A moved permit is released once.
+    io::UploadBufferInflightLimiter::Permit moved = std::move(p2);
+    EXPECT_EQ(limiter.inflight(), 1);
+    moved.reset();
+    moved.reset();
+    EXPECT_EQ(limiter.inflight(), 0);
+}
+
+TEST_F(S3FileWriterPoolTest, inflight_limit_bounds_compaction_parts) {
+    install_compaction_pools(8, 4);
+    config::compaction_s3_upload_max_inflight_parts = 2;
+    auto* limiter = io::UploadBufferInflightLimiter::compaction();
+    auto client = std::make_shared<PoolRecordingMockClient>();
+    client->upload_latency = std::chrono::milliseconds(20);
+    std::string part(config::s3_write_buffer_size, 'z');
+
+    constexpr int kWriters = 4;
+    constexpr int kParts = 4;
+    std::atomic<int64_t> peak_inflight {0};
+    std::atomic<bool> stop_sampling {false};
+    std::thread sampler([&] {
+        while (!stop_sampling) {
+            auto v = limiter->inflight();
+            auto p = peak_inflight.load();
+            while (v > p && !peak_inflight.compare_exchange_weak(p, v)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::vector<std::thread> writers;
+    std::atomic<int> ok {0};
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&, w] {
+            auto writer = make_writer(fmt::format("compaction_cap_{}.dat", w), true, client);
+            bool good = true;
+            for (int i = 0; i < kParts; ++i) {
+                good &= writer->append(part).ok();
+            }
+            good &= writer->close(true).ok();
+            good &= writer->close().ok();
+            ok += good;
+        });
+    }
+    for (auto& t : writers) {
+        t.join();
+    }
+    stop_sampling = true;
+    sampler.join();
+
+    EXPECT_EQ(ok.load(), kWriters);
+    EXPECT_EQ(client->upload_part_count, kWriters * kParts);
+    EXPECT_EQ(client->peak_concurrent_uploads.load(), 2);
+    EXPECT_EQ(peak_inflight.load(), 2);
+    EXPECT_TRUE(wait_until([&] { return limiter->inflight() == 0; }));
+}
+
+// A permit is held by the part buffer, so it must come back when the upload fails and when
+// the pool rejects the part. The writers below submit more parts than there are permits: a
+// permit that is not returned blocks them forever.
+TEST_F(S3FileWriterPoolTest, inflight_permit_is_released_on_failure) {
+    install_compaction_pools(2, 2);
+    config::compaction_s3_upload_max_inflight_parts = 2;
+    auto* limiter = io::UploadBufferInflightLimiter::compaction();
+    std::string part(config::s3_write_buffer_size, 'f');
+
+    {
+        auto client = std::make_shared<PoolRecordingMockClient>();
+        client->fail_upload_part = true;
+        auto writer = make_writer("compaction_upload_error.dat", true, client);
+        for (int i = 0; i < 6; ++i) {
+            std::ignore = writer->append(part);
+        }
+        EXPECT_FALSE(writer->close().ok());
+    }
+    EXPECT_TRUE(wait_until([&] { return limiter->inflight() == 0; }));
+
+    ExecEnv::GetInstance()->compaction_obj_storage_upload_thread_pool()->shutdown();
+    for (int i = 0; i < 3; ++i) {
+        auto client = std::make_shared<PoolRecordingMockClient>();
+        auto writer = make_writer(fmt::format("compaction_rejected_{}.dat", i), true, client);
+        EXPECT_FALSE(writer->append(part).ok());
+        EXPECT_EQ(client->upload_part_count, 0);
+    }
+    EXPECT_EQ(limiter->inflight(), 0);
+}
+
+// Compaction writers whose uploads hang take every thread of the pools they use. With the
+// compaction pools a load file still uploads and closes meanwhile; with the pools shared, the
+// load parts and the load close queue behind the compaction ones.
+TEST_F(S3FileWriterPoolTest, saturated_compaction_pools_do_not_delay_load_close) {
+    std::string part(config::s3_write_buffer_size, 'c');
+
+    struct Result {
+        bool pools_saturated;
+        bool load_closed;
+        bool compaction_pending;
+    };
+    auto run = [&](bool separate, std::chrono::seconds load_close_timeout) {
+        config::enable_separate_compaction_s3_upload_pool = separate;
+        install_compaction_pools(kPoolThreads, kPoolThreads);
+        auto* env = ExecEnv::GetInstance();
+        auto* upload_pool = separate ? env->compaction_obj_storage_upload_thread_pool()
+                                     : env->obj_storage_upload_thread_pool();
+        auto* close_pool = separate ? env->compaction_non_block_close_thread_pool()
+                                    : env->non_block_close_thread_pool();
+        auto client = std::make_shared<PoolRecordingMockClient>();
+        client->gate_marker = "compaction_";
+        Defer release {[&] { client->release(); }};
+
+        // kPoolThreads closes run, each waiting for its own hung PutObject, and kPoolThreads
+        // more closes wait in the queue.
+        std::vector<std::unique_ptr<ObjStorageFileWriter>> compaction_writers;
+        for (int i = 0; i < 2 * kPoolThreads; ++i) {
+            auto writer =
+                    make_writer(fmt::format("compaction_{}_{}.dat", separate, i), true, client);
+            EXPECT_TRUE(writer->append(Slice("small", 5)).ok());
+            EXPECT_TRUE(writer->close(true).ok());
+            compaction_writers.push_back(std::move(writer));
+        }
+        Result result;
+        result.pools_saturated = wait_until([&] {
+            return client->blocked_uploads.load() == kPoolThreads &&
+                   upload_pool->num_active_threads() == kPoolThreads &&
+                   close_pool->num_active_threads() == kPoolThreads &&
+                   close_pool->get_queue_size() == kPoolThreads;
+        });
+
+        // A multipart load file: two parts submitted by append, the last one by close.
+        auto load_writer = make_writer(fmt::format("load_{}.dat", separate), false, client);
+        EXPECT_TRUE(load_writer->append(part).ok());
+        EXPECT_TRUE(load_writer->append(part).ok());
+        EXPECT_TRUE(load_writer->append(Slice("tail", 4)).ok());
+        EXPECT_TRUE(load_writer->close(true).ok());
+        auto load_close = std::async(std::launch::async, [&] { return load_writer->close(); });
+        result.load_closed = load_close.wait_for(load_close_timeout) == std::future_status::ready;
+        result.compaction_pending =
+                std::none_of(compaction_writers.begin(), compaction_writers.end(),
+                             [](auto& writer) { return writer->try_finish_close().ok(); });
+
+        client->release();
+        EXPECT_TRUE(load_close.get().ok());
+        for (auto& writer : compaction_writers) {
+            EXPECT_TRUE(writer->close().ok());
+        }
+        return result;
+    };
+
+    auto separate = run(true, std::chrono::seconds(60));
+    EXPECT_TRUE(separate.pools_saturated);
+    EXPECT_TRUE(separate.load_closed);
+    EXPECT_TRUE(separate.compaction_pending);
+
+    auto shared = run(false, std::chrono::seconds(2));
+    EXPECT_TRUE(shared.pools_saturated);
+    EXPECT_FALSE(shared.load_closed);
+    EXPECT_TRUE(shared.compaction_pending);
 }
 
 } // namespace doris
