@@ -646,6 +646,15 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
         return cp;
     }
 
+    /** Simplify a range-preserving implicit comparison using an exact known decimal bound. */
+    public static Optional<Expression> simplifyKnownDecimalRange(ComparisonPredicate cp, DecimalV3Literal bound) {
+        if (!(cp.left() instanceof Cast) || !((Cast) cp.left()).preservesComparisonRange()) {
+            return Optional.empty();
+        }
+        Expression result = processTypeRangeLimitComparison(cp, cp.left(), bound);
+        return result instanceof ComparisonPredicate ? Optional.empty() : Optional.of(result);
+    }
+
     private static Optional<Expression> convertDecimalToSmallerDecimalV3Type(ComparisonPredicate comparisonPredicate,
             Cast castLeft, DecimalV3Literal right) {
         Expression left = castLeft.child();

@@ -32,7 +32,6 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -304,7 +303,7 @@ public class LogicalRecursiveUnion<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYP
                 : Optional.of(new ExpressionRewriteContext(this, CascadesContext.initContext(
                         ConnectContext.get().getStatementContext(), this, PhysicalProperties.ANY)));
         for (int i = 0; i < getOutputs().size(); i++) {
-            Optional<Literal> value = Optional.empty();
+            Optional<Expression> value = Optional.empty();
             for (int childIdx = 0; childIdx < children.size(); childIdx++) {
                 List<? extends Slot> originOutputs = regularChildrenOutputs.get(childIdx);
                 Slot slot = originOutputs.get(i);
@@ -314,7 +313,7 @@ public class LogicalRecursiveUnion<LEFT_CHILD_TYPE extends Plan, RIGHT_CHILD_TYP
                     value = Optional.empty();
                     break;
                 }
-                Optional<Literal> constExprOpt = ExpressionUtils.checkConstantExpr(childValue.get(), context);
+                Optional<Expression> constExprOpt = ExpressionUtils.checkUniformValue(childValue.get(), context);
                 if (!constExprOpt.isPresent()) {
                     value = Optional.empty();
                     break;

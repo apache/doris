@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.expressions;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.functions.Monotonic;
 import org.apache.doris.nereids.trees.expressions.functions.MonotonicityUtils;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
@@ -41,8 +42,12 @@ import org.apache.doris.nereids.util.TemporalConversionProperties;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * cast function.
@@ -131,6 +136,53 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     public boolean requiresBeDecimalCast() {
         return containsBeDecimalCast(child().getDataType(), targetType);
+    }
+
+    /** Whether FE folding this decimal literal to FLOAT or DOUBLE produces the BE cast's exact bits. */
+    public boolean hasSameFeAndBeFloatingValue(DecimalV3Literal literal) {
+        Optional<Double> beValue = getBeFloatingValue(literal);
+        if (!beValue.isPresent()) {
+            return false;
+        }
+        if (targetType.isFloatType()) {
+            return Float.floatToRawIntBits(beValue.get().floatValue())
+                    == Float.floatToRawIntBits(literal.getBigDecimalValue().floatValue());
+        }
+        return Double.doubleToRawLongBits(beValue.get())
+                == Double.doubleToRawLongBits(literal.getBigDecimalValue().doubleValue());
+    }
+
+    /** Compute the BE floating value when the decimal storage conversion is known exactly. */
+    public Optional<Double> getBeFloatingValue(DecimalV3Literal literal) {
+        if (!(child().getDataType() instanceof DecimalV3Type) || !targetType.isFloatLikeType()) {
+            return Optional.empty();
+        }
+        DecimalV3Type sourceType = (DecimalV3Type) child().getDataType();
+        if (sourceType.getPrecision() <= 0 || sourceType.getScale() < 0) {
+            return Optional.empty();
+        }
+        BigDecimal value = literal.getBigDecimalValue();
+        if (value.stripTrailingZeros().scale() > sourceType.getScale()) {
+            return Optional.empty();
+        }
+        BigInteger unscaled = value.setScale(sourceType.getScale(), RoundingMode.UNNECESSARY).unscaledValue();
+        BigInteger scaleMultiplier = BigInteger.TEN.pow(sourceType.getScale());
+        if (unscaled.abs().compareTo(BigInteger.TEN.pow(sourceType.getPrecision())) >= 0) {
+            return Optional.empty();
+        }
+        if (sourceType.getPrecision() > 38) {
+            // Wide integers may round twice in BE; single-limb exact inputs and unit ratios do not.
+            boolean exactSmallOperands = unscaled.abs().bitLength() <= 53 && scaleMultiplier.bitLength() <= 53;
+            if (!exactSmallOperands && unscaled.signum() != 0 && !unscaled.abs().equals(scaleMultiplier)) {
+                return Optional.empty();
+            }
+        }
+        double beValue = unscaled.doubleValue() / scaleMultiplier.doubleValue();
+        if (targetType.isFloatType()) {
+            float floatValue = (float) beValue;
+            return Float.isFinite(floatValue) ? Optional.of((double) floatValue) : Optional.empty();
+        }
+        return Double.isFinite(beValue) ? Optional.of(beValue) : Optional.empty();
     }
 
     private static boolean containsBeDecimalCast(DataType source, DataType target) {

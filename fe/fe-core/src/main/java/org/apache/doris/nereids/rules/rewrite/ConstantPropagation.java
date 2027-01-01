@@ -25,10 +25,12 @@ import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
+import org.apache.doris.nereids.rules.expression.rules.SimplifyComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -42,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -479,8 +482,17 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return replaceOrConstants((Or) expression, useInnerInfer, context, parentEqualSet, parentConstants);
         } else if (!parentConstants.isEmpty()
                 && expression.anyMatch(e -> e instanceof Slot && parentConstants.containsKey(e))) {
-            Expression newExpr = ExpressionUtils.replaceIf(
-                    expression, parentConstants, this::canReplaceExpression, true);
+            Expression newExpr = expression.rewriteDownShortCircuitDown(expr -> {
+                if (expr instanceof ComparisonPredicate) {
+                    Optional<Expression> knownRange = simplifyKnownDecimalRange(
+                            (ComparisonPredicate) expr, parentConstants);
+                    if (knownRange.isPresent()) {
+                        return knownRange.get();
+                    }
+                }
+                Literal value = parentConstants.get(expr);
+                return value == null ? expr : value;
+            }, expr -> canReplaceExpression((Expression) expr, parentConstants), true);
             if (!newExpr.equals(expression)) {
                 newExpr = FoldConstantRule.evaluate(newExpr, context);
             }
@@ -488,6 +500,33 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         } else {
             return expression;
         }
+    }
+
+    private Optional<Expression> simplifyKnownDecimalRange(ComparisonPredicate comparison,
+            Map<Slot, Literal> constants) {
+        if (!(comparison.left() instanceof Cast) || !(comparison.right() instanceof Cast)) {
+            return Optional.empty();
+        }
+        Optional<Expression> result = simplifyKnownDecimalRangeOneSide(comparison, constants);
+        return result.isPresent() ? result : simplifyKnownDecimalRangeOneSide(comparison.commute(), constants);
+    }
+
+    private Optional<Expression> simplifyKnownDecimalRangeOneSide(ComparisonPredicate comparison,
+            Map<Slot, Literal> constants) {
+        if (!(comparison.left() instanceof Cast) || !(comparison.right() instanceof Cast)) {
+            return Optional.empty();
+        }
+        Cast left = (Cast) comparison.left();
+        Cast right = (Cast) comparison.right();
+        if (!left.preservesComparisonRange() || !right.preservesComparisonRange()
+                || !left.getDataType().isFloatLikeType() || !right.getDataType().isFloatLikeType()
+                || !(right.child() instanceof Slot)) {
+            return Optional.empty();
+        }
+        Literal bound = constants.get(right.child());
+        return bound instanceof DecimalV3Literal
+                ? SimplifyComparisonPredicate.simplifyKnownDecimalRange(comparison, (DecimalV3Literal) bound)
+                : Optional.empty();
     }
 
     // process AND expression
@@ -583,15 +622,18 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         return true;
     }
 
-    private boolean canReplaceExpression(Expression expression) {
+    private boolean canReplaceExpression(Expression expression, Map<Slot, Literal> parentConstants) {
         // 'a is not null', EliminateOuterJoin will call TypeUtils.isNotNull
         if (ExpressionUtils.isGeneratedNotNull(expression)) {
             return false;
         }
 
         if (expression instanceof Cast && ((Cast) expression).requiresBeDecimalCast()) {
-            // Replacing nested decimal values can also change rounding or hide a runtime cast failure.
-            return false;
+            Cast cast = (Cast) expression;
+            Literal value = cast.child() instanceof Slot ? parentConstants.get(cast.child()) : null;
+            // Substitute only when the known scalar keeps the BE result; nested casts and V2 errors remain opaque.
+            return value instanceof DecimalV3Literal
+                    && cast.hasSameFeAndBeFloatingValue((DecimalV3Literal) value);
         }
 
         // "https://doris.apache.org/docs/sql-manual/basic-element/operators/conditional-operators
@@ -641,7 +683,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             if (expr == null || !expr.isConstant()) {
                 continue;
             }
-            if (expr.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+            if (ExpressionUtils.hasUnprovenBeDecimalCast(expr, Optional.of(context))) {
                 // A uniform expression must not publish FE-rounded values for BE-owned decimal casts.
                 continue;
             }

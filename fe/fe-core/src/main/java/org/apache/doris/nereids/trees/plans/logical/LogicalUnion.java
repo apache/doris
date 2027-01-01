@@ -29,7 +29,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -236,14 +235,15 @@ public class LogicalUnion extends LogicalSetOperation implements Union, OutputPr
                 : Optional.of(new ExpressionRewriteContext(this, CascadesContext.initContext(
                         ConnectContext.get().getStatementContext(), this, PhysicalProperties.ANY)));
         for (int i = 0; i < getOutputs().size(); i++) {
-            Optional<Literal> value = Optional.empty();
+            Optional<Expression> value = Optional.empty();
             if (!constantExprsList.isEmpty()) {
-                value = ExpressionUtils.checkConstantExpr(constantExprsList.get(0).get(i), context);
+                value = ExpressionUtils.checkConstantExpr(constantExprsList.get(0).get(i), context)
+                        .map(literal -> literal);
                 if (!value.isPresent()) {
                     continue;
                 }
                 final int fi = i;
-                Literal literal = value.get();
+                Expression literal = value.get();
                 if (constantExprsList.stream()
                         .map(exprs -> ExpressionUtils.checkConstantExpr(exprs.get(fi), context))
                         .anyMatch(val -> !val.isPresent() || !val.get().equals(literal))) {
@@ -260,7 +260,7 @@ public class LogicalUnion extends LogicalSetOperation implements Union, OutputPr
                     value = Optional.empty();
                     break;
                 }
-                Optional<Literal> constExprOpt = ExpressionUtils.checkConstantExpr(childValue.get(), context);
+                Optional<Expression> constExprOpt = ExpressionUtils.checkUniformValue(childValue.get(), context);
                 if (!constExprOpt.isPresent()) {
                     value = Optional.empty();
                     break;

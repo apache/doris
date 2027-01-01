@@ -65,6 +65,7 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
@@ -85,6 +86,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -209,8 +211,7 @@ class ConstantPropagationTest {
         DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
         SlotReference value = new SlotReference("v", type, true);
         SlotReference other = new SlotReference("other", type, true);
-        Expression knownValue = new EqualTo(value, new DecimalV3Literal(type,
-                new BigDecimal("3.0000000000000004").setScale(37)));
+        Expression knownValue = new EqualTo(value, new DecimalV3Literal(type, new BigDecimal("3")));
         for (DataType target :
                 ImmutableList.of(DoubleType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT)) {
             Expression castComparison = new EqualTo(new Cast(value, target), new Cast(other, target));
@@ -226,6 +227,58 @@ class ConstantPropagationTest {
 
     private static boolean requiresBeDecimalCast(DataType source, DataType target) {
         return new Cast(new SlotReference("source", source), target).requiresBeDecimalCast();
+    }
+
+    @Test
+    void testDecimalFloatingCastOnlyFoldsWhenFeAndBeAgree() {
+        DecimalV3Type shortDecimal = DecimalV3Type.createDecimalV3Type(2, 1);
+        Cast shortCast = new Cast(new SlotReference("source", shortDecimal), DoubleType.INSTANCE);
+        Assertions.assertTrue(shortCast.hasSameFeAndBeFloatingValue(
+                new DecimalV3Literal(shortDecimal, new BigDecimal("1.0"))));
+        Cast shortFloatCast = new Cast(new SlotReference("source", shortDecimal), FloatType.INSTANCE);
+        Assertions.assertTrue(shortFloatCast.hasSameFeAndBeFloatingValue(
+                new DecimalV3Literal(shortDecimal, new BigDecimal("1.0"))));
+
+        DecimalV3Type longDecimal = DecimalV3Type.createDecimalV3Type(38, 37);
+        Cast longCast = new Cast(new SlotReference("source", longDecimal), DoubleType.INSTANCE);
+        Assertions.assertTrue(longCast.hasSameFeAndBeFloatingValue(
+                new DecimalV3Literal(longDecimal, new BigDecimal("1"))));
+        Assertions.assertFalse(longCast.hasSameFeAndBeFloatingValue(
+                new DecimalV3Literal(longDecimal, new BigDecimal("3"))));
+
+        DecimalV3Type midpointType = DecimalV3Type.createDecimalV3Type(26, 25);
+        Cast midpointCast = new Cast(new SlotReference("source", midpointType), FloatType.INSTANCE);
+        Assertions.assertFalse(midpointCast.hasSameFeAndBeFloatingValue(new DecimalV3Literal(midpointType,
+                new BigDecimal("1.0000000596046447753906251"))));
+
+        Cast sameInteger = new Cast(new Cast(new DecimalV3Literal(longDecimal, new BigDecimal("1.5")),
+                DoubleType.INSTANCE), TinyIntType.INSTANCE);
+        Assertions.assertFalse(ExpressionUtils.hasUnprovenBeDecimalCast(sameInteger, Optional.empty()));
+        DecimalV3Type differentIntegerType = DecimalV3Type.createDecimalV3Type(38, 36);
+        Cast differentInteger = new Cast(new Cast(new DecimalV3Literal(differentIntegerType,
+                new BigDecimal("7")), DoubleType.INSTANCE), TinyIntType.INSTANCE);
+        Assertions.assertTrue(ExpressionUtils.hasUnprovenBeDecimalCast(differentInteger, Optional.empty()));
+    }
+
+    @Test
+    void testKnownDecimalBoundRetainsImplicitComparisonRange() {
+        DecimalV3Type narrowRange = DecimalV3Type.createDecimalV3Type(38, 38);
+        DecimalV3Type boundType = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference value = new SlotReference("v", narrowRange, true);
+        SlotReference bound = new SlotReference("a", boundType, true);
+        DecimalV3Literal three = new DecimalV3Literal(boundType, new BigDecimal("3"));
+        Expression knownValue = new EqualTo(bound, three);
+        Expression implicit = new LessThan(new Cast(value, DoubleType.INSTANCE).asComparisonCoercion(),
+                new Cast(bound, DoubleType.INSTANCE).asComparisonCoercion());
+        Expression rewritten = rewriteExpression(ExpressionUtils.and(knownValue, implicit), true);
+        Assertions.assertFalse(rewritten.anyMatch(node -> node instanceof LessThan));
+        Expression rewrittenNested = rewriteExpression(ExpressionUtils.and(knownValue, new Not(implicit)), true);
+        Assertions.assertFalse(rewrittenNested.anyMatch(node -> node instanceof LessThan));
+
+        Expression explicit = new LessThan(new Cast(value, DoubleType.INSTANCE),
+                new Cast(bound, DoubleType.INSTANCE));
+        Expression rewrittenExplicit = rewriteExpression(ExpressionUtils.and(knownValue, explicit), true);
+        Assertions.assertTrue(rewrittenExplicit.anyMatch(node -> node instanceof LessThan));
     }
 
     @Test

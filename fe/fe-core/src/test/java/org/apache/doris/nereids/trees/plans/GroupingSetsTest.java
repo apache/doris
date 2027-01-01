@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.plans;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.rewrite.ConstantPropagation;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
@@ -54,7 +55,7 @@ public class GroupingSetsTest extends TestWithFeService {
         createTable("CREATE TABLE t_decimal (id INT NOT NULL, v DECIMAL(38,37) NOT NULL) "
                 + "ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1')");
-        createTable("CREATE TABLE t_decimal_pair (id INT NOT NULL, a DECIMAL(38,37) NOT NULL, "
+        createTable("CREATE TABLE t_decimal_pair (id INT NOT NULL, a DECIMAL(38,37) NULL, "
                 + "v DECIMAL(38,37) NOT NULL) ENGINE=OLAP DUPLICATE KEY(id) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
     }
@@ -191,8 +192,15 @@ public class GroupingSetsTest extends TestWithFeService {
     public void testUnionDoesNotPublishFeRoundedDecimalCast() {
         Plan projection = PlanChecker.from(connectContext).analyze(
                 "SELECT CAST(a AS DOUBLE) x FROM t_decimal_pair WHERE a = 3").getPlan();
-        Assertions.assertFalse(projection.getLogicalProperties().getTrait()
-                .isUniformAndHasConstValue(projection.getOutput().get(0)));
+        Assertions.assertTrue(projection.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(projection.getOutput().get(0)));
+        Assertions.assertTrue(projection.getLogicalProperties().getTrait().getUniformValue(
+                projection.getOutput().get(0)).get().anyMatch(
+                        node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast()));
+
+        PlanChecker.from(connectContext).analyze(
+                "SELECT x, id, COUNT(*) FROM (SELECT CAST(a AS DOUBLE) x, id "
+                        + "FROM t_decimal_pair WHERE a = 3) p GROUP BY id");
 
         Plan plan = PlanChecker.from(connectContext).analyze(
                 "SELECT x, v, COUNT(*) FROM ("
@@ -202,6 +210,44 @@ public class GroupingSetsTest extends TestWithFeService {
         LogicalUnion union = (LogicalUnion) plan.collectFirst(node -> node instanceof LogicalUnion).get();
         Assertions.assertFalse(union.getLogicalProperties().getTrait()
                 .isUniformAndHasConstValue(union.getOutput().get(0)));
+
+        Plan identical = PlanChecker.from(connectContext).analyze(
+                "SELECT x, id, COUNT(*) FROM ("
+                        + "SELECT CAST(a AS DOUBLE) x, id FROM t_decimal_pair WHERE a = 3 "
+                        + "UNION ALL SELECT CAST(a AS DOUBLE) x, id FROM t_decimal_pair WHERE a = 3"
+                        + ") u GROUP BY id").getPlan();
+        LogicalUnion identicalUnion = (LogicalUnion) identical.collectFirst(
+                node -> node instanceof LogicalUnion).get();
+        Assertions.assertTrue(identicalUnion.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(identicalUnion.getOutput().get(0)));
+
+        Plan identicalArithmetic = PlanChecker.from(connectContext).analyze(
+                "SELECT y, id, COUNT(*) FROM ("
+                        + "SELECT CAST(a AS DOUBLE) + 1 y, id FROM t_decimal_pair WHERE a = 3 "
+                        + "UNION ALL SELECT CAST(a AS DOUBLE) + 1 y, id FROM t_decimal_pair WHERE a = 3"
+                        + ") u GROUP BY id").getPlan();
+        LogicalUnion arithmeticUnion = (LogicalUnion) identicalArithmetic.collectFirst(
+                node -> node instanceof LogicalUnion).get();
+        Assertions.assertTrue(arithmeticUnion.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(arithmeticUnion.getOutput().get(0)));
+
+        Plan matchingValue = PlanChecker.from(connectContext).analyze(
+                "SELECT x, id, COUNT(*) FROM ("
+                        + "SELECT CAST(a AS DOUBLE) x, id FROM t_decimal_pair WHERE a = 1 "
+                        + "UNION ALL SELECT CAST(1 AS DOUBLE) x, id FROM t_decimal_pair"
+                        + ") u GROUP BY id").getPlan();
+        LogicalUnion matchingUnion = (LogicalUnion) matchingValue.collectFirst(
+                node -> node instanceof LogicalUnion).get();
+        Assertions.assertTrue(matchingUnion.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(matchingUnion.getOutput().get(0)));
+    }
+
+    @Test
+    public void testDecimalV2CastCannotHideBeErrorAsUniform() {
+        Plan projection = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(a AS DECIMALV2(27, 9)) x FROM t_decimal_pair WHERE a = 3").getPlan();
+        Assertions.assertFalse(projection.getLogicalProperties().getTrait()
+                .isUniformAndHasConstValue(projection.getOutput().get(0)));
     }
 
     // grouping sets
