@@ -83,6 +83,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -90,6 +91,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -224,10 +226,25 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
 
     @Override
     public void invalidateDb(long catalogId, String dbName) {
-        // Invalidation must never re-prepare a retired catalog group; absent means nothing to do.
-        invalidateIfInitialized(schemaEntry, catalogId, key -> matchDb(key.getNameMapping(), dbName));
-        invalidateIfInitialized(partitionValuesEntry, catalogId, key -> matchDb(key.getNameMapping(), dbName));
-        invalidateIfInitialized(partitionEntry, catalogId, key -> matchDb(key.getNameMapping(), dbName));
+        invalidateMatching(catalogId, name -> matchDb(name, dbName));
+    }
+
+    public void invalidateTableLookup(long catalogId, String dbName, String tableName, boolean ignoreCase) {
+        if (!ignoreCase) {
+            invalidateTable(catalogId, dbName, tableName);
+            return;
+        }
+        // Include historical spellings even if the lookup's case map has already been cleared.
+        String folded = tableName.toLowerCase(Locale.ROOT);
+        invalidateMatching(catalogId, name -> matchDb(name, dbName)
+                && name.getLocalTblName().toLowerCase(Locale.ROOT).equals(folded));
+    }
+
+    private void invalidateMatching(long catalogId, Predicate<NameMapping> matches) {
+        invalidateIfInitialized(schemaEntry, catalogId, key -> matches.test(key.getNameMapping()));
+        invalidateIfInitialized(partitionValuesEntry, catalogId, key -> matches.test(key.getNameMapping()));
+        invalidateIfInitialized(partitionEntry, catalogId, key -> matches.test(key.getNameMapping()));
+        // File keys carry only a hashed table ID, so aliases cannot be recovered here.
         MetaCacheEntry<FileCacheKey, FileCacheValue> files = fileEntry.getIfInitialized(catalogId);
         if (files != null) {
             files.invalidateAll();
@@ -236,7 +253,7 @@ public class HiveExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     private <K, V> void invalidateIfInitialized(
-            EntryHandle<K, V> handle, long catalogId, java.util.function.Predicate<K> predicate) {
+            EntryHandle<K, V> handle, long catalogId, Predicate<K> predicate) {
         MetaCacheEntry<K, V> entry = handle.getIfInitialized(catalogId);
         if (entry != null) {
             entry.invalidateIf(predicate);

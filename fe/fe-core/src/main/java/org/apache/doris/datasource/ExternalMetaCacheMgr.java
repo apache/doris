@@ -567,13 +567,33 @@ public class ExternalMetaCacheMgr {
     }
 
     private void invalidateDb(long catalogId, String dbName, OptionalLong dbId, boolean invalidateRowCountCache) {
+        invalidateDb(catalogId, dbName, dbId, invalidateRowCountCache, cache -> cache.invalidateDb(catalogId, dbName));
+    }
+
+    /** Retain the database-wide row count and derived-cache fences for historical table spellings. */
+    public void invalidateHiveTableLookup(ExternalDatabase<?> db, String tableName) {
+        long catalogId = db.getCatalog().getId();
+        String dbName = db.getFullName();
+        boolean ignoreCase = db.getCatalog().getLowerCaseTableNames() != 0;
+        invalidateDb(catalogId, dbName, OptionalLong.of(db.getId()), true, cache -> {
+            if (cache instanceof HiveExternalMetaCache) {
+                ((HiveExternalMetaCache) cache).invalidateTableLookup(catalogId, dbName, tableName, ignoreCase);
+            } else {
+                // Other engines may require the remote identity of a missing table.
+                cache.invalidateDb(db);
+            }
+        });
+    }
+
+    private void invalidateDb(long catalogId, String dbName, OptionalLong dbId, boolean invalidateRowCountCache,
+            Consumer<ExternalMetaCache> invalidation) {
         CatalogIf<?> owner = getCatalog(catalogId);
         if (invalidateRowCountCache) {
             invalidateDatabaseRowCount(catalogId, dbId);
         }
         try {
             routeCatalogEngines(catalogId, cache -> safeInvalidate(
-                    cache, catalogId, "invalidateDb", () -> cache.invalidateDb(catalogId, dbName)));
+                    cache, catalogId, "invalidateDb", () -> invalidation.accept(cache)));
         } finally {
             try {
                 if (owner != null) {
