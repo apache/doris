@@ -56,6 +56,7 @@ public class CsvFileFormatProperties extends FileFormatProperties {
 
     public static final String PROP_COLUMN_SEPARATOR = "column_separator";
     public static final String PROP_LINE_DELIMITER = "line_delimiter";
+    public static final String PROP_CSV_QUOTE = "csv_quote";
 
     public static final String PROP_SKIP_LINES = "skip_lines";
     public static final String PROP_CSV_SCHEMA = "csv_schema";
@@ -245,5 +246,39 @@ public class CsvFileFormatProperties extends FileFormatProperties {
 
     public boolean getEmptyFieldAsNull() {
         return emptyFieldAsNull;
+    }
+
+    public static boolean parseCsvQuote(String value) {
+        if (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")) {
+            throw new AnalysisException(PROP_CSV_QUOTE + " must be true or false");
+        }
+        return Boolean.parseBoolean(value);
+    }
+
+    public static void validateCsvQuoteSeparators(
+            boolean csvQuote, String columnSeparator, String lineDelimiter) {
+        if (!csvQuote) {
+            return;
+        }
+        if (columnSeparator.indexOf('"') >= 0 || lineDelimiter.indexOf('"') >= 0) {
+            throw new AnalysisException(
+                    "column_separator and line_delimiter must not contain double quote when csv_quote is true");
+        }
+        // A record delimiter can span multiple unquoted NULL cells, e.g. \N|\N.
+        String nullCellAndSeparator = "\\N" + columnSeparator;
+        String adjacentNulls = nullCellAndSeparator.repeat(2 + lineDelimiter.length() / nullCellAndSeparator.length());
+        if (splitsCsvNullMarker(columnSeparator, columnSeparator)
+                || splitsCsvNullMarker(lineDelimiter, columnSeparator)
+                || splitsCsvNullMarker(lineDelimiter, lineDelimiter)
+                || adjacentNulls.contains(lineDelimiter)) {
+            throw new AnalysisException("column_separator and line_delimiter must not split the CSV NULL marker "
+                    + "when csv_quote is true");
+        }
+    }
+
+    private static boolean splitsCsvNullMarker(String delimiter, String followingSeparator) {
+        String marker = "\\N";
+        int position = (marker + followingSeparator).indexOf(delimiter);
+        return position >= 0 && position < marker.length();
     }
 }

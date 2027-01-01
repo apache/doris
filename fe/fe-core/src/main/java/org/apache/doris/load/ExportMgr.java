@@ -115,8 +115,8 @@ public class ExportMgr {
             writeUnlock();
         }
         try {
-            // delete existing files
-            if (Boolean.parseBoolean(job.getDeleteExistingFiles())) {
+            // A quoted export deletes inside its OUTFILE task after checking the planned writers.
+            if (Boolean.parseBoolean(job.getDeleteExistingFiles()) && !Boolean.parseBoolean(job.getCsvQuote())) {
                 // Concrete filesystems only accept their native schemes; normalize legacy
                 // compatibility schemes (e.g. cos:// with s3.* properties) before crossing
                 // the plugin boundary.

@@ -19,6 +19,7 @@ package org.apache.doris.system;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TokenManager;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DNSCache;
@@ -138,6 +139,19 @@ class BackendHeartbeatHandlerTest {
         info.setHttpPort(8040);
         info.setBeStartTime(startTime);
         return new THeartbeatResult(new TStatus(TStatusCode.OK), info);
+    }
+
+    @Test
+    void testCsvQuoteCapabilityClearsOnLegacyHeartbeat() throws Exception {
+        THeartbeatResult current = success(123L);
+        current.getBackendInfo().setSupportsCsvQuote(true);
+        Mockito.when(client.heartbeat(Mockito.any())).thenReturn(current, success(124L));
+
+        Assertions.assertThrows(AnalysisException.class, backend::requireCsvQuoteSupport);
+        backend.handleHbResponse(heartbeat(), false);
+        Assertions.assertDoesNotThrow(backend::requireCsvQuoteSupport);
+        backend.handleHbResponse(heartbeat(), false);
+        Assertions.assertThrows(AnalysisException.class, backend::requireCsvQuoteSupport);
     }
 
     @Test

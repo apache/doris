@@ -21,6 +21,7 @@ import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.datasource.property.fileformat.AvroFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
@@ -41,8 +42,41 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 class NereidsFileGroupInfoTest {
+    @Test
+    void brokerLoadKeepsEnclosedCsvInOneRange() throws Exception {
+        CsvFileFormatProperties format = new CsvFileFormatProperties("csv");
+        format.analyzeFileFormatProperties(new HashMap<>(Map.of(CsvFileFormatProperties.PROP_ENCLOSE, "\"")), true);
+        String filePath = "s3://bucket/data.csv";
+        long size = 2L * Config.min_bytes_per_broker_scanner;
+        NereidsBrokerFileGroup group = new NereidsBrokerFileGroup(1L, false, null,
+                Lists.newArrayList(filePath), null, null, Lists.newArrayList(),
+                Lists.newArrayList(), null, null, null, null, LoadTask.MergeType.APPEND, null, -1L,
+                false, false, format);
+        BrokerDesc broker = Mockito.mock(BrokerDesc.class);
+        Mockito.when(broker.getFileType()).thenReturn(TFileType.FILE_S3);
+        Mockito.when(broker.getStorageType()).thenReturn(StorageBackend.StorageType.S3);
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.numBackends()).thenReturn(2);
+        Mockito.when(policy.getNextBe()).thenReturn(new Backend(1L, "127.0.0.1", 9050));
+        TBrokerFileStatus file = new TBrokerFileStatus(filePath, false, size, true);
+        NereidsFileGroupInfo info = new NereidsFileGroupInfo(1L, 2L, Mockito.mock(OlapTable.class),
+                broker, group, Lists.newArrayList(file), 1, false, 1);
+        info.getFileStatusAndCalcInstance(policy);
+        NereidsParamCreateContext context = new NereidsParamCreateContext();
+        context.fileGroup = group;
+        context.params = new TFileScanRangeParams();
+
+        List<TScanRangeLocations> locations = new ArrayList<>();
+        info.createScanRangeLocations(context, policy, locations);
+        Assertions.assertEquals(1, locations.size());
+        TFileRangeDesc range = locations.get(0).getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0);
+        Assertions.assertEquals(0L, range.getStartOffset());
+        Assertions.assertEquals(size, range.getSize());
+    }
+
     @Test
     void avroBulkLoadChecksEveryCandidateBeforeAssignment() throws Exception {
         NereidsBrokerFileGroup group = new NereidsBrokerFileGroup(1L, false, null,

@@ -34,7 +34,9 @@ namespace {
 class CsvMemoryWriter final : public io::FileWriter {
 public:
     Status appendv(const Slice* slices, size_t count) override {
-        for (size_t i = 0; i < count; ++i) data.append(slices[i].data, slices[i].size);
+        for (size_t i = 0; i < count; ++i) {
+            data.append(slices[i].data, slices[i].size);
+        }
         return Status::OK();
     }
     Status close(bool non_block = false) override {
@@ -69,7 +71,8 @@ TEST(VCsvFileTransformerTest, RejectsFileSchemaBeforeWritingEmptyOrNullRows) {
             CsvMemoryWriter writer;
             const auto expressions = MockSlotRef::create_mock_contexts(DataTypes {type});
             VCSVTransformer transformer(&state, &writer, expressions, false, {}, {}, ",", "\n",
-                                        false, TFileCompressType::PLAIN, nullptr);
+                                        false, /*csv_quote=*/false, TFileCompressType::PLAIN,
+                                        nullptr);
             auto column = type->create_column();
             if (!empty) {
                 column->insert_default();
@@ -92,7 +95,7 @@ TEST(VCsvFileTransformerTest, OrdinaryStringsRetainCsvOutput) {
     CsvMemoryWriter writer;
     const auto expressions = MockSlotRef::create_mock_contexts(DataTypes {type});
     VCSVTransformer transformer(&state, &writer, expressions, false, {}, {}, ",", "\n", false,
-                                TFileCompressType::PLAIN, nullptr);
+                                /*csv_quote=*/false, TFileCompressType::PLAIN, nullptr);
     ASSERT_TRUE(transformer.open().ok());
     ASSERT_TRUE(transformer.write(Block {{std::move(column), type, "text"}}).ok());
     EXPECT_EQ(writer.data, "plain\n");

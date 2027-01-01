@@ -29,6 +29,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.ConnectorBackendCapabilities;
+import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileGroupInfo;
 import org.apache.doris.datasource.scan.FilePartitionUtils;
@@ -232,6 +233,9 @@ public class NereidsFileGroupInfo {
         // Currently, we do not support mixed file types (or compress types).
         // If any of the file is unsplittable, all files will be treated as unsplittable.
         boolean isSplittable = true;
+        // A range starting in a multiline quoted field cannot recover its enclosure state.
+        boolean csvHasEnclosure = context.fileGroup.getFileFormatProperties() instanceof CsvFileFormatProperties csv
+                && csv.getEnclose() != 0;
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             TFileFormatType formatType = formatType(context.fileGroup.getFileFormatProperties().getFormatName(),
                     fileStatus.path);
@@ -244,7 +248,7 @@ public class NereidsFileGroupInfo {
                     fileStatus.path);
             // Now only support split plain text
             if (compressType == TFileCompressType.PLAIN
-                    && ((formatType == TFileFormatType.FORMAT_CSV_PLAIN && fileStatus.isSplitable)
+                    && ((formatType == TFileFormatType.FORMAT_CSV_PLAIN && fileStatus.isSplitable && !csvHasEnclosure)
                             || formatType == TFileFormatType.FORMAT_JSON)) {
                 // is splittable
             } else {

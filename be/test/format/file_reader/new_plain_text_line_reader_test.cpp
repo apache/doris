@@ -233,6 +233,16 @@ protected:
     }
 };
 
+TEST_F(EncloseCsvLineReaderTest, RetainsRecordDelimiterAcrossRefill) {
+    const std::string input = "\"first\"\r\n\"second\"\r\n";
+    const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+    EncloseCsvLineReaderCtx ctx("\r\n", 2, ",", 1, 1, '"', '"', false);
+    const size_t first_line_length = input.find('\r');
+    EXPECT_EQ(nullptr, ctx.read_line(data, first_line_length + 1));
+    EXPECT_EQ(data + first_line_length, ctx.read_line(data, input.size()));
+    EXPECT_EQ(2, ctx.line_delimiter_length());
+}
+
 // Basic CSV format test cases
 TEST_F(EncloseCsvLineReaderTest, CsvBasic) {
     verify_csv_split("a,b,c\nd,e,f", "\n", ",", '"', '\\', false, {"a,b,c", "d,e,f"},

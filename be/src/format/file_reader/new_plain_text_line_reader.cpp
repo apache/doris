@@ -64,14 +64,15 @@ const uint8_t* EncloseCsvLineReaderCtx::read_line_impl(const uint8_t* start, con
             _first_record_prefix_checked = true;
         }
     }
-    // Avoid part bytes of the multi-char column separator have already been parsed,
-    // causing parse column separator error.
+    // At a refill, rescan partial column or record separators outside quoted fields.
+    // For example, a buffer can end at the CR of a CRLF record delimiter.
     if (_state.curr_state == ReaderState::NORMAL ||
         _state.curr_state == ReaderState::MATCH_ENCLOSE) {
         const size_t last_column_sep_end =
                 _column_sep_positions.empty() ? 0 : _column_sep_positions.back() + _column_sep_len;
         DORIS_CHECK_LE(last_column_sep_end, _idx);
-        _idx -= std::min(_column_sep_len - 1, _idx - last_column_sep_end);
+        const size_t delimiter_width = std::max(_column_sep_len, line_delimiter_len);
+        _idx -= std::min(delimiter_width - 1, _idx - last_column_sep_end);
     }
     _total_len = length;
     size_t bound = update_reading_bound(start);

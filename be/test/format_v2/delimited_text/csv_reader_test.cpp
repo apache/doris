@@ -1457,6 +1457,47 @@ TEST_F(CsvV2ReaderTest, MatchingEscapeAndEncloseStillSplitQuotedFields) {
     EXPECT_EQ(nullable_int_at(*block.get_by_position(2).column, 0), 10);
 }
 
+TEST_F(CsvV2ReaderTest, SchemaInferenceUnescapesQuotedColumnNames) {
+    const auto path = (_test_dir / "quoted_header.csv").string();
+    std::ofstream output(path, std::ios::binary);
+    output << "\"\\N\",\"price\"\"usd\",\"notes,with comma\"\n";
+    output.close();
+
+    _params.file_attributes.__set_trim_double_quotes(true);
+    _params.file_attributes.text_params.__set_null_format("\\N");
+    _params.file_attributes.text_params.__set_enclose('"');
+    _params.file_attributes.text_params.__set_escape('"');
+    auto system_properties = std::make_shared<io::FileSystemProperties>();
+    system_properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(path);
+    CsvReader reader(system_properties, desc, nullptr, &_profile, &_params, _slots);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.infer_schema(&_state, &schema).ok());
+    ASSERT_EQ(3, schema.size());
+    EXPECT_EQ("\\N", schema[0].name);
+    EXPECT_EQ("price\"usd", schema[1].name);
+    EXPECT_EQ("notes,with comma", schema[2].name);
+}
+
+TEST_F(CsvV2ReaderTest, SchemaInferencePreservesBackslashInBareColumnName) {
+    const auto path = (_test_dir / "bare_header.csv").string();
+    std::ofstream output(path, std::ios::binary);
+    output << "partid,part\\id\n";
+    output.close();
+
+    _params.file_attributes.text_params.__set_enclose('"');
+    _params.file_attributes.text_params.__set_escape('\\');
+    auto system_properties = std::make_shared<io::FileSystemProperties>();
+    system_properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(path);
+    CsvReader reader(system_properties, desc, nullptr, &_profile, &_params, _slots);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.infer_schema(&_state, &schema).ok());
+    ASSERT_EQ(2, schema.size());
+    EXPECT_EQ("partid", schema[0].name);
+    EXPECT_EQ("part\\id", schema[1].name);
+}
+
 // OpenCSV custom quote characters only remove that configured enclosure. Literal double quotes in
 // a field must remain when the configured enclosure is a single quote.
 TEST_F(CsvV2ReaderTest, CustomEnclosePreservesLiteralDoubleQuotes) {
@@ -1574,19 +1615,21 @@ TEST_F(CsvV2ReaderTest, MissingRequestedFieldUsesNullFormat) {
     const auto missing_path = (_test_dir / "missing.csv").string();
     std::ofstream output(missing_path, std::ios::binary);
     output << "id,name,score\n";
-    output << "1,alice\n";
+    output << "1\n";
     output.close();
 
+    _params.file_attributes.text_params.__set_enclose('"');
+    _params.file_attributes.text_params.__set_null_format("\"MISSING\"");
     auto reader = create_reader(missing_path, &_params, _slots, &_state, &_profile);
     std::vector<ColumnDefinition> schema;
     ASSERT_TRUE(reader->get_schema(&schema).ok());
 
     auto request = std::make_shared<FileScanRequest>();
-    request->non_predicate_columns = {LocalColumnIndex::top_level(LocalColumnId(2))};
-    request->local_positions.emplace(LocalColumnId(2), LocalIndex(0));
+    request->non_predicate_columns = {LocalColumnIndex::top_level(LocalColumnId(1))};
+    request->local_positions.emplace(LocalColumnId(1), LocalIndex(0));
     ASSERT_TRUE(reader->open(request).ok());
 
-    auto block = make_block(schema, {2});
+    auto block = make_block(schema, {1});
     size_t rows = 0;
     bool eof = false;
     ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
@@ -1826,10 +1869,13 @@ TEST_F(CsvV2ReaderTest, QuotedNullFormatIsAStringLiteral) {
     output << "id,name,score\n";
     output << "1,\"\\N\",10\n";
     output << "2,\\N,20\n";
+    output << "3,\"\"\"\",30\n";
     output.close();
 
     _params.file_attributes.__set_trim_double_quotes(true);
     _params.file_attributes.text_params.__set_null_format("\\N");
+    _params.file_attributes.text_params.__set_enclose('"');
+    _params.file_attributes.text_params.__set_escape('"');
     auto reader = create_reader(null_path, &_params, _slots, &_state, &_profile);
     std::vector<ColumnDefinition> schema;
     ASSERT_TRUE(reader->get_schema(&schema).ok());
@@ -1843,10 +1889,11 @@ TEST_F(CsvV2ReaderTest, QuotedNullFormatIsAStringLiteral) {
     size_t rows = 0;
     bool eof = false;
     ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
-    ASSERT_EQ(rows, 2);
+    ASSERT_EQ(rows, 3);
     EXPECT_FALSE(is_null_at(*block.get_by_position(0).column, 0));
     EXPECT_EQ(nullable_string_at(*block.get_by_position(0).column, 0), "\\N");
     EXPECT_TRUE(is_null_at(*block.get_by_position(0).column, 1));
+    EXPECT_EQ(nullable_string_at(*block.get_by_position(0).column, 2), "\"");
 }
 
 // Scenario: OpenCSV keeps an empty field as an empty string when empty_field_as_null is false,

@@ -206,11 +206,7 @@ void CsvReader::_split_line(const Slice& line) {
                line.data[value_start + value_len - 1] == ' ') {
             --value_len;
         }
-        if (_enclose != 0 && value_len > 1 && line.data[value_start] == _enclose &&
-            line.data[value_start + value_len - 1] == _enclose) {
-            ++value_start;
-            value_len -= 2;
-        }
+        // Preserve structural enclosure until the header or body decoder consumes it.
         _split_values.emplace_back(line.data + value_start, value_len);
     };
 
@@ -245,6 +241,26 @@ void CsvReader::_split_line(const Slice& line) {
     append_value(value_start, line.size - value_start);
 }
 
+bool CsvReader::_has_enclosure(const Slice& value) const {
+    return !_hive_csv_parser && _file_format_type != TFileFormatType::FORMAT_PROTO &&
+           _enclose != 0 && value.size > 1 && value.data[0] == _enclose &&
+           value.data[value.size - 1] == _enclose;
+}
+
+std::string CsvReader::_decode_header_name(Slice value) const {
+    if (!_has_enclosure(value)) {
+        return value.to_string();
+    }
+    value = Slice(value.data + 1, value.size - 2);
+    std::string name = value.to_string();
+    if (_options.escape_char != 0) {
+        size_t len = name.size();
+        escape_string_for_csv(name.data(), &len, _options.escape_char, _enclose);
+        name.resize(len);
+    }
+    return name;
+}
+
 void CsvReader::_prepare_columns(std::vector<MutableColumnPtr>& columns, size_t batch_size) {
     for (const auto& column : _requested_columns) {
         if (!column.nullable_string_fast_path) {
@@ -262,6 +278,18 @@ Status CsvReader::_deserialize_one_cell(const RequestedColumn& column, IColumn* 
     DORIS_CHECK(output != nullptr);
     if (_hive_csv_parser && column.file_column_id.value() >= _split_values.size()) {
         return _append_null(output);
+    }
+    // Missing and normalized empty fields use the configured marker directly.
+    if (value.data != _options.null_format && _has_enclosure(value)) {
+        const Slice inner(value.data + 1, value.size - 2);
+        // Nullable decoding uses the outer quotes to distinguish a literal NULL marker. Let it
+        // trim one pair so that four quotes still decode to a single quote.
+        const bool decoder_trims_quotes = _enclose == '"' && _trim_double_quotes &&
+                                          (column.nullable_string_fast_path ||
+                                           (output->is_nullable() && _options.null_len > 0));
+        if ((_empty_field_as_null && inner.size == 0) || !decoder_trims_quotes) {
+            value = _normalize_value(inner);
+        }
     }
     if (column.nullable_string_fast_path) {
         // _prepare_columns validates the concrete types once per batch, after copy-on-write.
