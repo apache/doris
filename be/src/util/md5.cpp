@@ -41,6 +41,29 @@ void md5_to_hex(const unsigned char* digest, char* out) {
     }
 }
 
+#ifndef __AVX2__
+bool md5_hex_batch_serial(const unsigned char* const inputs[], const size_t lengths[],
+                          char* outputs, size_t count) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx) {
+        return false;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        unsigned char digest[MD5_DIGEST_LENGTH] = {0};
+        unsigned int len = 0;
+        if (EVP_DigestInit_ex(ctx.get(), i == 0 ? EVP_md5() : nullptr, nullptr) != 1 ||
+            EVP_DigestUpdate(ctx.get(), lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i],
+                             lengths[i]) != 1 ||
+            EVP_DigestFinal_ex(ctx.get(), digest, &len) != 1 || len != MD5_DIGEST_LENGTH) {
+            return false;
+        }
+        md5_to_hex(digest, outputs + i * MD5_HEX_LENGTH);
+    }
+    return true;
+}
+#endif
+
 #ifdef __AVX2__
 
 constexpr uint32_t MD5_A0 = 0x67452301;
@@ -372,26 +395,54 @@ void md5_binary_batch_avx2(const unsigned char* const inputs[], const size_t len
 } // namespace
 
 Md5Digest::Md5Digest() {
-    MD5_Init(&_md5_ctx);
+    reset();
+}
+
+void Md5Digest::reset() {
+    _hex.clear();
+    const EVP_MD* method = nullptr;
+    if (!_md5_ctx) {
+        _md5_ctx.reset(EVP_MD_CTX_new());
+        if (!_md5_ctx) {
+            return;
+        }
+        method = EVP_md5();
+    }
+    if (EVP_DigestInit_ex(_md5_ctx.get(), method, nullptr) != 1) {
+        _md5_ctx.reset();
+    }
 }
 
 void Md5Digest::update(const void* data, size_t length) {
-    MD5_Update(&_md5_ctx, data, length);
+    if (!_md5_ctx) {
+        return;
+    }
+    if (EVP_DigestUpdate(_md5_ctx.get(), data, length) != 1) {
+        _md5_ctx.reset();
+    }
 }
 
-void Md5Digest::digest() {
+bool Md5Digest::digest() {
+    if (!_md5_ctx) {
+        return false;
+    }
     unsigned char buf[MD5_DIGEST_LENGTH];
-    MD5_Final(buf, &_md5_ctx);
+    unsigned int len = 0;
+    if (EVP_DigestFinal_ex(_md5_ctx.get(), buf, &len) != 1 || len != MD5_DIGEST_LENGTH) {
+        _md5_ctx.reset();
+        return false;
+    }
 
     char hex_buf[MD5_HEX_LENGTH];
     md5_to_hex(buf, hex_buf);
     _hex.assign(hex_buf, MD5_HEX_LENGTH);
+    return true;
 }
 
-void md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
+bool md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], char* outputs,
                    size_t count) {
     if (count == 0) {
-        return;
+        return true;
     }
 
 #ifdef __AVX2__
@@ -400,12 +451,9 @@ void md5_hex_batch(const unsigned char* const inputs[], const size_t lengths[], 
     for (size_t i = 0; i < count; ++i) {
         md5_to_hex(digests.data() + i * MD5_DIGEST_LENGTH, outputs + i * MD5_HEX_LENGTH);
     }
+    return true;
 #else
-    for (size_t i = 0; i < count; ++i) {
-        unsigned char digest[MD5_DIGEST_LENGTH];
-        MD5(lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i], lengths[i], digest);
-        md5_to_hex(digest, outputs + i * MD5_HEX_LENGTH);
-    }
+    return md5_hex_batch_serial(inputs, lengths, outputs, count);
 #endif
 }
 

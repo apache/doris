@@ -385,11 +385,14 @@ build_openssl() {
     check_if_source_exist "${OPENSSL_SOURCE}"
     cd "${TP_SOURCE_DIR}/${OPENSSL_SOURCE}"
 
+    # Headers of a previously installed openssl would shadow the in-tree ones
+    # via -I${TP_INCLUDE_DIR} and break an in-place version upgrade.
+    rm -rf "${TP_INSTALL_DIR:?}/include/openssl"
+
     CPPFLAGS="-I${TP_INCLUDE_DIR}" \
         CXXFLAGS="-I${TP_INCLUDE_DIR}" \
         LDFLAGS="-L${TP_LIB_DIR}" \
-        LIBDIR="lib" \
-        ./Configure --prefix="${TP_INSTALL_DIR}" --with-rand-seed=devrandom -shared "${OPENSSL_PLATFORM}"
+        ./Configure --prefix="${TP_INSTALL_DIR}" --libdir=lib --with-rand-seed=devrandom no-shared no-module no-tests -fPIC "${OPENSSL_PLATFORM}"
     # NOTE(amos): Never use '&&' to concat commands as it will eat error code
     # See https://mywiki.wooledge.org/BashFAQ/105 for more detail.
     make -j "${PARALLEL}"
@@ -952,10 +955,15 @@ build_cyrus_sasl() {
     check_if_source_exist "${CYRUS_SASL_SOURCE}"
     cd "${TP_SOURCE_DIR}/${CYRUS_SASL_SOURCE}"
 
+    local cyrus_sasl_libs="-lcrypto -ldl -lpthread"
+    if [[ "${KERNEL}" == 'Darwin' ]]; then
+        cyrus_sasl_libs="-lcrypto -lpthread"
+    fi
+
     CFLAGS="-fPIC -std=gnu89 -Wno-implicit-function-declaration" \
         CPPFLAGS="-I${TP_INCLUDE_DIR}" \
         LDFLAGS="-L${TP_LIB_DIR}" \
-        LIBS="-lcrypto" \
+        LIBS="${cyrus_sasl_libs}" \
         ./configure --prefix="${TP_INSTALL_DIR}" --enable-static --enable-shared=no --with-openssl="${TP_INSTALL_DIR}" --with-pic --enable-gssapi="${TP_INSTALL_DIR}" --with-gss_impl=mit --with-dblib=none
 
     if [[ "${KERNEL}" != 'Darwin' ]]; then
@@ -2027,15 +2035,46 @@ build_azure() {
         mkdir -p "${BUILD_DIR}"
         cd "${BUILD_DIR}"
 
-        # We need use openssl 1.1.1n, which is already carried in vcpkg-custom-ports
+        # Reuse Doris thirdparty OpenSSL 3.5.10 via vcpkg-custom-ports
         AZURE_PORTS="vcpkg-custom-ports"
         AZURE_MANIFEST_DIR="."
+
+        local azure_machine_type
+        local vcpkg_arch
+        azure_machine_type="$(uname -m)"
+        case "${azure_machine_type}" in
+        aarch64 | arm64)
+            vcpkg_arch='arm64'
+            ;;
+        x86_64 | amd64)
+            vcpkg_arch='x64'
+            ;;
+        *)
+            echo "azure: unsupported machine type ${azure_machine_type}" >&2
+            exit 1
+            ;;
+        esac
+
+        # Pass the Doris OpenSSL prefix to the vcpkg port through the Linux triplet.
+        local vcpkg_triplet="${vcpkg_arch}-linux"
+        local vcpkg_triplet_dir="${PWD}/doris-vcpkg-triplets"
+        mkdir -p "${vcpkg_triplet_dir}"
+        cat >"${vcpkg_triplet_dir}/${vcpkg_triplet}.cmake" <<EOF
+set(VCPKG_TARGET_ARCHITECTURE ${vcpkg_arch})
+set(VCPKG_CRT_LINKAGE dynamic)
+set(VCPKG_LIBRARY_LINKAGE static)
+set(VCPKG_CMAKE_SYSTEM_NAME Linux)
+set(VCPKG_BUILD_TYPE release)
+set(DORIS_TP_INSTALL_DIR "${TP_INSTALL_DIR}")
+EOF
 
         # Add -ldl for clang compatibility (libcrypto.a requires dlopen/dlsym/dlclose/dlerror)
         "${CMAKE_CMD}" -G "${GENERATOR}" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_CXX_FLAGS="-Wno-maybe-uninitialized" \
         -DCMAKE_EXE_LINKER_FLAGS="-ldl" \
         -DCMAKE_SHARED_LINKER_FLAGS="-ldl" \
+        -DVCPKG_TARGET_TRIPLET="${vcpkg_triplet}" \
+        -DVCPKG_OVERLAY_TRIPLETS="${vcpkg_triplet_dir}" \
         -DDISABLE_RUST_IN_BUILD=ON -DVCPKG_MANIFEST_MODE=ON -DVCPKG_OVERLAY_PORTS="${azure_dir}/${AZURE_PORTS}" -DVCPKG_MANIFEST_DIR="${azure_dir}/${AZURE_MANIFEST_DIR}" -DWARNINGS_AS_ERRORS=FALSE -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" -DCMAKE_BUILD_TYPE=Release ..
         "${BUILD_SYSTEM}" -j "${PARALLEL}"
         "${BUILD_SYSTEM}" install
