@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
@@ -189,11 +190,15 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
         }
     });
 
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-            RuntimeState* state = ctx->state(); DCHECK(nullptr != state);
+    try {
+        auto scan = [&] {
+            RuntimeState* state = ctx->state();
+            DCHECK(nullptr != state);
             // scanner->open may alloc plenty amount of memory(read blocks of data),
             // so better to also check low memory and clear free blocks here.
-            if (ctx->low_memory_mode()) { ctx->clear_free_blocks(); }
+            if (ctx->low_memory_mode()) {
+                ctx->clear_free_blocks();
+            }
 
             if (!scanner->has_prepared()) {
                 status = scanner->prepare();
@@ -210,10 +215,12 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                 scanner->set_opened();
             }
 
-            Status rf_status = scanner->try_append_late_arrival_runtime_filter();
-            if (!rf_status.ok()) {
-                LOG(WARNING) << "Failed to append late arrival runtime filter: "
-                             << rf_status.to_string();
+            if (!eos) {
+                Status rf_status = scanner->try_append_late_arrival_runtime_filter();
+                if (!rf_status.ok()) {
+                    LOG(WARNING) << "Failed to append late arrival runtime filter: "
+                                 << rf_status.to_string();
+                }
             }
 
             size_t raw_bytes_threshold = config::doris_scanner_row_bytes;
@@ -225,7 +232,8 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
             }
 
             size_t raw_bytes_read = 0;
-            bool first_read = true; int64_t limit = scanner->limit();
+            bool first_read = true;
+            int64_t limit = scanner->limit();
             // If the first block is full, then it is true. Or the first block + second block
             // exceeds the row/byte budget.
             bool has_first_full_block = false;
@@ -355,13 +363,14 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                         raw_bytes_threshold = ctx->low_memory_mode_scan_bytes_per_scanner();
                     }
                 }
-            } // end for while
-
-            if (UNLIKELY(!status.ok())) {
-                scan_task->set_status(status);
-                eos = true;
-            },
-            status);
+            }
+        };
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(scan(), status);
+    } catch (const std::exception& e) {
+        // The macro only handles doris::Exception. Deferred expression cloning can
+        // throw std::bad_alloc, e.g. when resizing the projection vector.
+        status = Status::InternalError("Catch std::exception: {}", e.what());
+    }
 
     if (UNLIKELY(!status.ok())) {
         scan_task->set_status(status);

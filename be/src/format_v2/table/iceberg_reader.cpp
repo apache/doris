@@ -743,9 +743,8 @@ public:
 
     Status open(RuntimeState* state, VExprContext* context,
                 FunctionContext::FunctionStateScope scope) override {
-        RETURN_IF_ERROR_OR_PREPARED(VExpr::open(state, context, scope));
-        _open_finished = true;
-        return Status::OK();
+        DCHECK(_prepare_finished);
+        return VExpr::open(state, context, scope);
     }
 
     void close(VExprContext* context, FunctionContext::FunctionStateScope scope) override {
@@ -839,9 +838,8 @@ public:
 
     Status open(RuntimeState* state, VExprContext* context,
                 FunctionContext::FunctionStateScope scope) override {
-        RETURN_IF_ERROR_OR_PREPARED(VExpr::open(state, context, scope));
-        _open_finished = true;
-        return Status::OK();
+        DCHECK(_prepare_finished);
+        return VExpr::open(state, context, scope);
     }
 
     void close(VExprContext* context, FunctionContext::FunctionStateScope scope) override {

@@ -65,16 +65,13 @@ public:
         _input_block.clear();
         _conjuncts.clear();
         _projections.clear();
+        _intermediate_projections.clear();
         _origin_block.clear();
         _common_expr_ctxs_push_down.clear();
         DorisMetrics::instance()->scanner_cnt->increment(-1);
     }
 
-    virtual Status init(RuntimeState* state, const VExprContextSPtrs& conjuncts);
-    virtual Status prepare() {
-        _has_prepared = true;
-        return Status::OK();
-    }
+    Status prepare();
 
     Status open(RuntimeState* state) {
         SCOPED_RAW_TIMER(&_per_scanner_timer);
@@ -107,6 +104,11 @@ protected:
     uint64_t _current_condition_cache_digest() const;
     static uint64_t _build_condition_cache_digest(uint64_t seed,
                                                   const VExprContextSPtrs& conjuncts);
+
+    virtual Status _prepare_impl() {
+        _has_prepared = true;
+        return Status::OK();
+    }
 
     virtual Status _open_impl(RuntimeState* state) {
         _block_avg_bytes = state->batch_size() * 8;
@@ -145,6 +147,9 @@ protected:
     virtual Status _filter_output_block(Block* block);
 
     Status _do_projections(Block* origin_block, Block* output_block);
+
+private:
+    Status _init_projections();
 
 public:
     int64_t get_time_cost_ns() const { return _per_scanner_timer; }
@@ -226,6 +231,7 @@ protected:
 
     const TupleDescriptor* _output_tuple_desc = nullptr;
     const RowDescriptor* _output_row_descriptor = nullptr;
+    bool _projections_initialized = false;
 
     // If _input_tuple_desc is set, the scanner will read data into
     // this _input_block first, then convert to the output block.

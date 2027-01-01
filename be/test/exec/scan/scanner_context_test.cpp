@@ -116,6 +116,8 @@ public:
         tnode.row_tuples.push_back(TTupleId(1));
         std::vector<bool> null_map {false, false};
         tnode.nullable_tuples = null_map;
+        // Match the unlimited scanner context. The Thrift default is LIMIT 0.
+        tnode.__set_limit(-1);
         tbl_desc.tableType = TTableType::OLAP_TABLE;
 
         tuple_desc.id = 0;

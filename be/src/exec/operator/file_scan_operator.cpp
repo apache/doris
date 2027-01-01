@@ -312,18 +312,19 @@ Status FileScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                 std::make_unique<format::parquet::ParquetProfileCache>(_scanner_profile.get());
     }
     for (int i = 0; i < _max_scanners; ++i) {
-        ScannerSPtr scanner;
         if (use_file_scanner_v2) {
-            scanner = FileScannerV2::create_shared(state(), this, p._limit, _split_source,
-                                                   _scanner_profile.get(), _kv_cache.get(),
-                                                   &p._colname_to_slot_id);
+            auto scanner = FileScannerV2::create_shared(state(), this, p._limit, _split_source,
+                                                        _scanner_profile.get(), _kv_cache.get(),
+                                                        &p._colname_to_slot_id);
+            RETURN_IF_ERROR(scanner->init(state()));
+            scanners->push_back(std::move(scanner));
         } else {
-            scanner = FileScanner::create_shared(state(), this, p._limit, _split_source,
-                                                 _scanner_profile.get(), _kv_cache.get(),
-                                                 &p._colname_to_slot_id);
+            auto scanner = FileScanner::create_shared(state(), this, p._limit, _split_source,
+                                                      _scanner_profile.get(), _kv_cache.get(),
+                                                      &p._colname_to_slot_id);
+            RETURN_IF_ERROR(scanner->init(state()));
+            scanners->push_back(std::move(scanner));
         }
-        RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
-        scanners->push_back(std::move(scanner));
     }
     return Status::OK();
 }
