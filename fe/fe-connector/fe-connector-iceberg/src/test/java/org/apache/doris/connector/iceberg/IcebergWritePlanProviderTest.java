@@ -1158,13 +1158,12 @@ public class IcebergWritePlanProviderTest {
     @CsvSource({"rest,false", "hadoop,false", "rest,true", "hadoop,true"})
     public void uuidlessV1WriteFailsBeforeStaging(String flavor, boolean loseUuidOnRefresh) {
         TableMetadata legacy = v1Metadata("memory:///v1_table/metadata/v1.metadata.json", 1234L, null, 0L);
-        MutableMetadataOperations operations = new MutableMetadataOperations(legacy);
-        if (loseUuidOnRefresh) {
-            // Opening the SDK transaction refreshes the table after the initial UUID check.
-            operations.metadata = legacy.withUUID();
-            operations.onRefresh = legacy;
-            Assertions.assertNotNull(operations.current().uuid());
-        }
+        TableMetadata withUuid = legacy.withUUID();
+        Assertions.assertNull(legacy.uuid());
+        Assertions.assertNotNull(withUuid.uuid());
+        // Make exactly one load lack a UUID so neither check can mask a missing check on the other load.
+        MutableMetadataOperations operations = new MutableMetadataOperations(loseUuidOnRefresh ? withUuid : legacy);
+        operations.onRefresh = loseUuidOnRefresh ? legacy : withUuid;
         Table table = new BaseTable(operations, "db1.v1_table");
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = table;
@@ -1181,7 +1180,7 @@ public class IcebergWritePlanProviderTest {
         Assertions.assertSame(legacy, operations.current());
         Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(
                 table, IcebergCatalogProperties.TYPE_HMS));
-        operations.metadata = operations.metadata.withUUID();
+        operations.metadata = withUuid;
         Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(table, flavor));
     }
 
