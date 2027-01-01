@@ -22,22 +22,17 @@ suite("test_map_dot_order") {
            DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
            PROPERTIES ("replication_num"="1")"""
     sql """INSERT INTO test_map_dot_order VALUES
-           (1,map(3,1073741824,2,-1073741824,1,1)), (2,map(1,-2))"""
+           (1,map(3,1073741824,2,-1073741824,1,1)), (2,map(1,-2)),
+           (3,map(3,1073741824,2,-1073741824,1,1,4,0,5,0))"""
     sql "SYNC"
 
-    // Adding 1 before the two large terms loses it to rounding. Exercise ties
-    // and a literal larger than row 1 but no larger than the full batch.
-    for (def keys : ["1,1,2,1,3,1", "1,1,2,1,3,1,4,1"]) {
-        def literal = "CAST(map(${keys}) AS MAP<INT,FLOAT>)"
-        for (def args : ["m,${literal}", "${literal},m"]) {
-            def query = "SELECT inner_product(${args}) FROM test_map_dot_order"
-            def mixed = sql "${query} ORDER BY id"
-            def single = sql "${query} WHERE id=1"
-            assertEquals(2, mixed.size())
-            assertEquals(1, single.size())
-            assertEquals(single[0], mixed[0])
-            assertTrue(mixed[1][0].toString().toDouble() == -2.0d)
-        }
-    }
-    sql "DROP TABLE test_map_dot_order"
+    // The per-row build side is the smaller map, with ties going to the left.
+    def three = "CAST(map(1,1,2,1,3,1) AS MAP<INT,FLOAT>)"
+    def four = "CAST(map(1,1,2,1,3,1,4,1) AS MAP<INT,FLOAT>)"
+    def query = """SELECT id, inner_product(${three},m), inner_product(m,${three}),
+                          inner_product(${four},m), inner_product(m,${four})
+                   FROM test_map_dot_order"""
+    qt_batch "${query} ORDER BY id"
+    qt_single "${query} WHERE id=1"
+    qt_cacheable "${query} WHERE id IN (1,3) ORDER BY id"
 }
