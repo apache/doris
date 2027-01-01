@@ -103,6 +103,11 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
     }
 
     public void start() {
+        for (T job : jobMap.values()) {
+            if (job instanceof InsertJob) {
+                ((InsertJob) job).recoverInterruptedS3Job();
+            }
+        }
         jobScheduler = new JobScheduler<T, C>(jobMap);
         jobScheduler.start();
         streamingTaskScheduler = new StreamingTaskScheduler();
@@ -151,11 +156,18 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
                     throw new JobException("job id exist, jobId:" + job.getJobId());
                 }
             }
+            boolean persist = !isReplay && job.needPersist();
+            boolean journalBeforePublish = persist && isImmediateS3Job(job);
+            if (journalBeforePublish) {
+                // The timer scans jobMap without this lock. CREATE must be durable before
+                // a timer can journal an execution claim and write files.
+                job.logCreateOperation();
+            }
             jobMap.put(job.getJobId(), job);
             if (isReplay) {
                 job.onReplayCreate();
             }
-            if (!isReplay && job.needPersist()) {
+            if (persist && !journalBeforePublish) {
                 job.logCreateOperation();
             }
         } finally {
@@ -218,7 +230,18 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
         if (!isReplay) {
             // is job status is running, we need to stop it and cancel all running task
             // since job only running in master, we don't need to write update metadata log
-            if (job.getJobStatus().equals(JobStatus.RUNNING)) {
+            if (isImmediateS3Job(job)) {
+                // A paused S3 job can be resumed while its original timer is still armed.
+                // Make it terminal under the same lock that guards RESUME and task creation.
+                job.getCreateTaskLock().lock();
+                try {
+                    if (job.getJobStatus() == JobStatus.RUNNING || job.getJobStatus() == JobStatus.PAUSED) {
+                        job.updateJobStatus(JobStatus.STOPPED);
+                    }
+                } finally {
+                    job.getCreateTaskLock().unlock();
+                }
+            } else if (job.getJobStatus().equals(JobStatus.RUNNING)) {
                 job.updateJobStatus(JobStatus.STOPPED);
             }
         }
@@ -249,12 +272,34 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
     }
 
     public void alterJobStatus(Long jobId, JobStatus status) throws JobException {
-        checkJobExist(jobId);
-        jobMap.get(jobId).updateJobStatus(status);
-        if (status.equals(JobStatus.RUNNING)) {
-            jobScheduler.cycleTimerJobScheduler(jobMap.get(jobId));
+        T job = jobMap.get(jobId);
+        if (job == null) {
+            throw new JobException("job not exist, jobId:" + jobId);
         }
-        jobMap.get(jobId).logUpdateOperation();
+        if (isImmediateS3Job(job)) {
+            job.getCreateTaskLock().lock();
+            try {
+                job.updateJobStatus(status);
+                job.logUpdateOperation();
+            } finally {
+                job.getCreateTaskLock().unlock();
+            }
+            if (status == JobStatus.RUNNING) {
+                // A one-time timer may have fired while PAUSED. Dispatch through the same
+                // claim as CREATE so that a still-pending timer cannot also write files.
+                jobScheduler.scheduleOneJob(job);
+            }
+            return;
+        }
+        job.updateJobStatus(status);
+        if (status.equals(JobStatus.RUNNING)) {
+            jobScheduler.cycleTimerJobScheduler(job);
+        }
+        job.logUpdateOperation();
+    }
+
+    private static boolean isImmediateS3Job(AbstractJob<?, ?> job) {
+        return job instanceof InsertJob && ((InsertJob) job).isImmediateS3Job();
     }
 
     public void alterJob(AlterJobCommand alterJobCommand) throws JobException, AnalysisException {
