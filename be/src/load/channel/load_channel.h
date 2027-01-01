@@ -97,8 +97,13 @@ protected:
     void _report_profile(PTabletWriterAddBlockResult* response);
 
 private:
+    Status _open(const PTabletWriterOpenRequest& request);
+
     UniqueId _load_id;
     int64_t _txn_id = 0;
+
+    // Serialize open attempts with the decision to cancel a never-opened receiver.
+    std::mutex _open_lock;
 
     std::mutex _profile_serialize_lock;
     std::unique_ptr<RuntimeProfile> _profile;
@@ -119,8 +124,8 @@ private:
     std::mutex _tablets_channels_lock;
     // This is to save finished channels id, to handle the retry request.
     std::unordered_set<int64_t> _finished_channel_ids;
-    // set to true if at least one tablets channel has been opened
-    bool _opened = false;
+    // Set under _open_lock after a successful open; is_finished() reads it without that lock.
+    std::atomic<bool> _opened {false};
     const std::shared_ptr<AtomicStatus> _cancel_status;
 
     std::shared_ptr<ResourceContext> _resource_ctx;
