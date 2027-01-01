@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
@@ -58,13 +59,17 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -211,7 +216,33 @@ class ConstantPropagationTest {
             Expression castComparison = new EqualTo(new Cast(value, target), new Cast(other, target));
             Expression rewritten = rewriteExpression(ExpressionUtils.and(knownValue, castComparison), true);
             Assertions.assertTrue(ExpressionUtils.extractConjunction(rewritten).contains(castComparison));
+            Expression arrayComparison = new EqualTo(
+                    new Cast(new Array(value), ArrayType.of(target)),
+                    new Cast(new Array(other), ArrayType.of(target)));
+            Expression rewrittenArray = rewriteExpression(ExpressionUtils.and(knownValue, arrayComparison), true);
+            Assertions.assertTrue(ExpressionUtils.extractConjunction(rewrittenArray).contains(arrayComparison));
         }
+    }
+
+    @Test
+    void testNestedDecimalCastIsNotSafeForConstantReplacement() {
+        DecimalV3Type decimal = DecimalV3Type.createDecimalV3Type(38, 37);
+        for (DataType target : ImmutableList.of(DoubleType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT)) {
+            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(decimal, target));
+            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+                    ArrayType.of(decimal), ArrayType.of(target)));
+            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+                    MapType.of(IntegerType.INSTANCE, decimal), MapType.of(IntegerType.INSTANCE, target)));
+            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+                    MapType.of(decimal, IntegerType.INSTANCE), MapType.of(target, IntegerType.INSTANCE)));
+            Assertions.assertTrue(ConstantPropagation.hasUnsafeDecimalCast(
+                    new StructType(ImmutableList.of(new StructField("x", ArrayType.of(decimal), true, ""))),
+                    new StructType(ImmutableList.of(new StructField("x", ArrayType.of(target), true, "")))));
+        }
+        Assertions.assertFalse(ConstantPropagation.hasUnsafeDecimalCast(
+                ArrayType.of(decimal), ArrayType.of(decimal)));
+        Assertions.assertFalse(ConstantPropagation.hasUnsafeDecimalCast(
+                MapType.of(IntegerType.INSTANCE, decimal), MapType.of(IntegerType.INSTANCE, decimal)));
     }
 
     @Test

@@ -46,7 +46,9 @@ import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Ceil;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
@@ -72,6 +74,7 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Result;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeV2Literal;
@@ -605,11 +608,11 @@ public class TypeCoercionUtils {
     private static Expression castForComparisonType(Expression input, DataType targetType,
             ComparisonRangeMode rangeMode) {
         Expression cast = castForCommonType(input, targetType);
-        if (rangeMode != ComparisonRangeMode.NONE && cast instanceof Cast
+        if (rangeMode != ComparisonRangeMode.NONE && !input.isConstant() && cast instanceof Cast
                 && input.getDataType() instanceof DecimalV3Type
                 && (targetType.isFloatLikeType() || targetType instanceof DecimalV3Type
                 && ((DecimalV3Type) targetType).getScale() < ((DecimalV3Type) input.getDataType()).getScale())) {
-            // Implicit comparisons retain source bounds for later folding; explicit and projection casts round.
+            // Only column-bearing implicit casts need a source domain after later bound substitution.
             return rangeMode == ComparisonRangeMode.DISTINCT
                     ? ((Cast) cast).asComparisonCoercion() : ((Cast) cast).asDeferredComparisonRange();
         }
@@ -617,8 +620,19 @@ public class TypeCoercionUtils {
     }
 
     private static boolean isSafeFoldableBound(Expression expression) {
-        // UDFs may be immutable yet must not be evaluated by the built-in FE constant folder.
-        return expression.allMatch(node -> ((Expression) node).foldable());
+        // Binding must not execute arbitrary foldable functions before normal short-circuit rewrites.
+        return expression.allMatch(node -> {
+            Expression candidate = (Expression) node;
+            if (!candidate.foldable()) {
+                return false;
+            }
+            if (candidate instanceof StringLikeLiteral) {
+                return ((StringLikeLiteral) candidate).getValue().length() <= 128;
+            }
+            return candidate instanceof Literal || candidate instanceof Cast
+                    || candidate instanceof BinaryArithmetic || candidate instanceof Abs
+                    || candidate instanceof CaseWhen || candidate instanceof WhenClause;
+        });
     }
 
     private static Expression foldSafeBound(Expression expression) {
@@ -1789,7 +1803,7 @@ public class TypeCoercionUtils {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
             }
-            // Column-to-column coercion must retain the same expression identity as an explicit cast.
+            // An unresolved bound may later expose source values lost by an explicit narrowing cast.
             Expression originalLeft = left;
             left = castForComparisonType(left, commonType.get(),
                     comparisonRangeMode(left, right, commonType.get()));

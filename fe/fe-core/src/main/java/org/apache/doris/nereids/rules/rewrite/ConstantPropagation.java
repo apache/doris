@@ -56,6 +56,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.ImmutableEqualSet;
 import org.apache.doris.nereids.util.ImmutableEqualSet.Builder;
@@ -582,10 +587,9 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return false;
         }
 
-        if (expression instanceof Cast && expression.child(0).getDataType().isDecimalV3Type()
-                && (expression.getDataType().isFloatLikeType()
-                || expression.getDataType().isDecimalV2Type())) {
-            // Replacing the child can change decimal rounding or hide a runtime cross-generation cast failure.
+        if (expression instanceof Cast && hasUnsafeDecimalCast(
+                expression.child(0).getDataType(), expression.getDataType())) {
+            // Replacing nested decimal values can also change rounding or hide a runtime cast failure.
             return false;
         }
 
@@ -609,6 +613,33 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         }
 
         return true;
+    }
+
+    @VisibleForTesting
+    static boolean hasUnsafeDecimalCast(DataType source, DataType target) {
+        if (source.isDecimalV3Type()) {
+            return target.isFloatLikeType() || target.isDecimalV2Type();
+        }
+        if (source instanceof ArrayType && target instanceof ArrayType) {
+            return hasUnsafeDecimalCast(((ArrayType) source).getItemType(), ((ArrayType) target).getItemType());
+        }
+        if (source instanceof MapType && target instanceof MapType) {
+            return hasUnsafeDecimalCast(((MapType) source).getKeyType(), ((MapType) target).getKeyType())
+                    || hasUnsafeDecimalCast(((MapType) source).getValueType(), ((MapType) target).getValueType());
+        }
+        if (source instanceof StructType && target instanceof StructType) {
+            List<StructField> sourceFields = ((StructType) source).getFields();
+            List<StructField> targetFields = ((StructType) target).getFields();
+            if (sourceFields.size() != targetFields.size()) {
+                return true;
+            }
+            for (int i = 0; i < sourceFields.size(); i++) {
+                if (hasUnsafeDecimalCast(sourceFields.get(i).getDataType(), targetFields.get(i).getDataType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private Pair<ImmutableEqualSet<Slot>, Map<Slot, Literal>> getChildEqualSetAndConstants(

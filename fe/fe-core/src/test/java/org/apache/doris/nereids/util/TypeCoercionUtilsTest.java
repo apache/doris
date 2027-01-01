@@ -1381,7 +1381,6 @@ public class TypeCoercionUtilsTest {
         Assertions.assertFalse(coerced.isComparisonCoercion());
         Assertions.assertTrue(coerced.preservesComparisonRange());
         Assertions.assertNotEquals(new Cast(column, coerced.getDataType()), coerced);
-        Assertions.assertEquals(new Cast(column, coerced.getDataType()), coerced.withoutDeferredComparisonRange());
         Assertions.assertTrue(coerced.withChildren(ImmutableList.of(column)).preservesComparisonRange());
         Assertions.assertTrue(coerced.withTargetType(DecimalV3Type.createDecimalV3Type(38, 34))
                 .preservesComparisonRange());

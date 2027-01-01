@@ -17,6 +17,9 @@
 
 package org.apache.doris.nereids.trees.plans;
 
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.utframe.TestWithFeService;
@@ -90,44 +93,76 @@ public class GroupingSetsTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
                 "SELECT v < TRY_CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
                         + "GROUP BY CAST(v AS DECIMAL(38,35)) < TRY_CAST(0 AS DECIMAL(38,35))").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
-                        + "GROUP BY CAST(v AS DECIMAL(38,35)) "
-                        + "< CAST(CRC32('x') % 2 AS DECIMAL(38,35))").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT CAST(v AS DECIMAL(38,35)) < CAST(CRC32('x') % 2 AS DECIMAL(38,35)), "
-                        + "COUNT(*) FROM t_decimal "
-                        + "GROUP BY v < CAST(CRC32('x') % 2 AS DECIMAL(38,35))").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT GROUPING(v < CAST(CRC32('x') % 2 AS DECIMAL(38,35))), COUNT(*) FROM t_decimal "
-                        + "GROUP BY GROUPING SETS ((CAST(v AS DECIMAL(38,35)) "
-                        + "< CAST(CRC32('x') % 2 AS DECIMAL(38,35))), ())").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT GROUPING(NOT (v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)))), "
-                        + "COUNT(*) FROM t_decimal GROUP BY GROUPING SETS "
-                        + "((CAST(v AS DECIMAL(38,35)) < CAST(CRC32('x') % 2 AS DECIMAL(38,35))), "
-                        + "(NOT (v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)))))").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT v < CAST(RANDOM() AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
-                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(RANDOM() AS DECIMAL(38,35))").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT v < CAST(RANDOM() AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
-                        + "GROUP BY RANDOM(), CAST(v AS DECIMAL(38,35)) "
-                        + "< CAST(RANDOM() AS DECIMAL(38,35))").getPlan());
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
-                "SELECT v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
-                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(CRC32('x') % 2 AS DECIMAL(38,35)) "
-                        + "HAVING v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)) "
-                        + "ORDER BY v < CAST(CRC32('x') % 2 AS DECIMAL(38,35))").getPlan());
         boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
         GlobalVariable.enableNewTypeCoercionBehavior = false;
         try {
+            Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                    "SELECT v < CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                            + "GROUP BY v < CAST(0 AS DECIMAL(38,35))").getPlan());
             Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
                     "SELECT v < CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
                             + "GROUP BY CAST(v AS DOUBLE) < CAST(CAST(0 AS DECIMAL(38,35)) AS DOUBLE)").getPlan());
         } finally {
             GlobalVariable.enableNewTypeCoercionBehavior = previous;
         }
+    }
+
+    @Test
+    public void testUnresolvedDecimalBoundRequiresSameGroupingExpression() {
+        String bound = "CAST(CRC32('x') % 2 AS DECIMAL(38,35))";
+        String implicit = "v < " + bound;
+        String explicit = "CAST(v AS DECIMAL(38,35)) < " + bound;
+        for (String key : new String[] {implicit, explicit}) {
+            Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                    "SELECT " + key + ", COUNT(*) FROM t_decimal GROUP BY " + key).getPlan());
+        }
+        // A later bound substitution can distinguish the source range from the rounded CAST range.
+        Assertions.assertThrows(AnalysisException.class, () -> PlanChecker.from(connectContext).analyze(
+                "SELECT " + implicit + ", COUNT(*) FROM t_decimal GROUP BY " + explicit).getPlan());
+        Assertions.assertThrows(AnalysisException.class, () -> PlanChecker.from(connectContext).analyze(
+                "SELECT " + explicit + ", COUNT(*) FROM t_decimal GROUP BY " + implicit).getPlan());
+        Assertions.assertThrows(AnalysisException.class, () -> PlanChecker.from(connectContext).analyze(
+                "SELECT GROUPING(" + implicit + "), COUNT(*) FROM t_decimal "
+                        + "GROUP BY GROUPING SETS ((" + explicit + "), ())").getPlan());
+        String functionBound = "CAST(DAMERAU_LEVENSHTEIN_DISTANCE('a', 'b') AS DECIMAL(38,35))";
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext).analyze(
+                        "SELECT v < " + functionBound + ", COUNT(*) FROM t_decimal "
+                                + "GROUP BY CAST(v AS DECIMAL(38,35)) < " + functionBound).getPlan());
+        Assertions.assertTrue(error.getMessage().contains("GROUP BY"));
+    }
+
+    @Test
+    public void testUnresolvedDecimalGroupKeysStayDistinct() {
+        String bound = "CAST(CRC32('x') % 2 AS DECIMAL(38,35))";
+        String implicit = "v < " + bound;
+        String explicit = "CAST(v AS DECIMAL(38,35)) < " + bound;
+        for (boolean reversed : new boolean[] {false, true}) {
+            String first = reversed ? explicit : implicit;
+            String second = reversed ? implicit : explicit;
+            Plan plan = PlanChecker.from(connectContext).analyze(
+                    "SELECT GROUPING(" + implicit + "), GROUPING(" + explicit + "), COUNT(*) "
+                            + "FROM t_decimal GROUP BY GROUPING SETS ((" + first + "), (" + second + "))")
+                    .getPlan();
+            LogicalRepeat<?> repeat = (LogicalRepeat<?>) plan.collectFirst(
+                    node -> node instanceof LogicalRepeat).get();
+            Assertions.assertNotEquals(repeat.getGroupingSets().get(0).get(0),
+                    repeat.getGroupingSets().get(1).get(0));
+        }
+        Plan plan = PlanChecker.from(connectContext).analyze(
+                "SELECT " + implicit + ", " + explicit + ", COUNT(*) FROM t_decimal "
+                        + "GROUP BY " + implicit + ", " + explicit).getPlan();
+        LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan.collectFirst(
+                node -> node instanceof LogicalAggregate).get();
+        Assertions.assertEquals(2, aggregate.getGroupByExpressions().size());
+    }
+
+    @Test
+    public void testVolatileDecimalGroupKeyMatchesItself() {
+        String key = "v < CAST(RANDOM() AS DECIMAL(38,35))";
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT " + key + ", SUM(IF(" + key + ", 1, 0)) FROM t_decimal GROUP BY " + key)
+                .getPlan());
     }
 
     // grouping sets

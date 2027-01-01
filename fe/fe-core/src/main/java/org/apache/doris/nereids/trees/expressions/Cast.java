@@ -154,11 +154,6 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         return new Cast(children, targetType, isExplicitType, isStrict, false, true);
     }
 
-    public Cast withoutDeferredComparisonRange() {
-        return deferredComparisonRange
-                ? new Cast(children, targetType, isExplicitType, isStrict, isComparisonCoercion, false) : this;
-    }
-
     public boolean preservesComparisonRange() {
         return isComparisonCoercion || deferredComparisonRange;
     }
