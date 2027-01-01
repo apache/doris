@@ -588,6 +588,40 @@ public class IcebergMetadataDeleteTest {
         Assertions.assertNull(reload(catalog).currentSnapshot());
     }
 
+    @ParameterizedTest
+    @CsvSource({"hadoop,1", "hadoop,2", "hms,1"})
+    public void onlyHadoopV1RejectsWholeFileDelete(String flavor, String version) throws IOException {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            PartitionSpec spec = PartitionSpec.unpartitioned();
+            Table table = catalog.createTable(TABLE_ID, SCHEMA, spec,
+                    props("format-version", version, TableProperties.DELETE_MODE, "merge-on-read"));
+            table.newAppend().appendFile(dataFile(spec, "memory:///data.parquet", 2L)).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = table;
+            IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", flavor)),
+                    new RecordingConnectorContext());
+
+            if ("hadoop".equals(flavor) && "1".equals(version)) {
+                org.apache.doris.connector.spi.DorisConnectorException admission = Assertions.assertThrows(
+                        org.apache.doris.connector.spi.DorisConnectorException.class,
+                        () -> metadata.validateRowLevelDmlMode(SESSION, HANDLE, WriteOperation.DELETE));
+                Assertions.assertTrue(admission.getMessage().contains("Hadoop catalog"), admission.getMessage());
+                org.apache.doris.connector.spi.DorisConnectorException execution = Assertions.assertThrows(
+                        org.apache.doris.connector.spi.DorisConnectorException.class,
+                        () -> metadata.deleteUsingMetadata(SESSION, HANDLE, Optional.empty(), null, () -> false));
+                Assertions.assertTrue(execution.getMessage().contains("Hadoop catalog"), execution.getMessage());
+                Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+            } else {
+                metadata.validateRowLevelDmlMode(SESSION, HANDLE, WriteOperation.DELETE);
+                Assertions.assertEquals(OptionalLong.of(2L), metadata.deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), null, () -> false));
+                Assertions.assertTrue(dataFilePaths(reload(catalog)).isEmpty());
+            }
+        }
+    }
+
     private static IcebergConnectorMetadata metadata(InMemoryCatalog catalog) {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = reload(catalog);

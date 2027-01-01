@@ -2380,8 +2380,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * Rejects row-level DML on iceberg copy-on-write tables (Doris only supports merge-on-read deletes /
      * deletion vectors). Reads the per-operation write-mode property ({@code write.delete.mode} /
      * {@code write.update.mode} / {@code write.merge.mode}, using the SDK's {@code copy-on-write} defaults)
-     * and throws if it resolves to {@code copy-on-write}, except for DELETE on a UUID-bearing v1 table.
-     * That case can delete whole files through metadata; a partial-file predicate is rejected before row writes.
+     * and throws if it resolves to {@code copy-on-write}. Outside Hadoop catalogs, DELETE on a v1 table with
+     * a UUID can still remove whole files through metadata. Partial-file predicates cannot trigger v1 row writes.
      * Mirrors the legacy fe-resident {@code IcebergDmlCommandUtils.checkNotCopyOnWrite}, but the message and
      * iceberg property knowledge now live in the connector. {@code op} values other than
      * DELETE/UPDATE/MERGE return without loading the table.
@@ -2417,16 +2417,26 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // v1 can remove whole files through metadata even when its default mode is copy-on-write.
         boolean v1Delete = op == WriteOperation.DELETE && table instanceof BaseTable
                 && ((BaseTable) table).operations().current().formatVersion() == 1;
-        // Without a UUID, a same-name replacement cannot be fenced before metadata deletion.
-        if (v1Delete && ((BaseTable) table).operations().current().uuid() == null) {
-            throw new DorisConnectorException(
-                    "Iceberg format v1 DELETE requires a table UUID for whole-file metadata deletion");
+        if (v1Delete) {
+            validateV1DeleteTarget((BaseTable) table);
         }
         if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode) && !v1Delete) {
             throw new DorisConnectorException(String.format(
                     "Doris does not support %s on Iceberg copy-on-write tables. "
                             + "Set table property '%s' to 'merge-on-read'.",
                     operationLabel, modeProperty));
+        }
+    }
+
+    private void validateV1DeleteTarget(BaseTable table) {
+        // Without a UUID, a same-name replacement cannot be detected before metadata deletion.
+        if (table.operations().current().uuid() == null) {
+            throw new DorisConnectorException(
+                    "Iceberg format v1 DELETE requires a table UUID for whole-file metadata deletion");
+        }
+        // HadoopCatalog can reuse numbered metadata paths after DROP/CREATE. Its final rename cannot check the UUID.
+        if (IcebergCatalogProperties.TYPE_HADOOP.equals(catalogProps.getFlavor())) {
+            throw new DorisConnectorException("Iceberg format v1 DELETE is not supported on Hadoop catalogs");
         }
     }
 
@@ -2498,10 +2508,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             return OptionalLong.empty();
         }
         boolean formatV1 = ((BaseTable) table).operations().current().formatVersion() == 1;
-        // A legacy v1 table without a UUID has no safe drop-and-recreate fence in this path.
-        if (formatV1 && ((BaseTable) table).operations().current().uuid() == null) {
-            throw new DorisConnectorException(
-                    "Iceberg format v1 DELETE requires a table UUID for whole-file metadata deletion");
+        if (formatV1) {
+            validateV1DeleteTarget((BaseTable) table);
         }
         // Iceberg v1 can remove complete files but cannot write position deletes for partial files.
         // This fast path bypasses beginWrite; reject encrypted targets before planning IO or the REST policy.
