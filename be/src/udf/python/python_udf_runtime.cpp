@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <boost/process.hpp>
+#include <boost/process/extend.hpp>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -235,15 +236,39 @@ Status PythonUDFProcess::create(const PythonVersion& version, ProcessPermit perm
 #ifdef BE_TEST
     TEST_SYNC_POINT_CALLBACK("PythonUDFProcess::create:before_process_start", &version);
 #endif
+    // The launch below does not report a failed exec. Check the interpreter first: when, for
+    // example, its environment was deleted while the BE runs, the error has to name the missing
+    // file, not only the socket file that never appears.
+    const std::string& executable = version.get_executable_path();
+    if (::access(executable.c_str(), X_OK) != 0) {
+        return Status::InternalError("Failed to start Python UDF server: cannot execute {}: {}",
+                                     executable, std::strerror(errno));
+    }
+    std::error_code fork_error;
     try {
+        // By default the constructor learns whether exec succeeded by reading a pipe until every
+        // copy of its write end is closed. Boost marks the pipe close-on-exec only after creating
+        // it, so a process that another thread forks in between keeps a copy until it exits. For
+        // example, a worker of function B forked at that moment blocks the launch of function A's
+        // worker, and the queries that wait for it, for as long as B's worker lives.
+        // ignore_error launches without the pipe; the bounded readiness wait below notices a
+        // worker that did not start.
         boost::process::child c(
-                version.get_executable_path(), args, boost::process::std_out > child_output,
-                boost::process::env = env,
+                executable, args, boost::process::std_out > child_output, boost::process::env = env,
+                boost::process::ignore_error,
+                boost::process::extend::on_fork_error =
+                        [&fork_error](auto&, const std::error_code& ec) { fork_error = ec; },
                 boost::process::on_exit([](int exit_code, const std::error_code& ec) {
                     if (ec) {
                         LOG(WARNING) << "Python UDF server exited with error: " << ec.message();
                     }
                 }));
+        // When fork() fails, for example with EAGAIN at the process limit, the pid is -1, and the
+        // cleanup below would call kill(-1), which signals every process this user may signal.
+        if (!c.valid()) {
+            return Status::InternalError("Failed to start Python UDF server: fork failed: {}",
+                                         fork_error.message());
+        }
 
         // A child may start without creating its Flight socket; bound the readiness wait.
         pid_t child_pid = c.id();
