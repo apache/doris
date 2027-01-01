@@ -224,12 +224,12 @@ inline PChangelogWriteColumnMappings create_changelog_mapping(const TabletSchema
     return mapping;
 }
 
-inline Status resolve_test_changelog_layout(RowsetWriterContext& context) {
+inline Status resolve_test_changelog_layout(RowsetWriterContext& context,
+                                            const TabletSchemaSPtr& source,
+                                            bool historical = false) {
     auto& cfg = context.write_changelog_opt().write_changelog_config();
-    const auto mapping = create_changelog_mapping(*cfg.source.tablet_schema, *context.tablet_schema,
-                                                  cfg.write_before);
-    return changelog::resolve_layout(cfg.source.tablet_schema, context.tablet_schema, mapping,
-                                     &cfg.layout);
+    const auto mapping = create_changelog_mapping(*source, *context.tablet_schema, historical);
+    return changelog::resolve_layout(source, context.tablet_schema, mapping, &cfg.layout);
 }
 
 inline void enable_changelog(TCreateTabletReq* request) {

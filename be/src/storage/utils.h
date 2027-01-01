@@ -45,6 +45,8 @@ static const std::string ROW_LSN_COL = "__DORIS_ROW_LSN_COL__";
 static const std::string TTL_COL = "__DORIS_TTL_COL__";
 // ATTN(changelog-rename): formerly "__DORIS_BINLOG_TSO__"
 static const std::string CHANGELOG_TSO_COL = "__DORIS_CHANGELOG_TSO__";
+inline constexpr char CHANGELOG_BEFORE_PREFIX[] = "__DORIS_CHANGELOG_BEFORE_";
+static const std::string CHANGELOG_PREV_COMMIT_TSO_COL = "__DORIS_CHANGELOG_PREV_COMMIT_TSO__";
 // ATTN(changelog-rename): formerly "__DORIS_BINLOG_LSN__"
 static const std::string CHANGELOG_LSN_COL = "__DORIS_CHANGELOG_LSN__";
 // ATTN(changelog-rename): formerly "__DORIS_BINLOG_OP__"

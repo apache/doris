@@ -142,7 +142,6 @@ Status CloudGroupRowsetBuilder::init() {
     RETURN_IF_ERROR(RowsetFactory::create_empty_group_rowset_writer(&group_writer));
     group_writer->set_data_writer(_data_builder->rowset_writer());
     group_writer->set_changelog_writer(_changelog_builder->rowset_writer());
-    RETURN_IF_ERROR(group_writer->init(_data_builder->rowset_writer()->context()));
 
     {
         const auto& data_ctx = _data_builder->rowset_writer()->context();
@@ -155,8 +154,6 @@ Status CloudGroupRowsetBuilder::init() {
         }
         RETURN_IF_ERROR(changelog::resolve_layout(
                 data_ctx.tablet_schema, changelog_ctx.tablet_schema, *mapping, &cfg.layout));
-        cfg.write_before = cfg.layout->need_historical_value;
-        cfg.source.tablet_schema = data_ctx.tablet_schema;
         cfg.source.partial_update_info = data_ctx.partial_update_info;
         cfg.source.mow_context = data_ctx.mow_context;
         cfg.source.is_transient_rowset_writer = data_ctx.is_transient_rowset_writer;
@@ -164,6 +161,7 @@ Status CloudGroupRowsetBuilder::init() {
         cfg.source.base_tablet = _data_builder->tablet_sptr();
     }
 
+    RETURN_IF_ERROR(group_writer->init(_data_builder->rowset_writer()->context()));
     _rowset_writer = std::move(group_writer);
     _is_init = true;
     return Status::OK();

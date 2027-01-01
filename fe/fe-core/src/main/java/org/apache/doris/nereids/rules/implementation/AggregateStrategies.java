@@ -23,6 +23,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.nereids.CascadesContext;
@@ -64,6 +65,7 @@ import org.apache.doris.qe.ConnectContext;
 import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -376,17 +378,22 @@ public class AggregateStrategies implements ImplementationRuleFactory {
         }
 
         OlapTable olapTable = logicalScan.getTable();
-        Map<Long, MaterializedIndexMeta> indexIdToMeta = olapTable.getIndexIdToMeta();
-
-        for (MaterializedIndexMeta indexMeta : indexIdToMeta.values()) {
-            for (Index index : indexMeta.getIndexes()) {
-                IndexType indexType = index.getIndexType();
-                switch (indexType) {
-                    case INVERTED:
-                    case BITMAP:
-                        return true;
-                    default: {
-                    }
+        Collection<MaterializedIndexMeta> indexes;
+        if (olapTable instanceof OlapTableWrapper) {
+            OlapTableWrapper wrapper = (OlapTableWrapper) olapTable;
+            // Only a version-pinned base scan without row-level TSO bounds can count by index.
+            if (wrapper instanceof OlapChangelogTableWrapper || !wrapper.hasFixedVisibleVersions()
+                    || wrapper.hasPartitionTsoBounds(logicalScan.getSelectedPartitionIds())) {
+                return false;
+            }
+            indexes = ImmutableList.of(wrapper.getIndexMetaByIndexId(logicalScan.getSelectedIndexId()));
+        } else {
+            indexes = olapTable.getIndexIdToMeta().values();
+        }
+        for (MaterializedIndexMeta meta : indexes) {
+            for (Index index : meta.getIndexes()) {
+                if (index.getIndexType() == IndexType.INVERTED || index.getIndexType() == IndexType.BITMAP) {
+                    return true;
                 }
             }
         }

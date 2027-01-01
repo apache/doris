@@ -54,7 +54,8 @@ public final class StreamRowCountEstimator {
             boolean changelogUnavailable = changelogEstimate < 0 || (storedChangelog < 0 && currentChangelog == 0);
             long baseEstimate = UNKNOWN_ROW_COUNT;
             boolean useBaseDecline = mergeOnWrite && changelogUnavailable
-                    && (scanType == StreamScanType.DETAIL || scanType == StreamScanType.MIN_DELTA);
+                    && (scanType == StreamScanType.DETAIL || scanType == StreamScanType.MIN_DELTA
+                            || scanType == StreamScanType.SNAPSHOT_BEFORE);
             if (storedBase >= 0 && currentBase >= 0) {
                 long deltaBase = currentBase - storedBase;
                 baseEstimate = useBaseDecline ? Math.abs(deltaBase) : deltaBase;
@@ -78,7 +79,8 @@ public final class StreamRowCountEstimator {
         if (records < 0) {
             return UNKNOWN_ROW_COUNT;
         }
-        return unique && type != StreamScanType.APPEND_ONLY ? LongMath.saturatedMultiply(records, 2) : records;
+        return unique && type != StreamScanType.APPEND_ONLY && type != StreamScanType.SNAPSHOT_BEFORE
+                ? LongMath.saturatedMultiply(records, 2) : records;
     }
 
     /** Row count for a DUP historical base scan. */

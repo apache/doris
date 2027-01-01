@@ -185,9 +185,10 @@ void ReadSchema::append_compaction_rowid_column() {
 
 Status ReadSchema::_init_changelog_column_mappings(const ChangelogValueColumnPairs& pairs,
                                                    int32_t tso_ordinal, int32_t lsn_ordinal,
-                                                   int32_t op_ordinal) {
+                                                   int32_t op_ordinal,
+                                                   int32_t prev_commit_tso_ordinal) {
     std::vector<bool> used(_num_block_columns, false);
-    for (int32_t ordinal : {tso_ordinal, lsn_ordinal, op_ordinal}) {
+    for (int32_t ordinal : {tso_ordinal, lsn_ordinal, op_ordinal, prev_commit_tso_ordinal}) {
         // -1 is the only absent-column sentinel; private delete columns cannot be in a Block.
         if (ordinal < -1 || (ordinal >= 0 && static_cast<size_t>(ordinal) >= _num_block_columns)) {
             return Status::InvalidArgument("Invalid changelog system ordinal {}", ordinal);
@@ -218,6 +219,7 @@ Status ReadSchema::_init_changelog_column_mappings(const ChangelogValueColumnPai
     _tso_ordinal = tso_ordinal;
     _lsn_ordinal = lsn_ordinal;
     _op_ordinal = op_ordinal;
+    _prev_commit_tso_ordinal = prev_commit_tso_ordinal;
     _before_column_ordinals.resize(_num_block_columns);
     for (ColumnId ordinal = 0; ordinal < _num_block_columns; ++ordinal) {
         _before_column_ordinals[ordinal] = ordinal;
@@ -244,9 +246,11 @@ Status ReadSchema::init_changelog_column_mappings(const TabletSchema& tablet_sch
         const int32_t ordinal = ordinal_by_uid(tablet_schema.column(cid).unique_id());
         return ordinal >= 0 && static_cast<size_t>(ordinal) < _num_block_columns ? ordinal : -1;
     };
-    return _init_changelog_column_mappings(pairs, resolve(tablet_schema.changelog_tso_col_idx()),
-                                           resolve(tablet_schema.changelog_lsn_col_idx()),
-                                           resolve(tablet_schema.changelog_op_col_idx()));
+    return _init_changelog_column_mappings(
+            pairs, resolve(tablet_schema.changelog_tso_col_idx()),
+            resolve(tablet_schema.changelog_lsn_col_idx()),
+            resolve(tablet_schema.changelog_op_col_idx()),
+            resolve(tablet_schema.field_index(CHANGELOG_PREV_COMMIT_TSO_COL)));
 }
 
 Block ReadSchema::create_read_block() const {

@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/tablet/tablet_schema_helper.h"
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
 
@@ -98,6 +99,23 @@ public:
     }
 
 protected:
+    // Historical MOW sources have a hidden commit TSO, synthesized from publish metadata on
+    // singleton rowsets. Leave the simpler schemas used by non-history tests alone.
+    TabletSchemaSPtr with_commit_tso(const TabletSchemaSPtr& source) {
+        TabletSchemaPB pb;
+        source->to_schema_pb(&pb);
+        pb.set_delete_sign_idx(source->field_index(DELETE_SIGN));
+        pb.set_commit_tso_col_idx(pb.column_size());
+        auto* col = pb.add_column();
+        create_commit_tso_column(pb.next_column_unique_id())->to_schema_pb(col);
+        pb.set_next_column_unique_id(pb.next_column_unique_id() + 1);
+        col->set_visible(false);
+        col->set_default_value("0");
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(pb);
+        return schema;
+    }
+
     // (k INT key, v INT, [seq INT], delete-sign) UNIQUE_KEYS MoW schema.
     TabletSchemaSPtr create_mow_schema(bool has_seq) {
         TabletSchemaPB pb;

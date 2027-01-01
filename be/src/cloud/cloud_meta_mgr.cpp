@@ -1666,6 +1666,7 @@ void CloudMetaMgr::cache_committed_rowset(RowsetMetaSharedPtr rs_meta, int64_t e
 }
 
 Status CloudMetaMgr::do_update_tmp_rowset(const RowsetMeta& rs_meta, int64_t table_id) {
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::do_update_tmp_rowset", Status::OK(), &rs_meta);
     VLOG_DEBUG << "update committed rowset, tablet_id: " << rs_meta.tablet_id()
                << ", rowset_id: " << rs_meta.rowset_id();
     CreateRowsetRequest req;

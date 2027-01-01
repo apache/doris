@@ -71,6 +71,9 @@ public:
     // Cleanup is handled by expiration-based removal in remove_expired_tablet_txn_info()
     bool is_empty_rowset(TTransactionId txn_id, int64_t tablet_id);
 
+    // Keep the pending rowset and its publish state for recalculation.
+    void erase_delete_bitmap(TTransactionId transaction_id, int64_t tablet_id);
+
     // !!!ATTENTION!!!: the delete bitmap stored in CloudTxnDeleteBitmapCache contains sentinel marks,
     // and the version in BitmapKey is DeleteBitmap::TEMP_VERSION_COMMON.
     // when using delete bitmap from this cache, the caller should manually remove these marks if don't need it

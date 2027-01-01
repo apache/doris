@@ -37,6 +37,7 @@
 #include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,63 +77,9 @@ protected:
         return assert_cast<const ColumnInt64&>(*col).get_data()[row];
     }
 
-    // A changelog DUP schema WITH BEFORE mirror columns for the changelog
-    // source `create_changelog_pu_source_schema()` (k1 key, v1, v2, hidden
-    // delete_sign). Layout matches resolve_changelog_context's before_col_start =
-    // normal_col_start + normal_col_num: the visible source columns first, then
-    // one BEFORE column per visible value column, then TSO/LSN/OP.
-    //   [k1(0), v1(1), v2(2), __DORIS_CHANGELOG_BEFORE_v1__(3), __DORIS_CHANGELOG_BEFORE_v2__(4),
-    //    __DORIS_CHANGELOG_TSO__(5), __DORIS_CHANGELOG_LSN__(6), __DORIS_CHANGELOG_OP__(7)]
-    // The fixture's create_changelog_tablet builds a changelog schema with no BEFORE
-    // columns, so this variant is defined locally for the write_before=true path.
-    TabletSchemaSPtr create_changelog_before_schema() {
-        TabletSchemaPB pb;
-        pb.set_keys_type(DUP_KEYS); // changelog is written as a DUP block
-        pb.set_num_short_key_columns(1);
-        pb.set_num_rows_per_row_block(1024);
-        pb.set_compress_kind(COMPRESS_LZ4);
-        pb.set_next_column_unique_id(20);
-
-        auto add_col = [&](int uid, const std::string& name, const std::string& type, bool is_key,
-                           bool nullable) {
-            ColumnPB* c = pb.add_column();
-            c->set_unique_id(uid);
-            c->set_name(name);
-            c->set_type(type);
-            c->set_is_key(is_key);
-            int len = 4;
-            if (type == "TINYINT") {
-                len = 1;
-            } else if (type == "BIGINT") {
-                len = 8;
-            } else if (type == "LARGEINT") {
-                len = 16;
-            }
-            c->set_length(len);
-            c->set_index_length(len);
-            c->set_is_nullable(nullable);
-            c->set_aggregation("NONE");
-        };
-        add_col(0, "k1", "INT", true, false);
-        add_col(1, "v1", "INT", false, true);
-        add_col(2, "v2", "INT", false, true);
-        // BEFORE mirror columns -- always nullable (NULL when no historical row).
-        add_col(3, changelog::build_before_column_name("v1"), "INT", false, true);
-        add_col(4, changelog::build_before_column_name("v2"), "INT", false, true);
-        add_col(5, CHANGELOG_TSO_COL, "BIGINT", false, true);
-        add_col(6, CHANGELOG_LSN_COL, "BIGINT", false, false);
-        add_col(7, CHANGELOG_OP_COL, "BIGINT", false, false);
-
-        auto schema = std::make_shared<TabletSchema>();
-        schema->init_from_pb(pb);
-        return schema;
-    }
-
-    // A changelog DUP schema with BEFORE columns for a key-only source
-    // (k1 key, hidden delete_sign, 0 visible value columns) -- the BEFORE no-op
-    // case. Layout: [k1(0), TSO(1), LSN(2), OP(3)]; no BEFORE column is emitted
-    // because num_visible_value_columns()==0.
-    TabletSchemaSPtr create_changelog_keyonly_before_schema() {
+    // Column UIDs follow the layout: key, AFTER values, BEFORE values, then system columns.
+    TabletSchemaSPtr create_changelog_before_schema(
+            std::initializer_list<std::string> value_columns) {
         TabletSchemaPB pb;
         pb.set_keys_type(DUP_KEYS);
         pb.set_num_short_key_columns(1);
@@ -140,30 +87,29 @@ protected:
         pb.set_compress_kind(COMPRESS_LZ4);
         pb.set_next_column_unique_id(20);
 
-        auto add_col = [&](int uid, const std::string& name, const std::string& type, bool is_key,
+        auto add_col = [&](const std::string& name, const std::string& type, bool is_key,
                            bool nullable) {
-            ColumnPB* c = pb.add_column();
-            c->set_unique_id(uid);
-            c->set_name(name);
-            c->set_type(type);
-            c->set_is_key(is_key);
-            int len = 4;
-            if (type == "TINYINT") {
-                len = 1;
-            } else if (type == "BIGINT") {
-                len = 8;
-            } else if (type == "LARGEINT") {
-                len = 16;
-            }
-            c->set_length(len);
-            c->set_index_length(len);
-            c->set_is_nullable(nullable);
-            c->set_aggregation("NONE");
+            auto* col = pb.add_column();
+            col->set_unique_id(pb.column_size() - 1);
+            col->set_name(name);
+            col->set_type(type);
+            col->set_is_key(is_key);
+            col->set_is_nullable(nullable);
+            col->set_length(type == "BIGINT" ? 8 : 4);
+            col->set_index_length(col->length());
+            col->set_aggregation("NONE");
         };
-        add_col(0, "k1", "INT", true, false);
-        add_col(1, CHANGELOG_TSO_COL, "BIGINT", false, true);
-        add_col(2, CHANGELOG_LSN_COL, "BIGINT", false, false);
-        add_col(3, CHANGELOG_OP_COL, "BIGINT", false, false);
+        add_col("k1", "INT", true, false);
+        for (const auto& name : value_columns) {
+            add_col(name, "INT", false, true);
+        }
+        for (const auto& name : value_columns) {
+            add_col(changelog::build_before_column_name(name), "INT", false, true);
+        }
+        add_col(CHANGELOG_TSO_COL, "BIGINT", false, true);
+        add_col(CHANGELOG_LSN_COL, "BIGINT", false, false);
+        add_col(CHANGELOG_OP_COL, "BIGINT", false, false);
+        add_col(CHANGELOG_PREV_COMMIT_TSO_COL, "BIGINT", false, true);
 
         auto schema = std::make_shared<TabletSchema>();
         schema->init_from_pb(pb);
@@ -310,6 +256,21 @@ protected:
     }
 };
 
+TEST_F(ChangelogDeriveTest, TakesSegmentLsnsAndPredecessorsTogether) {
+    segment_v2::SegmentAllocatedLsnMap batches;
+    auto lsns = make_seg_lsn(1);
+    auto predecessors = std::make_shared<segment_v2::ChangelogPredecessors>(1);
+    batches.insert_segment_allocated_lsns(3, lsns, predecessors);
+    batches.insert_segment_allocated_lsns(4, make_seg_lsn(2));
+
+    auto batch = batches.take_segment_batch(3);
+    EXPECT_EQ(batch.lsns, lsns);
+    EXPECT_EQ(batch.predecessors, predecessors);
+    EXPECT_FALSE(batches.contains_segment(3));
+    EXPECT_TRUE(batches.contains_segment(4));
+    EXPECT_EQ(batches.take_segment_batch(4).predecessors, nullptr);
+}
+
 // ===========================================================================
 // §5.2 Plain derive (no probe): op comes only from the row's own delete sign.
 // ===========================================================================
@@ -330,13 +291,11 @@ TEST_F(ChangelogDeriveTest, PlainAppendAndDeleteWithAfterAndLsn) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
-    cfg.write_before = false; // no PU, no BEFORE -> plain derive
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"PlainChangelogDerive"}));
 
@@ -399,13 +358,11 @@ TEST_F(ChangelogDeriveTest, PlainNoDeleteSignColumnAllAppend) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"PlainChangelogDerive"}));
 
@@ -489,7 +446,6 @@ TEST_F(ChangelogDeriveTest, PlainMapsHiddenKeysAndSkipsHiddenNonKeys) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     register_segment_lsns(rwc, 2);
@@ -507,7 +463,7 @@ TEST_F(ChangelogDeriveTest, PlainMapsHiddenKeysAndSkipsHiddenNonKeys) {
         }
     }
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     TransformExecContext ctx = exec_ctx(changelog_schema, &rwc);
     ASSERT_TRUE(chain.apply(ctx, &block).ok());
@@ -576,16 +532,14 @@ TEST_F(ChangelogDeriveTest, MowUpdateAndAppendTakesHistoryV2) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -717,16 +671,14 @@ TEST_F(ChangelogDeriveTest, MowHiddenKeyColumnIsPartOfTheProbeKey) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 1);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     TransformExecContext ctx = exec_ctx(changelog_schema, &rwc);
     ctx.tablet = probe_tablet;
@@ -766,8 +718,8 @@ TEST_F(ChangelogDeriveTest, MowHiddenKeyColumnIsPartOfTheProbeKey) {
 // that was there. This is the combination the op revision comment relies on --
 // BEFORE is read first, then the op is revised from the old delete signs.
 TEST_F(ChangelogDeriveTest, MowPartialUpdateWithBeforeImage) {
-    auto source_schema = create_changelog_pu_source_schema(); // k1,v1,v2,delete_sign(hidden)
-    auto changelog_schema = create_changelog_before_schema(); // + BEFORE v1/v2 + TSO/LSN/OP
+    auto source_schema = with_commit_tso(create_changelog_pu_source_schema());
+    auto changelog_schema = create_changelog_before_schema({"v1", "v2"});
 
     // history: key 1 -> (v1=100, v2=777); key 99 does not exist
     TabletSharedPtr probe_tablet;
@@ -782,8 +734,10 @@ TEST_F(ChangelogDeriveTest, MowPartialUpdateWithBeforeImage) {
                 cols[1]->insert_data(reinterpret_cast<const char*>(&v1), sizeof(int32_t));
                 cols[2]->insert_data(reinterpret_cast<const char*>(&v2), sizeof(int32_t));
                 cols[3]->insert_data(reinterpret_cast<const char*>(&ds), sizeof(int8_t));
+                cols.back()->insert_default();
             },
             &probe_tablet);
+    rowset->rowset_meta()->set_commit_tso(310);
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = std::make_shared<PartialUpdateInfo>();
@@ -797,16 +751,15 @@ TEST_F(ChangelogDeriveTest, MowPartialUpdateWithBeforeImage) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = true;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(
+            testutil::resolve_test_changelog_layout(rwc, source_schema, /*historical=*/true).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -848,6 +801,11 @@ TEST_F(ChangelogDeriveTest, MowPartialUpdateWithBeforeImage) {
     EXPECT_EQ(read_int(block, 4, 0), 777);
     EXPECT_TRUE(read_is_null(block, 3, 1));
     EXPECT_TRUE(read_is_null(block, 4, 1));
+    const auto prev_tso = changelog_schema->field_index(CHANGELOG_PREV_COMMIT_TSO_COL);
+    ASSERT_GE(prev_tso, 0);
+    EXPECT_FALSE(read_is_null(block, prev_tso, 0));
+    EXPECT_EQ((*block.get_by_position(prev_tso).column)[0], Field::create_field<TYPE_BIGINT>(310));
+    EXPECT_TRUE(read_is_null(block, prev_tso, 1));
 }
 
 // An insert whose old row is a tombstone is an APPEND, not an UPDATE: the probe
@@ -894,16 +852,14 @@ TEST_F(ChangelogDeriveTest, MowInsertAfterDeletedHistoryRowIsAppend) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     TransformExecContext ctx = exec_ctx(changelog_schema, &rwc);
     ctx.tablet = probe_tablet;
@@ -982,16 +938,14 @@ TEST_F(ChangelogDeriveTest, MowLooksUpHistoryInBaseTabletNotChangelogTablet) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = source_tablet; // the tablet that holds the history
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 1);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     TransformExecContext ctx = exec_ctx(changelog_schema, &rwc);
     ctx.tablet = changelog_tablet; // NOT the tablet holding the history
@@ -1059,16 +1013,14 @@ TEST_F(ChangelogDeriveTest, MowDeleteExistingAndNewKey) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -1112,10 +1064,10 @@ TEST_F(ChangelogDeriveTest, MowDeleteExistingAndNewKey) {
 // BEFORE columns; the APPEND row (no history) has BEFORE == NULL. BEFORE
 // covers value columns only (not the key, not delete_sign).
 TEST_F(ChangelogDeriveTest, MowBeforeImageMirrorsHistory) {
-    auto source_schema = create_changelog_pu_source_schema(); // k1,v1,v2,delete_sign(3 hidden)
-    auto changelog_schema = create_changelog_before_schema(); // + BEFORE v1/v2 + TSO/LSN/OP
+    auto source_schema = with_commit_tso(create_changelog_pu_source_schema());
+    auto changelog_schema = create_changelog_before_schema({"v1", "v2"});
     ASSERT_EQ(changelog_schema->changelog_lsn_col_idx(), 6);
-    ASSERT_EQ(changelog_schema->num_columns(), 8U);
+    ASSERT_EQ(changelog_schema->num_columns(), 9U);
 
     // history: key 1 -> (v1=100, v2=0); key 2 -> (v1=300, v2=400). key 98 new.
     TabletSharedPtr probe_tablet;
@@ -1133,9 +1085,11 @@ TEST_F(ChangelogDeriveTest, MowBeforeImageMirrorsHistory) {
                     cols[1]->insert_data(reinterpret_cast<const char*>(&v1s[i]), sizeof(int32_t));
                     cols[2]->insert_data(reinterpret_cast<const char*>(&v2s[i]), sizeof(int32_t));
                     cols[3]->insert_data(reinterpret_cast<const char*>(&ds), sizeof(int8_t));
+                    cols.back()->insert_default();
                 }
             },
             &probe_tablet);
+    rowset->rowset_meta()->set_commit_tso(420);
     auto mow = make_mow_context(100, {rowset});
 
     RowsetWriterContext rwc;
@@ -1144,14 +1098,12 @@ TEST_F(ChangelogDeriveTest, MowBeforeImageMirrorsHistory) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     // write_before=true alone (no PU) routes to the MoW derive; the source block
     // is a full-width upsert, no partial_update_info.
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = true;
     register_segment_lsns(rwc, 3);
 
     // setup_retriever_and_lookup requires partial_update_info on the retriever
@@ -1164,7 +1116,8 @@ TEST_F(ChangelogDeriveTest, MowBeforeImageMirrorsHistory) {
                         .ok());
     cfg.source.partial_update_info = pui;
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(
+            testutil::resolve_test_changelog_layout(rwc, source_schema, /*historical=*/true).ok());
     auto chain = build_transform_chain(rwc); // write_before -> MoW derive
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -1189,6 +1142,7 @@ TEST_F(ChangelogDeriveTest, MowBeforeImageMirrorsHistory) {
             cols[1]->insert_data(reinterpret_cast<const char*>(&v1s[i]), sizeof(int32_t));
             cols[2]->insert_data(reinterpret_cast<const char*>(&v2s[i]), sizeof(int32_t));
             cols[3]->insert_data(reinterpret_cast<const char*>(&ds[i]), sizeof(int8_t));
+            cols.back()->insert_default();
         }
     }
 
@@ -1231,16 +1185,23 @@ TEST_F(ChangelogDeriveTest, MowBeforeImageMirrorsHistory) {
     EXPECT_EQ(read_lsn(block, lsn_idx, 0), 1000);
     EXPECT_EQ(read_lsn(block, lsn_idx, 1), 1001);
     EXPECT_EQ(read_lsn(block, lsn_idx, 2), 1002);
+    const auto prev_tso = changelog_schema->field_index(CHANGELOG_PREV_COMMIT_TSO_COL);
+    ASSERT_GE(prev_tso, 0);
+    EXPECT_FALSE(read_is_null(block, prev_tso, 0));
+    EXPECT_EQ((*block.get_by_position(prev_tso).column)[0], Field::create_field<TYPE_BIGINT>(420));
+    EXPECT_FALSE(read_is_null(block, prev_tso, 1));
+    EXPECT_EQ((*block.get_by_position(prev_tso).column)[1], Field::create_field<TYPE_BIGINT>(420));
+    EXPECT_TRUE(read_is_null(block, prev_tso, 2));
 }
 
-// B20: BEFORE no-op -- a key-only source (0 visible value columns) emits no
-// BEFORE column even with write_before=true; fill_before_columns returns early.
-TEST_F(ChangelogDeriveTest, MowBeforeNoopZeroValueColumns) {
-    auto source_schema = create_changelog_keyonly_source_schema();    // k1, delete_sign(hidden)
-    auto changelog_schema = create_changelog_keyonly_before_schema(); // [k1, TSO, LSN, OP]
+// A key-only table has no business values to mirror. The predecessor still distinguishes
+// an existing key from an append when restoring COUNT(*) or a key-only projection.
+TEST_F(ChangelogDeriveTest, MowBeforeTsoWithZeroValueColumns) {
+    auto source_schema = with_commit_tso(create_changelog_keyonly_source_schema());
+    auto changelog_schema = create_changelog_before_schema({});
     ASSERT_EQ(source_schema->num_visible_value_columns(), 0U);
     ASSERT_EQ(changelog_schema->changelog_lsn_col_idx(), 2);
-    ASSERT_EQ(changelog_schema->num_columns(), 4U);
+    ASSERT_EQ(changelog_schema->num_columns(), 5U);
 
     // history holds key 1
     TabletSharedPtr probe_tablet;
@@ -1253,8 +1214,10 @@ TEST_F(ChangelogDeriveTest, MowBeforeNoopZeroValueColumns) {
                 int8_t ds = 0;
                 cols[0]->insert_data(reinterpret_cast<const char*>(&k), sizeof(int32_t));
                 cols[1]->insert_data(reinterpret_cast<const char*>(&ds), sizeof(int8_t));
+                cols.back()->insert_default();
             },
             &probe_tablet);
+    rowset->rowset_meta()->set_commit_tso(530);
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = std::make_shared<PartialUpdateInfo>();
@@ -1268,16 +1231,15 @@ TEST_F(ChangelogDeriveTest, MowBeforeNoopZeroValueColumns) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = true;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(
+            testutil::resolve_test_changelog_layout(rwc, source_schema, /*historical=*/true).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -1295,12 +1257,13 @@ TEST_F(ChangelogDeriveTest, MowBeforeNoopZeroValueColumns) {
         for (int32_t k : ks) {
             cols[0]->insert_data(reinterpret_cast<const char*>(&k), sizeof(int32_t));
             cols[1]->insert_data(reinterpret_cast<const char*>(&ds), sizeof(int8_t));
+            cols.back()->insert_default();
         }
     }
 
     ASSERT_TRUE(apply_no_correctness_check(chain, ctx, &block).ok());
 
-    ASSERT_EQ(block.columns(), changelog_schema->num_columns()); // [k1, TSO, LSN, OP]
+    ASSERT_EQ(block.columns(), changelog_schema->num_columns());
     ASSERT_EQ(block.rows(), 2);
     EXPECT_EQ(read_int(block, 0, 0), 1);
     EXPECT_EQ(read_int(block, 0, 1), 98);
@@ -1308,6 +1271,11 @@ TEST_F(ChangelogDeriveTest, MowBeforeNoopZeroValueColumns) {
     EXPECT_EQ(read_op(block, op_idx, 0),
               static_cast<int64_t>(ChangelogOp::UPDATE)); // key 1 existed
     EXPECT_EQ(read_op(block, op_idx, 1), static_cast<int64_t>(ChangelogOp::APPEND)); // key 98 new
+    const auto prev_tso = changelog_schema->field_index(CHANGELOG_PREV_COMMIT_TSO_COL);
+    ASSERT_GE(prev_tso, 0);
+    EXPECT_FALSE(read_is_null(block, prev_tso, 0));
+    EXPECT_EQ((*block.get_by_position(prev_tso).column)[0], Field::create_field<TYPE_BIGINT>(530));
+    EXPECT_TRUE(read_is_null(block, prev_tso, 1));
 }
 
 // Changelog MoW over a SEQUENCE source. The changelog retriever probes with
@@ -1358,16 +1326,14 @@ TEST_F(ChangelogDeriveTest, MowSeqSourceSeqLosesStillReadsHistory) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 2);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -1443,16 +1409,14 @@ TEST_F(ChangelogDeriveTest, MowMaterializesFlexiblePartialUpdate) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 1);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -1509,15 +1473,13 @@ TEST_F(ChangelogDeriveTest, MowFixedPartialUpdateRejectsBadWidth) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.base_tablet = probe_tablet;
     cfg.source.partial_update_info = pui;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
     cfg.source.mow_context = mow;
-    cfg.write_before = false;
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"MowChangelogDerive"}));
 
@@ -1555,8 +1517,17 @@ TEST_F(ChangelogDeriveTest, MowFixedPartialUpdateRejectsBadWidth) {
     }
 }
 
-// N2 (B3): a changelog write with no source tablet schema fails with a clear error.
 TEST_F(ChangelogDeriveTest, RejectsMissingSourceSchema) {
+    auto source = create_changelog_pu_source_schema();
+    auto target = create_changelog_before_schema({"v1", "v2"});
+    auto mapping = testutil::create_changelog_mapping(*source, *target, true);
+    std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
+    auto st = changelog::resolve_layout(nullptr, target, mapping, &layout);
+    EXPECT_FALSE(st.ok());
+    EXPECT_NE(st.to_string().find("requires source and target schemas"), std::string::npos) << st;
+}
+
+TEST_F(ChangelogDeriveTest, RejectsMissingLayout) {
     auto tablet = create_changelog_tablets(/*tablet_id=*/8701, TKeysType::DUP_KEYS, /*mow=*/false)
                           .changelog;
     ASSERT_TRUE(tablet != nullptr);
@@ -1568,10 +1539,8 @@ TEST_F(ChangelogDeriveTest, RejectsMissingSourceSchema) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = nullptr; // missing source schema
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 1);
 
     auto chain = build_transform_chain(rwc); // no PU, no BEFORE -> plain derive
@@ -1587,7 +1556,7 @@ TEST_F(ChangelogDeriveTest, RejectsMissingSourceSchema) {
     block.get_by_position(3).column->assert_mutable()->insert_default();
     auto st = chain.apply(ctx, &block);
     EXPECT_FALSE(st.ok());
-    EXPECT_NE(st.to_string().find("missing source_tablet_schema"), std::string::npos) << st;
+    EXPECT_NE(st.to_string().find("requires a resolved column mapping"), std::string::npos) << st;
 }
 
 // N3 (B4): a changelog block flushed without a segment id (segment_id == -1, the
@@ -1605,13 +1574,11 @@ TEST_F(ChangelogDeriveTest, RejectsNegativeSegmentId) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 1);
 
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(rwc, source_schema).ok());
     auto chain = build_transform_chain(rwc);
     EXPECT_EQ(chain.stage_names(), (std::vector<std::string_view> {"PlainChangelogDerive"}));
 
@@ -1628,30 +1595,24 @@ TEST_F(ChangelogDeriveTest, RejectsNegativeSegmentId) {
     EXPECT_NE(st.to_string().find("flush_single_block"), std::string::npos) << st;
 }
 
-// The schema and write_before have to agree about the BEFORE columns. Both
-// directions are rejected: a schema without BEFORE columns while write_before is
-// on would fill over the TSO/LSN columns, and one with them while write_before is
-// off would leave those columns empty in an otherwise full block.
+// The predecessor column is required exactly when the mapping requests history,
+// including for a source with no value columns.
 TEST_F(ChangelogDeriveTest, RejectsSchemaAndWriteBeforeDisagreement) {
-    auto tablets = create_changelog_tablets(/*tablet_id=*/8901, TKeysType::DUP_KEYS, /*mow=*/false);
-    auto changelog_schema = tablets.changelog->tablet_schema(); // no BEFORE columns
-    auto source_schema = create_changelog_pu_source_schema();
-
+    auto source_schema = with_commit_tso(create_changelog_keyonly_source_schema());
     RowsetWriterContext rwc;
-    rwc.tablet = tablets.changelog;
-    rwc.tablet_schema = changelog_schema;
-    rwc.write_type = DataWriteType::TYPE_DIRECT;
-    rwc.write_changelog_opt().enable = true;
-    auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
-    cfg.source.base_tablet = tablets.source;
-    cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
-    cfg.source.is_transient_rowset_writer = false;
-    cfg.source.mow_context = make_mow_context(100, {});
-    cfg.write_before = true; // the schema has no BEFORE columns
-    register_segment_lsns(rwc, 1);
-
-    EXPECT_FALSE(testutil::resolve_test_changelog_layout(rwc).ok());
+    for (bool write_before : {true, false}) {
+        TabletSchemaPB pb;
+        create_changelog_before_schema({})->to_schema_pb(&pb);
+        if (write_before) {
+            // Remove the required predecessor TSO column.
+            pb.mutable_column()->RemoveLast();
+        }
+        auto target = std::make_shared<TabletSchema>();
+        target->init_from_pb(pb);
+        rwc.tablet_schema = target;
+        EXPECT_FALSE(
+                testutil::resolve_test_changelog_layout(rwc, source_schema, write_before).ok());
+    }
 }
 
 // The TSO/LSN/OP positions come from the column names. A changelog schema whose
@@ -1680,13 +1641,11 @@ TEST_F(ChangelogDeriveTest, RejectsSchemaWithoutHiddenColumns) {
     rwc.write_type = DataWriteType::TYPE_DIRECT;
     rwc.write_changelog_opt().enable = true;
     auto& cfg = rwc.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source_schema;
     cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
     cfg.source.is_transient_rowset_writer = false;
-    cfg.write_before = false;
     register_segment_lsns(rwc, 1);
 
-    auto st = testutil::resolve_test_changelog_layout(rwc);
+    auto st = testutil::resolve_test_changelog_layout(rwc, source_schema);
     EXPECT_FALSE(st.ok());
     EXPECT_NE(st.to_string().find("misses its hidden columns"), std::string::npos) << st;
 }
@@ -1694,7 +1653,7 @@ TEST_F(ChangelogDeriveTest, RejectsSchemaWithoutHiddenColumns) {
 // The wire mapping is independent of both names and target physical order.
 TEST_F(ChangelogDeriveTest, ResolveExplicitInterleavedMapping) {
     auto source = create_changelog_pu_source_schema();
-    auto target = create_changelog_before_schema();
+    auto target = create_changelog_before_schema({"v1", "v2"});
     PChangelogWriteColumnMappings mapping;
     mapping.set_need_historical_value(true);
     for (int cid = 0; cid < 3; ++cid) {
@@ -1708,12 +1667,14 @@ TEST_F(ChangelogDeriveTest, ResolveExplicitInterleavedMapping) {
     TabletSchemaPB target_pb;
     target->to_schema_pb(&target_pb);
     target_pb.mutable_column()->SwapElements(1, 4);
+    target_pb.mutable_column()->SwapElements(3, 8);
     auto reordered = std::make_shared<TabletSchema>();
     reordered->init_from_pb(target_pb);
     std::shared_ptr<const changelog::ResolvedChangelogLayout> layout;
     ASSERT_TRUE(changelog::resolve_layout(source, reordered, mapping, &layout).ok());
     EXPECT_EQ(layout->current_target_cids, (std::vector<uint32_t> {0, 4, 2}));
-    EXPECT_EQ(layout->before_target_cids, (std::vector<uint32_t> {3, 1}));
+    EXPECT_EQ(layout->before_target_cids, (std::vector<uint32_t> {8, 1}));
+    EXPECT_EQ(layout->prev_commit_tso_cid, 3);
     EXPECT_TRUE(layout->need_historical_value);
     auto invalid = mapping;
     invalid.mutable_entries(1)->set_current_column_unique_id(99999);
@@ -1744,7 +1705,7 @@ TEST_F(ChangelogDeriveTest, ResolveExplicitInterleavedMapping) {
 
 TEST_F(ChangelogDeriveTest, ResolveRejectsShapeAndNullableNarrowing) {
     auto source = create_changelog_pu_source_schema();
-    auto target = create_changelog_before_schema();
+    auto target = create_changelog_before_schema({"v1", "v2"});
     auto mapping = testutil::create_changelog_mapping(*source, *target, true);
     TabletSchemaPB pb;
     target->to_schema_pb(&pb);
@@ -1776,7 +1737,7 @@ TEST_F(ChangelogDeriveTest, ResolveRejectsShapeAndNullableNarrowing) {
 
 TEST_F(ChangelogDeriveTest, ResolveIgnoresUnusedIntegerPrecisionAndScale) {
     auto source = create_changelog_pu_source_schema();
-    auto target = create_changelog_before_schema();
+    auto target = create_changelog_before_schema({"v1", "v2"});
     TabletSchemaPB pb;
     source->to_schema_pb(&pb);
     pb.mutable_column(1)->set_precision(0);
@@ -1792,7 +1753,7 @@ TEST_F(ChangelogDeriveTest, ResolvePreservesDecimalAndDatetimeScaleChecks) {
     for (bool decimal : {true, false}) {
         SCOPED_TRACE(decimal ? "DECIMAL32" : "DATETIMEV2");
         auto source = create_changelog_pu_source_schema();
-        auto target = create_changelog_before_schema();
+        auto target = create_changelog_before_schema({"v1", "v2"});
         TabletSchemaPB source_pb;
         TabletSchemaPB target_pb;
         source->to_schema_pb(&source_pb);
@@ -1840,9 +1801,7 @@ TEST_F(ChangelogDeriveTest, PlainInterleavedTargetPreservesValues) {
     context.tablet_schema = target;
     context.write_type = DataWriteType::TYPE_DIRECT;
     context.write_changelog_opt().enable = true;
-    auto& cfg = context.write_changelog_opt().write_changelog_config();
-    cfg.source.tablet_schema = source;
-    ASSERT_TRUE(testutil::resolve_test_changelog_layout(context).ok());
+    ASSERT_TRUE(testutil::resolve_test_changelog_layout(context, source).ok());
     register_segment_lsns(context, 1);
     Block block = source->create_storage_block();
     block.get_by_position(0).column->assert_mutable()->insert(Field::create_field<TYPE_INT>(7));

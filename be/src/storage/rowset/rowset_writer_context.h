@@ -205,20 +205,17 @@ struct RowsetWriterContext {
     std::shared_ptr<segment_v2::SegmentAllocatedLsnMap> allocated_lsn_map = nullptr;
     bool _need_allocate_lsn = false;
 
-    void insert_segment_allocated_lsns(int64_t segment_id,
-                                       ConstAllocatedLsnVectorSharedPtr allocated_lsns) {
+    void insert_segment_allocated_lsns(
+            int64_t segment_id, ConstAllocatedLsnVectorSharedPtr allocated_lsns,
+            std::shared_ptr<const segment_v2::ChangelogPredecessors> predecessors = nullptr) const {
         DCHECK(allocated_lsn_map != nullptr);
-        allocated_lsn_map->insert_segment_allocated_lsns(segment_id, std::move(allocated_lsns));
+        allocated_lsn_map->insert_segment_allocated_lsns(segment_id, std::move(allocated_lsns),
+                                                         std::move(predecessors));
     }
 
-    void remove_segment_allocated_lsns(int64_t segment_id) {
+    segment_v2::SegmentAllocatedLsnMap::Batch take_segment_batch(int64_t segment_id) {
         DCHECK(allocated_lsn_map != nullptr);
-        allocated_lsn_map->remove_segment(segment_id);
-    }
-
-    ConstAllocatedLsnVectorSharedPtr get_segment_allocated_lsns(int64_t segment_id) const {
-        DCHECK(allocated_lsn_map != nullptr);
-        return allocated_lsn_map->get_segment_allocated_lsns(segment_id);
+        return allocated_lsn_map->take_segment_batch(segment_id);
     }
 
     bool need_allocated_lsn() const { return _need_allocate_lsn; }
@@ -333,11 +330,6 @@ struct RowsetWriterContext {
     public:
         bool enable = false;
 
-        void set_need_before(bool need_before) {
-            this->_need_before = need_before;
-            _segment_write_changelog_opt.write_before = need_before;
-        }
-
         segment_v2::SegmentWriteChangelogOptions& write_changelog_config() {
             return _segment_write_changelog_opt;
         }
@@ -347,7 +339,6 @@ struct RowsetWriterContext {
         }
 
     private:
-        bool _need_before = false;
         segment_v2::SegmentWriteChangelogOptions _segment_write_changelog_opt;
     } _write_changelog_opt;
 

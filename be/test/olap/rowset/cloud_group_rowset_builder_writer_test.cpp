@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cloud/cloud_engine_calc_delete_bitmap_task.h"
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
@@ -35,6 +36,7 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/field.h"
+#include "cpp/sync_point.h"
 #include "exec/sink/autoinc_buffer.h"
 #include "io/fs/local_file_system.h"
 #include "io/fs/remote_file_system.h"
@@ -42,6 +44,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
 #include "storage/changelog.h"
+#include "storage/partial_update_info.h"
 #include "storage/rowset/group_rowset_writer.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer_context.h"
@@ -50,6 +53,8 @@
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -290,10 +295,10 @@ protected:
         changelog_context.storage_resource = _engine->get_storage_resource("");
         changelog_context.write_changelog_opt().enable = true;
         auto& cfg = changelog_context.write_changelog_opt().write_changelog_config();
-        cfg.source.tablet_schema = _tablet->tablet_schema();
         cfg.source.base_tablet = _tablet;
         cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
-        RETURN_IF_ERROR(testutil::resolve_test_changelog_layout(changelog_context));
+        RETURN_IF_ERROR(testutil::resolve_test_changelog_layout(changelog_context,
+                                                                _tablet->tablet_schema()));
         auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
         std::vector<int64_t> allocated_lsns;
@@ -383,6 +388,158 @@ TEST_F(CloudGroupRowsetBuilderWriterTest, writerBuildsChangelogMeta) {
     assert_rowset_meta(rowsets[0], rowsets[1]);
 }
 
+TEST_F(CloudGroupRowsetBuilderWriterTest, RetryPersistsBothRowsetsBeforeBitmaps) {
+    _engine->_txn_delete_bitmap_cache = std::make_unique<CloudTxnDeleteBitmapCache>(1024 * 1024);
+    auto& cache = _engine->txn_delete_bitmap_cache();
+    ASSERT_TRUE(cache.init().ok());
+    std::unique_ptr<GroupRowsetWriter> writer;
+    ASSERT_TRUE(create_group_writer(&writer, 2).ok());
+    auto block = create_block(100, 2);
+    ASSERT_TRUE(writer->flush_single_block(&block).ok());
+    std::vector<RowsetSharedPtr> rowsets;
+    ASSERT_TRUE(writer->build_rowsets(rowsets).ok());
+    TabletTxnInfo txn;
+    txn.rowset = rowsets.at(0);
+    txn.attach_changelog.tablet = _changelog_tablet;
+    txn.attach_changelog.rowset = rowsets.at(1);
+    txn.partial_update_info = std::make_shared<PartialUpdateInfo>();
+    constexpr int64_t txn_id = 992;
+    for (const auto& rs : rowsets) {
+        auto id = rs->rowset_meta()->tablet_id();
+        cache.set_tablet_txn_info(txn_id, id, std::make_shared<DeleteBitmap>(id), {}, rs, INT64_MAX,
+                                  txn.partial_update_info, txn.attach_changelog);
+    }
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard meta_guard, bitmap_guard;
+    sp->enable_processing();
+    Defer disable {[&] { sp->disable_processing(); }};
+    enum class Write { META, BITMAP };
+    using Calls = std::vector<std::pair<Write, int64_t>>;
+    Calls calls;
+    bool fail_base = true;
+    sp->set_call_back(
+            "CloudMetaMgr::do_update_tmp_rowset",
+            [&](auto&& args) {
+                auto* meta = try_any_cast<const RowsetMeta*>(args[0]);
+                calls.emplace_back(Write::META, meta->tablet_id());
+                auto* result = try_any_cast<std::pair<Status, bool>*>(args.back());
+                result->first = fail_base && meta->tablet_id() == kDataTabletId
+                                        ? Status::InternalError("injected base metadata failure")
+                                        : Status::OK();
+                result->second = true;
+            },
+            &meta_guard);
+    sp->set_call_back(
+            "CloudTablet::save_delete_bitmap_to_ms",
+            [&](auto&& args) {
+                calls.emplace_back(Write::BITMAP, try_any_cast<CloudTablet*>(args[0])->tablet_id());
+                *try_any_cast<std::pair<Status, bool>*>(args.back()) = {Status::OK(), true};
+            },
+            &bitmap_guard);
+    auto save = [&]() -> Status {
+        int64_t expiration;
+        TxnPublishInfo previous;
+        RETURN_IF_ERROR(cache.get_tablet_txn_info(txn_id, kDataTabletId, &txn.rowset,
+                                                  &txn.delete_bitmap, &txn.rowset_ids, &expiration,
+                                                  &txn.partial_update_info, &txn.publish_status,
+                                                  &previous, &txn.attach_changelog));
+        return _tablet->save_delete_bitmap(&txn, txn_id, txn.delete_bitmap, writer.get(), {});
+    };
+    ASSERT_FALSE(save().ok());
+    const Calls metas {{Write::META, kChangelogTabletId}, {Write::META, kDataTabletId}};
+    const Calls bitmaps {{Write::BITMAP, kChangelogTabletId}, {Write::BITMAP, kDataTabletId}};
+    EXPECT_EQ(calls, metas);
+    EXPECT_EQ(*txn.publish_status, PublishStatus::PREPARE);
+    // The replacement segments are already in the cached rowsets. This retry writes no rows.
+    ASSERT_TRUE(create_group_writer(&writer, 2).ok());
+    ASSERT_EQ(writer->num_rows(), 0);
+    calls.clear();
+    fail_base = false;
+    ASSERT_TRUE(save().ok());
+    Calls expected = metas;
+    expected.insert(expected.end(), bitmaps.begin(), bitmaps.end());
+    EXPECT_EQ(calls, expected);
+    EXPECT_EQ(*txn.publish_status, PublishStatus::SUCCEED);
+    calls.clear();
+    ASSERT_TRUE(save().ok());
+    EXPECT_EQ(calls, bitmaps);
+}
+
+TEST_F(CloudGroupRowsetBuilderWriterTest, ReplayRebuildsDependentSubtransactionBitmaps) {
+    test::set_config(config::enable_file_cache, false);
+    _engine->_txn_delete_bitmap_cache = std::make_unique<CloudTxnDeleteBitmapCache>(1024 * 1024);
+    auto& cache = _engine->txn_delete_bitmap_cache();
+    ASSERT_TRUE(cache.init().ok());
+    const std::vector<int64_t> ids {1001, 1002, 1003};
+    const int64_t version = _tablet->max_version_unlocked() + 1;
+    CloudTabletCalcDeleteBitmapTask task(*_engine, kDataTabletId, 1000, version, ids);
+    task.set_compaction_stats(_tablet->base_compaction_cnt(), _tablet->cumulative_compaction_cnt(),
+                              _tablet->cumulative_layer_point());
+    std::vector<RowsetSharedPtr> rows;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        std::unique_ptr<GroupRowsetWriter> writer;
+        ASSERT_TRUE(create_group_writer(&writer, 2).ok());
+        // Each rowset overlaps the last key of its predecessor: [99,100], [100,101], [101,102].
+        auto block = create_block(99 + i, 2);
+        ASSERT_TRUE(writer->flush_single_block(&block).ok());
+        std::vector<RowsetSharedPtr> pair;
+        ASSERT_TRUE(writer->build_rowsets(pair).ok());
+        rows.push_back(pair.front());
+        auto bitmap = std::make_shared<DeleteBitmap>(kDataTabletId);
+        if (i > 0) {
+            // Simulate an earlier calculation against a stale physical address.
+            bitmap->add({rows[i - 1]->rowset_id(), 0, DeleteBitmap::TEMP_VERSION_COMMON}, 0);
+        }
+        cache.set_tablet_txn_info(ids[i], kDataTabletId, bitmap, {}, rows.back(), INT64_MAX,
+                                  nullptr);
+        TxnPublishInfo info {.publish_version = version + static_cast<int64_t>(i),
+                             .base_compaction_cnt = _tablet->base_compaction_cnt(),
+                             .cumulative_compaction_cnt = _tablet->cumulative_compaction_cnt(),
+                             .cumulative_point = _tablet->cumulative_layer_point()};
+        ASSERT_TRUE(cache.update_tablet_txn_info(ids[i], kDataTabletId, bitmap, {},
+                                                 PublishStatus::SUCCEED, info)
+                            .ok());
+    }
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sp->enable_processing();
+    Defer disable {[&] { sp->disable_processing(); }};
+    bool interrupt = true;
+    sp->set_call_back(
+            "CloudTablet::save_delete_bitmap_to_ms",
+            [&](auto&& args) {
+                auto* result = try_any_cast<std::pair<Status, bool>*>(args.back());
+                *result = {interrupt ? Status::InternalError("interrupt replay") : Status::OK(),
+                           true};
+            },
+            &guard);
+
+    cache.erase_delete_bitmap(ids.front(), kDataTabletId);
+    const auto interrupted = task.handle(0);
+    ASSERT_NE(interrupted.to_string().find("interrupt replay"), std::string::npos) << interrupted;
+    // Invalidation must survive an interruption, before the next child has run.
+    DeleteBitmapPtr bitmap;
+    for (size_t i = 1; i < ids.size(); ++i) {
+        ASSERT_TRUE(cache.get_delete_bitmap(ids[i], kDataTabletId, &bitmap, nullptr, nullptr)
+                            .is<ErrorCode::NOT_FOUND>());
+    }
+    interrupt = false;
+    auto st = task.handle(0);
+    ASSERT_TRUE(st.ok()) << st;
+    for (size_t i = 1; i < ids.size(); ++i) {
+        ASSERT_TRUE(cache.get_delete_bitmap(ids[i], kDataTabletId, &bitmap, nullptr, nullptr).ok());
+        const DeleteBitmap::BitmapKey key {rows[i - 1]->rowset_id(), 0,
+                                           DeleteBitmap::TEMP_VERSION_COMMON};
+        EXPECT_TRUE(bitmap->contains(key, 1));
+        EXPECT_FALSE(bitmap->contains(key, 0));
+    }
+    // A replay with the same inputs reuses the computed masks.
+    auto saved = bitmap;
+    ASSERT_TRUE(task.handle(0).ok());
+    ASSERT_TRUE(cache.get_delete_bitmap(ids.back(), kDataTabletId, &bitmap, nullptr, nullptr).ok());
+    EXPECT_EQ(saved, bitmap);
+}
+
 TEST_F(CloudGroupRowsetBuilderWriterTest, MappingSurvivesBitmapEviction) {
     CloudTxnDeleteBitmapCache cache(1024 * 1024);
     ASSERT_TRUE(cache.init().ok());
@@ -393,25 +550,49 @@ TEST_F(CloudGroupRowsetBuilderWriterTest, MappingSurvivesBitmapEviction) {
     const auto snapshot = attached.column_mappings;
     constexpr int64_t txn_id = 991;
     const auto tablet_id = _tablet->tablet_id();
-    cache.set_tablet_txn_info(txn_id, tablet_id, std::make_shared<DeleteBitmap>(tablet_id), {},
-                              nullptr, INT64_MAX, nullptr, attached);
+    RowsetId flush_id;
+    flush_id.init(123);
+    cache.set_tablet_txn_info(txn_id, tablet_id, std::make_shared<DeleteBitmap>(tablet_id),
+                              {flush_id}, nullptr, INT64_MAX, nullptr, attached);
     attached = {};
-    cache.erase(CacheKey(fmt::format("{}/{}", txn_id, tablet_id)));
     RowsetSharedPtr rowset;
     DeleteBitmapPtr bitmap;
-    RowsetIdUnorderedSet rowset_ids;
+    RowsetIdUnorderedSet rowset_ids {flush_id};
     int64_t expiration;
     std::shared_ptr<PartialUpdateInfo> partial_update;
     std::shared_ptr<PublishStatus> publish_status;
     TxnPublishInfo publish_info;
     ChangelogTxnInfo recovered;
-    ASSERT_TRUE(cache.get_tablet_txn_info(txn_id, tablet_id, &rowset, &bitmap, &rowset_ids,
-                                          &expiration, &partial_update, &publish_status,
-                                          &publish_info, &recovered)
-                        .ok());
+    {
+        // Only the initial publish lookup should lose the flush snapshot. A cache
+        // consistency check using get_delete_bitmap must still see the entry.
+        test::set_config(config::enable_debug_points, true);
+        const auto* point = "CloudTxnDeleteBitmapCache::get_tablet_txn_info.cache_miss";
+        DebugPoints::instance()->add_with_params(point, {{"tablet_id", std::to_string(tablet_id)}});
+        Defer remove {[&] { DebugPoints::instance()->remove(point); }};
+        ASSERT_TRUE(cache.get_delete_bitmap(txn_id, tablet_id, &bitmap, nullptr, nullptr).ok());
+        ASSERT_TRUE(cache.get_tablet_txn_info(txn_id, tablet_id, &rowset, &bitmap, &rowset_ids,
+                                              &expiration, &partial_update, &publish_status,
+                                              &publish_info, &recovered)
+                            .ok());
+    }
+    EXPECT_TRUE(rowset_ids.empty());
     EXPECT_EQ(recovered.column_mappings, snapshot);
     EXPECT_EQ(*publish_status, PublishStatus::INIT);
     EXPECT_TRUE(bitmap != nullptr);
+    // Losing the LRU entry invalidates the bitmap, but must not forget a pending metadata write.
+    for (auto state : {PublishStatus::PREPARE, PublishStatus::SUCCEED}) {
+        ASSERT_TRUE(
+                cache.update_tablet_txn_info(txn_id, tablet_id, bitmap, {flush_id}, state).ok());
+        cache.erase_delete_bitmap(txn_id, tablet_id);
+        ASSERT_TRUE(cache.get_tablet_txn_info(txn_id, tablet_id, &rowset, &bitmap, &rowset_ids,
+                                              &expiration, &partial_update, &publish_status,
+                                              &publish_info, &recovered)
+                            .ok());
+        EXPECT_EQ(*publish_status, state == PublishStatus::PREPARE ? state : PublishStatus::INIT);
+        EXPECT_TRUE(rowset_ids.empty());
+        EXPECT_EQ(recovered.column_mappings, snapshot);
+    }
     cache.remove_unused_tablet_txn_info(txn_id, tablet_id);
     EXPECT_TRUE(cache.get_tablet_txn_info(txn_id, tablet_id, &rowset, &bitmap, &rowset_ids,
                                           &expiration, &partial_update, &publish_status,
