@@ -447,17 +447,25 @@ public final class SPMContextFunctions {
         return -1;
     }
 
+    private static boolean isLocalDateTimeInput(Expression input) {
+        if (input instanceof StringLikeLiteral) {
+            return SPMTypeAdmission.isLocalDateTimeText(((StringLikeLiteral) input).getStringValue());
+        }
+        // The parsed CONCAT is still unbound. Only join certified, lossless string arguments.
+        return isConcreteStringConcat(input) && SPMTypeAdmission.isLocalDateTimeText(input.children().stream()
+                .map(child -> concreteStringArgument(child).getStringValue())
+                .collect(java.util.stream.Collectors.joining()));
+    }
+
     private static String kind(Expression expression) {
         String statement = statementKind(expression);
         if (statement != null) {
             return statement;
         }
         if (isDeferredZoneCast(expression)) {
-            // A local DATETIME literal is itself rendered as CAST('...' AS DATETIMEV2(p)).
-            // Protect the conversion, but do not count this zone-free spelling as a new context call.
-            if (!expression.getDataType().isTimeStampTzType() && expression.child(0) instanceof StringLikeLiteral
-                    && SPMTypeAdmission.isLocalDateTimeText(
-                            ((StringLikeLiteral) expression.child(0)).getStringValue())) {
+            // Local DATETIME literals render as CAST('...' AS DATETIMEV2(p)). Count the same
+            // calls before and after CONCAT('2024-01-01', ' 23:00:00') folds to that spelling.
+            if (!expression.getDataType().isTimeStampTzType() && isLocalDateTimeInput(expression.child(0))) {
                 return null;
             }
             return (expression instanceof TryCast ? "try_cast:" : "cast:") + expression.getDataType().toSql();
@@ -475,14 +483,15 @@ public final class SPMContextFunctions {
         return expression.arity() == 1 && hasPrecision(statementKind(expression));
     }
 
-    /** Only a bound builtin may be protected from evaluation, and only in the freeze capture scope. */
+    /** Keep the session-dependent operation. Its deterministic inputs may still fold. */
     public static boolean shouldPreserve(Expression expression) {
-        return SPMOptimizer.isCaptureInProgress()
-                && (expression instanceof BoundFunction && kind(expression) != null
-                        || isDeferredZoneCast(expression)
-                        || isDecimalArrayWidening(expression)
-                        || expression instanceof Concat && isConcreteStringConcat(expression)
-                        || expression instanceof ToUuidOrZero && isConcreteArgument(expression));
+        if (expression instanceof Cast) {
+            // Binding marks implicit casts, including ARRAY_SUM's decimal widening.
+            // An explicit time zone conversion also needs the caller's session.
+            return ((Cast) expression).isSpmProtectedCast()
+                    || SPMOptimizer.isCaptureInProgress() && isDeferredZoneCast(expression);
+        }
+        return SPMOptimizer.isCaptureInProgress() && expression instanceof BoundFunction && kind(expression) != null;
     }
 
     private static void collect(Expression expression, List<Expression> calls) {
@@ -696,15 +705,7 @@ public final class SPMContextFunctions {
         if (expression instanceof Cast && kind(expression) != null) {
             return kind(expression) + "(" + argumentIdentity(expression.child(0)) + ")";
         }
-        if (isConcreteStringConcat(expression)) {
-            // Casts between unbounded character types in the bound CONCAT do not change its text.
-            return "concat:" + expression.children().stream()
-                    .map(child -> concreteStringArgument(child).getStringValue())
-                    .collect(java.util.stream.Collectors.joining());
-        }
-        if (expression instanceof ToUuidOrZero) {
-            return "to_uuid_or_zero(" + argumentIdentity(expression.child(0)) + ")";
-        }
+        // A fixed CONCAT or TO_UUID_OR_ZERO may already be a literal in the rendered SQL.
         // Safe coercion and integral arithmetic may be normalized by the optimizer.
         // Compare concrete arguments with ordinary folding on both sides. The capture
         // tree retains its protected coercions and deferred zone casts were handled above.

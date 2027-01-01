@@ -123,25 +123,6 @@ public class CaseWhenToCompoundPredicate implements ExpressionPatternRuleFactory
         return Optional.of(result);
     }
 
-    /** Only valid where UNKNOWN and FALSE both reject a row. */
-    public static Expression rewriteIfInCondition(If newIf) {
-        // WHERE IF(k>0,v>1,NULL) accepts exactly the rows satisfying k>0 AND v>1.
-        // The statistics copy can use that conjunction even though SELECT IF(...) must preserve UNKNOWN.
-        Expression newCondition = newIf.getCondition();
-        Expression newTrueValue = newIf.getTrueValue();
-        Expression newFalseValue = newIf.getFalseValue();
-        if (newFalseValue.equals(BooleanLiteral.TRUE)) {
-            // if (c, p, true) =>  not(c <=> true) || p
-            return ExpressionUtils.or(
-                    new Not(new NullSafeEqual(newCondition, BooleanLiteral.TRUE)), newTrueValue);
-        } else if (newFalseValue.equals(BooleanLiteral.FALSE)
-                || newFalseValue.equals(NullLiteral.BOOLEAN_INSTANCE)) {
-            // if (c, p, false) => c and p
-            return ExpressionUtils.and(newCondition, newTrueValue);
-        }
-        return newIf;
-    }
-
     private static class IfToCompoundPredicateInCond extends ConditionRewrite {
         @Override
         public List<ExpressionPatternMatcher<? extends Expression>> buildRules() {
@@ -163,8 +144,21 @@ public class CaseWhenToCompoundPredicate implements ExpressionPatternRuleFactory
         @Override
         public Expression visitIf(If ifExpr, Boolean isInsideCondition) {
             If newIf = (If) super.visitIf(ifExpr, isInsideCondition);
-            // SELECT IF(k>0,v>1,FALSE) returns FALSE for k=NULL, whereas NULL AND TRUE is NULL.
-            return isInsideCondition ? rewriteIfInCondition(newIf) : newIf;
+            if (isInsideCondition) {
+                Expression newCondition = newIf.getCondition();
+                Expression newTrueValue = newIf.getTrueValue();
+                Expression newFalseValue = newIf.getFalseValue();
+                if (newFalseValue.equals(BooleanLiteral.TRUE)) {
+                    // if (c, p, true) =>  not(c <=> true) || p
+                    return ExpressionUtils.or(
+                            new Not(new NullSafeEqual(newCondition, BooleanLiteral.TRUE)), newTrueValue);
+                } else if (newFalseValue.equals(BooleanLiteral.FALSE)
+                        || newFalseValue.equals(NullLiteral.BOOLEAN_INSTANCE)) {
+                    // if (c, p, false) => c and p
+                    return ExpressionUtils.and(newCondition, newTrueValue);
+                }
+            }
+            return newIf;
         }
     }
 }

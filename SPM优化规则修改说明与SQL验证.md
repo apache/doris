@@ -1,6 +1,6 @@
 # SPM 优化规则修改说明与 SQL 验证
 
-SPM 把创建时选出的 JOIN 顺序和分发方式写入可重新绑定的 SQL。调用者换掉常量后，优化器仍要按本次的值、类型和会话设置生成执行计划。这里逐项解释 Nereids 的 52 个相关源码文件，包含分析器、辅助类和物理实现，按它们要解决的问题分组。
+SPM 把创建时选出的 JOIN 顺序和分发方式写入可重新绑定的 SQL。调用者换掉常量后，优化器仍要按本次的值、类型和会话设置生成执行计划。这里逐项解释 Nereids 的 52 个处理场景，包含分析器、辅助类和物理实现，按它们要解决的问题分组。
 
 最容易混淆的是**本次执行中不随行改变**和**以后每次执行都不变**。例如 `WHERE k>0 AND k>1` 在创建时只需要下界 1，但第一次调用就可能把 0 换成 2。估算这一轮的行数可以用 1，保存查询必须保留两项。类似的区别也适用于 NULL、窗口偏移、类型转换和分区选择。
 
@@ -84,7 +84,7 @@ EXPLAIN SELECT k,SUM(v) AS total FROM t WHERE g>1 GROUP BY k ORDER BY k;
 | 规则选择与会话设置 | [01 RuleType](#r01) · [02 NormalizeOlapTableStreamScan](#r02) · [03 EliminateLogicalSelectHint](#r03) |
 | 绑定、参数检查与子查询 | [04 ExpressionAnalyzer](#r04) · [05 CheckLegalityAfterRewrite](#r05) · [06 EliminateDistinctConstant](#r06) · [07 NormalizeAggregate](#r07) · [08 SubExprAnalyzer](#r08) · [09 WindowFunctionChecker](#r09) |
 | 常量折叠与类型来源 | [10 CaseWhenToIf](#r10) · [11 FoldConstantRuleOnFE](#r11) · [12 FoldConstantRuleOnBE](#r12) · [13 SimplifyCastRule](#r13) · [14 SimplifyTimeFieldFromUnixtime](#r14) |
-| 统计估算副本中的表达式改写 | [15 SimplifyComparisonPredicate](#r15) · [16 SimplifyArithmeticComparisonRule](#r16) · [17 SimplifyRange](#r17) · [18 AddMinMax](#r18) · [19 DateFunctionRewrite](#r19) · [20 LikeToEqualRewrite](#r20) · [21 CaseWhenToCompoundPredicate](#r21) |
+| 统计估算副本中的表达式改写 | [15 SimplifyComparisonPredicate](#r15) · [16 SimplifyArithmeticComparisonRule](#r16) · [17 SimplifyRange](#r17) · [18 AddMinMax](#r18) · [19 DateFunctionRewrite](#r19) · [20 LikeToEqualRewrite](#r20) · [21 SPMFilterStatistics](#r21) |
 | 分组、过滤和窗口 | [22 ConstantPropagation](#r22) · [23 CountLiteralRewrite](#r23) · [24 EliminateAggCaseWhen](#r24) · [25 EliminateFilter](#r25) · [26 EliminateNotNull](#r26) · [27 EliminateOrderByConstant](#r27) · [28 ExtractAndNormalizeWindowExpression](#r28) · [29 ReduceAggregateChildOutputRows](#r29) · [30 SimplifyWindowExpression](#r30) · [31 PushDownAggregation](#r31) |
 | 子查询、标记连接与 JOIN 顺序 | [32 BindExpression](#r32) · [33 CollectJoinConstraint](#r33) · [34 ExistsApplyToJoin](#r34) · [35 FindHashConditionForJoin](#r35) · [36 InApplyToJoin](#r36) · [37 LogicalJoinToNestedLoopJoin](#r37) · [38 PushDownFilterThroughJoin](#r38) · [39 PushFilterInsideJoin](#r39) · [40 PushDownJoinOnAssertNumRows](#r40) |
 | 非空推导与谓词传播 | [41 EliminateOuterJoin](#r41) · [42 InferJoinNotNull](#r42) · [43 InferPredicateByReplace](#r43) · [44 InferPredicates](#r44) · [45 PullUpPredicates](#r45) · [46 JoinExtractOrFromCaseWhen](#r46) |
@@ -432,11 +432,11 @@ SELECT (SELECT 3 FROM (SELECT 2) s) AS v;
 
 ### 09. 窗口函数保留忽略 NULL 的开关和行号
 
-源码 [WindowFunctionChecker.java](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/WindowFunctionChecker.java#L321)
+源码 [WindowFunctionChecker.java](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/analysis/WindowFunctionChecker.java#L322)
 
 **如果不处理。** 按 k 降序时第一行 v 是 NULL。FIRST_VALUE 的 FALSE 与省略开关在创建时效果相同。如果按创建值删掉开关，后来即使请求跳过 NULL，也会一直读到第一行的 NULL。提前改写窗口边界也可能使后续行看不到首个非空值。
 
-**当前处理。** 检查副本读取开关，真正可省略的固定 FALSE 才能删除。主例保留截止当前行的窗口，TRUE 时后两行都看到 4。LAST_VALUE 同样保留可换开关，NTH_VALUE 在副本检查行号。补例将行号从 1 改为 2，首行还没有第二个值，所以返回 NULL。
+**当前处理。** 在副本上校验开关。窗口规则只在第二个参数本身等于布尔字面量 FALSE 时才移除它并继续简化窗口。TRUE 和占位符都保留两个参数与原窗口，规则无需识别占位符类。主例保留截止当前行的窗口，TRUE 时后两行都看到 4。LAST_VALUE 同样保留可换开关，NTH_VALUE 在副本检查行号。补例将行号从 1 改为 2，首行还没有第二个值，所以返回 NULL。
 
 ```sql
 CREATE SESSION BASELINE PLAN
@@ -642,7 +642,7 @@ SELECT CAST(CAST('00:00:02.123456' AS TIME(6)) AS BIGINT) AS v; -- HIT，2123456
 
 #### 固定下标跨日与普通投影换参
 
-**处理策略。** [参数化](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/placeholder/SPMPlaceholderBuilder.java#L674)沿用所在位置的规则。投影中的 CONCAT 参数可以换值，数组下标固定。[FE 和 BE 的折叠保护](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/SPMContextFunctions.java#L479)保留固定输入中跨 TIMESTAMPTZ 边界或从字符串转 DATETIME、DATETIMEV2、TIMESTAMP_NS 的受支持转换。CAST 和 TRY_CAST 分别保留。固定秒数也可来自 `4 DIV 2`、`5%2` 或受支持的 `ABS(1)`，外层时间函数仍在调用时求值。
+**处理策略。** [参数化](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/placeholder/SPMPlaceholderBuilder.java#L674)沿用所在位置的规则。投影中的 CONCAT 参数可以换值，数组下标固定。[FE 和 BE 的折叠保护](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/SPMContextFunctions.java#L487)保留固定输入中跨 TIMESTAMPTZ 边界或从字符串转 DATETIME、DATETIMEV2、TIMESTAMP_NS 的受支持转换。CAST 和 TRY_CAST 分别保留。固定秒数也可来自 `4 DIV 2`、`5%2` 或受支持的 `ABS(1)`，外层时间函数仍在调用时求值。
 
 **普通投影。** 整体固定转换表达式会使修改秒数的查询 MISS。保留 CONCAT 并给两个字符串分配占位符后，修改秒数、切换时区仍可命中。
 
@@ -657,7 +657,73 @@ SET time_zone='+01:00';
 SELECT CAST(CAST(CONCAT('2024-01-01',' 00:00:01+00:00') AS TIMESTAMPTZ) AS DATETIME) AS v; -- HIT，2024-01-01 01:00:01
 ```
 
-**固定下标。** 修改前，内层 TRY_CAST 使创建失败。若直接折叠成创建时的日期，东一区会误取第 1 项 11。保留转换后，调用时日期从 1 月 1 日变为 1 月 2 日，正确取到 22。修改固定时间文本则按原 SQL 执行。
+**固定输入能否折叠，取决于哪一层读取 SESSION。** FE 与 BE 共用 [`shouldPreserve`](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/SPMContextFunctions.java#L487)。带保护标志的 CAST 必须保留到反编译。捕获时还保留依赖时区的转换和已确认的上下文函数。固定的字符串拼接和 UUID 构造可以参与普通折叠，校验时对两边的实参使用同一套 FE 求值逻辑。可换参的投影仍由占位符阻止折叠。
+
+**固定字符串。** `length(concat('a','b'))` 可以直接算出下标 2。数组允许换值，固定下标的输入仍需相同。
+
+```sql
+CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],length(concat('a','b'))) AS v";
+-- 创建成功，冻结成功。PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:bc061bd4c8c6f8f3 semantics:e44d30cfbb127b45 */ SELECT element_at(_spm_const_var(1), CAST(CAST(2 AS INT) AS INT)) AS v;
+
+SELECT element_at([33,44],length(concat('a','b'))) AS v;  -- HIT，44
+SELECT element_at([11,22],length(concat('a','bb'))) AS v; -- MISS，NULL
+```
+
+**本地时间。** `CONCAT('2024-01-01',' 23:00:00')` 与折叠后的字符串都不带偏移量。[核对上下文调用](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/SPMContextFunctions.java#L450)时，两种写法按相同的本地时间文本识别。CAST 和 TRY_CAST 仍保留，避免把拼接前后调用计数的差异误判为转换丢失。
+
+```sql
+SET time_zone='+00:00';
+CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],day(CAST(concat('2024-01-01',' 23:00:00') as DATETIME))) AS v";
+-- 创建成功，冻结成功。PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:bc061bd4c8c6f8f3 semantics:e44d30cfbb127b45 */ SELECT element_at(_spm_const_var(1), CAST(dayofmonth(CAST('2024-01-01 23:00:00' AS DATETIMEV2(0))) AS TINYINT)) AS v;
+
+SELECT element_at([11,22],day(CAST(concat('2024-01-01',' 23:00:00') as DATETIME))) AS v; -- HIT，11
+SET time_zone='+01:00';
+SELECT element_at([11,22],day(CAST(concat('2024-01-01',' 23:00:00') as DATETIME))) AS v; -- HIT，11
+```
+
+**带偏移量的日期。** 拼接后的文本固定。时区从零时区改到东一区后，当地日期由 1 月 1 日变为 1 月 2 日。
+
+```sql
+SET time_zone='+00:00';
+CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],day(cast(concat('2024-01-01',' 23:00:00+00:00') as datetime))) AS v";
+-- 创建成功，冻结成功。PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:bc061bd4c8c6f8f3 semantics:e44d30cfbb127b45 */ SELECT element_at(_spm_const_var(1), CAST(dayofmonth(CAST('2024-01-01 23:00:00+00:00' AS DATETIMEV2(0))) AS TINYINT)) AS v;
+
+SELECT element_at([11,22],day(cast(concat('2024-01-01',' 23:00:00+00:00') as datetime))) AS v; -- HIT，11
+SET time_zone='+01:00';
+SELECT element_at([11,22],day(cast(concat('2024-01-01',' 23:00:00+00:00') as datetime))) AS v; -- HIT，22
+```
+
+**UUID。** UUID 本身固定，`uuid_v7_to_datetime` 按调用时区返回当地时间。小时由 0 变为 1，加一后下标由 1 变为 2。
+
+```sql
+SET time_zone='+00:00';
+CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],hour(uuid_v7_to_datetime(to_uuid_or_zero('00000000-0000-7000-8000-000000000000')))+1) AS v";
+-- 创建成功，冻结成功。PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:bc061bd4c8c6f8f3 semantics:e44d30cfbb127b45 */ SELECT element_at(_spm_const_var(1), CAST((hour(uuid_v7_to_datetime(CAST('00000000-0000-7000-8000-000000000000' AS UUID))) + 1) AS SMALLINT)) AS v;
+
+SELECT element_at([11,22],hour(uuid_v7_to_datetime(to_uuid_or_zero('00000000-0000-7000-8000-000000000000')))+1) AS v; -- HIT，11
+SET time_zone='+01:00';
+SELECT element_at([11,22],hour(uuid_v7_to_datetime(to_uuid_or_zero('00000000-0000-7000-8000-000000000000')))+1) AS v; -- HIT，22
+```
+
+**DECIMAL 数组。** `ARRAY_SUM` 在绑定时拓宽元素类型。通用隐式 CAST 保护保留原数组，反编译时移除累加器使用的转换。调用时重算精度。两次结果都取到 11，检查冻结文本还能确认没有把创建时的 38 位精度写死。
+
+```sql
+SET time_zone='+00:00';
+SET enable_decimal256=false;
+CREATE SESSION BASELINE PLAN "SELECT element_at([11,22],cast(array_sum([1.2]) as int)) AS v";
+-- 创建成功，冻结成功。PLAN_SQL
+/* SPM_FREEZE_V1 */ /* roles:bc061bd4c8c6f8f3 semantics:e44d30cfbb127b45 */ SELECT element_at(_spm_const_var(1), CAST(array_sum(CAST(array(CAST('1.2' AS DECIMALV3(2, 1))) AS ARRAY<DECIMALV3(2, 1)>)) AS INT)) AS v;
+
+SET enable_decimal256=true;
+SELECT element_at([11,22],cast(array_sum([1.2]) as int)) AS v; -- HIT，11
+SET enable_decimal256=false;
+```
+
+**固定下标中的 TRY_CAST。** 若直接折叠成创建时的日期，东一区会误取第 1 项 11。保留转换后，调用时日期从 1 月 1 日变为 1 月 2 日，正确取到 22。修改固定时间文本则按原 SQL 执行。
 
 ```sql
 SET time_zone='+00:00';
@@ -1125,11 +1191,11 @@ SELECT k FROM (SELECT k FROM (SELECT * FROM internal.spm_rule_examples_1230.t
 
 ### 21. 只在过滤语境中展开条件表达式
 
-源码 [CaseWhenToCompoundPredicate.java](fe/fe-core/src/main/java/org/apache/doris/nereids/rules/expression/rules/CaseWhenToCompoundPredicate.java#L128)
+源码 [SPMFilterStatistics.java](fe/fe-core/src/main/java/org/apache/doris/nereids/spm/SPMFilterStatistics.java#L109)
 
 **如果不处理。** 主例仅在 g=1 时取 v，其余行得到 NULL。WHERE 只留下 TRUE，因此可用 g=1 AND v>2 估算。若把过滤中的等价关系搬到投影上，IF(NULL,TRUE,FALSE) 的 FALSE 就可能变成 NULL。
 
-**当前处理。** 估算入口对符合条件的单分支比较，把比较推入真分支，再借用 IF 条件改写生成合取项。这样 g 和 v 都能参与选择率估算。冻结文本保留 IF 及其空分支。换成 g=2 时唯一候选的 v 是 NULL，过滤后为空。对照的两列展示 FALSE 与 UNKNOWN 的差别。
+**当前处理。** 在过滤估算副本中，确认普通比较遇 NULL 返回 NULL、假分支为空、另一侧能还原成字面量，并通过短路与可移动性检查后，直接用 `ExpressionUtils.and` 合并条件和真分支比较。若条件在右边，`2 < IF(g=1,v,NULL)` 生成 `g=1 AND 2<v`，比较方向不变。这样 g 和 v 都能参与选择率估算。冻结文本保留 IF 及其空分支。换成 g=2 时唯一候选的 v 是 NULL，过滤后为空。对照的两列展示 FALSE 与 UNKNOWN 的差别。
 
 ```sql
 CREATE SESSION BASELINE PLAN

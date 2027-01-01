@@ -587,15 +587,11 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
 
     @Override
     public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
-        // SELECT CAST(CAST('2020-01-01 00:00:00+00:00' AS TIMESTAMPTZ) AS DATETIME)
-        // depends on the session time zone even when both casts have concrete inputs.
-        if (SPMContextFunctions.shouldPreserve(cast)) {
-            return cast;
-        }
+        // CAST(CONCAT('2024-01-01', ' 23:00:00+00:00') AS DATETIME) may fold the text,
+        // but the caller supplies the time zone. Likewise, keep the INT source in
+        // 1e40 < LENGTH(CAST(PI() AS STRING)) even when LENGTH folds to 17.
         cast = rewriteChildren(cast, context);
-        // In SELECT 1e40 < LENGTH(CAST(PI() AS STRING)), LENGTH may fold to INT 17.
-        // Keep the implicit DOUBLE cast separate so replay can compare the original INT with a DECIMAL.
-        if (cast.isSpmProtectedCast()) {
+        if (SPMContextFunctions.shouldPreserve(cast)) {
             return cast;
         }
         Optional<Expression> checkedExpr = preProcess(cast);

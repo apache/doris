@@ -21,7 +21,6 @@ import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
 import org.apache.doris.nereids.rules.expression.rules.AddMinMax;
-import org.apache.doris.nereids.rules.expression.rules.CaseWhenToCompoundPredicate;
 import org.apache.doris.nereids.rules.expression.rules.CaseWhenToIf;
 import org.apache.doris.nereids.rules.expression.rules.DateFunctionRewrite;
 import org.apache.doris.nereids.rules.expression.rules.ExtractCommonFactorRule;
@@ -52,7 +51,6 @@ import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -133,8 +131,8 @@ public final class SPMFilterStatistics {
             Expression comparison = i == 0
                     ? predicate.withChildren(conditional.getTrueValue(), predicate.child(1))
                     : predicate.withChildren(predicate.child(0), conditional.getTrueValue());
-            return CaseWhenToCompoundPredicate.rewriteIfInCondition(
-                    new If(conditional.getCondition(), comparison, NullLiteral.BOOLEAN_INSTANCE));
+            // WHERE IF(c, v, NULL) > 1 keeps exactly the TRUE rows of c AND v > 1.
+            return ExpressionUtils.and(conditional.getCondition(), comparison);
         }
         return predicate;
     }

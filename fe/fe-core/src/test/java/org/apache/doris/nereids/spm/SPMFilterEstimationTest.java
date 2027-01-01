@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.LessThan;
@@ -106,6 +107,8 @@ class SPMFilterEstimationTest {
         Expression predicate = new And(outer, new LessThan(branch, limit));
         Expression expected = new LessThan(key, new IntegerLiteral(10));
         check(expected, predicate, false);
+        // 100 > CASE WHEN k < 10 THEN k END keeps the same rows with the operands reversed.
+        check(expected, new GreaterThan(limit, branch), false);
         check(expected, new LessThan(new If(guard, key, nil), limit), false);
         Expression fixedNull = new Cast(SpmConstVar.of(4, new NullLiteral()), IntegerType.INSTANCE);
         check(expected, new LessThan(new If(guard, key, fixedNull), limit), false);

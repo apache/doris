@@ -178,6 +178,20 @@ suite("test_spm_v1_freeze_provenance", "spm") {
                 assertTrue(plan.contains("${op}('2024-01-01 23:00:00+00:00' AS "), plan)
             }
         }
+        // The selector is fixed. Its inputs may fold, but its local date/hour must follow the caller.
+        String fixedText = "SELECT element_at([11,22],length(concat('a','b'))) AS v"
+        String foldedText = verify(fixedText, [fixedText.replace("11,22", "33,44")],
+                [fixedText.replace("'b'", "'bb'")])
+        assertFalse(foldedText.contains("concat("), foldedText)
+        String uuid = "to_uuid_or_zero('00000000-0000-7000-8000-000000000000')"
+        for (String selector : ["DAY(CAST(CONCAT('2024-01-01',' 23:00:00') AS DATETIME))",
+                "DAY(TRY_CAST(CONCAT('2024-01-01',' 23:00:00.123456789') AS TIMESTAMP_NS))",
+                "DAY(CAST(CONCAT('2024-01-01',' 23:00:00+00:00') AS DATETIME))",
+                "HOUR(uuid_v7_to_datetime(${uuid}))+1"]) {
+            String lookup = "SELECT element_at([11,22],${selector}) AS v"
+            String shifted = lookup.replace("SELECT ", east)
+            verify(lookup, [shifted, shifted.replace("11,22", "33,44")], [])
+        }
         for (String expr : ["HOUR(FROM_UNIXTIME(4 DIV 2))+1", "HOUR(FROM_SECOND(5%2))+1",
                 "HOUR(FROM_SECOND(ABS(1)))+1", "HOUR(${concat})+1",
                 "CAST(CAST('2024-01-01 00:00:01+00:00' AS DATETIME) AS BIGINT) % 1000000"]) {
@@ -339,6 +353,9 @@ suite("test_spm_v1_freeze_provenance", "spm") {
     checkArgs("lag(k,1,0) OVER(ORDER BY k)", ",1,0)", ",2,9)")
     checkArgs("lead(k,1) OVER(ORDER BY k)", ",1)", ",2)")
     checkArgs("first_value(nullif(k,1),false) OVER(ORDER BY k)", "false", "true")
+    // The first row is NULL. IGNORE NULLS needs the following row even on the first output row.
+    checkArgs("first_value(nullif(k,1),false) OVER(ORDER BY k ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)",
+            "false", "true")
     checkArgs("last_value(nullif(k,2),true) OVER(ORDER BY k)", "true", "false")
 
     checkArgs("percentile(k,0.5)", "0.5", "0.75", "")
@@ -415,6 +432,11 @@ suite("test_spm_v1_freeze_provenance", "spm") {
             ["SELECT array_map(x -> x+1,[1,2,3]) AS v"])
     verify("SELECT array_concat([1,2],[3,200]) AS v", ["SELECT array_concat([3,4],[3,200]) AS v"],
             ["SELECT array_concat([3,40000],[3,200]) AS v"])
+    // A fixed DECIMAL array is still widened at binding. Keep its original precision for replay.
+    String fixedSum = "SELECT element_at([11,22],cast(array_sum([1.2]) as int)) AS v"
+    String sumPlan = verify(fixedSum, [fixedSum.replace("SELECT ", "SELECT /*+ SET_VAR(enable_decimal256=true) */ ")],
+            [fixedSum.replace("1.2", "2.3")])
+    assertTrue(sumPlan.contains("array_sum(") && !sumPlan.contains("DECIMALV3(38,"), sumPlan)
     verify("SELECT array_sum([1.2]) AS v", ["SELECT array_sum([2.3]) AS v"],
             ["SELECT array_sum([1.23]) AS v"])
     verify("SELECT array_sum(array(1.2)) AS v", ["SELECT array_sum(array(2.3)) AS v"], [])

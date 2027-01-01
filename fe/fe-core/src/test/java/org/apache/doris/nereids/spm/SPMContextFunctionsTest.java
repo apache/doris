@@ -142,6 +142,22 @@ class SPMContextFunctionsTest extends TestWithFeService {
     }
 
     @Test
+    void testFixedInputsMayFoldButSessionOperationsSurvive() throws Exception {
+        String fixed = "SELECT element_at([11,22], length(concat('a','b'))) AS v";
+        String folded = create(fixed).getPlanSql();
+        Assertions.assertFalse(folded.contains("concat("), folded);
+        for (String selector : List.of(
+                "day(cast(concat('2024-01-01',' 23:00:00') as datetime))",
+                "day(try_cast(concat('2024-01-01',' 23:00:00.123456789') as timestamp_ns))",
+                "day(cast(concat('2024-01-01',' 23:00:00+00:00') as datetime))",
+                "hour(uuid_v7_to_datetime(to_uuid_or_zero('00000000-0000-7000-8000-000000000000')))+1",
+                "cast(array_sum([1.2]) as int)")) {
+            String query = "SELECT element_at([11,22], " + selector + ") AS v";
+            assertFrozen(query, query.replace("11,22", "33,44"));
+        }
+    }
+
+    @Test
     void testConcreteSessionValueCallsFreeze() throws Exception {
         for (String query : List.of(
                 "SELECT * FROM (VALUES (from_unixtime(0))) d",

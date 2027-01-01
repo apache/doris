@@ -20,7 +20,6 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.spm.SPMOptimizer;
-import org.apache.doris.nereids.spm.placeholder.SpmConstVar;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Subtract;
@@ -321,16 +320,13 @@ public class WindowFunctionChecker extends DefaultExpressionVisitor<Expression, 
         // For FIRST_VALUE(v,FALSE) OVER (ORDER BY k), check FALSE on a copy. A caller can
         // request TRUE to skip NULLs, so keep both the flag and the original frame.
         FirstOrLastValue.checkSecondParameter((FirstOrLastValue) SPMOptimizer.forPostRewriteCheck(firstValue));
-        if (firstValue.arity() == 2 && firstValue.child(1).containsType(SpmConstVar.class)) {
-            return firstValue;
-        }
-        if (2 == firstValue.arity()) {
-            if (firstValue.child(1).equals(BooleanLiteral.TRUE)) {
+        if (firstValue.arity() == 2) {
+            // Only a literal FALSE permits dropping the flag and shortening the frame.
+            if (!BooleanLiteral.FALSE.equals(firstValue.child(1))) {
                 return firstValue;
-            } else {
-                firstValue = (FirstValue) firstValue.withChildren(firstValue.child(0));
-                windowExpression = windowExpression.withFunction(firstValue);
             }
+            firstValue = (FirstValue) firstValue.withChildren(firstValue.child(0));
+            windowExpression = windowExpression.withFunction(firstValue);
         }
 
         Optional<WindowFrame> windowFrame = windowExpression.getWindowFrame();

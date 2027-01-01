@@ -258,7 +258,6 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         // SELECT IF(k>0,FROM_UNIXTIME(0),NULL) FROM t needs both arms and their type alignment.
         // Leave protected casts and session-dependent calls for binding in the caller's session.
         if (SPMOptimizer.shouldPreserveConditionalStructure(expr)
-                || (expr instanceof Cast && ((Cast) expr).isSpmProtectedCast())
                 || SPMContextFunctions.shouldPreserve(expr)) {
             return true;
         }
