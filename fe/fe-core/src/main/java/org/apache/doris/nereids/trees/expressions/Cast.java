@@ -54,6 +54,8 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     // Some system-inserted casts are part of correctness-sensitive normalization and must fail
     // instead of producing NULL, independently of the session's enable_strict_cast setting.
     protected final boolean isStrict;
+    // Comparison-inserted casts retain the source range when folding an out-of-domain literal.
+    protected final boolean isComparisonCoercion;
 
     protected final DataType targetType;
 
@@ -66,7 +68,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     public Cast(Expression child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(ImmutableList.of(child), targetType, isExplicitType, isStrict);
+        this(ImmutableList.of(child), targetType, isExplicitType, isStrict, false);
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType) {
@@ -74,10 +76,16 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict) {
+        this(child, targetType, isExplicitType, isStrict, false);
+    }
+
+    protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict,
+            boolean isComparisonCoercion) {
         super(child);
         this.targetType = Objects.requireNonNull(targetType, "targetType can not be null");
         this.isExplicitType = isExplicitType;
         this.isStrict = isStrict;
+        this.isComparisonCoercion = isComparisonCoercion;
     }
 
     @Override
@@ -128,6 +136,14 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     public boolean isStrict() {
         return isStrict;
+    }
+
+    public boolean isComparisonCoercion() {
+        return isComparisonCoercion;
+    }
+
+    public Cast asComparisonCoercion() {
+        return new Cast(children, targetType, isExplicitType, isStrict, true);
     }
 
     @Override
@@ -355,13 +371,13 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     @Override
     public Cast withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new Cast(children, targetType, isExplicitType, isStrict);
+        return new Cast(children, targetType, isExplicitType, isStrict, isComparisonCoercion);
     }
 
     /** Return this cast with a different immutable target type. */
     public Cast withTargetType(DataType targetType) {
         return this.targetType.equals(targetType)
-                ? this : new Cast(children, targetType, isExplicitType, isStrict);
+                ? this : new Cast(children, targetType, isExplicitType, isStrict, isComparisonCoercion);
     }
 
     @Override
@@ -396,12 +412,13 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
             return false;
         }
         Cast cast = (Cast) o;
-        return isStrict == cast.isStrict && Objects.equals(targetType, cast.targetType);
+        return isStrict == cast.isStrict && isComparisonCoercion == cast.isComparisonCoercion
+                && Objects.equals(targetType, cast.targetType);
     }
 
     @Override
     public int computeHashCode() {
-        return Objects.hash(super.computeHashCode(), targetType, isStrict);
+        return Objects.hash(super.computeHashCode(), targetType, isStrict, isComparisonCoercion);
     }
 
     @Override
@@ -416,7 +433,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     @Override
     public Expression withConstantArgs(Expression literal) {
-        return new Cast(literal, targetType, isExplicitType, isStrict);
+        return withChildren(ImmutableList.of(literal));
     }
 
     @Override

@@ -21,18 +21,23 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewrite;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleExecutor;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
+import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.DateAddSubMonotonic;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DaysAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DaysSub;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HoursAdd;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.DataType;
@@ -40,6 +45,8 @@ import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.qe.ConnectContext;
@@ -49,9 +56,60 @@ import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.Map;
 
 class SimplifyArithmeticComparisonRuleTest extends ExpressionRewriteTestHelper {
+
+    @Test
+    void decimalDivisionComparisonCannotBeInverted() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
+        DecimalV3Type divisorType = DecimalV3Type.createDecimalV3Type(3, 0);
+        SlotReference value = new SlotReference("v", type);
+        DecimalV3Literal zero = new DecimalV3Literal(type, BigDecimal.ZERO.setScale(37));
+        for (DecimalV3Literal divisor : ImmutableList.of(
+                new DecimalV3Literal(divisorType, BigDecimal.ZERO),
+                new DecimalV3Literal(divisorType, BigDecimal.valueOf(2)))) {
+            ComparisonPredicate predicate = new GreaterThan(new Divide(value, divisor), zero);
+            Assertions.assertEquals(predicate, SimplifyArithmeticComparisonRule.simplify(predicate, context));
+        }
+        DecimalV2Type legacyType = DecimalV2Type.createDecimalV2Type(27, 9);
+        SlotReference legacyValue = new SlotReference("legacy", legacyType);
+        DecimalLiteral legacyZero = new DecimalLiteral(legacyType, BigDecimal.ZERO);
+        for (DecimalLiteral divisor : ImmutableList.of(legacyZero,
+                new DecimalLiteral(legacyType, BigDecimal.valueOf(3)))) {
+            ComparisonPredicate predicate = new GreaterThan(new Divide(legacyValue, divisor), legacyZero);
+            Assertions.assertEquals(predicate, SimplifyArithmeticComparisonRule.simplify(predicate, context));
+        }
+    }
+
+    @Test
+    void cappedDecimalAdditionAndSubtractionCannotBeInverted() {
+        DecimalV3Type cappedType = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference cappedValue = new SlotReference("v", cappedType);
+        DecimalV3Literal cappedConstant = new DecimalV3Literal(cappedType,
+                BigDecimal.valueOf(6).setScale(37));
+        for (Expression arithmetic : ImmutableList.of(
+                new Add(cappedValue, cappedConstant), new Subtract(cappedValue, cappedConstant))) {
+            ComparisonPredicate predicate = new GreaterThan(arithmetic, cappedConstant);
+            Assertions.assertEquals(predicate, SimplifyArithmeticComparisonRule.simplify(predicate, context));
+        }
+
+        DecimalV3Type sourceType = DecimalV3Type.createDecimalV3Type(34, 29);
+        DecimalV3Type resultType = DecimalV3Type.createDecimalV3Type(35, 29);
+        SlotReference source = new SlotReference("source", sourceType);
+        DecimalV3Literal increment = new DecimalV3Literal(sourceType, BigDecimal.valueOf(32768).setScale(29));
+        DecimalV3Literal limit = new DecimalV3Literal(resultType, BigDecimal.valueOf(-999999).setScale(29));
+        ComparisonPredicate inverseOverflows = new GreaterThan(new Add(source, increment), limit);
+        Assertions.assertEquals(inverseOverflows,
+                SimplifyArithmeticComparisonRule.simplify(inverseOverflows, context));
+
+        DecimalV3Type smallType = DecimalV3Type.createDecimalV3Type(10, 2);
+        SlotReference smallValue = new SlotReference("small", smallType);
+        DecimalV3Literal smallConstant = new DecimalV3Literal(smallType, new BigDecimal("1.00"));
+        ComparisonPredicate lossless = new GreaterThan(new Add(smallValue, smallConstant), smallConstant);
+        Assertions.assertNotEquals(lossless, SimplifyArithmeticComparisonRule.simplify(lossless, context));
+    }
 
     @Test
     void testTimestampTzCalendarDaysCannotRearrange() {

@@ -568,11 +568,22 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
                 Optional<Pair<BigDecimal, BigDecimal>> minMaxOpt =
                         TypeCoercionUtils.getDataTypeMinMaxValue(left.getDataType());
                 if (minMaxOpt.isPresent()) {
-                    if (typeMinValue == null || typeMinValue.compareTo(minMaxOpt.get().first) < 0) {
-                        typeMinValue = minMaxOpt.get().first;
+                    BigDecimal childMin = minMaxOpt.get().first;
+                    BigDecimal childMax = minMaxOpt.get().second;
+                    if (!cast.isComparisonCoercion() && left.getDataType().isDecimalV3Type()
+                            && cast.getDataType().isDecimalV3Type()
+                            && ((DecimalV3Type) cast.getDataType()).getScale()
+                                    < ((DecimalV3Type) left.getDataType()).getScale()) {
+                        // Compare against rounded child bounds: a cast can carry its maximum past the raw bound.
+                        int scale = ((DecimalV3Type) cast.getDataType()).getScale();
+                        childMin = childMin.setScale(scale, RoundingMode.HALF_UP);
+                        childMax = childMax.setScale(scale, RoundingMode.HALF_UP);
                     }
-                    if (typeMaxValue == null || typeMaxValue.compareTo(minMaxOpt.get().second) > 0) {
-                        typeMaxValue = minMaxOpt.get().second;
+                    if (typeMinValue == null || typeMinValue.compareTo(childMin) < 0) {
+                        typeMinValue = childMin;
+                    }
+                    if (typeMaxValue == null || typeMaxValue.compareTo(childMax) > 0) {
+                        typeMaxValue = childMax;
                     }
                 }
             }

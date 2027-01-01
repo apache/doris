@@ -1304,6 +1304,12 @@ public class TypeCoercionUtilsTest {
                     ComparisonPredicate result = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
                             new EqualTo(column, new IntegerLiteral(value)));
                     Assertions.assertNotEquals(type, result.right().getDataType());
+                    if (newBehavior && result.left() instanceof Cast
+                            && result.left().getDataType() instanceof DecimalV3Type) {
+                        Assertions.assertTrue(((Cast) result.left()).isComparisonCoercion());
+                        Assertions.assertTrue(((Cast) result.left()).withChildren(ImmutableList.of(column))
+                                .isComparisonCoercion());
+                    }
                 }
             } finally {
                 GlobalVariable.enableNewTypeCoercionBehavior = previous;
@@ -1328,7 +1334,13 @@ public class TypeCoercionUtilsTest {
                     for (ComparisonPredicate predicate : ImmutableList.of(
                             new LessThan(column, new IntegerLiteral(0)),
                             new LessThan(new IntegerLiteral(0), column))) {
-                        Assertions.assertDoesNotThrow(() -> TypeCoercionUtils.processComparisonPredicate(predicate));
+                        ComparisonPredicate result = (ComparisonPredicate) Assertions.assertDoesNotThrow(
+                                () -> TypeCoercionUtils.processComparisonPredicate(predicate));
+                        // Disabled DECIMAL256 keeps the existing lossy fallback for values wider than DECIMAL128.
+                        DataType fallback = newBehavior ? DecimalV3Type.createDecimalV3Type(38, 6)
+                                : DoubleType.INSTANCE;
+                        Assertions.assertEquals(fallback, result.left().getDataType());
+                        Assertions.assertEquals(fallback, result.right().getDataType());
                     }
                 } finally {
                     GlobalVariable.enableNewTypeCoercionBehavior = previous;

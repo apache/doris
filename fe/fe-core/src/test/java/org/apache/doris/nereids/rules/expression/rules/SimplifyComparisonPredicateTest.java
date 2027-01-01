@@ -1057,6 +1057,24 @@ class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
                 new EqualTo(new Cast(decimalSlot, DecimalV3Type.createDecimalV3Type(4, 1)), new DecimalV3Literal(new BigDecimal("123.4"))));
     }
 
+    @Test
+    void scaleReducingDecimalCastKeepsRoundedBoundary() {
+        DecimalV3Type sourceType = DecimalV3Type.createDecimalV3Type(38, 38);
+        DecimalV3Type targetType = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference source = new SlotReference("v", sourceType);
+        Cast rounded = new Cast(source, targetType, true);
+        DecimalV3Literal one = new DecimalV3Literal(targetType, BigDecimal.ONE.setScale(37));
+        ComparisonPredicate predicate = new EqualTo(rounded, one);
+        Assertions.assertEquals(predicate, SimplifyComparisonPredicate.simplify(predicate));
+        Cast projection = new Cast(source, targetType);
+        ComparisonPredicate projectedPredicate = new EqualTo(projection, one);
+        Assertions.assertEquals(projectedPredicate, SimplifyComparisonPredicate.simplify(projectedPredicate));
+        Cast coerced = projection.asComparisonCoercion();
+        Assertions.assertNotEquals(projection, coerced);
+        Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
+                SimplifyComparisonPredicate.simplify(new EqualTo(coerced, one)));
+    }
+
     private enum RangeLimitResult {
         TRUE, // eval to true
         FALSE, // eval to false
@@ -1287,7 +1305,8 @@ class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
             }
             Expression left = slot;
             if (!left.getDataType().equals(right.getDataType())) {
-                left = new Cast(slot, right.getDataType());
+                // These casts model comparison coercion, which retains the unrounded column bounds.
+                left = new Cast(slot, right.getDataType()).asComparisonCoercion();
             }
             Expression originExpr = cp.withChildren(left, right);
             Expression rewrittenExpr = executor.rewrite(originExpr, context);

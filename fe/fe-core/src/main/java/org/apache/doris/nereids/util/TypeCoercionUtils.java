@@ -596,6 +596,17 @@ public class TypeCoercionUtils {
         return castWithCalendarRangeCheck(input, targetType, TypeCoercionUtils::castIfNotSameType);
     }
 
+    private static Expression castForComparisonType(Expression input, DataType targetType) {
+        Expression cast = castForCommonType(input, targetType);
+        if (cast instanceof Cast && input.getDataType() instanceof DecimalV3Type
+                && targetType instanceof DecimalV3Type
+                && ((DecimalV3Type) targetType).getScale() < ((DecimalV3Type) input.getDataType()).getScale()) {
+            // Only comparison coercion may discard the source range; explicit and projection casts really round.
+            return ((Cast) cast).asComparisonCoercion();
+        }
+        return cast;
+    }
+
     /** Materialize a common type with exact target matching, including character lengths. */
     public static Expression castForCommonTypeWithExactTarget(
             Expression input, DataType targetType) {
@@ -1640,8 +1651,8 @@ public class TypeCoercionUtils {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
             }
-            left = castForCommonType(left, commonType.get());
-            right = castForCommonType(right, commonType.get());
+            left = castForComparisonType(left, commonType.get());
+            right = castForComparisonType(right, commonType.get());
         } else {
             throw new AnalysisException("unsupported comparison predicate " + comparisonPredicate.toSql());
         }
@@ -1719,7 +1730,7 @@ public class TypeCoercionUtils {
         return optionalCommonType
                 .map(commonType -> {
                     List<Expression> newChildren = fmtInPredicate.children().stream()
-                            .map(e -> TypeCoercionUtils.castForCommonType(
+                            .map(e -> TypeCoercionUtils.castForComparisonType(
                                     e, commonType))
                             .collect(ImmutableList.toImmutableList());
                     return fmtInPredicate.withChildren(newChildren);
