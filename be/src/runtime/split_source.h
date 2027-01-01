@@ -209,6 +209,14 @@ protected:
                                     const std::atomic_bool* scanner_stop) = 0;
 
 private:
+    // Called outside _split_lock. Convert exceptions from the virtual hook to a
+    // status that get_next_split() can share with all waiting scanners.
+    Status _generate_splits_with_status(std::vector<ScanSplitSPtr>* splits, bool* eos,
+                                        const std::atomic_bool* scanner_stop);
+
+    // Called with _split_lock held, before waking consumers.
+    Status _publish_splits(std::vector<ScanSplitSPtr> batch, bool eos);
+
     // Protects the queue, reservations and generation state. Never held across I/O.
     std::mutex _split_lock;
     std::condition_variable _split_ready;

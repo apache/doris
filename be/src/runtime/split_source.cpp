@@ -73,46 +73,57 @@ Status SplitSource::get_next_split(ScanSplitSPtr* split, bool* has_next,
         // Serialize generation, but allow other scanners to consume children of
         // earlier ranges while this call waits for the next batch.
         _generating = true;
-        Defer release_generation([&] {
-            // Also unblock waiters if a reader throws during generation.
-            if (!lock.owns_lock()) {
-                lock.lock();
-            }
-            _generating = false;
-            _split_ready.notify_all();
-        });
-        auto generate_and_publish = [&]() -> Status {
-            lock.unlock();
-            std::vector<ScanSplitSPtr> batch;
-            bool eos = false;
-            RETURN_IF_ERROR(
-                    _generate_splits(&batch, &eos, scanner_stop ? scanner_stop : &_stopped));
-            lock.lock();
-            if (!is_stopped()) {
-                for (auto& item : batch) {
-                    DORIS_CHECK(item != nullptr);
-                    _generated_splits.emplace_back(std::move(item));
-                }
-                _source_exhausted = eos;
-            }
-            return Status::OK();
-        };
-        // Match ScannerScheduler's exception mapping before releasing the generation slot.
-        // For example, merging a batch can throw after the FE has dequeued its ranges.
-        Status status;
-        try {
-            ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = generate_and_publish(), status);
-        } catch (const std::exception& e) {
-            status = Status::InternalError("Catch std::exception: {}", e.what());
+        lock.unlock();
+        std::vector<ScanSplitSPtr> batch;
+        bool eos = false;
+        auto status =
+                _generate_splits_with_status(&batch, &eos, scanner_stop ? scanner_stop : &_stopped);
+        lock.lock();
+        if (status.ok() && !is_stopped()) {
+            status = _publish_splits(std::move(batch), eos);
         }
+        _generation_status.update(status);
+        _generating = false;
+        _split_ready.notify_all();
         if (!status.ok()) {
-            _generation_status.update(status);
             return status;
         }
         // Even when generation returned EOS, a scanner may have published
         // children while the lock was released. Check the queue first.
     }
     return Status::OK();
+}
+
+Status SplitSource::_generate_splits_with_status(std::vector<ScanSplitSPtr>* splits, bool* eos,
+                                                 const std::atomic_bool* scanner_stop) {
+    Status status;
+    try {
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = _generate_splits(splits, eos, scanner_stop),
+                                         status);
+    } catch (const std::exception& e) {
+        return Status::InternalError("Catch std::exception: {}", e.what());
+    }
+    return status;
+}
+
+Status SplitSource::_publish_splits(std::vector<ScanSplitSPtr> batch, bool eos) {
+    // The FE may have consumed the batch already. An allocation failure here
+    // must prevent another fetch just like a failure in _generate_splits().
+    Status status;
+    try {
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                {
+                    for (auto& item : batch) {
+                        DORIS_CHECK(item != nullptr);
+                        _generated_splits.emplace_back(std::move(item));
+                    }
+                    _source_exhausted = eos;
+                },
+                status);
+    } catch (const std::exception& e) {
+        return Status::InternalError("Catch std::exception: {}", e.what());
+    }
+    return status;
 }
 
 Status SplitSource::finish_source_split(const ScanSplitSPtr& source_split,
