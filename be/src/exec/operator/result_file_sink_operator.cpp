@@ -140,7 +140,10 @@ Status ResultFileSinkLocalState::close(RuntimeState* state, Status exec_status) 
         // non-parallel mode it is keyed by fragment_instance_id.  Either way,
         // _sender->buffer_id() returns the correct registration key, so there is
         // no need to branch on enable_parallel_outfile here.
-        if (is_fully_closed) {
+        const auto& options = _parent->cast<ResultFileSinkOperatorX>()._file_opts;
+        // EXPORT can fetch several writer attachments after close. Its sender is already
+        // bounded by the original query deadline registered by create_sender().
+        if (is_fully_closed && !options->return_single_file_url.value_or(false)) {
             state->exec_env()->result_mgr()->cancel_at_time(
                     time(nullptr) + config::result_buffer_cancelled_interval_time,
                     _sender->buffer_id());

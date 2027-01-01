@@ -67,6 +67,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
     private final long timeoutDeadline;
     private final CoordinatorContext coordinatorContext;
     private final Set<Long> dispatchedBackendIds = ConcurrentHashMap.newKeySet();
+    private volatile boolean executionMayHaveStarted;
 
     // mutable states
     public PipelineExecutionTask(
@@ -107,6 +108,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                 throw new UserException(status.getErrorMsg());
             }
             dispatchedBackendIds.clear();
+            executionMayHaveStarted = false;
             sendAndWaitPhaseOneRpc();
             if (coordinatorContext.twoPhaseExecution()) {
                 sendAndWaitPhaseTwoRpc();
@@ -128,13 +130,15 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
 
     private void sendAndWaitPhaseOneRpc() throws UserException, RpcException {
         List<RpcInfo> rpcs = Lists.newArrayList();
+        boolean twoPhase = coordinatorContext.twoPhaseExecution();
         for (MultiFragmentsPipelineTask fragmentsTask : childrenTasks.allTasks()) {
             // Include uncertain RPC outcomes, but never a planned backend whose dispatch was not attempted.
             dispatchedBackendIds.add(fragmentsTask.getBackend().getId());
+            executionMayHaveStarted = !twoPhase;
             rpcs.add(new RpcInfo(
                     fragmentsTask,
                     DateTime.now().getMillis(),
-                    fragmentsTask.sendPhaseOneRpc(coordinatorContext.twoPhaseExecution()))
+                    fragmentsTask.sendPhaseOneRpc(twoPhase))
             );
         }
         Map<TNetworkAddress, List<Long>> rpcPhase1Latency = waitPipelineRpc(rpcs,
@@ -149,9 +153,14 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
         return ImmutableSet.copyOf(dispatchedBackendIds);
     }
 
+    public boolean executionMayHaveStarted() {
+        return executionMayHaveStarted;
+    }
+
     private void sendAndWaitPhaseTwoRpc() throws RpcException, UserException {
         List<RpcInfo> rpcs = Lists.newArrayList();
         for (MultiFragmentsPipelineTask fragmentTask : childrenTasks.allTasks()) {
+            executionMayHaveStarted = true;
             rpcs.add(new RpcInfo(
                     fragmentTask,
                     DateTime.now().getMillis(),
