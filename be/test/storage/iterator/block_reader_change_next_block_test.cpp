@@ -550,6 +550,34 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaNoOpUpdateIsSkipped) {
     EXPECT_TRUE(out.empty());
 }
 
+TEST_F(BlockReaderChangeNextBlockTest, SnapshotRetainsFirstBeforeImagesOfNetZeroChanges) {
+    const auto append = static_cast<int64_t>(ChangelogOp::APPEND);
+    const auto update = static_cast<int64_t>(ChangelogOp::UPDATE);
+    const auto erase = static_cast<int64_t>(ChangelogOp::DELETE);
+    auto source = make_source_block({
+            {1, 10, 10, 1, 1, update},
+            {2, 20, 20, 2, 2, erase},
+            {2, 20, 0, 3, 3, append},
+            {3, 31, 30, 4, 4, update},
+            {3, 30, 31, 5, 5, update},
+            {4, 40, 0, 6, 6, append},
+            {4, 40, 40, 7, 7, erase},
+    });
+    BlockReader reader;
+    configure_reader(reader, source, 1);
+    reader._changelog_snapshot = true;
+
+    // The plan retains the BEFORE rows. Key 4 was absent at both ends of the window.
+    const auto before = static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_BEFORE);
+    const auto after = static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_AFTER);
+    expect_out_rows(drain(reader, &BlockReader::_min_delta_next_block), {{1, 10, before},
+                                                                         {1, 10, after},
+                                                                         {2, 20, before},
+                                                                         {2, 20, after},
+                                                                         {3, 30, before},
+                                                                         {3, 30, after}});
+}
+
 // An unavailable historical row is encoded as an all-NULL BEFORE image. It must not cancel an
 // all-NULL row inserted later, because the net state changes from absent to present.
 TEST_F(BlockReaderChangeNextBlockTest, MinDeltaAllNullBeforeImageIsRetained) {

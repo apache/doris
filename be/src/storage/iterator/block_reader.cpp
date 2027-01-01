@@ -295,7 +295,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
             output_row_count++;
             break;
         case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
-            if (changelog::is_valid_changelog_op(first_op) &&
+            if (!_changelog_snapshot && changelog::is_valid_changelog_op(first_op) &&
                 changelog::is_valid_changelog_op(last_op) &&
                 _min_delta_values_equal(group_size - 1)) {
                 break;
@@ -588,6 +588,7 @@ Status BlockReader::_init_legacy_next_block(const ReaderParams& read_params,
     // MIN_DELTA: collapse consecutive same-key changes to the minimum equivalent change set
     // (e.g. INSERT+DELETE -> SKIP, INSERT+UPDATE -> INSERT). Reduces downstream traffic.
     if (read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA) {
+        _changelog_snapshot = read_params.changelog_snapshot;
         _next_block_func = &BlockReader::_min_delta_next_block;
         return Status::OK();
     }

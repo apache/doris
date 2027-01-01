@@ -185,6 +185,9 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                         streamWrapper, selectedPartitionIds, offsetMap, rowCountEstimates));
         Map<String, String> scanParams = new HashMap<>();
         scanParams.put(OlapScanNode.OLAP_INCREMENT_TYPE, streamScanType.toString());
+        if (!isIncremental) {
+            scanParams.put(OlapScanNode.OLAP_CHANGELOG_SNAPSHOT, "true");
+        }
         LogicalOlapScan newScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
                 table, scan.qualified(), selectedPartitionIds, ImmutableList.of(),
                 new ArrayList<>(), scan.getTableSample(), ImmutableList.of(),
