@@ -80,12 +80,15 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Ceil;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Round;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UniqueFunction;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
@@ -1645,10 +1648,35 @@ public class ExpressionUtils {
         }
         Map<Expression, Optional<Literal>> known = new IdentityHashMap<>();
         if (hasUnprovenBeDecimalCast(expr, context, known)) {
+            if (isSupportedBeFloatingWrapper(expr)) {
+                Optional<Expression> beExpression = substituteBeFloatingCasts(expr, context, known);
+                if (beExpression.isPresent()) {
+                    try {
+                        Expression folded = context.isPresent()
+                                ? FoldConstantRule.evaluate(beExpression.get(), context.get())
+                                : FoldConstantRuleOnFE.evaluateWithoutContext(beExpression.get());
+                        if ((folded instanceof FloatLiteral || folded instanceof DoubleLiteral)
+                                && Double.isFinite(((Number) ((Literal) folded).getValue()).doubleValue())) {
+                            // Publish only a modeled finite BE value; nullable division needs a known nonzero divisor.
+                            return Optional.of(folded);
+                        }
+                    } catch (IllegalArgumentException | ArithmeticException ignored) {
+                        // Invalid rounding scales and zero divisors stay unresolved during trait derivation.
+                    }
+                }
+            }
             // Compare identical symbolic floating expressions only when every operation is total.
             return canKeepSymbolicUniform(expr, context, known) ? Optional.of(expr) : Optional.empty();
         }
         return checkConstantExpr(expr, context, known, true).map(value -> value);
+    }
+
+    /** Floating wrappers whose FE literal folds use the same operations as BE after BE casts are modeled. */
+    public static boolean isSupportedBeFloatingWrapper(Expression expr) {
+        return (expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply
+                    || expr instanceof Divide || expr instanceof Abs || expr instanceof Floor
+                    || expr instanceof Ceil || expr instanceof Round)
+                && expr.getDataType().isFloatLikeType();
     }
 
     private static boolean hasUnsupportedBeDecimalCast(Expression expr) {
@@ -1884,10 +1912,8 @@ public class ExpressionUtils {
         if (expr instanceof Literal) {
             return Optional.of(expr);
         }
-        // Division is admitted only to the final-value proof; zero divisors never yield a finite float there.
-        if (!((expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply || expr instanceof Divide
-                || expr instanceof Abs)
-                && expr.getDataType().isFloatLikeType())
+        // Unsupported wrappers can differ on FE and BE even when their decimal inputs are known.
+        if (!isSupportedBeFloatingWrapper(expr)
                 && !(expr instanceof Cast && expr.getDataType().isFloatLikeType())) {
             return Optional.empty();
         }

@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
@@ -476,6 +477,8 @@ class ConstantPropagationTest {
                 new DoubleLiteral(0)), TinyIntType.INSTANCE);
         Assertions.assertTrue(ExpressionUtils.hasUnprovenBeDecimalCast(zeroDivisor,
                 Optional.of(new ExpressionRewriteContext(cascadesContext))));
+        Assertions.assertFalse(ExpressionUtils.checkUniformValue(zeroDivisor.child(0),
+                Optional.of(new ExpressionRewriteContext(cascadesContext))).isPresent());
 
         DecimalV3Type unsafeType = DecimalV3Type.createDecimalV3Type(38, 36);
         SlotReference unsafeSource = new SlotReference("unsafe", unsafeType, true);
@@ -486,6 +489,11 @@ class ConstantPropagationTest {
                 new Cast(unsafeInteger, DoubleType.INSTANCE).asComparisonCoercion());
         Assertions.assertTrue(rewriteExpression(ExpressionUtils.and(unsafeKnown, unsafeComparison), true)
                 .anyMatch(node -> node instanceof LessThan));
+        Expression unsafeFloor = new Cast(new Floor(new Cast(
+                new DecimalV3Literal(unsafeType, new BigDecimal("7")), DoubleType.INSTANCE)),
+                TinyIntType.INSTANCE);
+        Assertions.assertTrue(ExpressionUtils.hasUnprovenBeDecimalCast(unsafeFloor,
+                Optional.of(new ExpressionRewriteContext(cascadesContext))));
     }
 
     @Test

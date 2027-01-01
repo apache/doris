@@ -23,6 +23,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -330,6 +331,45 @@ public class GroupingSetsTest extends TestWithFeService {
         LogicalUnion union = (LogicalUnion) plan.collectFirst(node -> node instanceof LogicalUnion).get();
         Assertions.assertTrue(union.getLogicalProperties().getTrait()
                 .isUniformAndNotNull(union.getOutput().get(1)), plan.treeString());
+    }
+
+    @Test
+    public void testUnionKeepsKnownBeFloatingDivision() {
+        for (String value : ImmutableList.of("CAST(a AS DOUBLE) / CAST(2 AS DOUBLE)",
+                "ABS(CAST(a AS DOUBLE) / CAST(2 AS DOUBLE))")) {
+            String branch = "SELECT id, v, " + value + " x FROM t_decimal_narrow "
+                    + "WHERE a = CAST(3 AS DECIMAL(38,37))";
+            Plan grouped = PlanChecker.from(connectContext).analyze(
+                    "SELECT id, x, COUNT(*) FROM (" + branch + " UNION ALL " + branch
+                            + ") u GROUP BY id").getPlan();
+            LogicalUnion union = (LogicalUnion) grouped.collectFirst(node -> node instanceof LogicalUnion).get();
+            Assertions.assertEquals(new DoubleLiteral(1.5000000000000002),
+                    union.getLogicalProperties().getTrait().getUniformValue(union.getOutput().get(2)).get());
+
+            String filteredSql = "SELECT id FROM (" + branch + " UNION ALL " + branch
+                    + " ORDER BY id LIMIT 2) u WHERE v < CAST(x AS TINYINT)";
+            Plan filtered = PlanChecker.from(connectContext).analyze(filteredSql)
+                    .applyCustom(new ConstantPropagation()).getPlan();
+            Assertions.assertFalse(filtered.collectFirst(node -> node instanceof LogicalFilter
+                    && ((LogicalFilter<?>) node).getConjuncts().stream()
+                        .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), filtered.treeString());
+        }
+    }
+
+    @Test
+    public void testKnownFloatingRoundingKeepsDecimalBound() {
+        for (String function : ImmutableList.of("FLOOR(CAST(a AS DOUBLE))", "FLOOR(CAST(a AS DOUBLE), 0)",
+                "CEIL(CAST(a AS DOUBLE))", "CEIL(CAST(a AS DOUBLE), 0)",
+                "ROUND(CAST(a AS DOUBLE))", "ROUND(CAST(a AS DOUBLE), 0)")) {
+            String sql = "SELECT id FROM (SELECT id, v, a FROM t_decimal_narrow "
+                    + "WHERE a = CAST(1.5 AS DECIMAL(38,37)) ORDER BY id LIMIT 2) p "
+                    + "WHERE v < CAST(" + function + " AS TINYINT)";
+            Plan plan = PlanChecker.from(connectContext).analyze(sql)
+                    .applyCustom(new ConstantPropagation()).getPlan();
+            Assertions.assertFalse(plan.collectFirst(node -> node instanceof LogicalFilter
+                    && ((LogicalFilter<?>) node).getConjuncts().stream()
+                        .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), plan.treeString());
+        }
     }
 
     @Test
