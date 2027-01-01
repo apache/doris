@@ -185,7 +185,7 @@ public abstract class RoutineLoadTaskInfo {
         this.delaySchedule = shouldDelaySchedule(rlTaskTxnCommitAttachment);
     }
 
-    private void judgeEof(RLTaskTxnCommitAttachment rlTaskTxnCommitAttachment) {
+    protected void judgeEof(RLTaskTxnCommitAttachment rlTaskTxnCommitAttachment) {
         if (DebugPointUtil.isEnable("RoutineLoadTaskInfo.judgeEof")) {
             this.isEof = false;
             return;

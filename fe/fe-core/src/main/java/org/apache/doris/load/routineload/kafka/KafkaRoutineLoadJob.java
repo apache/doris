@@ -134,6 +134,36 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     // Will be updated periodically by calling updateKafkaPartitions();
     private List<Integer> newCurrentKafkaPartition = Lists.newArrayList();
 
+    // Same as KafkaShareConsumerPool::LOCK_KEEP_MS in BE.
+    private static final long SHARE_RETRY_DELAY_MS = 30_000L;
+
+    @SerializedName(value = "useShareConsumer")
+    private boolean useShareConsumer;
+
+    public boolean isUseShareConsumer() {
+        return useShareConsumer;
+    }
+
+    private static void checkShareJob(CreateRoutineLoadInfo info) throws DdlException {
+        if (Config.isCloudMode()) {
+            throw new DdlException("Share consumption is experimental and does not support cloud mode");
+        }
+        // The default is 256 tasks, which only the partition count limits. Kafka admits 200 share readers.
+        if (!info.getJobProperties().containsKey(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY)) {
+            throw new DdlException(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY
+                    + " is required with share consumption");
+        }
+    }
+
+    @Override
+    protected TransactionState.TxnStatusChangeReason parseAbortReason(String reason) {
+        // The reason also quotes the last error, which may contain another keyword such as TIMEOUT.
+        if (useShareConsumer && reason.contains("PAUSE:")) {
+            return TransactionState.TxnStatusChangeReason.PAUSE;
+        }
+        return super.parseAbortReason(reason);
+    }
+
     public KafkaRoutineLoadJob() {
         // for serialization, id is dummy
         super(-1, LoadDataSourceType.KAFKA);
@@ -330,7 +360,7 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     public int calculateCurrentConcurrentTaskNum() {
-        int partitionNum = currentKafkaPartitions.size();
+        int partitionNum = useShareConsumer ? Integer.MAX_VALUE : currentKafkaPartitions.size();
         if (desireTaskConcurrentNum == 0) {
             desireTaskConcurrentNum = Config.max_routine_load_task_concurrent_num;
         }
@@ -387,7 +417,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     protected void updateProgress(RLTaskTxnCommitAttachment attachment) throws UserException {
-        updateProgressAndOffsetsCache(attachment);
+        if (!useShareConsumer) {
+            updateProgressAndOffsetsCache(attachment);
+        }
         super.updateProgress(attachment);
         updateReadCommittedLagHint(attachment);
     }
@@ -437,6 +469,11 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         KafkaTaskInfo kafkaTaskInfo = new KafkaTaskInfo(oldKafkaTaskInfo,
                 ((KafkaProgress) progress).getPartitionIdToOffset(oldKafkaTaskInfo.getPartitions()), isMultiTable());
         kafkaTaskInfo.setDelaySchedule(delaySchedule || oldKafkaTaskInfo.isDelaySchedule());
+        if (useShareConsumer && delaySchedule) {
+            // The failed reader still holds its record locks, so an earlier retry only adds group members.
+            kafkaTaskInfo.setLastScheduledTime(Math.max(kafkaTaskInfo.getLastScheduledTime(),
+                    System.currentTimeMillis() + SHARE_RETRY_DELAY_MS - maxBatchIntervalS * 1000));
+        }
         // remove old task
         routineLoadTaskInfoList.remove(routineLoadTaskInfo);
         // add new task
@@ -446,6 +483,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     protected void unprotectUpdateProgress() throws UserException {
+        if (useShareConsumer) {
+            return;
+        }
         // For cloud mode, should update cloud progress from meta service,
         // then update progress with default offset from Kafka if necessary.
         if (Config.isCloudMode()) {
@@ -456,6 +496,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     protected boolean refreshKafkaPartitions(boolean needAutoResume) throws UserException {
+        if (useShareConsumer) {
+            return true;
+        }
         // If user does not specify kafka partition,
         // We will fetch partition from kafka server periodically
         if (this.state == JobState.RUNNING || this.state == JobState.NEED_SCHEDULE || needAutoResume) {
@@ -510,6 +553,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     // current kafka partitions = customKafkaPartitions == 0 ? all partition of kafka topic : customKafkaPartitions
     @Override
     protected boolean unprotectNeedReschedule() throws UserException {
+        if (useShareConsumer) {
+            return false;
+        }
         // only running and need_schedule job need to be changed current kafka partitions
         if (this.state == JobState.RUNNING || this.state == JobState.NEED_SCHEDULE) {
             return isKafkaPartitionsChanged();
@@ -712,6 +758,10 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         super.setOptional(info);
         KafkaDataSourceProperties kafkaDataSourceProperties
                 = (KafkaDataSourceProperties) info.getDataSourceProperties();
+        useShareConsumer = kafkaDataSourceProperties.isUseShareConsumer();
+        if (useShareConsumer) {
+            checkShareJob(info);
+        }
         if (MapUtils.isNotEmpty(kafkaDataSourceProperties.getCustomKafkaProperties())) {
             setCustomKafkaProperties(kafkaDataSourceProperties.getCustomKafkaProperties());
         }
@@ -758,6 +808,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         Map<String, String> dataSourceProperties = Maps.newHashMap();
         dataSourceProperties.put("brokerList", brokerList);
         dataSourceProperties.put("topic", topic);
+        if (useShareConsumer) {
+            dataSourceProperties.put("consumerType", "share");
+        }
         List<Integer> sortedPartitions = Lists.newArrayList(currentKafkaPartitions);
         Collections.sort(sortedPartitions);
         dataSourceProperties.put("currentKafkaPartitions", Joiner.on(",").join(sortedPartitions));
@@ -783,6 +836,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         Map<String, String> dataSourceProperties = Maps.newHashMap();
         dataSourceProperties.put("kafka_broker_list", brokerList);
         dataSourceProperties.put("kafka_topic", topic);
+        if (useShareConsumer) {
+            dataSourceProperties.put(KafkaDataSourceProperties.KAFKA_CONSUMER_TYPE, "share");
+        }
         return dataSourceProperties;
     }
 
@@ -795,6 +851,10 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     public void modifyProperties(AlterRoutineLoadCommand command) throws UserException {
         Map<String, String> jobProperties = command.getAnalyzedJobProperties();
         KafkaDataSourceProperties dataSourceProperties = (KafkaDataSourceProperties) command.getDataSourceProperties();
+        if (useShareConsumer && dataSourceProperties != null
+                && MapUtils.isNotEmpty(dataSourceProperties.getOriginalDataSourceProperties())) {
+            throw new DdlException("Share consumer source properties cannot be altered; create a new job");
+        }
         String declaredComputeGroup = jobProperties.get(CreateRoutineLoadInfo.COMPUTE_GROUP);
         if (null != dataSourceProperties) {
             checkPropertyBlacklist(dataSourceProperties.getCustomKafkaProperties());
@@ -972,6 +1032,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     // check if given partitions has more data to consume.
     // 'partitionIdToOffset' to the offset to be consumed.
     public boolean hasMoreDataToConsume(UUID taskId, Map<Integer, Long> partitionIdToOffset) throws UserException {
+        if (useShareConsumer) {
+            return true;
+        }
         boolean needUpdateCache = false;
         // it is need check all partitions, for some partitions offset may be out of time
         for (Map.Entry<Integer, Long> entry : partitionIdToOffset.entrySet()) {
@@ -1085,6 +1148,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
 
     @Override
     public String getLag() {
+        if (useShareConsumer) {
+            return "N/A (share acknowledgements)";
+        }
         Map<Integer, Long> partitionIdToOffsetLag = ((KafkaProgress) progress).getLag(cachedPartitionWithLatestOffsets);
         Gson gson = new Gson();
         return gson.toJson(partitionIdToOffsetLag);

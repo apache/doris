@@ -47,6 +47,7 @@ import org.apache.doris.nereids.trees.plans.commands.load.LoadSeparator;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TResourceInfo;
 import org.apache.doris.thrift.TRoutineLoadTask;
+import org.apache.doris.transaction.TransactionState;
 
 import com.google.common.base.Joiner;
 import com.google.common.collect.Lists;
@@ -67,6 +68,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public class KafkaRoutineLoadJobTest {
     private static final Logger LOG = LogManager.getLogger(KafkaRoutineLoadJobTest.class);
@@ -104,6 +106,73 @@ public class KafkaRoutineLoadJobTest {
         if (connectContextStatic != null) {
             connectContextStatic.close();
         }
+    }
+
+    @Test
+    public void testShareConsumerConcurrencyAndSerialization() throws Exception {
+        int originalLimit = Config.max_routine_load_task_concurrent_num;
+        try {
+            Config.max_routine_load_task_concurrent_num = 9;
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "share", 1L,
+                    1L, "127.0.0.1:9092", "topic", UserIdentity.ADMIN);
+            Deencapsulation.setField(job, "currentKafkaPartitions", Arrays.asList(0, 1, 2));
+            Deencapsulation.setField(job, "desireTaskConcurrentNum", 9);
+            Assertions.assertEquals(3, job.calculateCurrentConcurrentTaskNum());
+            Deencapsulation.setField(job, "useShareConsumer", true);
+            Assertions.assertEquals(9, job.calculateCurrentConcurrentTaskNum());
+            Assertions.assertTrue(job.hasMoreDataToConsume(UUID.randomUUID(), Maps.newHashMap()));
+            String json = org.apache.doris.persist.gson.GsonUtils.GSON.toJson(job);
+            Assertions.assertTrue(com.google.gson.JsonParser.parseString(json).getAsJsonObject()
+                    .get("useShareConsumer").getAsBoolean());
+        } finally {
+            Config.max_routine_load_task_concurrent_num = originalLimit;
+        }
+    }
+
+    @Test
+    public void testOnlyShareJobsShowConsumerType() {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "job", 1L,
+                1L, "127.0.0.1:9092", "topic", UserIdentity.ADMIN);
+        Assertions.assertEquals(Arrays.asList("kafka_broker_list", "kafka_topic"),
+                job.getDataSourceProperties().keySet().stream().sorted().collect(Collectors.toList()));
+        Assertions.assertFalse(job.dataSourcePropertiesJsonToString().contains("consumerType"));
+        Deencapsulation.setField(job, "useShareConsumer", true);
+        Assertions.assertEquals("share", job.getDataSourceProperties().get("kafka_consumer_type"));
+        Assertions.assertTrue(job.dataSourcePropertiesJsonToString().contains("\"consumerType\":\"share\""));
+    }
+
+    @Test
+    public void testFailedShareTaskWaitsForItsLocks() {
+        Env env = Mockito.mock(Env.class);
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getRoutineLoadManager()).thenReturn(Mockito.mock(RoutineLoadManager.class));
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "job", 1L,
+                    1L, "127.0.0.1:9092", "topic", UserIdentity.ADMIN);
+            Deencapsulation.setField(job, "maxBatchIntervalS", 5L);
+            for (boolean share : new boolean[] {false, true}) {
+                Deencapsulation.setField(job, "useShareConsumer", share);
+                long now = System.currentTimeMillis();
+                KafkaTaskInfo failed = new KafkaTaskInfo(UUID.randomUUID(), 1L, 20000,
+                        Maps.newHashMap(), false, now, false);
+                RoutineLoadTaskInfo renewed = Deencapsulation.invoke(job, "unprotectRenewTask", failed, true);
+                long retryAfterMs = renewed.getLastScheduledTime() + job.getMaxBatchIntervalS() * 1000 - now;
+                Assertions.assertTrue(renewed.needDedalySchedule());
+                Assertions.assertEquals(share ? 30 : 5, Math.round(retryAfterMs / 1000.0));
+            }
+        }
+    }
+
+    @Test
+    public void testPauseReasonWinsOnlyForShareJobs() {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "job", 1L,
+                1L, "127.0.0.1:9092", "topic", UserIdentity.ADMIN);
+        String reason = "[INTERNAL_ERROR]PAUSE: failed 3 deliveries. Last error: [TIMEOUT]commit";
+        Assertions.assertEquals(TransactionState.TxnStatusChangeReason.TIMEOUT,
+                Deencapsulation.invoke(job, "parseAbortReason", reason));
+        Deencapsulation.setField(job, "useShareConsumer", true);
+        Assertions.assertEquals(TransactionState.TxnStatusChangeReason.PAUSE,
+                Deencapsulation.invoke(job, "parseAbortReason", reason));
     }
 
     @Test
@@ -175,6 +244,26 @@ public class KafkaRoutineLoadJobTest {
                     Assertions.fail();
                 }
             }
+        }
+    }
+
+    @Test
+    public void testShareTasksHaveNoPartitionOwnership() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        RoutineLoadTaskScheduler scheduler = Mockito.mock(RoutineLoadTaskScheduler.class);
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getRoutineLoadTaskScheduler()).thenReturn(scheduler);
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "share", 1L,
+                    1L, "localhost:9092", "topic", UserIdentity.ADMIN);
+            Deencapsulation.setField(job, "useShareConsumer", true);
+            job.divideRoutineLoadJob(9);
+            List<RoutineLoadTaskInfo> tasks = Deencapsulation.getField(job, "routineLoadTaskInfoList");
+            Assertions.assertEquals(9, tasks.size());
+            for (RoutineLoadTaskInfo task : tasks) {
+                Assertions.assertTrue(((KafkaTaskInfo) task).getPartitions().isEmpty());
+            }
+            Mockito.verify(scheduler).addTasksInQueue(tasks);
         }
     }
 
@@ -351,6 +440,37 @@ public class KafkaRoutineLoadJobTest {
         Assertions.assertEquals("******", showCreateCustomProperties.get("property.session_token"));
         Assertions.assertEquals("doris", showCreateCustomProperties.get("property.sasl.username"));
         Assertions.assertEquals("plain_secret", customProperties.get("sasl.password"));
+    }
+
+    @Test
+    public void testShareBatchSchedulingAndRenewal() throws UserException {
+        RoutineLoadManager manager = Mockito.mock(RoutineLoadManager.class);
+        Env env = Mockito.mock(Env.class);
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getRoutineLoadManager()).thenReturn(manager);
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "share_job", 1L,
+                    1L, "127.0.0.1:9020", "topic1", UserIdentity.ADMIN);
+            Mockito.when(manager.getJob(1L)).thenReturn(job);
+            KafkaTaskInfo task = new KafkaTaskInfo(new UUID(1, 1), 1L, 20000,
+                    Maps.newHashMap(), false, 1000, false);
+            for (boolean share : new boolean[] {false, true}) {
+                Deencapsulation.setField(job, "useShareConsumer", share);
+                for (String field : new String[] {"loadedRows", "filteredRows", "unselectedRows", "receivedBytes"}) {
+                    RLTaskTxnCommitAttachment attachment = new RLTaskTxnCommitAttachment();
+                    Deencapsulation.setField(attachment, field, 1L);
+                    task.handleTaskByTxnCommitAttachment(attachment);
+                    Assertions.assertEquals(!share, task.getIsEof(), field);
+                    Assertions.assertEquals(!share, task.needDedalySchedule(), field);
+                    KafkaTaskInfo renewed = new KafkaTaskInfo(task, Maps.newHashMap(), false);
+                    Assertions.assertEquals(!share, renewed.needDedalySchedule(), field);
+                }
+            }
+            // Neither a full nor an empty share task delays the next one.
+            Deencapsulation.setField(job, "useShareConsumer", true);
+            task.handleTaskByTxnCommitAttachment(new RLTaskTxnCommitAttachment());
+            Assertions.assertFalse(task.needDedalySchedule());
+        }
     }
 
     @Test

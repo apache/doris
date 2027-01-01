@@ -110,6 +110,9 @@ public class KafkaTaskInfo extends RoutineLoadTaskInfo {
         tKafkaLoadInfo.setTopic(routineLoadJob.getTopic());
         tKafkaLoadInfo.setBrokers(routineLoadJob.getBrokerList());
         tKafkaLoadInfo.setPartitionBeginOffset(partitionIdToOffset);
+        if (routineLoadJob.isUseShareConsumer()) {
+            tKafkaLoadInfo.setUseShareConsumer(true);
+        }
         tKafkaLoadInfo.setProperties(routineLoadJob.getConvertedCustomProperties());
         tRoutineLoadTask.setKafkaLoadInfo(tKafkaLoadInfo);
         tRoutineLoadTask.setType(TLoadSourceType.KAFKA);
@@ -174,6 +177,16 @@ public class KafkaTaskInfo extends RoutineLoadTaskInfo {
     protected boolean hasMoreDataToConsume() throws UserException {
         KafkaRoutineLoadJob routineLoadJob = (KafkaRoutineLoadJob) routineLoadManager.getJob(jobId);
         return routineLoadJob.hasMoreDataToConsume(id, partitionIdToOffset);
+    }
+
+    @Override
+    protected void judgeEof(RLTaskTxnCommitAttachment attachment) {
+        if (((KafkaRoutineLoadJob) routineLoadManager.getJob(jobId)).isUseShareConsumer()) {
+            // BE has already waited for records, so the next share task needs no extra delay.
+            this.isEof = false;
+            return;
+        }
+        super.judgeEof(attachment);
     }
 
     @Override

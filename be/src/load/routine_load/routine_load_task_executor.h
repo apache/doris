@@ -27,12 +27,14 @@
 #include <vector>
 
 #include "load/routine_load/data_consumer_pool.h"
+#include "load/routine_load/kafka_share_consumer_pool.h"
 #include "util/threadpool.h"
 #include "util/uid_util.h"
 
 namespace doris {
 
 class ExecEnv;
+class KafkaShareConsumer;
 class Status;
 class StreamLoadContext;
 class TRoutineLoadTask;
@@ -84,6 +86,10 @@ private:
     void exec_task(std::shared_ptr<StreamLoadContext> ctx, DataConsumerPool* pool,
                    ExecFinishCallback cb);
 
+    // Kafka share jobs only: load one batch, commit it in Doris, then acknowledge it in Kafka.
+    void _exec_share_task(std::shared_ptr<StreamLoadContext> ctx, ExecFinishCallback cb);
+    Status _load_share_batch(std::shared_ptr<StreamLoadContext> ctx, KafkaShareConsumer* consumer);
+
     void err_handler(std::shared_ptr<StreamLoadContext> ctx, const Status& st,
                      const std::string& err_msg);
 
@@ -102,6 +108,7 @@ private:
     ExecEnv* _exec_env = nullptr;
     std::unique_ptr<ThreadPool> _thread_pool;
     DataConsumerPool _data_consumer_pool;
+    KafkaShareConsumerPool _share_consumer_pool;
 
     std::mutex _lock;
     // task id -> load context

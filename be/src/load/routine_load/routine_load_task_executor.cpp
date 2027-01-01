@@ -47,6 +47,7 @@
 #include "load/message_body_sink.h"
 #include "load/routine_load/data_consumer.h"
 #include "load/routine_load/data_consumer_group.h"
+#include "load/routine_load/kafka_share_consumer.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
 #include "load/stream_load/stream_load_executor.h"
@@ -54,6 +55,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/memory_profile.h"
 #include "service/backend_options.h"
+#include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/time.h"
@@ -96,6 +98,7 @@ void RoutineLoadTaskExecutor::stop() {
         _thread_pool->shutdown();
     }
     _data_consumer_pool.stop();
+    _share_consumer_pool.stop();
 }
 
 // Create a temp StreamLoadContext and set some kafka connection info in it.
@@ -410,6 +413,11 @@ bool RoutineLoadTaskExecutor::_reach_memory_limit(std::string& reason) {
 
 void RoutineLoadTaskExecutor::exec_task(std::shared_ptr<StreamLoadContext> ctx,
                                         DataConsumerPool* consumer_pool, ExecFinishCallback cb) {
+    if (ctx->kafka_info && ctx->kafka_info->use_share_consumer) {
+        _exec_share_task(ctx, cb);
+        return;
+    }
+
 #define HANDLE_ERROR(stmt, err_msg)                                        \
     do {                                                                   \
         Status _status_ = (stmt);                                          \
@@ -591,6 +599,67 @@ void RoutineLoadTaskExecutor::exec_task(std::shared_ptr<StreamLoadContext> ctx,
         break;
     }
     cb(ctx);
+}
+
+void RoutineLoadTaskExecutor::_exec_share_task(std::shared_ptr<StreamLoadContext> ctx,
+                                               ExecFinishCallback cb) {
+    LOG(INFO) << "begin to execute Kafka share task: " << ctx->brief();
+    std::shared_ptr<KafkaShareConsumer> consumer;
+    Status st = _share_consumer_pool.get(*ctx->kafka_info, &consumer);
+    if (!st.ok()) {
+        err_handler(ctx, st, "failed to get Kafka share consumer");
+        cb(ctx);
+        return;
+    }
+    st = _load_share_batch(ctx, consumer.get());
+    if (st.ok()) {
+        DBUG_EXECUTE_IF("RoutineLoadTaskExecutor.before_share_ack", DBUG_BLOCK);
+        st = consumer->acknowledge_committed();
+        if (!st.ok()) {
+            LOG(WARNING) << "Doris committed but Kafka share acknowledgement failed; redelivery "
+                            "may duplicate rows: "
+                         << ctx->brief() << ", " << st;
+        }
+    } else {
+        // Kafka drops a record after its last allowed delivery, so stop while some are left.
+        if (consumer->max_delivery_count() >= config::routine_load_share_max_failed_deliveries) {
+            st = Status::InternalError<false>(
+                    "PAUSE: a Kafka share record failed {} deliveries. Kafka drops records at "
+                    "share.delivery.count.limit. Fix the cause, then resume the job. Last error: "
+                    "{}",
+                    consumer->max_delivery_count(), st.to_string_no_stack());
+            // The context keeps its first error, but FE pauses the job only if it gets this one.
+            ctx->status.reset();
+        }
+        err_handler(ctx, st, "failed to load Kafka share batch");
+        consumer->retire();
+    }
+    _share_consumer_pool.put(std::move(consumer));
+    cb(ctx);
+}
+
+Status RoutineLoadTaskExecutor::_load_share_batch(std::shared_ptr<StreamLoadContext> ctx,
+                                                  KafkaShareConsumer* consumer) {
+    auto pipe = std::make_shared<io::KafkaConsumerPipe>();
+    ctx->body_sink = pipe;
+    ctx->pipe = pipe;
+    RETURN_IF_ERROR(_exec_env->new_load_stream_mgr()->put(ctx->id, ctx));
+#ifndef BE_TEST
+    TPipelineFragmentParamsList mocked;
+    RETURN_IF_ERROR(_exec_env->stream_load_executor()->execute_plan_fragment(ctx, mocked));
+#else
+    RETURN_IF_ERROR(_execute_plan_for_test(ctx));
+#endif
+    RETURN_IF_ERROR(consumer->consume(ctx.get()));
+    RETURN_IF_ERROR(ctx->load_status_future.get());
+    ctx->load_cost_millis = UnixMillis() - ctx->start_millis;
+
+    const int64_t commit_start_ms = MonotonicMillis();
+    _share_consumer_pool.expect_back(consumer);
+    Status st = _exec_env->stream_load_executor()->commit_txn(ctx.get());
+    g_routine_load_commit_and_publish_latency_ms << MonotonicMillis() - commit_start_ms;
+    // After a publish timeout the rows are committed and will become visible.
+    return st.is<PUBLISH_TIMEOUT>() ? Status::OK() : st;
 }
 
 void RoutineLoadTaskExecutor::err_handler(std::shared_ptr<StreamLoadContext> ctx, const Status& st,

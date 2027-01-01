@@ -1328,8 +1328,7 @@ public abstract class RoutineLoadJob
                 ++this.jobStatistic.currentAbortedTaskNum;
                 TransactionState.TxnStatusChangeReason txnStatusChangeReason = null;
                 if (txnStatusChangeReasonString != null) {
-                    txnStatusChangeReason =
-                            TransactionState.TxnStatusChangeReason.fromString(txnStatusChangeReasonString);
+                    txnStatusChangeReason = parseAbortReason(txnStatusChangeReasonString);
                     String msg;
                     if (txnStatusChangeReason != null) {
                         switch (txnStatusChangeReason) {
@@ -1407,6 +1406,10 @@ public abstract class RoutineLoadJob
         if (LOG.isDebugEnabled()) {
             LOG.debug("replay on aborted: {}, has attachment: {}", txnState, txnState.getTxnCommitAttachment() == null);
         }
+    }
+
+    protected TransactionState.TxnStatusChangeReason parseAbortReason(String reason) {
+        return TransactionState.TxnStatusChangeReason.fromString(reason);
     }
 
     // check task exists or not before call method

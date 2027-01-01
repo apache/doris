@@ -1081,6 +1081,10 @@ DEFINE_String(kafka_debug, "disable");
 // Change this size to 0 to fix it temporarily.
 DEFINE_mInt32(routine_load_consumer_pool_size, "1024");
 
+// A Kafka share job pauses when a record in a failed batch reaches this many deliveries.
+// Keep it below share.delivery.count.limit (5 by default), where Kafka drops the record.
+DEFINE_mInt32(routine_load_share_max_failed_deliveries, "3");
+
 // Used in single-stream-multi-table load. When receive a batch of messages from kafka,
 // if the size of batch is more than this threshold, we will request plans for all related tables.
 DEFINE_Int32(multi_table_batch_plan_threshold, "200");
