@@ -18,26 +18,28 @@
 suite("test_decimal_max_scale_compare_zero", "p0") {
     def savedDecimal256 = sql("SELECT @@enable_decimal256")[0][0]
     sql "SET enable_decimal256 = false"
-    String name = "decimal_max_scale_zero"
     try {
-        sql "DROP TABLE IF EXISTS ${name}"
+        sql "DROP TABLE IF EXISTS decimal_max_scale_zero"
         sql """
-            CREATE TABLE ${name} (id INT, v DECIMAL(38,38)) DUPLICATE KEY(id)
+            CREATE TABLE decimal_max_scale_zero (id INT, v DECIMAL(38,38)) DUPLICATE KEY(id)
             DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
         """
         sql """
-            INSERT INTO ${name} VALUES
+            INSERT INTO decimal_max_scale_zero VALUES
             (1, '-0.00000000000000000000000000000000000001'),
             (2, '0'), (3, '0.00000000000000000000000000000000000001'), (4, NULL)
         """
-        assertEquals([[1]], sql("SELECT id FROM ${name} WHERE v < 0 ORDER BY id"))
-        assertEquals([[2]], sql("SELECT id FROM ${name} WHERE v = 0 ORDER BY id"))
-        assertEquals([[1]], sql("SELECT id FROM ${name} WHERE 0 > v ORDER BY id"))
-        assertEquals([[2]], sql("SELECT id FROM ${name} WHERE 0 = v ORDER BY id"))
-        assertEquals([[1, 1, 0], [2, 0, 1], [3, 0, 0], [4, null, null]],
-                sql("SELECT id, CAST(v < 0 AS INT), CAST(v = 0 AS INT) FROM ${name} ORDER BY id"))
+        order_qt_lt_zero "SELECT id FROM decimal_max_scale_zero WHERE v < 0 ORDER BY id"
+        order_qt_eq_zero "SELECT id FROM decimal_max_scale_zero WHERE v = 0 ORDER BY id"
+        order_qt_zero_gt "SELECT id FROM decimal_max_scale_zero WHERE 0 > v ORDER BY id"
+        order_qt_zero_eq "SELECT id FROM decimal_max_scale_zero WHERE 0 = v ORDER BY id"
+        order_qt_all_signs """SELECT id, CAST(v < 0 AS INT), CAST(v = 0 AS INT)
+                              FROM decimal_max_scale_zero ORDER BY id"""
+        // A derived decimal slot may hide division; coercion must not expose an unsafe inverse rewrite.
+        order_qt_divide_by_zero """SELECT id FROM
+                                    (SELECT id, v / 0 AS q FROM decimal_max_scale_zero) t
+                                  WHERE q = 0 ORDER BY id"""
     } finally {
-        sql "DROP TABLE IF EXISTS ${name}"
         sql "SET enable_decimal256 = ${savedDecimal256}"
     }
 }

@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
 import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
@@ -1525,6 +1526,23 @@ public class TypeCoercionUtils {
         return Optional.empty();
     }
 
+    private static Optional<DecimalV3Literal> exactIntegerForDecimalSlot(
+            Expression decimalColumn, Expression integerConstant) {
+        if (!(decimalColumn instanceof SlotReference) || !(decimalColumn.getDataType() instanceof DecimalV3Type)
+                || !(integerConstant instanceof IntegerLikeLiteral)) {
+            return Optional.empty();
+        }
+        DecimalV3Type type = (DecimalV3Type) decimalColumn.getDataType();
+        // A wide persisted decimal can outlive enable_decimal256; its literal must use the normal fallback.
+        if (!DecimalV3Type.narrowToDecimal128IfDisabled(type).equals(type)) {
+            return Optional.empty();
+        }
+        BigDecimal value = ((IntegerLikeLiteral) integerConstant).getBigDecimalValue().setScale(type.getScale());
+        // Keep the shortcut on slots; arithmetic expressions need their normal coercion.
+        return value.precision() <= type.getPrecision()
+                ? Optional.of(new DecimalV3Literal(type, value)) : Optional.empty();
+    }
+
     /**
      * process comparison predicate type coercion.
      */
@@ -1585,21 +1603,13 @@ public class TypeCoercionUtils {
         left = comparisonPredicate.left();
         right = comparisonPredicate.right();
 
-        // A representable integer constant must not reduce the scale of a decimal column.
-        // For DECIMAL(38,38), widening with integer zero would round -1e-38 to zero.
-        if (left.getDataType() instanceof DecimalV3Type && right instanceof IntegerLikeLiteral) {
-            DecimalV3Type type = (DecimalV3Type) left.getDataType();
-            BigDecimal value = ((IntegerLikeLiteral) right).getBigDecimalValue().setScale(type.getScale());
-            if (value.precision() <= type.getPrecision()) {
-                return comparisonPredicate.withChildren(left, new DecimalV3Literal(type, value));
-            }
+        Optional<DecimalV3Literal> rightDecimal = exactIntegerForDecimalSlot(left, right);
+        if (rightDecimal.isPresent()) {
+            return comparisonPredicate.withChildren(left, rightDecimal.get());
         }
-        if (right.getDataType() instanceof DecimalV3Type && left instanceof IntegerLikeLiteral) {
-            DecimalV3Type type = (DecimalV3Type) right.getDataType();
-            BigDecimal value = ((IntegerLikeLiteral) left).getBigDecimalValue().setScale(type.getScale());
-            if (value.precision() <= type.getPrecision()) {
-                return comparisonPredicate.withChildren(new DecimalV3Literal(type, value), right);
-            }
+        Optional<DecimalV3Literal> leftDecimal = exactIntegerForDecimalSlot(right, left);
+        if (leftDecimal.isPresent()) {
+            return comparisonPredicate.withChildren(leftDecimal.get(), right);
         }
 
         boolean timeStampNsDateLikePair = isTimeStampNsAndDateLikePair(

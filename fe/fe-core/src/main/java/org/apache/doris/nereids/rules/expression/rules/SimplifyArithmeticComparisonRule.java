@@ -118,6 +118,11 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
             return false;
         }
 
+        // Decimal division can truncate or return NULL for zero; multiplication is not its inverse.
+        if (cmp.left() instanceof Divide && cmp.left().child(0).getDataType().isDecimalV3Type()) {
+            return false;
+        }
+
         // Date functions must opt in to exact inverse comparisons for their bound input domain.
         // Monotonicity alone proves neither invertibility nor preservation of range errors.
         if (cmp.left() instanceof BoundFunction
