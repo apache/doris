@@ -166,26 +166,19 @@ suite("test_iceberg_update_delete_basic", "p0,external,iceberg,external_docker,e
         sql """drop table if exists ${formatTableNamePartition}"""
     }
 
-    String extremeTable = "test_orc_bigint_extremes"
-    sql "DROP TABLE IF EXISTS ${extremeTable}"
-    try {
-        sql """
-            CREATE TABLE ${extremeTable} (id INT, value BIGINT) ENGINE=iceberg
-            PROPERTIES ("format-version" = "2", "write.format.default" = "orc")
-        """
-        // Include INT64_MIN in a short tail so ORC chooses its encoding while closing the file.
-        sql """
-            INSERT INTO ${extremeTable} VALUES
-            (1, -1), (2, 0), (3, -9223372036854775808),
-            (4, -1), (5, 0), (6, 1), (7, 9223372036854775807)
-        """
-        sql "REFRESH TABLE ${extremeTable}"
-        assertEquals([[1, -1L], [2, 0L], [3, -9223372036854775808L],
-                      [4, -1L], [5, 0L], [6, 1L], [7, 9223372036854775807L]],
-                     sql("SELECT id, value FROM ${extremeTable} ORDER BY id"))
-    } finally {
-        sql "DROP TABLE IF EXISTS ${extremeTable}"
-    }
+    sql "DROP TABLE IF EXISTS test_orc_bigint_extremes"
+    sql """
+        CREATE TABLE test_orc_bigint_extremes (id INT, value BIGINT) ENGINE=iceberg
+        PROPERTIES ("format-version" = "2", "write.format.default" = "orc")
+    """
+    // Include INT64_MIN in a short tail so ORC chooses its encoding while closing the file.
+    sql """
+        INSERT INTO test_orc_bigint_extremes VALUES
+        (1, -1), (2, 0), (3, -9223372036854775808),
+        (4, -1), (5, 0), (6, 1), (7, 9223372036854775807)
+    """
+    sql "REFRESH TABLE test_orc_bigint_extremes"
+    order_qt_orc_bigint_extremes "SELECT id, value FROM test_orc_bigint_extremes ORDER BY id"
 
     sql """drop database if exists ${dbName} force"""
     sql """drop catalog if exists ${catalogName}"""
