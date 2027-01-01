@@ -38,6 +38,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -51,7 +53,27 @@ public class DorisFlightSqlService {
     private final FlightSessionsManager flightSessionsManager;
     private volatile boolean running;
 
+    static Optional<String> ticketRetentionWarning(int lifetimeSeconds, int periodHours, int queueSize) {
+        // A ticket can be signed just before rotation. Reserve one slot for the new active token
+        // and one per rotation period covered by the ticket, without relying on propagation delays.
+        long periodSeconds = TimeUnit.HOURS.toSeconds(Math.max(1, periodHours));
+        long required = 1 + (lifetimeSeconds + periodSeconds - 1) / periodSeconds;
+        if (queueSize >= required) {
+            return Optional.empty();
+        }
+        return Optional.of("Token rotation may invalidate Arrow Flight tickets before they expire. "
+                + "This FE has arrow_flight_ticket_lifetime_seconds=" + lifetimeSeconds
+                + ", token_generate_period_hour=" + periodHours + " and token_queue_size=" + queueSize
+                + ". For this rotation period, set token_queue_size to at least " + required + " on the master FE.");
+    }
+
+    public static void warnIfTicketLifetimeExceedsTokenRetention() {
+        ticketRetentionWarning(Config.arrow_flight_ticket_lifetime_seconds, Config.token_generate_period_hour,
+                Config.token_queue_size).ifPresent(LOG::warn);
+    }
+
     public DorisFlightSqlService(int port) {
+        warnIfTicketLifetimeExceedsTokenRetention();
         ExtensionTypeRegistry.register(UuidType.INSTANCE);
         BufferAllocator allocator = new RootAllocator();
         // arrow flight sql is a stateless protocol, connection is usually not actively disconnected.
