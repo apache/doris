@@ -17,6 +17,7 @@
 
 #include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/Types_types.h>
+#include <gen_cpp/types.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
@@ -32,6 +33,8 @@
 #include "core/data_type/common_data_type_serder_test.h"
 #include "core/data_type/common_data_type_test.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_time.h"
 #include "core/types.h"
 #include "testutil/test_config.h"
@@ -126,6 +129,29 @@ TEST_F(DataTypeDateTimeV2Test, simple_func_test) {
     EXPECT_THROW(create_datetimev2(9), Exception);
     EXPECT_THROW(create_datetimev2(10), Exception);
     EXPECT_THROW(DataTypeTimeV2(7), Exception);
+}
+
+TEST_F(DataTypeDateTimeV2Test, time_v2_protobuf_keeps_scale) {
+    for (int scale : {0, 3, 6}) {
+        for (bool nullable : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "scale=" << scale << ", nullable=" << nullable);
+            DataTypePtr type = std::make_shared<DataTypeTimeV2>(scale);
+            if (nullable) {
+                type = make_nullable(type);
+            }
+
+            PTypeDesc desc;
+            type->to_protobuf(&desc);
+            ASSERT_EQ(desc.types_size(), 1);
+            const auto& scalar_type = desc.types(0).scalar_type();
+            EXPECT_EQ(scalar_type.type(), TPrimitiveType::TIMEV2);
+            EXPECT_TRUE(scalar_type.has_scale());
+            EXPECT_EQ(scalar_type.scale(), scale);
+
+            auto restored = DataTypeFactory::instance().create_data_type(desc, nullable);
+            EXPECT_TRUE(restored->equals(*type)) << restored->get_name();
+        }
+    }
 }
 
 TEST_F(DataTypeDateTimeV2Test, get_field) {

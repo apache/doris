@@ -21,6 +21,7 @@
 #include "core/data_type/data_type_time.h"
 
 #include <gen_cpp/data.pb.h>
+#include <gen_cpp/types.pb.h>
 
 #include <typeinfo>
 #include <utility>
@@ -34,6 +35,11 @@
 
 namespace doris {
 class IColumn;
+
+void DataTypeTimeV2::to_protobuf(PTypeDesc* ptype, PTypeNode* node,
+                                 PScalarType* scalar_type) const {
+    scalar_type->set_scale(_scale);
+}
 
 void DataTypeTimeV2::to_pb_column_meta(PColumnMeta* col_meta) const {
     IDataType::to_pb_column_meta(col_meta);

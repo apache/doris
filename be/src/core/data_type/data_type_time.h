@@ -58,6 +58,7 @@ public:
     void push_number(ColumnString::Chars& chars, const Float64& num) const;
     MutableColumnPtr create_column() const override;
 
+    void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override;
     void to_pb_column_meta(PColumnMeta* col_meta) const override;
     using SerDeType = DataTypeTimeV2SerDe;
     DataTypeSerDeSPtr get_serde(int nesting_level = 1) const override {
