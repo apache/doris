@@ -138,6 +138,11 @@ public:
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                           MutableColumnPtr& dst) override;
 
+    Status next_batch_filtered(size_t* n, MutableColumnPtr& dst, PlainStringFilter filter) override;
+
+    Status read_by_rowids_filtered(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
+                                   MutableColumnPtr& dst, PlainStringFilter filter) override;
+
     size_t count() const override { return _data_page_decoder->count(); }
 
     size_t current_index() const override { return _data_page_decoder->current_index(); }

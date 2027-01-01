@@ -467,6 +467,15 @@ private:
     std::set<int32_t> _output_column_uids;
 
     std::vector<uint8_t> _ret_flags;
+    bool _enable_plain_page_like_filter = false;
+    std::vector<uint8_t> _plain_string_keep;
+    struct PlainStringFilterSample {
+        int64_t checked = 0;
+        int64_t rejected = 0;
+        int64_t bytes_skipped = 0;
+        bool disabled = false;
+    };
+    std::unordered_map<ColumnId, PlainStringFilterSample> _plain_string_filter_samples;
 
     /*
     * column and column_predicates on it.

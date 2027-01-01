@@ -953,6 +953,9 @@ void OlapScanner::_collect_profile_before_close() {
     COUNTER_UPDATE(local_state->_lazy_read_seek_counter, stats.block_lazy_read_seek_num);
     COUNTER_UPDATE(local_state->_output_col_timer, stats.output_col_ns);
     COUNTER_UPDATE(local_state->_rows_vec_cond_filtered_counter, stats.rows_vec_cond_filtered);
+    COUNTER_UPDATE(local_state->_plain_string_values_checked, stats.plain_string_values_checked);
+    COUNTER_UPDATE(local_state->_plain_string_values_rejected, stats.plain_string_values_rejected);
+    COUNTER_UPDATE(local_state->_plain_string_bytes_skipped, stats.plain_string_bytes_skipped);
     COUNTER_UPDATE(local_state->_rows_short_circuit_cond_filtered_counter,
                    stats.rows_short_circuit_cond_filtered);
     COUNTER_UPDATE(local_state->_rows_expr_cond_filtered_counter, stats.rows_expr_cond_filtered);

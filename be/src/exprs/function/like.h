@@ -254,6 +254,7 @@ using VectorLikeFn = std::function<doris::Status(const ColumnString&, const Colu
 struct LikeState {
     bool is_like_pattern;
     bool has_custom_escape = false;
+    bool is_constant_substring = false;
     char escape_char = {};
     LikeSearchState search_state;
     LikeFn function;
