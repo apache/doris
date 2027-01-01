@@ -3236,10 +3236,12 @@ Status SegmentIterator::_convert_column_to_expected_type(ColumnId column_id) {
     const auto& file_column_type = _storage_name_and_type[column_id].second;
     if (!file_column_type->equals(*expected_type)) {
         ColumnPtr expected;
-        ColumnPtr original = _current_columns[column_id]->assert_mutable()->get_ptr();
-        RETURN_IF_ERROR(variant_util::cast_column({original, file_column_type, ""}, expected_type,
-                                                  &expected));
-        _current_columns[column_id] = expected->assert_mutable();
+        // Casting a typed VARIANT to its scalar type can return the input's nullable leaf.
+        // Release the input before mutate() so only leaves still shared elsewhere are copied.
+        RETURN_IF_ERROR(variant_util::cast_column(
+                {std::move(_current_columns[column_id]), file_column_type, ""}, expected_type,
+                &expected));
+        _current_columns[column_id] = IColumn::mutate(std::move(expected));
         VLOG_DEBUG << fmt::format("Convert {} from materialization type {} to {}, num_rows {}",
                                   column_desc->path_info_ptr() == nullptr
                                           ? ""

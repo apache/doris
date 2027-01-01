@@ -29,7 +29,10 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "storage/schema.h"
+#include "storage/segment/segment_iterator.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
+#include "storage/tablet/tablet_schema.h"
 
 namespace doris::segment_v2::variant_v2 {
 namespace {
@@ -63,6 +66,39 @@ MutableColumnPtr nullable_variant_destination() {
 }
 
 } // namespace
+
+TEST(VariantV2ColumnReaderAdapterTest, SegmentCastReusesOnlyUnsharedTypedLeaves) {
+    auto column =
+            std::make_shared<TabletColumn>(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                           FieldType::OLAP_FIELD_TYPE_INT, true);
+    auto schema = std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {column});
+    OlapReaderStatistics stats;
+    SegmentIterator iter(nullptr, schema, StorageReadOptions(stats));
+    iter._storage_name_and_type.emplace_back("v.i",
+                                             make_nullable(std::make_shared<DataTypeVariantV2>()));
+    iter._current_columns.resize(1);
+
+    for (bool shared : {false, true}) {
+        auto leaf = ColumnNullable::create(ColumnInt32::create(1, 42), uint8_column({0}));
+        leaf->insert_default();
+        const auto* original = leaf.get();
+        ColumnPtr retained = shared ? leaf->get_ptr() : nullptr;
+        auto variant =
+                ColumnVariantV2::create_typed(std::move(leaf), std::make_shared<DataTypeInt32>());
+        iter._current_columns[0] = ColumnNullable::create(std::move(variant), uint8_column({0, 1}));
+
+        auto status = iter._convert_column_to_expected_type(0);
+        ASSERT_TRUE(status.ok()) << status;
+        auto& result = assert_cast<ColumnNullable&>(*iter._current_columns[0]);
+        EXPECT_EQ(&result == original, !shared);
+        ASSERT_EQ(result.get_null_map_data(), (NullMap {0, 1}));
+        EXPECT_EQ(assert_cast<const ColumnInt32&>(result.get_nested_column()).get_element(0), 42);
+        result.clear();
+        if (shared) {
+            EXPECT_EQ(retained->size(), 2);
+        }
+    }
+}
 
 TEST(VariantV2ColumnReaderAdapterTest, FirstTypedBatchTransfersOwnershipAndLaterBatchAppends) {
     MutableColumnPtr destination = nullable_variant_destination();
