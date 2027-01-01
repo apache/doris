@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans;
 
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -67,6 +68,37 @@ public class GroupingSetsTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
                 "SELECT v < CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
                         + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(0 AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(CAST(0 AS INT) AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(CAST(0 AS INT) AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(CAST(0 AS LARGEINT) AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(CAST(0 AS LARGEINT) AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST('0' AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST('0' AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(1 - 1 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(1 - 1 AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(ABS(0) AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(ABS(0) AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(CASE WHEN TRUE THEN 0 ELSE 1 END AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) "
+                        + "< CAST(CASE WHEN TRUE THEN 0 ELSE 1 END AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < TRY_CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < TRY_CAST(0 AS DECIMAL(38,35))").getPlan());
+        boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
+        GlobalVariable.enableNewTypeCoercionBehavior = false;
+        try {
+            Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                    "SELECT v < CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                            + "GROUP BY CAST(v AS DOUBLE) < CAST(CAST(0 AS DECIMAL(38,35)) AS DOUBLE)").getPlan());
+        } finally {
+            GlobalVariable.enableNewTypeCoercionBehavior = previous;
+        }
     }
 
     // grouping sets

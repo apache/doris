@@ -1364,6 +1364,9 @@ public class TypeCoercionUtilsTest {
                 new InPredicate(column, ImmutableList.of(zero, new NullLiteral(target))));
         Assertions.assertEquals(new Cast(column, target), in.getCompareExpr());
         Assertions.assertFalse(((Cast) in.getCompareExpr()).isComparisonCoercion());
+        InPredicate typedNull = (InPredicate) TypeCoercionUtils.processInPredicate(
+                new InPredicate(column, ImmutableList.of(zero, new Cast(new NullLiteral(), target))));
+        Assertions.assertFalse(((Cast) typedNull.getCompareExpr()).isComparisonCoercion());
     }
 
     @Test
