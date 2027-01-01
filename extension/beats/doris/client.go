@@ -81,11 +81,8 @@ type clientSettings struct {
 }
 
 func (s clientSettings) String() string {
-	str := fmt.Sprintf("clientSettings{%s/%s/{table}/_stream_load, %s, %s, %s}", s.URLPrefix, s.Database, s.Timeout, s.LabelPrefix, s.Headers)
-	if _, ok := s.Headers["Authorization"]; ok {
-		return strings.Replace(str, "Authorization:"+s.Headers["Authorization"], "Authorization:Basic ******", 1)
-	}
-	return str
+	return fmt.Sprintf("clientSettings{%s/%s/{table}/_stream_load, %s, %s, %s}",
+		sanitizeURL(s.URLPrefix), s.Database, s.Timeout, s.LabelPrefix, sanitizeHeaders(s.Headers))
 }
 
 type ResponseStatus struct {
@@ -191,11 +188,8 @@ func (client *client) Close() error {
 }
 
 func (client *client) String() string {
-	str := fmt.Sprintf("doris{%s, %s, %s}", client.url("{table}"), client.labelPrefix, client.headers)
-	if _, ok := client.headers["Authorization"]; ok {
-		return strings.Replace(str, "Authorization:"+client.headers["Authorization"], "Authorization:Basic ******", 1)
-	}
-	return str
+	return fmt.Sprintf("doris{%s/%s/{table}/_stream_load, %s, %s}",
+		sanitizeURL(client.urlPrefix), client.database, client.labelPrefix, sanitizeHeaders(client.headers))
 }
 
 func (client *client) url(table string) string {
