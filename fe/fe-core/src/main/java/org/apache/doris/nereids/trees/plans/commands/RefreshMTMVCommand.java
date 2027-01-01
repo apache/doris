@@ -60,6 +60,7 @@ import com.google.common.collect.Sets;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -197,7 +198,12 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     StatementContext createDryRunStatementContext(MTMV mtmv, ConnectContext internalCtx) {
         StatementContext stmtCtx = new StatementContext(
                 internalCtx, new OriginStatement(mtmv.getQuerySql(), 0));
-        stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.incrementalDryRun(mtmv, dryRunLimit)));
+        // Allocate before NereidsPlanner#planWithLock acquires table read locks.
+        OptionalLong sequencePrefix = mtmv.isIvmUniqueKeysTable()
+                ? OptionalLong.of(mtmv.getNextSequencePrefix())
+                : OptionalLong.empty();
+        stmtCtx.setIvmRewriteContext(
+                Optional.of(IvmRewriteContext.incrementalDryRun(mtmv, dryRunLimit, sequencePrefix)));
         // Excluded trigger tables must not be validated for changelog / key-type support.
         stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
         // The MV query is parsed before the internal executor is created. SET_VAR hints
@@ -242,8 +248,12 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
                     throw new org.apache.doris.nereids.exceptions.AnalysisException(
                             "EXPLAIN REFRESH INCREMENTAL only supports IVM materialized views");
                 }
+                // Allocate before NereidsPlanner#planWithLock acquires table read locks.
+                OptionalLong sequencePrefix = mtmv.isIvmUniqueKeysTable()
+                        ? OptionalLong.of(mtmv.getNextSequencePrefix())
+                        : OptionalLong.empty();
                 statementContext.setIvmRewriteContext(Optional.of(
-                        IvmRewriteContext.incrementalExplain(mtmv, includeExhaustedStreams)));
+                        IvmRewriteContext.incrementalExplain(mtmv, includeExhaustedStreams, sequencePrefix)));
                 // Excluded trigger tables must not be validated for changelog / key-type support.
                 statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
                 return createIvmIncrRefreshManager().buildInsertCommand(mtmv);

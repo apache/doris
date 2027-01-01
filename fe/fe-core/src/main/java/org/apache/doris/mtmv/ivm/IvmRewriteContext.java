@@ -27,6 +27,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -98,6 +99,10 @@ public class IvmRewriteContext {
     private Long minMaxTopK;
     private Long resolvedMinMaxTopK;
 
+    // Pre-allocated sequence prefix for unique-key incremental refreshes (allocated before
+    // NereidsPlanner#planWithLock so cloud MetaService RPCs never run while table read locks are held).
+    private final OptionalLong sequencePrefix;
+
     // Whether a read of this statement answered with a base table as of the stream offset, which a snapshot
     // read does for the partitions that hold data the offset has not consumed. Set by the rewrite that binds
     // such a read; read by the refresh that ran it. See MTMVTask#executePartitionBasedRefresh.
@@ -107,7 +112,8 @@ public class IvmRewriteContext {
             ExecutionKind executionKind, Optional<IvmDryRunLimit> dryRunLimit,
             Map<BaseTableInfo, Set<Long>> fullRefreshResetPartitionIds,
             Optional<StreamReadMode> fullRefreshNonPctReadMode,
-            Map<BaseTableInfo, Set<Long>> incrementalScopePartitionIds) {
+            Map<BaseTableInfo, Set<Long>> incrementalScopePartitionIds,
+            OptionalLong sequencePrefix) {
         this.mode = Objects.requireNonNull(mode, "mode can not be null");
         this.mtmv = mode == Mode.CREATE ? mtmv : Objects.requireNonNull(mtmv, "mtmv can not be null");
         this.createMtmvName = createMtmvName;
@@ -126,23 +132,24 @@ public class IvmRewriteContext {
                 .forEach((baseTableInfo, partitionIds) -> scopePartitionIds.put(baseTableInfo,
                         Collections.unmodifiableSet(new HashSet<>(partitionIds))));
         this.incrementalScopePartitionIds = Collections.unmodifiableMap(scopePartitionIds);
+        this.sequencePrefix = Objects.requireNonNull(sequencePrefix, "sequencePrefix can not be null");
     }
 
     public static IvmRewriteContext create(String mtmvName) {
         return new IvmRewriteContext(Mode.CREATE, null,
                 Objects.requireNonNull(mtmvName, "mtmvName can not be null"), false,
                 ExecutionKind.EXECUTE, Optional.empty(), Collections.emptyMap(), Optional.empty(),
-                Collections.emptyMap());
+                Collections.emptyMap(), OptionalLong.empty());
     }
 
     public static IvmRewriteContext normalize(MTMV mtmv) {
         return new IvmRewriteContext(Mode.NORMALIZE, Objects.requireNonNull(mtmv, "mtmv can not be null"),
                 null, false, ExecutionKind.EXECUTE, Optional.empty(), Collections.emptyMap(), Optional.empty(),
-                Collections.emptyMap());
+                Collections.emptyMap(), OptionalLong.empty());
     }
 
     public static IvmRewriteContext incremental(MTMV mtmv) {
-        return incremental(mtmv, Collections.emptyMap());
+        return incremental(mtmv, Collections.emptyMap(), OptionalLong.empty());
     }
 
     /**
@@ -152,22 +159,38 @@ public class IvmRewriteContext {
      * MV has no target partition for.
      */
     public static IvmRewriteContext incremental(MTMV mtmv, Map<BaseTableInfo, Set<Long>> scopePartitionIds) {
+        return incremental(mtmv, scopePartitionIds, OptionalLong.empty());
+    }
+
+    public static IvmRewriteContext incremental(MTMV mtmv, Map<BaseTableInfo, Set<Long>> scopePartitionIds,
+            OptionalLong sequencePrefix) {
         return new IvmRewriteContext(Mode.INCREMENTAL, Objects.requireNonNull(mtmv, "mtmv can not be null"),
                 null, false, ExecutionKind.EXECUTE, Optional.empty(), Collections.emptyMap(), Optional.empty(),
-                scopePartitionIds);
+                scopePartitionIds, sequencePrefix);
     }
 
     /** EXPLAIN REFRESH INCREMENTAL [ALL]: only a plan is produced. */
     public static IvmRewriteContext incrementalExplain(MTMV mtmv, boolean includeExhaustedStreams) {
+        return incrementalExplain(mtmv, includeExhaustedStreams, OptionalLong.empty());
+    }
+
+    public static IvmRewriteContext incrementalExplain(MTMV mtmv, boolean includeExhaustedStreams,
+            OptionalLong sequencePrefix) {
         return new IvmRewriteContext(Mode.INCREMENTAL, Objects.requireNonNull(mtmv, "mtmv can not be null"),
                 null, includeExhaustedStreams, ExecutionKind.EXPLAIN,
-                Optional.empty(), Collections.emptyMap(), Optional.empty(), Collections.emptyMap());
+                Optional.empty(), Collections.emptyMap(), Optional.empty(), Collections.emptyMap(),
+                sequencePrefix);
     }
 
     public static IvmRewriteContext incrementalDryRun(MTMV mtmv, Optional<IvmDryRunLimit> dryRunLimit) {
+        return incrementalDryRun(mtmv, dryRunLimit, OptionalLong.empty());
+    }
+
+    public static IvmRewriteContext incrementalDryRun(MTMV mtmv, Optional<IvmDryRunLimit> dryRunLimit,
+            OptionalLong sequencePrefix) {
         return new IvmRewriteContext(Mode.INCREMENTAL, mtmv, null, false,
                 ExecutionKind.DRY_RUN, dryRunLimit, Collections.emptyMap(), Optional.empty(),
-                Collections.emptyMap());
+                Collections.emptyMap(), sequencePrefix);
     }
 
     /**
@@ -182,13 +205,13 @@ public class IvmRewriteContext {
     public static IvmRewriteContext completeExplain(MTMV mtmv) {
         return new IvmRewriteContext(Mode.COMPLETE, Objects.requireNonNull(mtmv, "mtmv can not be null"),
                 null, false, ExecutionKind.EXPLAIN, Optional.empty(), Collections.emptyMap(),
-                Optional.of(StreamReadMode.RESET), Collections.emptyMap());
+                Optional.of(StreamReadMode.RESET), Collections.emptyMap(), OptionalLong.empty());
     }
 
     public static IvmRewriteContext complete(MTMV mtmv) {
         return new IvmRewriteContext(Mode.COMPLETE, Objects.requireNonNull(mtmv, "mtmv can not be null"),
                 null, false, ExecutionKind.EXECUTE, Optional.empty(), Collections.emptyMap(), Optional.empty(),
-                Collections.emptyMap());
+                Collections.emptyMap(), OptionalLong.empty());
     }
 
     public static IvmRewriteContext complete(MTMV mtmv,
@@ -207,7 +230,7 @@ public class IvmRewriteContext {
         return new IvmRewriteContext(mode, mtmv, null, false, ExecutionKind.EXECUTE, Optional.empty(),
                 resetPartitionIds,
                 Optional.of(Objects.requireNonNull(nonPctReadMode, "nonPctReadMode can not be null")),
-                Collections.emptyMap());
+                Collections.emptyMap(), OptionalLong.empty());
     }
 
     public boolean isCreate() {
@@ -259,6 +282,11 @@ public class IvmRewriteContext {
     // Present only for DRY_RUN (incremental refresh); empty otherwise.
     public Optional<IvmDryRunLimit> getDryRunLimit() {
         return dryRunLimit;
+    }
+
+    /** Pre-allocated sequence prefix for unique-key incremental refreshes, if allocated before planning. */
+    public OptionalLong getSequencePrefix() {
+        return sequencePrefix;
     }
 
     public void markReadFromAStreamOffset() {
