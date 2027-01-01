@@ -27,8 +27,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 export DORIS_HOME="${ROOT}"
 
 # Java-only entry points use the same thirdparty targets without configuring BE.
-if [[ "${1:-}" != --java && "${1:-}" != --fe ]]; then
-    . "${DORIS_HOME}/env.sh"
+if [[ -f "${DORIS_HOME}/env.sh" ]]; then
+    if [[ "${1:-}" == --java || "${1:-}" == --fe ]]; then
+        export DO_NOT_CHECK_JAVA_ENV=1
+        . "${DORIS_HOME}/env.sh"
+        export DO_NOT_CHECK_JAVA_ENV=
+    else
+        . "${DORIS_HOME}/env.sh"
+    fi
 fi
 export DORIS_THIRDPARTY="${DORIS_THIRDPARTY:-${ROOT}/thirdparty}"
 tp_build="${ROOT}/thirdparty/build"
@@ -37,6 +43,7 @@ targets=(doris_java_codegen)
 if [[ "${1:-}" == --fe ]]; then
     components+=";arrow_adbc"
     targets+=(adbc_driver_jni)
+    DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${ROOT}/thirdparty/download-thirdparty.sh" --ensure-fe
 else
     DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${ROOT}/thirdparty/download-thirdparty.sh" --ensure-java
 fi

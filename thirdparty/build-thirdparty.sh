@@ -2716,16 +2716,22 @@ build_paimon_rust() {
     # handling above — cargo fails on a missing local crate cache instead
     # of reaching for the network.
     local cbindgen_version="0.29.4"
-    local cbindgen_root="${TP_SOURCE_DIR}/.doris-cbindgen-${cbindgen_version}"
-    local cbindgen_bin="${cbindgen_root}/bin/cbindgen"
-    if [[ ! -x "${cbindgen_bin}" ]]; then
-        local cbindgen_install_args=(install cbindgen
-            --version "${cbindgen_version}" --locked --root "${cbindgen_root}")
-        if [[ "$(echo "${PAIMON_RUST_CARGO_OFFLINE}" | tr '[:lower:]' '[:upper:]')" == "ON" ]]; then
-            cbindgen_install_args+=(--offline)
+    local cbindgen_bin="${PAIMON_RUST_CBINDGEN:-}"
+    if [[ -z "${cbindgen_bin}" ]]; then
+        local cbindgen_root="${TP_SOURCE_DIR}/.doris-cbindgen-${cbindgen_version}"
+        cbindgen_bin="${cbindgen_root}/bin/cbindgen"
+        if [[ ! -x "${cbindgen_bin}" ]]; then
+            local cbindgen_install_args=(install cbindgen
+                --version "${cbindgen_version}" --locked --root "${cbindgen_root}")
+            if [[ "$(echo "${PAIMON_RUST_CARGO_OFFLINE}" | tr '[:lower:]' '[:upper:]')" == "ON" ]]; then
+                cbindgen_install_args+=(--offline)
+            fi
+            echo "cbindgen not found; installing pinned ${cbindgen_version} via cargo install ..."
+            env "${cargo_env[@]}" "${cargo_bin}" "${cbindgen_install_args[@]}"
         fi
-        echo "cbindgen not found; installing pinned ${cbindgen_version} via cargo install ..."
-        env "${cargo_env[@]}" "${cargo_bin}" "${cbindgen_install_args[@]}"
+    elif [[ ! -x "${cbindgen_bin}" ]]; then
+        echo "PAIMON_RUST_CBINDGEN=${cbindgen_bin} is not an executable file."
+        exit 1
     fi
     # Write a temporary cbindgen.toml so the generated header carries our
     # include-guard / cpp-compat settings without touching the upstream tree.

@@ -116,13 +116,17 @@ remove_stale_patched_sources() {
     done
 }
 
-if [[ $# -eq 1 && ("$1" == "--ensure" || "$1" == "--ensure-java") ]]; then
+if [[ $# -eq 1 && ("$1" == "--ensure" || "$1" == "--ensure-java" || "$1" == "--ensure-fe") ]]; then
     remove_stale_patched_sources
 fi
 
-if [[ $# -eq 1 && "$1" == "--ensure-java" ]]; then
+if [[ $# -eq 1 && ("$1" == "--ensure-java" || "$1" == "--ensure-fe") ]]; then
+    java_pkgs=(ZLIB PROTOBUF THRIFT)
+    if [[ "$1" == "--ensure-fe" ]]; then
+        java_pkgs+=(ARROW_ADBC)
+    fi
     missing_java_archives=()
-    for java_pkg in ZLIB PROTOBUF THRIFT; do
+    for java_pkg in "${java_pkgs[@]}"; do
         src_var="${java_pkg}_SOURCE"
         src_name="${!src_var:-}"
         if [[ -n "${src_name}" && ! -d "${TP_SOURCE_DIR}/${src_name}" ]]; then

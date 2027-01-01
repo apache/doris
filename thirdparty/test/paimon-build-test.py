@@ -37,7 +37,7 @@ class PaimonBuildTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
         self.env = dict(os.environ)
-        for key in ("CARGO", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN"):
+        for key in ("CARGO", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN", "PAIMON_RUST_CBINDGEN"):
             self.env.pop(key, None)
 
     def write(self, name, text=""):
@@ -297,6 +297,16 @@ printf '/* Generated test header */\n' > "$2"
 
     def test_inherited_offline_is_preserved(self):
         self.check_header("OFF", inherited_offline="true", cargo_override=False)
+
+    def test_header_respects_cbindgen_override(self):
+        override = self.executable("override/cbindgen", r'''"${CARGO:-cargo}" metadata
+while [[ "$1" != --output ]]; do shift; done
+printf '/* Generated via PAIMON_RUST_CBINDGEN */\n' > "$2"
+''')
+        self.env["PAIMON_RUST_CBINDGEN"] = str(override)
+        self.check_header("ON")
+        self.assertIn("PAIMON_RUST_CBINDGEN",
+                      (self.work / "installed/include/paimon_rust/paimon.h").read_text())
 
     def test_download_ensure_reunpacks_archive_only_tree_with_no_same_owner(self):
         tp_dir = self.work / "tp"

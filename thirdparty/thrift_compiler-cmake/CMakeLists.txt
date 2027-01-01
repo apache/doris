@@ -22,6 +22,7 @@ tp_require_source(THRIFT)
 set(_tc "${TP_THRIFT_DIR}/compiler/cpp/src/thrift")
 
 add_executable(thrift_compiler
+    "${TP_CMAKE_DIR}/disable_lsan.c"
     "${_tc}/thrifty.cc"
     "${_tc}/thriftl.cc"
     "${_tc}/audit/t_audit.cpp"

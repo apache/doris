@@ -229,7 +229,9 @@ target_link_libraries(protobuf_lite PUBLIC Threads::Threads)
 tp_alias(libprotobuf-lite protobuf_lite)
 tp_alias(protobuf::libprotobuf-lite protobuf_lite)
 
-add_executable(protoc "${_protobuf_pb_dir}/compiler/main.cc")
+add_executable(protoc
+    "${TP_CMAKE_DIR}/disable_lsan.c"
+    "${_protobuf_pb_dir}/compiler/main.cc")
 target_include_directories(protoc BEFORE PRIVATE "${_protobuf_dir}/src")
 target_link_libraries(protoc PRIVATE protoc_lib ${DORIS_LIBCXX_LINK_LIBS})
 if (OS_LINUX)

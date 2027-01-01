@@ -190,7 +190,9 @@ target_include_directories(grpc_plugin_support BEFORE PUBLIC
     "${TP_GRPC_DIR}")
 target_link_libraries(grpc_plugin_support PUBLIC protoc_lib)
 
-add_executable(grpc_cpp_plugin "${_grpc_compiler}/cpp_plugin.cc")
+add_executable(grpc_cpp_plugin
+    "${TP_CMAKE_DIR}/disable_lsan.c"
+    "${_grpc_compiler}/cpp_plugin.cc")
 target_link_libraries(grpc_cpp_plugin PRIVATE grpc_plugin_support ${DORIS_LIBCXX_LINK_LIBS})
 if (OS_LINUX)
     target_link_options(grpc_cpp_plugin PRIVATE -Wl,--undefined=pthread_create)

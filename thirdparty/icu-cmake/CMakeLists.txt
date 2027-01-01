@@ -86,6 +86,7 @@ else()
     set(_icu_jar_unpack "${_icu_bin_dir}/jar_unpack")
 
     add_executable(icu_make_dat
+        "${TP_CMAKE_DIR}/disable_lsan.c"
         "${CMAKE_CURRENT_LIST_DIR}/make_dat.cpp"
         "${_icu_src}/tools/toolutil/swapimpl.cpp"
         "${_icu_src}/stubdata/stubdata.cpp"
