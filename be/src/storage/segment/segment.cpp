@@ -426,9 +426,6 @@ Status Segment::_open_index_file_reader() {
 
 Status Segment::new_iterator(SchemaSPtr schema, const StorageReadOptions& read_options,
                              std::unique_ptr<RowwiseIterator>* iter) {
-    if (read_options.runtime_state != nullptr) {
-        _be_exec_version = read_options.runtime_state->be_exec_version();
-    }
     RETURN_IF_ERROR(_create_column_meta_once(read_options.stats, &read_options.io_ctx));
 
     read_options.stats->total_segment_number++;
@@ -890,9 +887,6 @@ Status Segment::new_column_iterator(
         const StorageReadOptions* opt,
         const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>* variant_sparse_column_cache,
         uint64_t* column_raw_data_bytes) {
-    if (opt->runtime_state != nullptr) {
-        _be_exec_version = opt->runtime_state->be_exec_version();
-    }
     RETURN_IF_ERROR(_create_column_meta_once(opt->stats, &opt->io_ctx));
 
     // For compability reason unique_id may less than 0 for variant extracted column
@@ -1040,9 +1034,6 @@ Status Segment::get_column_reader(const TabletColumn& col,
 Status Segment::new_index_iterator(const TabletColumn& tablet_column, const TabletIndex* index_meta,
                                    const StorageReadOptions& read_options,
                                    std::unique_ptr<IndexIterator>* iter) {
-    if (read_options.runtime_state != nullptr) {
-        _be_exec_version = read_options.runtime_state->be_exec_version();
-    }
     RETURN_IF_ERROR(_create_column_meta_once(read_options.stats, &read_options.io_ctx));
     std::shared_ptr<ColumnReader> reader;
     auto st = get_column_reader(tablet_column, &reader, read_options.stats, &read_options.io_ctx);
