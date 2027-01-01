@@ -171,10 +171,10 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
             return Optional.empty();
         }
         if (sourceType.getPrecision() > 38) {
-            // Wide integers may round twice in BE; single-limb exact inputs and unit ratios do not.
-            boolean exactSmallOperands = isExactSingleLimbDouble(unscaled)
-                    && isExactSingleLimbDouble(scaleMultiplier);
-            if (!exactSmallOperands && unscaled.signum() != 0 && !unscaled.abs().equals(scaleMultiplier)) {
+            // Wide integers pass through long double in BE; only stable final double bits prove this division.
+            boolean stableOperands = hasStableWideToDouble(unscaled)
+                    && hasStableWideToDouble(scaleMultiplier);
+            if (!stableOperands && unscaled.signum() != 0 && !unscaled.abs().equals(scaleMultiplier)) {
                 return Optional.empty();
             }
         }
@@ -190,6 +190,32 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         BigInteger magnitude = value.abs();
         return magnitude.signum() == 0 || (magnitude.bitLength() <= 64
                 && magnitude.bitLength() - magnitude.getLowestSetBit() <= 53);
+    }
+
+    private static boolean hasStableWideToDouble(BigInteger value) {
+        BigInteger magnitude = value.abs();
+        if (isExactSingleLimbDouble(magnitude)) {
+            return true;
+        }
+        BigDecimal exact = new BigDecimal(magnitude);
+        // Four limbs use at most twelve rounded operations; at precision >= 64 their relative error is < 2^-59.
+        BigDecimal error = exact.divide(new BigDecimal(BigInteger.ONE.shiftLeft(59)));
+        long roundedBits = Double.doubleToRawLongBits(magnitude.doubleValue());
+        if (Double.doubleToRawLongBits(exact.subtract(error).doubleValue()) != roundedBits
+                || Double.doubleToRawLongBits(exact.add(error).doubleValue()) != roundedBits) {
+            return false;
+        }
+        // When long double has only binary64 precision, reproduce BE's limb recurrence directly.
+        BigInteger limbMask = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
+        double base = limbMask.doubleValue();
+        double lowPrecision = 0;
+        for (int i = 3; i >= 0; i--) {
+            double previous = lowPrecision;
+            lowPrecision *= base;
+            lowPrecision += previous;
+            lowPrecision += magnitude.shiftRight(64 * i).and(limbMask).doubleValue();
+        }
+        return Double.doubleToRawLongBits(lowPrecision) == roundedBits;
     }
 
     private static boolean containsBeDecimalCast(DataType source, DataType target) {

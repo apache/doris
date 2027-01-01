@@ -21,15 +21,23 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.rewrite.ConstantPropagation;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnion;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -214,6 +222,21 @@ public class GroupingSetsTest extends TestWithFeService {
     }
 
     @Test
+    public void testFinalIntegerCastAcrossJoinKeepsDecimalRange() {
+        String sql = "SELECT l.id, r.id FROM t_decimal_narrow l LEFT JOIN "
+                + "(SELECT id, CAST(a AS DOUBLE) x FROM t_decimal_narrow "
+                + "WHERE a = CAST(1.5 AS DECIMAL(38,37)) ORDER BY id LIMIT 2) r "
+                + "ON l.id = r.id AND l.v < CAST(r.x AS TINYINT)";
+        Plan after = PlanChecker.from(connectContext).analyze(sql)
+                .applyCustom(new ConstantPropagation()).getPlan();
+        LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) after.collectFirst(node -> node instanceof LogicalJoin).get();
+        Assertions.assertTrue(join.getOtherJoinConjuncts().stream().noneMatch(
+                predicate -> predicate instanceof LessThan), after.treeString());
+        Assertions.assertTrue(join.getOtherJoinConjuncts().stream().noneMatch(
+                predicate -> predicate.equals(BooleanLiteral.FALSE)), after.treeString());
+    }
+
+    @Test
     public void testUnionDoesNotPublishFeRoundedDecimalCast() {
         Plan projection = PlanChecker.from(connectContext).analyze(
                 "SELECT CAST(a AS DOUBLE) x FROM t_decimal_pair WHERE a = 3").getPlan();
@@ -266,6 +289,20 @@ public class GroupingSetsTest extends TestWithFeService {
         Assertions.assertTrue(absUnion.getLogicalProperties().getTrait()
                 .isUniformAndNotNull(absUnion.getOutput().get(0)));
 
+        for (String booleanProjection : ImmutableList.of(
+                "CAST(a AS DOUBLE) > CAST(0 AS DOUBLE)",
+                "CAST(a AS DOUBLE) > CAST(0 AS DOUBLE) AND CAST(a AS DOUBLE) < CAST(4 AS DOUBLE)",
+                "CAST(a AS DOUBLE) IS NOT NULL")) {
+            String branch = "SELECT " + booleanProjection + " x, id FROM t_decimal_pair WHERE a = 3";
+            Plan identicalBoolean = PlanChecker.from(connectContext).analyze(
+                    "SELECT x, id, COUNT(*) FROM (" + branch + " UNION ALL " + branch
+                            + ") u GROUP BY id").getPlan();
+            LogicalUnion booleanUnion = (LogicalUnion) identicalBoolean.collectFirst(
+                    node -> node instanceof LogicalUnion).get();
+            Assertions.assertTrue(booleanUnion.getLogicalProperties().getTrait()
+                    .isUniformAndNotNull(booleanUnion.getOutput().get(0)), booleanProjection);
+        }
+
         Plan matchingValue = PlanChecker.from(connectContext).analyze(
                 "SELECT x, id, COUNT(*) FROM ("
                         + "SELECT CAST(a AS DOUBLE) x, id FROM t_decimal_pair WHERE a = 1 "
@@ -275,6 +312,39 @@ public class GroupingSetsTest extends TestWithFeService {
                 node -> node instanceof LogicalUnion).get();
         Assertions.assertTrue(matchingUnion.getLogicalProperties().getTrait()
                 .isUniformAndNotNull(matchingUnion.getOutput().get(0)));
+    }
+
+    @Test
+    public void testRecursiveUnionPreservesIdenticalSymbolicDecimalCast() {
+        Plan sameLeft = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(a AS DOUBLE) x FROM t_decimal_pair WHERE a = 3").getPlan();
+        Plan sameRight = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(a AS DOUBLE) x FROM t_decimal_pair WHERE a = 3").getPlan();
+        LogicalRecursiveUnion<?, ?> same = recursiveUnion(sameLeft, sameRight, DoubleType.INSTANCE);
+        Assertions.assertTrue(same.getLogicalProperties().getTrait()
+                .isUniformAndNotNull(same.getOutput().get(0)));
+
+        Plan differentRight = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(1 AS DOUBLE) x FROM t_decimal_pair").getPlan();
+        LogicalRecursiveUnion<?, ?> different = recursiveUnion(sameLeft, differentRight, DoubleType.INSTANCE);
+        Assertions.assertFalse(different.getLogicalProperties().getTrait()
+                .isUniformAndHasConstValue(different.getOutput().get(0)));
+
+        Plan errorLeft = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(a AS DECIMALV2(27,9)) x FROM t_decimal_pair WHERE a = 3").getPlan();
+        Plan errorRight = PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(a AS DECIMALV2(27,9)) x FROM t_decimal_pair WHERE a = 3").getPlan();
+        LogicalRecursiveUnion<?, ?> error = recursiveUnion(errorLeft, errorRight, DecimalV2Type.SYSTEM_DEFAULT);
+        Assertions.assertFalse(error.getLogicalProperties().getTrait()
+                .isUniformAndHasConstValue(error.getOutput().get(0)));
+    }
+
+    private LogicalRecursiveUnion<?, ?> recursiveUnion(Plan left, Plan right, DataType type) {
+        return new LogicalRecursiveUnion<>("recursive", SetOperation.Qualifier.ALL,
+                ImmutableList.of(new SlotReference("x", type)),
+                ImmutableList.of(ImmutableList.of((SlotReference) left.getOutput().get(0)),
+                        ImmutableList.of((SlotReference) right.getOutput().get(0))),
+                ImmutableList.of(left, right));
     }
 
     @Test

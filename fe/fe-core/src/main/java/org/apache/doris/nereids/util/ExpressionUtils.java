@@ -89,6 +89,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.UniqueFunctio
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -136,6 +138,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -1579,22 +1582,50 @@ public class ExpressionUtils {
 
     /** check constant value the expression */
     public static Optional<Literal> checkConstantExpr(Expression expr, Optional<ExpressionRewriteContext> context) {
+        // Identity keys keep distinct implicit casts separate while reusing values verified in this proof.
+        return checkConstantExpr(expr, context, new IdentityHashMap<>(), false);
+    }
+
+    private static Optional<Literal> checkConstantExpr(Expression expr, Optional<ExpressionRewriteContext> context,
+            Map<Expression, Optional<Literal>> known, boolean alreadyProven) {
+        if (known.containsKey(expr)) {
+            return known.get(expr);
+        }
+        Optional<Literal> result = Optional.empty();
         if (expr instanceof Literal) {
-            return Optional.of((Literal) expr);
+            result = Optional.of((Literal) expr);
         } else if (expr instanceof Alias) {
-            return checkConstantExpr(((Alias) expr).child(), context);
+            result = checkConstantExpr(((Alias) expr).child(), context, known, false);
         } else if (expr.isConstant() && context.isPresent()) {
-            if (hasUnprovenBeDecimalCast(expr, context)) {
+            if (!alreadyProven && hasUnprovenBeDecimalCast(expr, context, known)) {
                 // Keep the symbolic uniform value for non-null proofs, but do not publish FE-rounded BE casts.
-                return Optional.empty();
-            }
-            Expression evalExpr = FoldConstantRule.evaluate(expr, context.get());
-            if (evalExpr instanceof Literal) {
-                return Optional.of((Literal) evalExpr);
+                result = Optional.empty();
+            } else if (known.containsKey(expr)) {
+                result = known.get(expr);
+            } else {
+                Expression evalExpr = FoldConstantRule.evaluate(withVerifiedChildren(expr, known), context.get());
+                if (evalExpr instanceof Literal) {
+                    result = Optional.of((Literal) evalExpr);
+                }
             }
         }
+        known.put(expr, result);
+        return result;
+    }
 
-        return Optional.empty();
+    private static Expression withVerifiedChildren(Expression expr, Map<Expression, Optional<Literal>> known) {
+        if (expr.arity() == 0) {
+            return expr;
+        }
+        boolean changed = false;
+        ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expr.arity());
+        for (Expression child : expr.children()) {
+            Expression verified = known.getOrDefault(child, Optional.empty()).map(value -> (Expression) value)
+                    .orElse(child);
+            changed |= verified != child;
+            children.add(verified);
+        }
+        return changed ? expr.withChildren(children.build()) : expr;
     }
 
     /** Preserve an identical BE-owned uniform expression without evaluating its value on FE. */
@@ -1603,11 +1634,12 @@ public class ExpressionUtils {
         while (expr instanceof Alias) {
             expr = ((Alias) expr).child();
         }
-        if (hasUnprovenBeDecimalCast(expr, context)) {
+        Map<Expression, Optional<Literal>> known = new IdentityHashMap<>();
+        if (hasUnprovenBeDecimalCast(expr, context, known)) {
             // Compare identical symbolic floating expressions only when every operation is total.
-            return canKeepSymbolicUniform(expr, context) ? Optional.of(expr) : Optional.empty();
+            return canKeepSymbolicUniform(expr, context, known) ? Optional.of(expr) : Optional.empty();
         }
-        return checkConstantExpr(expr, context).map(value -> value);
+        return checkConstantExpr(expr, context, known, true).map(value -> value);
     }
 
     private static boolean hasUnsupportedBeDecimalCast(Expression expr) {
@@ -1617,44 +1649,61 @@ public class ExpressionUtils {
     }
 
     private static boolean canKeepSymbolicUniform(Expression expr,
-            Optional<ExpressionRewriteContext> context) {
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
         if (expr instanceof Cast && expr.child(0).getDataType().isDecimalV3Type()
                 && expr.getDataType().isFloatLikeType()) {
-            Optional<Literal> input = checkConstantExpr(expr.child(0), context);
+            Optional<Literal> input = checkConstantExpr(expr.child(0), context, known, false);
             return input.isPresent() && input.get() instanceof DecimalV3Literal;
         }
         if ((expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply)
                 && expr.getDataType().isFloatLikeType()) {
-            return expr.children().stream().allMatch(child -> canKeepSymbolicUniform(child, context));
+            return expr.children().stream().allMatch(child -> canKeepSymbolicUniform(child, context, known));
         }
         if (expr instanceof Abs && expr.getDataType().isFloatLikeType()) {
-            return canKeepSymbolicUniform(expr.child(0), context);
+            return canKeepSymbolicUniform(expr.child(0), context, known);
         }
-        return checkConstantExpr(expr, context).isPresent();
+        if (expr instanceof ComparisonPredicate || expr instanceof And || expr instanceof Or
+                || expr instanceof Not || expr instanceof IsNull) {
+            // These operators are total for known numeric operands and preserve identical symbolic casts.
+            return expr.children().stream().allMatch(child -> canKeepSymbolicUniform(child, context, known));
+        }
+        return checkConstantExpr(expr, context, known, false).isPresent();
     }
 
     /** Whether FE evaluation could disagree with a BE-owned decimal cast in this expression. */
     public static boolean hasUnprovenBeDecimalCast(Expression expr,
             Optional<ExpressionRewriteContext> context) {
+        return hasUnprovenBeDecimalCast(expr, context, new IdentityHashMap<>());
+    }
+
+    private static boolean hasUnprovenBeDecimalCast(Expression expr,
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
+        if (known.containsKey(expr) && known.get(expr).isPresent()) {
+            return false;
+        }
         if (expr instanceof Cast && ((Cast) expr).getDataType().isIntegralType()
                 && ((Cast) expr).child() instanceof Cast
                 && ((Cast) ((Cast) expr).child()).requiresBeDecimalCast()) {
             // This proof already visits the decimal input; descending again can double work at every nesting level.
-            return !hasSameIntegralValueAfterBeCast((Cast) expr, context);
+            return !hasSameIntegralValueAfterBeCast((Cast) expr, context, known);
+        }
+        if (expr instanceof Cast && ((Cast) expr).getDataType().isIntegralType()
+                && expr.child(0).anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+            return !hasSameWrappedIntegralValueAfterBeCast((Cast) expr, context, known);
         }
         if (expr instanceof Cast && ((Cast) expr).getDataType().isFloatType()
                 && ((Cast) expr).child() instanceof Cast
                 && ((Cast) ((Cast) expr).child()).requiresBeDecimalCast()) {
-            return !hasSameFloatValueAfterBeCast((Cast) expr, context);
+            return !hasSameFloatValueAfterBeCast((Cast) expr, context, known);
         }
         if (expr instanceof Cast && ((Cast) expr).requiresBeDecimalCast()) {
             Cast cast = (Cast) expr;
-            Optional<Literal> input = checkConstantExpr(cast.child(), context);
+            Optional<Literal> input = checkConstantExpr(cast.child(), context, known, false);
             return !input.isPresent() || !(input.get() instanceof DecimalV3Literal)
                     || !cast.hasSameFeAndBeFloatingValue((DecimalV3Literal) input.get());
         }
         for (Expression child : expr.children()) {
-            if (hasUnprovenBeDecimalCast(child, context)) {
+            if (hasUnprovenBeDecimalCast(child, context, known)) {
                 return true;
             }
         }
@@ -1662,7 +1711,7 @@ public class ExpressionUtils {
     }
 
     private static boolean hasSameIntegralValueAfterBeCast(Cast outer,
-            Optional<ExpressionRewriteContext> context) {
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
         if (!outer.getDataType().isIntegralType() || !(outer.child() instanceof Cast)) {
             return false;
         }
@@ -1670,7 +1719,7 @@ public class ExpressionUtils {
         if (!inner.requiresBeDecimalCast() || !inner.getDataType().isFloatLikeType()) {
             return false;
         }
-        Optional<Literal> input = checkConstantExpr(inner.child(), context);
+        Optional<Literal> input = checkConstantExpr(inner.child(), context, known, false);
         if (!input.isPresent() || !(input.get() instanceof DecimalV3Literal)) {
             return false;
         }
@@ -1711,13 +1760,24 @@ public class ExpressionUtils {
             return false;
         }
         Optional<Pair<BigDecimal, BigDecimal>> range = TypeCoercionUtils.getDataTypeMinMaxValue(outer.getDataType());
-        return feInteger.equals(beInteger) && range.isPresent()
+        boolean same = feInteger.equals(beInteger) && range.isPresent()
                 && new BigDecimal(feInteger).compareTo(range.get().first) >= 0
                 && new BigDecimal(feInteger).compareTo(range.get().second) <= 0;
+        if (same) {
+            // Fold the verified decimal literal once, so a parent cast need not revisit its entire subtree.
+            Cast concreteInner = (Cast) inner.withChildren(ImmutableList.of(decimal));
+            Expression concreteOuter = outer.withChildren(ImmutableList.of(concreteInner));
+            Expression folded = context.isPresent() ? FoldConstantRule.evaluate(concreteOuter, context.get())
+                    : FoldConstantRuleOnFE.evaluateWithoutContext(concreteOuter);
+            if (folded instanceof IntegerLikeLiteral) {
+                known.put(outer, Optional.of((Literal) folded));
+            }
+        }
+        return same;
     }
 
     private static boolean hasSameFloatValueAfterBeCast(Cast outer,
-            Optional<ExpressionRewriteContext> context) {
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
         if (!outer.getDataType().isFloatType() || !(outer.child() instanceof Cast)) {
             return false;
         }
@@ -1725,7 +1785,7 @@ public class ExpressionUtils {
         if (!inner.getDataType().isDoubleType() || !inner.requiresBeDecimalCast()) {
             return false;
         }
-        Optional<Literal> input = checkConstantExpr(inner.child(), context);
+        Optional<Literal> input = checkConstantExpr(inner.child(), context, known, false);
         if (!input.isPresent() || !(input.get() instanceof DecimalV3Literal)) {
             return false;
         }
@@ -1733,6 +1793,68 @@ public class ExpressionUtils {
         Optional<Double> beValue = inner.getBeFloatingValue(decimal);
         return beValue.isPresent() && Float.floatToRawIntBits(beValue.get().floatValue())
                 == Float.floatToRawIntBits((float) decimal.getBigDecimalValue().doubleValue());
+    }
+
+    private static boolean hasSameWrappedIntegralValueAfterBeCast(Cast outer,
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
+        Optional<Expression> beChild = substituteBeFloatingCasts(outer.child(), context, known);
+        if (!beChild.isPresent()) {
+            return false;
+        }
+        Optional<BigInteger> feValue = integralValueOfFloat(outer.child(), outer.getDataType(), context, known);
+        Optional<BigInteger> beValue = integralValueOfFloat(beChild.get(), outer.getDataType(), context, known);
+        return feValue.isPresent() && feValue.equals(beValue);
+    }
+
+    private static Optional<BigInteger> integralValueOfFloat(Expression floating, DataType integralType,
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
+        Expression prepared = withVerifiedChildren(floating, known);
+        Expression folded = context.isPresent() ? FoldConstantRule.evaluate(prepared, context.get())
+                : FoldConstantRuleOnFE.evaluateWithoutContext(prepared);
+        if (!(folded instanceof FloatLiteral || folded instanceof DoubleLiteral)) {
+            return Optional.empty();
+        }
+        double value = ((Literal) folded).getDouble();
+        if (!Double.isFinite(value)) {
+            return Optional.empty();
+        }
+        BigInteger integer = new BigDecimal(value).toBigInteger();
+        Optional<Pair<BigDecimal, BigDecimal>> range = TypeCoercionUtils.getDataTypeMinMaxValue(integralType);
+        return range.isPresent() && new BigDecimal(integer).compareTo(range.get().first) >= 0
+                && new BigDecimal(integer).compareTo(range.get().second) <= 0
+                ? Optional.of(integer) : Optional.empty();
+    }
+
+    private static Optional<Expression> substituteBeFloatingCasts(Expression expr,
+            Optional<ExpressionRewriteContext> context, Map<Expression, Optional<Literal>> known) {
+        if (expr instanceof Cast && ((Cast) expr).requiresBeDecimalCast()) {
+            Cast cast = (Cast) expr;
+            Optional<Literal> input = checkConstantExpr(cast.child(), context, known, false);
+            if (!cast.getDataType().isFloatLikeType() || !input.isPresent()
+                    || !(input.get() instanceof DecimalV3Literal)) {
+                return Optional.empty();
+            }
+            return cast.getBeFloatingValue((DecimalV3Literal) input.get())
+                    .map(value -> cast.getDataType().isFloatType()
+                            ? new FloatLiteral(value.floatValue()) : new DoubleLiteral(value));
+        }
+        if (expr instanceof Literal) {
+            return Optional.of(expr);
+        }
+        if (!((expr instanceof Add || expr instanceof Subtract || expr instanceof Multiply || expr instanceof Abs)
+                && expr.getDataType().isFloatLikeType())
+                && !(expr instanceof Cast && expr.getDataType().isFloatLikeType())) {
+            return Optional.empty();
+        }
+        ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expr.arity());
+        for (Expression child : expr.children()) {
+            Optional<Expression> replaced = substituteBeFloatingCasts(child, context, known);
+            if (!replaced.isPresent()) {
+                return Optional.empty();
+            }
+            children.add(replaced.get());
+        }
+        return Optional.of(expr.withChildren(children.build()));
     }
 
     /**
