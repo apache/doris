@@ -357,6 +357,55 @@ public class GroupingSetsTest extends TestWithFeService {
     }
 
     @Test
+    public void testNativeConstantAndDerivedBeValueRemainDistinct() {
+        String nativeBranch = "SELECT id, FLOOR(CAST(CAST(7 AS DECIMAL(38,36)) AS DOUBLE)) x "
+                + "FROM t_decimal_narrow";
+        String sixBranch = "SELECT id, CAST(6 AS DOUBLE) x FROM t_decimal_narrow";
+        String sevenBranch = "SELECT id, CAST(7 AS DOUBLE) x FROM t_decimal_narrow";
+        Assertions.assertThrows(AnalysisException.class, () -> PlanChecker.from(connectContext).analyze(
+                "SELECT id, x, COUNT(*) FROM (" + nativeBranch + " UNION ALL " + sixBranch
+                        + ") u GROUP BY id").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT id, x, COUNT(*) FROM (" + nativeBranch + " UNION ALL " + sevenBranch
+                        + ") u GROUP BY id").getPlan());
+
+        String mixedBranch = "SELECT id, CAST(a AS DOUBLE) + "
+                + "FLOOR(CAST(CAST(7 AS DECIMAL(38,36)) AS DOUBLE)) x "
+                + "FROM t_decimal_narrow WHERE a = CAST(3 AS DECIMAL(38,37))";
+        String tenBranch = "SELECT id, CAST(10 AS DOUBLE) x FROM t_decimal_narrow";
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT id, x, COUNT(*) FROM (" + mixedBranch + " UNION ALL " + tenBranch
+                        + ") u GROUP BY id").getPlan());
+    }
+
+    @Test
+    public void testKnownBeValueThroughBooleanAndSignWrappers() {
+        String branch = "SELECT id, (CAST(a AS DOUBLE) / CAST(2 AS DOUBLE) > CAST(1 AS DOUBLE)) b "
+                + "FROM t_decimal_narrow WHERE a = CAST(3 AS DECIMAL(38,37))";
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT id, b, COUNT(*) FROM (" + branch + " UNION ALL " + branch
+                        + ") u GROUP BY id").getPlan());
+
+        String sql = "SELECT id FROM (SELECT id, v, a FROM t_decimal_narrow "
+                + "WHERE a = CAST(3 AS DECIMAL(38,37)) ORDER BY id LIMIT 2) p "
+                + "WHERE v < SIGN(CAST(a AS DOUBLE))";
+        Plan plan = PlanChecker.from(connectContext).analyze(sql)
+                .applyCustom(new ConstantPropagation()).getPlan();
+        Assertions.assertFalse(plan.collectFirst(node -> node instanceof LogicalFilter
+                && ((LogicalFilter<?>) node).getConjuncts().stream()
+                    .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), plan.treeString());
+
+        String projectedSql = "SELECT id FROM (SELECT id, v, CAST(a AS DOUBLE) x "
+                + "FROM t_decimal_narrow WHERE a = CAST(3 AS DECIMAL(38,37)) "
+                + "ORDER BY id LIMIT 2) p WHERE v < SIGN(x)";
+        Plan projected = PlanChecker.from(connectContext).analyze(projectedSql)
+                .applyCustom(new ConstantPropagation()).getPlan();
+        Assertions.assertFalse(projected.collectFirst(node -> node instanceof LogicalFilter
+                && ((LogicalFilter<?>) node).getConjuncts().stream()
+                    .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), projected.treeString());
+    }
+
+    @Test
     public void testKnownFloatingRoundingKeepsDecimalBound() {
         for (String function : ImmutableList.of("FLOOR(CAST(a AS DOUBLE))", "FLOOR(CAST(a AS DOUBLE), 0)",
                 "CEIL(CAST(a AS DOUBLE))", "CEIL(CAST(a AS DOUBLE), 0)",

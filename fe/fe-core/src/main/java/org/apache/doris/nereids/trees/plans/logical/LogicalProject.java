@@ -322,7 +322,8 @@ public class LogicalProject<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_
                 continue;
             }
             if (proj.child(0).isConstant()) {
-                builder.addUniformSlotAndLiteral(proj.toSlot(), proj.child(0));
+                builder.addUniformSlotAndLiteral(proj.toSlot(),
+                        ExpressionUtils.foldNativeConstantForUniform(proj.child(0)));
             } else if (proj.child(0) instanceof Slot) {
                 Slot slot = (Slot) proj.child(0);
                 DataTrait childTrait = child(0).getLogicalProperties().getTrait();

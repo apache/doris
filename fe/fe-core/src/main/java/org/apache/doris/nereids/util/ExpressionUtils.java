@@ -89,6 +89,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Round;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Sign;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UniqueFunction;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
@@ -1576,18 +1577,62 @@ public class ExpressionUtils {
             }
             replaceMap.put(slot, childTrait.getUniformValue(slot).get());
         }
-        Expression constantExpr = replace(expr, replaceMap);
+        // Fold native decimal casts before slot replacement so only slot-derived casts use BE rounding.
+        Expression prepared = expr.anyMatch(node -> node instanceof Cast && ((Cast) node).isConstant()
+                && ((Cast) node).requiresBeDecimalCast())
+                ? FoldConstantRuleOnFE.evaluateWithoutContext(expr) : expr;
+        Expression constantExpr = replace(prepared, replaceMap);
         if (hasUnsupportedBeDecimalCast(constantExpr)) {
             // A uniform trait must not suppress a cast error that only BE can detect.
             return Optional.empty();
         }
+        if (constantExpr.isConstant()) {
+            // Only slot-derived expressions ran their decimal cast in BE; SQL constants keep FE semantics.
+            Optional<Literal> modeled = foldKnownBeExpression(constantExpr);
+            if (modeled.isPresent()) {
+                return Optional.of(modeled.get());
+            }
+        }
         return constantExpr.isConstant() ? Optional.of(constantExpr) : Optional.empty();
+    }
+
+    /** Model a known BE decimal cast only inside wrappers with a matching FE fold. */
+    public static Optional<Literal> foldKnownBeExpression(Expression expr) {
+        if (expr instanceof Cast || !expr.isConstant()
+                || !expr.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+            return Optional.empty();
+        }
+        Optional<Expression> modeled = substituteBeFloatingCasts(expr, Optional.empty(), new IdentityHashMap<>());
+        if (!modeled.isPresent()) {
+            return Optional.empty();
+        }
+        try {
+            Expression folded = FoldConstantRuleOnFE.evaluateWithoutContext(modeled.get());
+            if (folded instanceof Literal && !(folded instanceof NullLiteral)
+                    && (!(folded instanceof FloatLiteral || folded instanceof DoubleLiteral)
+                    || Double.isFinite(((Number) ((Literal) folded).getValue()).doubleValue()))) {
+                return Optional.of((Literal) folded);
+            }
+        } catch (IllegalArgumentException | ArithmeticException ignored) {
+            // Invalid arithmetic stays symbolic until BE evaluates it.
+        }
+        return Optional.empty();
+    }
+
+    /** FE evaluates a native SQL constant before BE sees it, so retain its FE value in uniform traits. */
+    public static Expression foldNativeConstantForUniform(Expression expr) {
+        if (!expr.isConstant() || !expr.anyMatch(node -> node instanceof Cast
+                && ((Cast) node).requiresBeDecimalCast())) {
+            return expr;
+        }
+        Expression folded = FoldConstantRuleOnFE.evaluateWithoutContext(expr);
+        return folded instanceof Literal ? folded : expr;
     }
 
     /** check constant value the expression */
     public static Optional<Literal> checkConstantExpr(Expression expr, Optional<ExpressionRewriteContext> context) {
         // Identity keys keep distinct implicit casts separate while reusing values verified in this proof.
-        return checkConstantExpr(expr, context, new IdentityHashMap<>(), false);
+        return checkConstantExpr(expr, context, new IdentityHashMap<>(), !containsBeDecimalCast(expr));
     }
 
     private static Optional<Literal> checkConstantExpr(Expression expr, Optional<ExpressionRewriteContext> context,
@@ -1647,23 +1692,10 @@ public class ExpressionUtils {
             expr = ((Alias) expr).child();
         }
         Map<Expression, Optional<Literal>> known = new IdentityHashMap<>();
-        if (hasUnprovenBeDecimalCast(expr, context, known)) {
-            if (isSupportedBeFloatingWrapper(expr)) {
-                Optional<Expression> beExpression = substituteBeFloatingCasts(expr, context, known);
-                if (beExpression.isPresent()) {
-                    try {
-                        Expression folded = context.isPresent()
-                                ? FoldConstantRule.evaluate(beExpression.get(), context.get())
-                                : FoldConstantRuleOnFE.evaluateWithoutContext(beExpression.get());
-                        if ((folded instanceof FloatLiteral || folded instanceof DoubleLiteral)
-                                && Double.isFinite(((Number) ((Literal) folded).getValue()).doubleValue())) {
-                            // Publish only a modeled finite BE value; nullable division needs a known nonzero divisor.
-                            return Optional.of(folded);
-                        }
-                    } catch (IllegalArgumentException | ArithmeticException ignored) {
-                        // Invalid rounding scales and zero divisors stay unresolved during trait derivation.
-                    }
-                }
+        if (containsBeDecimalCast(expr) && hasUnprovenBeDecimalCast(expr, context, known)) {
+            Optional<Literal> modeled = foldKnownBeExpression(expr);
+            if (modeled.isPresent()) {
+                return Optional.of(modeled.get());
             }
             // Compare identical symbolic floating expressions only when every operation is total.
             return canKeepSymbolicUniform(expr, context, known) ? Optional.of(expr) : Optional.empty();
@@ -1716,7 +1748,8 @@ public class ExpressionUtils {
     /** Whether FE evaluation could disagree with a BE-owned decimal cast in this expression. */
     public static boolean hasUnprovenBeDecimalCast(Expression expr,
             Optional<ExpressionRewriteContext> context) {
-        return hasUnprovenBeDecimalCast(expr, context, new IdentityHashMap<>());
+        return containsBeDecimalCast(expr)
+                && hasUnprovenBeDecimalCast(expr, context, new IdentityHashMap<>());
     }
 
     private static boolean hasUnprovenBeDecimalCast(Expression expr,
@@ -1753,6 +1786,10 @@ public class ExpressionUtils {
             }
         }
         return false;
+    }
+
+    private static boolean containsBeDecimalCast(Expression expr) {
+        return expr.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast());
     }
 
     private static boolean containsUnverifiedBeDecimalCast(Expression expr,
@@ -1901,6 +1938,16 @@ public class ExpressionUtils {
         if (expr instanceof Cast && ((Cast) expr).requiresBeDecimalCast()) {
             Cast cast = (Cast) expr;
             Optional<Literal> input = checkConstantExpr(cast.child(), context, known, false);
+            if (!input.isPresent() && cast.child() instanceof Cast
+                    && cast.child().getDataType().isDecimalV3Type()
+                    && (cast.child().child(0) instanceof IntegerLikeLiteral
+                    || cast.child().child(0) instanceof DecimalV3Literal)) {
+                // A filter's typed numeric bound is a native FE cast, before the outer BE floating cast.
+                Expression foldedInput = FoldConstantRuleOnFE.evaluateWithoutContext(cast.child());
+                if (foldedInput instanceof DecimalV3Literal) {
+                    input = Optional.of((DecimalV3Literal) foldedInput);
+                }
+            }
             if (!cast.getDataType().isFloatLikeType() || !input.isPresent()
                     || !(input.get() instanceof DecimalV3Literal)) {
                 return Optional.empty();
@@ -1914,7 +1961,10 @@ public class ExpressionUtils {
         }
         // Unsupported wrappers can differ on FE and BE even when their decimal inputs are known.
         if (!isSupportedBeFloatingWrapper(expr)
-                && !(expr instanceof Cast && expr.getDataType().isFloatLikeType())) {
+                && !(expr instanceof Cast && expr.getDataType().isFloatLikeType())
+                && !(expr instanceof ComparisonPredicate || expr instanceof InPredicate || expr instanceof And
+                        || expr instanceof Or || expr instanceof Not || expr instanceof IsNull
+                        || expr instanceof Sign)) {
             return Optional.empty();
         }
         ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expr.arity());

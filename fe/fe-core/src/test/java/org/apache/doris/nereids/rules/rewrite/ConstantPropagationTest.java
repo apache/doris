@@ -562,7 +562,7 @@ class ConstantPropagationTest {
         Expression unsafePredicate = new EqualTo(new Cast(unsafeProjection.toSlot(), TinyIntType.INSTANCE),
                 new TinyIntLiteral((byte) 7));
         LogicalFilter<?> unsafeFilter = new LogicalFilter<>(ImmutableSet.of(unsafePredicate), unsafeProject);
-        Assertions.assertEquals(unsafePredicate,
+        Assertions.assertEquals(BooleanLiteral.TRUE,
                 executor.replaceConstantsAndRewriteExpr(unsafeFilter, unsafePredicate, cascadesContext));
     }
 
@@ -577,6 +577,21 @@ class ConstantPropagationTest {
         Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5), () -> Assertions.assertTrue(
                 ExpressionUtils.hasUnprovenBeDecimalCast(expression,
                         Optional.of(new ExpressionRewriteContext(cascadesContext)))));
+    }
+
+    @Test
+    void testNonDecimalNestedCastProofDoesNotRescan() {
+        Expression nested = new IntegerLiteral(1);
+        for (int i = 0; i < 128; i++) {
+            nested = new Cast(new Cast(nested, DoubleType.INSTANCE), IntegerType.INSTANCE);
+        }
+        Expression expression = nested;
+        Optional<ExpressionRewriteContext> context = Optional.of(new ExpressionRewriteContext(cascadesContext));
+        Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            Assertions.assertFalse(ExpressionUtils.hasUnprovenBeDecimalCast(expression, context));
+            Assertions.assertTrue(ExpressionUtils.checkConstantExpr(expression, context).isPresent());
+            Assertions.assertTrue(ExpressionUtils.checkUniformValue(expression, context).isPresent());
+        });
     }
 
     @Test

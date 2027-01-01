@@ -181,7 +181,8 @@ public class LogicalOneRowRelation extends LogicalRelation implements OneRowRela
                 // the relation can fold predicates over these slots (e.g. a constant CTE whose
                 // consumers reference `date_sub(params.begin_time, ...)`), which enables
                 // partition pruning on the referenced tables.
-                builder.addUniformSlotAndLiteral(project.toSlot(), project.child(0));
+                builder.addUniformSlotAndLiteral(project.toSlot(),
+                        ExpressionUtils.foldNativeConstantForUniform(project.child(0)));
             } else {
                 builder.addUniformSlot(project.toSlot());
             }
