@@ -50,7 +50,6 @@ import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.mtmv.MTMVService;
 import org.apache.doris.mtmv.MTMVStatus;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.SqlCacheContext.ScanTable;
@@ -71,6 +70,7 @@ import org.apache.doris.persist.TableRenameColumnInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.PartitionCommitInfo;
 import org.apache.doris.transaction.TableCommitInfo;
@@ -1394,34 +1394,37 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Assertions.assertTrue(insertSql.metadataVersionsMatch(),
                 "INSERT planning must not allocate pre-lookup SQL cache watches");
 
-        // 2. Binary prepared execute skips temporary SQL cache watches.
-        ConnectContext preparedCtx = Mockito.spy(connectContext);
-        Mockito.doReturn(MysqlCommand.COM_STMT_EXECUTE).when(preparedCtx).getCommand();
-        StatementContext preparedStmt = new StatementContext(
-                preparedCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
-        preparedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
-        preparedStmt.watchTableMetadata(target);
-        Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(target.getId(), targetFullName);
-        SqlCacheContext preparedSql = preparedStmt.getSqlCacheContext().get();
-        preparedSql.addUsedTable(target);
-        Assertions.assertTrue(preparedSql.metadataVersionsMatch(),
-                "binary prepared statement execution must not retain temporary SQL cache watches");
+        // 2. Preparing and executing a binary prepared statement skip temporary SQL cache watches.
+        for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.PREPARE, FakeClientRequest.EXECUTE}) {
+            ConnectContext preparedCtx = Mockito.spy(connectContext);
+            Mockito.doReturn(request).when(preparedCtx).getCommand();
+            StatementContext preparedStmt = new StatementContext(
+                    preparedCtx, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+            preparedStmt.getAndCacheTable(qualifier, TableFrom.QUERY, Optional.empty());
+            preparedStmt.watchTableMetadata(target);
+            Env.getCurrentEnv().getSqlCacheManager()
+                    .invalidateMetadataVersionsAboutTable(target.getId(), targetFullName);
+            SqlCacheContext preparedSql = preparedStmt.getSqlCacheContext().get();
+            preparedSql.addUsedTable(target);
+            Assertions.assertTrue(preparedSql.metadataVersionsMatch(),
+                    request + " must not retain temporary SQL cache watches");
+        }
     }
 
     @Test
     void statementContextCloseClearsWatchedVersionsForArrowFlight() {
-        ConnectContext flightContext = Mockito.spy(connectContext);
-        Mockito.doReturn(false).when(flightContext).isReturnResultFromLocal();
         StatementContext stmtCtx = new StatementContext(
-                flightContext, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+                connectContext, new OriginStatement("SELECT id FROM cache_replay.target", 0));
         SqlCacheContext sqlCacheContext = stmtCtx.getSqlCacheContext()
                 .orElseThrow(() -> new AssertionError("SQL cache context should be created"));
         sqlCacheContext.watchTableNameBeforeResolve(
                 InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
 
+        // The query's coordinator is kept past the statement for the backends the client pulls the rows from.
+        stmtCtx.handOverToDeferredCoordinator(Collections.emptyList());
         stmtCtx.close();
 
-        // If close() cleared temporary watches even when !isReturnResultFromLocal(), an
+        // If close() cleared temporary watches of such a statement as well, an
         // invalidation after close() must not leave a stale pre-close baseline behind.
         Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(
                 target.getId(), new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target"));

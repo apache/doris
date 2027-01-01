@@ -22,10 +22,10 @@ import java.sql.Types
 // One Arrow Flight SQL session, many requests. A statement the frontend answers itself (SHOW, SET,
 // EXPLAIN, DESC, DDL) has its result cached on the session for the client's DoGet, every column as
 // text; a query is run on the backend and pulled from there, typed; underneath, the session core
-// (variables, current database) is one and the same. The session's protocol adapter decides per
-// statement where the result is (FlightProtocolAdapter.beforeStatement / beforeQuery) and drops
-// what the previous request left behind (beginRequest), so a session can alternate between the two
-// kinds of statements without one leaking into the next.
+// (variables, current database) is one and the same. The session's protocol adapter is handed the
+// result of a query that is left on the backends (FlightProtocolAdapter.acceptBackendResult) and
+// drops what the previous request left behind (beginRequest), so a session can alternate between
+// the two kinds of statements without one leaking into the next.
 //
 // Not in the 'arrow_flight_sql' group on purpose: `sql` stays the MySQL control connection, and the
 // statements under test go to the raw Flight connection so that nothing prepends `USE <db>;`.

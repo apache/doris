@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -36,6 +37,8 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanConstructor;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -120,6 +123,24 @@ class InferPredicatesTest extends TestWithFeService implements MemoPatternMatchS
                                         & filter.getPredicate().toSql().contains("sid > 1"))
                         )
                 );
+    }
+
+    @Test
+    void nothingIsInferredWhileAStatementIsPrepared() {
+        String sql = "select * from student join score on student.id = score.sid where student.id > 1";
+        try {
+            for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.IDLE, FakeClientRequest.QUERY,
+                    FakeClientRequest.PREPARE, FakeClientRequest.EXECUTE}) {
+                connectContext.setCommand(request);
+                Plan plan = PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan();
+                Assertions.assertEquals(request != FakeClientRequest.PREPARE,
+                        plan.anyMatch(node -> node instanceof LogicalFilter
+                                && ExpressionUtils.isInferred(((LogicalFilter<?>) node).getPredicate())),
+                        request.name());
+            }
+        } finally {
+            connectContext.setCommand(ClientRequest.IDLE);
+        }
     }
 
     @Test

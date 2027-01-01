@@ -43,6 +43,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.Optional;
 
 /**
@@ -168,7 +169,7 @@ public class NereidsSqlCacheManagerPluginTableTest {
                 return scope.computeIfAbsent("pinned-table", () -> currentPin);
             });
             // Arrow Flight defers query teardown; publication's temporary scope must still close immediately.
-            Mockito.doReturn(false).when(connection).isReturnResultFromLocal();
+            executing.handOverToDeferredCoordinator(Collections.emptyList());
 
             Assertions.assertTrue(candidate.supportSqlCache());
             Assertions.assertTrue(candidate.metadataVersionsMatch());

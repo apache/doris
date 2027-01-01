@@ -21,7 +21,6 @@ import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -37,6 +36,7 @@ import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.ResultSetMetaData;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.ClientRequest;
 
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
@@ -140,13 +140,14 @@ public class PrepareCommand extends Command {
         // register prepareStmt
         if (LOG.isDebugEnabled()) {
             LOG.debug("add prepared statement {}, isBinaryProtocol {}",
-                    name, ctx.getCommand() == MysqlCommand.COM_STMT_PREPARE);
+                    name, ctx.getCommand().kind() == ClientRequest.Kind.PREPARE);
         }
         ctx.addPreparedStatementContext(name,
                 new PreparedStatementContext(this, ctx, ctx.getStatementContext(), name,
                         auditSqlMode));
-        if (ctx.getCommand() == MysqlCommand.COM_STMT_PREPARE && !ctx.isProxy()) {
-            executor.sendStmtPrepareOK(Integer.parseInt(name), labels, slots);
+        if (ctx.getCommand().kind() == ClientRequest.Kind.PREPARE && !ctx.isProxy()) {
+            ctx.getProtocolAdapter().onPrepared(ctx, Integer.parseInt(name), labels, slots);
+            ctx.getState().setNoop();
         }
     }
 

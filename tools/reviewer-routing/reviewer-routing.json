@@ -437,7 +437,8 @@
       "label": "Query coordination, sessions, protocols and execution management",
       "priority": 130,
       "patterns": [
-        "^fe/fe-core/src/main/java/org/apache/doris/(?:qe|mysql|arrow|arrowflight|rpc|service)/",
+        "^fe/fe-core/src/main/java/org/apache/doris/(?:qe|rpc|service)/",
+        "^fe/fe-(?:client-protocol-[^/]+|server)/",
         "^fe/fe-grpc/"
       ],
       "reviewers": ["924060929", "morrySnow", "gavinchou", "yiguolei", "Gabriel39", "starocean999", "morningman", "CalvinKirs", "HappenLee", "liaoxin01", "englefly", "hubgeter", "Mryange", "dataroaring", "BiteTheDDDDt", "zclllyybb", "csun5285", "eldenmoon", "airborne12", "deardeng", "zhangstar333"]

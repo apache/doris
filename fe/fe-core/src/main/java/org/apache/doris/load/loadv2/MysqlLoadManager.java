@@ -38,7 +38,6 @@ import org.apache.doris.httpv2.client.InternalHttpClientProvider;
 import org.apache.doris.httpv2.rest.manager.HttpUtils;
 import org.apache.doris.load.LoadJobRowResult;
 import org.apache.doris.load.StreamLoadHandler;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.nereids.load.NereidsDataDescription;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
@@ -47,6 +46,7 @@ import org.apache.doris.nereids.trees.plans.commands.load.MysqlLoadCommand;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.ClientFileSource;
 import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BeSelectionPolicy;
@@ -189,6 +189,7 @@ public class MysqlLoadManager {
         }
         String token = Env.getCurrentEnv().getTokenManager().acquireToken();
         boolean clientLocal = dataDesc.isClientLocal();
+        ClientFileSource clientFiles = clientLocal ? context.getProtocolAdapter().clientFiles(context) : null;
         MySqlLoadContext loadContext = new MySqlLoadContext();
         loadContextMap.put(loadId, loadContext);
         LOG.info("Executing mysql load with id: {}.", loadId);
@@ -196,7 +197,7 @@ public class MysqlLoadManager {
                 HttpUtils.getInternalHttpClient(InternalHttpClientProvider.Target.BE);
         try {
             for (String file : filePaths) {
-                InputStreamEntity entity = getInputStreamEntity(context, clientLocal, file, loadId);
+                InputStreamEntity entity = getInputStreamEntity(clientFiles, clientLocal, file, loadId);
                 HttpPut request = generateRequestForMySqlLoadV2(context, entity, dataDesc, database, table, token);
                 loadContext.setRequest(request);
                 try (final CloseableHttpResponse response = httpclient.execute(request)) {
@@ -219,10 +220,9 @@ public class MysqlLoadManager {
             // drain the data from client conn util empty packet received, otherwise the connection will be reset
             if (clientLocal && loadContextMap.containsKey(loadId) && !loadContextMap.get(loadId).isFinished()) {
                 LOG.warn("Not drained yet, try reading left data from client connection for load {}.", loadId);
-                ByteBuffer buffer = context.getMysqlChannel().fetchOnePacket();
-                // MySql client will send an empty packet when eof
-                while (buffer != null && buffer.limit() != 0) {
-                    buffer = context.getMysqlChannel().fetchOnePacket();
+                ByteBuffer buffer = clientFiles.next();
+                while (buffer != null) {
+                    buffer = clientFiles.next();
                 }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Finished reading the left bytes.");
@@ -258,6 +258,7 @@ public class MysqlLoadManager {
         }
         String token = Env.getCurrentEnv().getTokenManager().acquireToken();
         boolean clientLocal = dataDesc.isClientLocal();
+        ClientFileSource clientFiles = clientLocal ? context.getProtocolAdapter().clientFiles(context) : null;
         MySqlLoadContext loadContext = new MySqlLoadContext();
         loadContextMap.put(loadId, loadContext);
         LOG.info("Executing mysql load with id: {}.", loadId);
@@ -265,7 +266,7 @@ public class MysqlLoadManager {
                 HttpUtils.getInternalHttpClient(InternalHttpClientProvider.Target.BE);
         try {
             for (String file : filePaths) {
-                InputStreamEntity entity = getInputStreamEntity(context, clientLocal, file, loadId);
+                InputStreamEntity entity = getInputStreamEntity(clientFiles, clientLocal, file, loadId);
                 HttpPut request = generateRequestForMySqlLoad(context, entity, dataDesc, database, table, token);
                 loadContext.setRequest(request);
                 try (final CloseableHttpResponse response = httpclient.execute(request)) {
@@ -288,10 +289,9 @@ public class MysqlLoadManager {
             // drain the data from client conn util empty packet received, otherwise the connection will be reset
             if (clientLocal && loadContextMap.containsKey(loadId) && !loadContextMap.get(loadId).isFinished()) {
                 LOG.warn("Not drained yet, try reading left data from client connection for load {}.", loadId);
-                ByteBuffer buffer = context.getMysqlChannel().fetchOnePacket();
-                // MySql client will send an empty packet when eof
-                while (buffer != null && buffer.limit() != 0) {
-                    buffer = context.getMysqlChannel().fetchOnePacket();
+                ByteBuffer buffer = clientFiles.next();
+                while (buffer != null) {
+                    buffer = clientFiles.next();
                 }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Finished reading the left bytes.");
@@ -414,7 +414,7 @@ public class MysqlLoadManager {
     }
 
     private InputStreamEntity getInputStreamEntity(
-            ConnectContext context,
+            ClientFileSource clientFiles,
             boolean isClientLocal,
             String file,
             String loadId)
@@ -422,9 +422,9 @@ public class MysqlLoadManager {
         InputStream inputStream;
         if (isClientLocal) {
             // mysql client will check the file exist.
-            replyClientForReadFile(context, file);
+            clientFiles.request(file);
             inputStream = new ByteBufferNetworkInputStream();
-            fillByteBufferAsync(context, (ByteBufferNetworkInputStream) inputStream, loadId);
+            fillByteBufferAsync(clientFiles, (ByteBufferNetworkInputStream) inputStream, loadId);
         } else {
             // server side file had already check after analyze.
             inputStream = Files.newInputStream(Paths.get(file));
@@ -432,23 +432,15 @@ public class MysqlLoadManager {
         return new InputStreamEntity(inputStream, -1, ContentType.TEXT_PLAIN);
     }
 
-    private void replyClientForReadFile(ConnectContext context, String path) throws IOException {
-        MysqlSerializer serializer = context.getMysqlChannel().getSerializer();
-        serializer.reset();
-        serializer.writeByte((byte) 0xfb);
-        serializer.writeEofString(path);
-        context.getMysqlChannel().sendAndFlush(serializer.toByteBuffer());
-    }
-
-    private void fillByteBufferAsync(ConnectContext context, ByteBufferNetworkInputStream inputStream, String loadId) {
+    private void fillByteBufferAsync(ClientFileSource clientFiles, ByteBufferNetworkInputStream inputStream,
+            String loadId) {
         mysqlLoadPool.submit(() -> {
             ByteBuffer buffer;
             try {
-                buffer = context.getMysqlChannel().fetchOnePacket();
-                // MySql client will send an empty packet when eof
-                while (buffer != null && buffer.limit() != 0) {
+                buffer = clientFiles.next();
+                while (buffer != null) {
                     inputStream.fillByteBuffer(buffer);
-                    buffer = context.getMysqlChannel().fetchOnePacket();
+                    buffer = clientFiles.next();
                 }
                 if (loadContextMap.containsKey(loadId)) {
                     loadContextMap.get(loadId).setFinished(true);

@@ -20,12 +20,15 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnBE;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.proto.InternalService;
+import org.apache.doris.proto.Types;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
@@ -84,23 +87,37 @@ class SessionContextRequestTest {
     }
 
     @Test
+    void testOnlyAnExecutionLeavesOutWhatTheBackendHasCached() throws Exception {
+        ConnectContext context = newContext("en_US");
+        PointQueryExecutor executor = new PointQueryExecutor(shortCircuitContext(context), 1024);
+        Backend backend = Mockito.mock(Backend.class);
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        AtomicReference<InternalService.PTabletKeyLookupRequest> sent = new AtomicReference<>();
+        Mockito.when(proxy.fetchTabletDataAsync(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+            sent.set(invocation.getArgument(1));
+            return CompletableFuture.completedFuture(InternalService.PTabletKeyLookupResponse.newBuilder()
+                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).setEmptyBatch(true).build());
+        });
+        boolean original = Config.enable_lightweight_lookup_request;
+        Config.enable_lightweight_lookup_request = true;
+        try (MockedStatic<BackendServiceProxy> proxies = Mockito.mockStatic(BackendServiceProxy.class)) {
+            proxies.when(BackendServiceProxy::getInstance).thenReturn(proxy);
+            for (FakeClientRequest command : new FakeClientRequest[] {FakeClientRequest.QUERY, FakeClientRequest.EXECUTE}) {
+                context.setCommand(command);
+                Deencapsulation.invoke(executor, "getNextInternal", new Status(), backend);
+                Assertions.assertEquals(command == FakeClientRequest.QUERY, sent.get().hasDescTbl(), command.name());
+            }
+        } finally {
+            Config.enable_lightweight_lookup_request = original;
+        }
+    }
+
+    @Test
     void testPointLookupRequestChangesWithLocale() throws Exception {
         ConnectContext context = newContext("zh_CN");
-        OlapTable table = Mockito.mock(OlapTable.class);
-        OlapScanNode scanNode = Mockito.mock(OlapScanNode.class);
-        Mockito.when(scanNode.getOlapTable()).thenReturn(table);
-        Mockito.when(scanNode.getTableNameInPlan()).thenReturn("session_context_case");
-        Mockito.when(scanNode.getPointQueryProjectList()).thenReturn(List.of());
-        Planner planner = Mockito.mock(Planner.class);
-        DescriptorTable descriptorTable = new DescriptorTable();
-        descriptorTable.createTupleDescriptor();
-        Mockito.when(planner.getDescTable()).thenReturn(descriptorTable);
-        Mockito.when(planner.getScanNodes()).thenReturn(List.of(scanNode));
-        Mockito.when(planner.getQueryOptions()).thenReturn(context.getSessionVariable().toThrift());
-        ShortCircuitQueryContext shortCircuit =
-                new ShortCircuitQueryContext(planner, null, context.getSessionVariable().getLcTimeNames());
+        ShortCircuitQueryContext shortCircuit = shortCircuitContext(context);
         PointQueryExecutor executor = new PointQueryExecutor(shortCircuit, 1024);
-        for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_QUERY, MysqlCommand.COM_STMT_EXECUTE}) {
+        for (FakeClientRequest command : new FakeClientRequest[] {FakeClientRequest.QUERY, FakeClientRequest.EXECUTE}) {
             context.command = command;
             for (boolean full : new boolean[] {true, false, true}) {
                 for (String locale : new String[] {"zh_CN", "en_US", "zh_CN"}) {
@@ -113,7 +130,8 @@ class SessionContextRequestTest {
                     Assertions.assertEquals(full, request.hasDescTbl());
                     Assertions.assertEquals(full, request.hasOutputExpr());
                     Assertions.assertEquals(full, request.hasQueryOptions());
-                    Assertions.assertEquals(command == MysqlCommand.COM_STMT_EXECUTE, request.hasUuid());
+                    Assertions.assertEquals(command == FakeClientRequest.EXECUTE, request.getIsBinaryRow());
+                    Assertions.assertEquals(command == FakeClientRequest.EXECUTE, request.hasUuid());
                     if (request.hasUuid()) {
                         Assertions.assertEquals(shortCircuit.cacheID.getMostSignificantBits(),
                                 request.getUuid().getUuidHigh());
@@ -123,6 +141,21 @@ class SessionContextRequestTest {
                 }
             }
         }
+    }
+
+    private ShortCircuitQueryContext shortCircuitContext(ConnectContext context) throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        OlapScanNode scanNode = Mockito.mock(OlapScanNode.class);
+        Mockito.when(scanNode.getOlapTable()).thenReturn(table);
+        Mockito.when(scanNode.getTableNameInPlan()).thenReturn("session_context_case");
+        Mockito.when(scanNode.getPointQueryProjectList()).thenReturn(List.of());
+        Planner planner = Mockito.mock(Planner.class);
+        DescriptorTable descriptorTable = new DescriptorTable();
+        descriptorTable.createTupleDescriptor();
+        Mockito.when(planner.getDescTable()).thenReturn(descriptorTable);
+        Mockito.when(planner.getScanNodes()).thenReturn(List.of(scanNode));
+        Mockito.when(planner.getQueryOptions()).thenReturn(context.getSessionVariable().toThrift());
+        return new ShortCircuitQueryContext(planner, null, context.getSessionVariable().getLcTimeNames());
     }
 
     private ConnectContext newContext(String locale) {

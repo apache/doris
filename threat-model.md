@@ -98,7 +98,7 @@ ports / inputs each family exposes; `In model?` ties to §4.3.
 
 | # | Family | Path | Surface | In model? |
 |---|---|---|---|---|
-| 1 | **FE core** (Java) | `fe/fe-core/` | MySQL 9030, HTTP 8030, FE Arrow Flight 8070 (client); RPC 9020, Edit-log 9010 (internal) | **Yes** |
+| 1 | **FE core** (Java) | `fe/fe-core/`, `fe/fe-client-protocol-flight-sql/`, `fe/fe-client-protocol-mysql/`, `fe/fe-server/` | MySQL 9030, HTTP 8030, FE Arrow Flight 8070 (client); RPC 9020, Edit-log 9010 (internal) | **Yes** |
 | 2 | **BE core** (C++) | `be/src/` | **BE Arrow Flight 8050 (client-facing, M7)**; BRPC 8060, Webserver 8040, Heartbeat 9050, BE↔BE 9060 (internal) | **Yes** |
 | 3 | **Cloud variant** | `cloud/src/` | Meta Service (shared, multi-tenant), Recycler, Resource Manager | **Yes** *(maintainer, Q2, M2)* |
 | 4 | **FE auth providers** | `fe/fe-authentication/` | Pluggable: native, LDAP | **Yes** |

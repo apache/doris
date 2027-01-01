@@ -46,7 +46,6 @@ import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
-import org.apache.doris.common.NotImplementedException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.SqlUtils;
@@ -55,10 +54,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.mysql.MysqlServerStatusFlag;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.SqlCacheContext.CacheKeyType;
 import org.apache.doris.nereids.StatementContext;
@@ -69,7 +65,6 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
-import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
 import org.apache.doris.proto.Data;
@@ -95,8 +90,6 @@ import org.apache.thrift.TException;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -112,9 +105,6 @@ public abstract class ConnectProcessor {
     private static final Logger LOG = LogManager.getLogger(ConnectProcessor.class);
     protected final ConnectContext ctx;
     protected StmtExecutor executor;
-    // Executors of this request whose query result stays on the backend for the client to pull;
-    // they are finalized when the request is closed. Only an Arrow Flight SQL session has any.
-    protected ArrayList<StmtExecutor> returnResultFromRemoteExecutor = new ArrayList<>();
 
     public ConnectProcessor(ConnectContext context) {
         this.ctx = context;
@@ -160,32 +150,6 @@ public abstract class ConnectProcessor {
         } catch (UserException e) {
             ctx.getState().setError(e.getMysqlErrorCode(), e.getMessage());
         }
-    }
-
-    protected void handleStmtResetById(int stmtId) {
-        PreparedStatementContext prepared = ctx.getPreparedStementContext(String.valueOf(stmtId));
-        if (prepared == null) {
-            ctx.getState().setError(ErrorCode.ERR_UNKNOWN_STMT_HANDLER,
-                    String.format("Unknown prepared statement handler (%s) given to mysqld_stmt_reset", stmtId));
-            return;
-        }
-        prepared.clearLongData();
-        prepared.setEmptyCursorOpen(false);
-        ctx.getState().setOk();
-    }
-
-    protected void handleStmtClose(int stmtId) {
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("close stmt id: {}", stmtId);
-        }
-        ConnectContext.get().removePrepareStmt(String.valueOf(stmtId));
-        // No response packet is sent back to the client, see
-        // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_stmt_close.html
-        ctx.getState().setNoop();
-    }
-
-    protected static boolean isNull(byte[] bitmap, int position) {
-        return (bitmap[position / 8] & (1 << (position & 7))) != 0;
     }
 
     protected void auditAfterExec(String origStmt, StatementBase parsedStmt,
@@ -263,7 +227,7 @@ public abstract class ConnectProcessor {
         }
     }
 
-    public void executeQuery(String originStmt) throws Exception {
+    public final void executeQuery(String originStmt) throws Exception {
         if (MetricRepo.isInit && !ctx.getState().isInternal()) {
             MetricRepo.COUNTER_REQUEST_ALL.increase(1L);
             if (Config.isCloudMode()) {
@@ -378,9 +342,6 @@ public abstract class ConnectProcessor {
 
                 try {
                     executor.execute();
-                    if (!ctx.isReturnResultFromLocal()) {
-                        returnResultFromRemoteExecutor.add(executor);
-                    }
                     // A statement that ran is audited whether or not the request goes on: the Flight
                     // adapter refuses a result that is not the last statement's after the statement
                     // executed, and the refusal is what the audit row then records (State=ERR with
@@ -392,9 +353,7 @@ public abstract class ConnectProcessor {
                         break;
                     }
                     // execute failed, skip remaining stmts
-                    if (ctx.getState().getStateType() == MysqlStateType.ERR || (!Env.getCurrentEnv().isMaster()
-                            && ctx.executor != null && ctx.executor.hasForwardedToMaster()
-                            && ctx.executor.getProxyStatusCode() != 0)) {
+                    if (ctx.getState().getStateType() == MysqlStateType.ERR || executor.hasFailedOnMaster()) {
                         break;
                     }
                 } catch (Throwable throwable) {
@@ -419,9 +378,9 @@ public abstract class ConnectProcessor {
         // the mysql protocol has different between COM_QUERY and COM_STMT_EXECUTE,
         // the sql cache use the result of COM_QUERY, so we can not provide the
         // result of sql cache for COM_STMT_EXECUTE/COM_STMT_PREPARE
-        switch (ctx.getCommand()) {
-            case COM_STMT_EXECUTE:
-            case COM_STMT_PREPARE:
+        switch (ctx.getCommand().kind()) {
+            case EXECUTE:
+            case PREPARE:
                 return null;
             default: { }
         }
@@ -583,7 +542,7 @@ public abstract class ConnectProcessor {
         }
     }
 
-    public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
+    public final TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
         ctx.setDatabase(request.db);
         ctx.setEnv(Env.getCurrentEnv());
         ctx.getState().reset();
@@ -620,7 +579,7 @@ public abstract class ConnectProcessor {
                 transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
                 ctx.setTxnEntry(transactionEntry);
             }
-            MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+            restoreForwardedClient(request);
             // Validate forwarded values inside the error boundary, before creating the executor.
             if (request.isSetSessionVariables()) {
                 try {
@@ -676,20 +635,7 @@ public abstract class ConnectProcessor {
                 queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
             }
             if (request.isSetPrepareExecuteBuffer()) {
-                ctx.setCommand(MysqlCommand.COM_STMT_PREPARE);
-                executor.execute();
-                ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
-                String preparedStmtId = executor.getPrepareStmtName();
-                PreparedStatementContext preparedStatementContext = ctx.getPreparedStementContext(preparedStmtId);
-                if (preparedStatementContext == null) {
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Something error, just support nereids preparedStmtId:{}", preparedStmtId);
-                    }
-                    throw new RuntimeException("Prepare failed when proxy execute");
-                }
-                handleExecute(preparedStatementContext.command, Long.parseLong(preparedStmtId),
-                        preparedStatementContext,
-                        ByteBuffer.wrap(request.getPrepareExecuteBuffer()).order(ByteOrder.LITTLE_ENDIAN), queryId);
+                executeForwardedPrepared(executor, request, queryId);
             } else {
                 executor.queryRetry(queryId);
             }
@@ -726,12 +672,7 @@ public abstract class ConnectProcessor {
             result.setQueryId(ctx.queryId());
         }
         result.setMaxJournalId(Env.getCurrentEnv().getMaxJournalId());
-        if (request.moreResultExists) {
-            ctx.getState().serverStatus |= MysqlServerStatusFlag.SERVER_MORE_RESULTS_EXISTS;
-        }
-        MysqlProtocolAdapter mysqlAdapter = MysqlProtocolAdapter.of(ctx);
-        result.setPacket(mysqlAdapter.responsePacket(ctx));
-        result.setClientDeprecatedEofApplied(mysqlAdapter.getChannel().clientDeprecatedEOF());
+        fillForwardedResponse(request, result);
         result.setStatus(ctx.getState().toString());
         if (ctx.getState().getStateType() == MysqlStateType.OK) {
             result.setStatusCode(0);
@@ -760,11 +701,34 @@ public abstract class ConnectProcessor {
             }
             if (executor.getProxyShowResultSet() != null) {
                 result.setResultSet(executor.getProxyShowResultSet().tothrift());
-            } else if (!mysqlAdapter.proxyResultPackets().isEmpty()) {
-                result.setQueryResultBufList(mysqlAdapter.proxyResultPackets());
+            } else if (!forwardedRows().isEmpty()) {
+                result.setQueryResultBufList(forwardedRows());
             }
         }
         return result;
+    }
+
+    // The steps of proxyExecute() that depend on how the client encodes requests and results. The defaults are for a
+    // processor whose client has no such encoding.
+
+    /** Tells the context what the other frontend knows about the client. */
+    protected void restoreForwardedClient(TMasterOpRequest request) {
+    }
+
+    /** Prepares the statement of {@code executor} and executes it with the encoded parameters of the request. */
+    protected void executeForwardedPrepared(StmtExecutor executor, TMasterOpRequest request, TUniqueId queryId)
+            throws Exception {
+        throw new NotSupportedException("The parameters of a forwarded prepared statement cannot be decoded");
+    }
+
+    /** Sets the packet that ends the client's result. The field is required, so it is empty if there is no packet. */
+    protected void fillForwardedResponse(TMasterOpRequest request, TMasterOpResult result) {
+        result.setPacket(new byte[0]);
+    }
+
+    /** The encoded result of the statement, without the packet that ends it. */
+    protected List<ByteBuffer> forwardedRows() {
+        return Collections.emptyList();
     }
 
     static void restoreForwardedSessionContext(ConnectContext context, TMasterOpRequest request) {
@@ -783,11 +747,6 @@ public abstract class ConnectProcessor {
                 DelegatedCredential.Type.valueOf(request.getDelegatedCredentialType()),
                 request.getDelegatedCredentialToken(),
                 expiresAtMillis)));
-    }
-
-    // only Mysql protocol
-    public void processOnce() throws IOException, NotImplementedException {
-        throw new NotImplementedException("Not Impl processOnce");
     }
 
     private Map<String, LiteralExpr> userVariableFromThrift(Map<String, TExprNode> thriftMap) throws TException {
@@ -825,11 +784,5 @@ public abstract class ConnectProcessor {
             case UUID_LITERAL: return new UuidLiteral(new UUID(node.uuid_literal.hi, node.uuid_literal.lo).toString());
             default: throw new AnalysisException("Wrong type from thrift;");
         }
-    }
-
-
-    protected void handleExecute(PrepareCommand prepareCommand, long stmtId, PreparedStatementContext prepCtx,
-            ByteBuffer packetBuf, TUniqueId queryId) {
-        throw new NotSupportedException("Just MysqlConnectProcessor support execute");
     }
 }

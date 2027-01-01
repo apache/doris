@@ -24,12 +24,10 @@ import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
 import org.apache.doris.authentication.spi.AuthenticationPlugin;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
 import org.apache.doris.mysql.authenticate.AuthenticateResponse;
+import org.apache.doris.mysql.authenticate.CredentialExchange;
+import org.apache.doris.mysql.authenticate.password.ClearPassword;
 import org.apache.doris.mysql.privilege.Auth;
 
 import org.junit.jupiter.api.AfterEach;
@@ -48,6 +46,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 class AuthenticationPluginAuthenticatorTest {
     private Env env;
@@ -59,7 +58,6 @@ class AuthenticationPluginAuthenticatorTest {
 
     private static final String USER_NAME = "alice";
     private static final String REMOTE_IP = "127.0.0.1";
-    private static final String OIDC_CLIENT_PLUGIN = "authentication_openid_connect_client";
 
     @BeforeEach
     void setUp() throws Exception {
@@ -107,7 +105,7 @@ class AuthenticationPluginAuthenticatorTest {
     }
 
     @Test
-    void testOidcPluginResolverUsesOidcCredentialFromMysqlAuthPacket() throws Exception {
+    void testOidcPluginResolverUsesTheTokenThatTheClientVolunteers() throws Exception {
         Mockito.when(plugin.supports(Mockito.any())).thenReturn(true);
         Mockito.when(plugin.authenticate(Mockito.any(), Mockito.any()))
                 .thenReturn(AuthenticationResult.success(BasicPrincipal.builder()
@@ -122,24 +120,23 @@ class AuthenticationPluginAuthenticatorTest {
         AuthenticationPluginAuthenticator authenticator = new AuthenticationPluginAuthenticator(
                 "oidc", integrationProperties, pluginManager);
 
-        MysqlChannel channel = Mockito.mock(MysqlChannel.class);
-        MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
-        MysqlHandshakePacket handshakePacket = Mockito.mock(MysqlHandshakePacket.class);
-        Mockito.when(channel.getRemoteIp()).thenReturn(REMOTE_IP);
-        Mockito.when(authPacket.getPluginName()).thenReturn(OIDC_CLIENT_PLUGIN);
-        Mockito.when(authPacket.getAuthResponse()).thenReturn("token-from-client".getBytes(StandardCharsets.UTF_8));
-        Mockito.when(authPacket.getCapability()).thenReturn(
-                org.apache.doris.mysql.MysqlCapability.DEFAULT_CAPABILITY);
-        Mockito.when(handshakePacket.checkAuthPluginSameAsDoris(Mockito.anyString())).thenReturn(true);
+        CredentialExchange exchange = Mockito.mock(CredentialExchange.class);
+        Mockito.when(exchange.volunteeredToken(USER_NAME)).thenReturn(Optional.of(AuthenticateRequest.builder()
+                .userName(USER_NAME)
+                .password(new ClearPassword("token-from-client"))
+                .remoteHost(REMOTE_IP)
+                .clientType("mysql")
+                .credentialType(CredentialType.OAUTH_TOKEN)
+                .credential("token-from-client".getBytes(StandardCharsets.UTF_8))
+                .build()));
 
-        AuthenticateRequest request = authenticator.getPasswordResolver().resolveAuthenticateRequest(
-                USER_NAME,
-                Mockito.mock(org.apache.doris.qe.ConnectContext.class),
-                channel,
-                MysqlSerializer.newInstance(),
-                authPacket,
-                handshakePacket).orElseThrow(() -> new AssertionError("request is required"));
+        AuthenticateRequest request = authenticator.getPasswordResolver()
+                .resolveAuthenticateRequest(USER_NAME, exchange)
+                .orElseThrow(() -> new AssertionError("request is required"));
 
+        // The client is not asked for a password.
+        Mockito.verify(exchange).volunteeredToken(USER_NAME);
+        Mockito.verifyNoMoreInteractions(exchange);
         Assertions.assertEquals(CredentialType.OAUTH_TOKEN, request.getCredentialType());
         Assertions.assertArrayEquals("token-from-client".getBytes(StandardCharsets.UTF_8), request.getCredential());
 

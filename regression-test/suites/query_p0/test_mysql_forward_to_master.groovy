@@ -17,13 +17,15 @@
 
 import org.apache.doris.regression.suite.ClusterOptions
 
+import java.sql.SQLException
+
 // A statement issued over MySQL to a non-master FE is forwarded to the master, and what the client
 // receives is the response the master produced for it: the follower tells the master what its
 // client negotiated (MysqlProtocolAdapter.fillForwardRequest / restoreFromForwardRequest: the
 // capability flags, CLIENT_DEPRECATE_EOF, and for a COM_STMT_EXECUTE the execute packet and whether
 // a cursor was asked for), and relays the master's packets as they are
-// (MysqlProtocolAdapter.finishCommand -> StmtExecutor.sendProxyQueryResult), reshaped for the
-// client's cursor expectations by FEOpExecutor.prepareQueryResultForClient. This needs more than
+// (MysqlProtocolAdapter.finishCommand -> MysqlForwardedResult.send), reshaped there for the client's
+// cursor expectations when the master is of an older release. This needs more than
 // one FE, so it can only be exercised in a docker cluster: on a single-FE deployment
 // StmtExecutor.shouldForwardToMaster() returns false immediately.
 //
@@ -114,6 +116,63 @@ suite("test_mysql_forward_to_master", "docker") {
                             } finally {
                                 control.execute("SET force_forward_all_queries = false")
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. A request of several statements. The follower forwards them one by one, and decides after
+        //    each of them whether the request goes on. A client of the master gets the same responses.
+        [follower, cluster.getMasterFe()].each { fe ->
+            String url = "jdbc:mysql://${fe.host}:${fe.queryPort}/${context.dbName}" +
+                    "?allowMultiQueries=true&socketTimeout=30000"
+            connect(context.config.jdbcUser, context.config.jdbcPassword, url) {
+                context.getConnection().createStatement().withCloseable { statement ->
+                    // Of each statement that ran, in order, the first column of its rows or its update count.
+                    def responses = { String request ->
+                        def all = []
+                        boolean hasRows = statement.execute(request)
+                        while (hasRows || statement.getUpdateCount() != -1) {
+                            if (hasRows) {
+                                def rows = []
+                                statement.getResultSet().withCloseable { result ->
+                                    while (result.next()) {
+                                        rows.add(result.getObject(1))
+                                    }
+                                }
+                                all.add(rows)
+                            } else {
+                                all.add(statement.getUpdateCount())
+                            }
+                            hasRows = statement.getMoreResults()
+                        }
+                        return all
+                    }
+
+                    [false, true].each { forwardQueries ->
+                        statement.execute("SET force_forward_all_queries = ${forwardQueries}")
+
+                        // What follows a query runs, whether the query has rows or not.
+                        assertEquals([[1, 2, 3], [], 1, [4L], 0, ["last"]], responses("""
+                            SELECT k FROM ${tableName} ORDER BY k;
+                            SELECT k FROM ${tableName} WHERE k < 0;
+                            INSERT INTO ${tableName} VALUES (4);
+                            SELECT count(*) FROM ${tableName};
+                            DELETE FROM ${tableName} WHERE k = 4;
+                            SELECT 'last'
+                        """))
+
+                        // What follows a statement that fails does not run, and the connection is still usable.
+                        [["CREATE TABLE ${tableName} (k INT) DISTRIBUTED BY HASH(k) BUCKETS 1", "already exists"],
+                         ["SELECT * FROM no_such_table_forward", "does not exist"]].each { failing, message ->
+                            try {
+                                statement.execute("SELECT 1; ${failing}; INSERT INTO ${tableName} VALUES (5)")
+                                throw new AssertionError("a request with a failing statement did not fail")
+                            } catch (SQLException e) {
+                                assertTrue(e.getMessage().contains(message), e.getMessage())
+                            }
+                            assertEquals([[3L]], responses("SELECT count(*) FROM ${tableName}"))
                         }
                     }
                 }

@@ -27,8 +27,16 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
 
-#include "exec/sink/writer/varrow_flight_result_writer.h"
-#include "exec/sink/writer/vmysql_result_writer.h"
+#include <any>
+#include <memory>
+#include <string>
+
+#include "common/status.h"
+#include "cpp/sync_point.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
+#include "testutil/mock/mock_runtime_state.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -121,6 +129,50 @@ TEST_F(GetResultBatchCtxTest, TestGetResultBatchCtx) {
         EXPECT_EQ(result.status().status_code(), ErrorCode::INTERNAL_ERROR);
         EXPECT_EQ(result.row_batch().length(), 0) << result.row_batch();
         done_flag = false;
+    }
+}
+
+// A fetch and a row meet in a buffer, in either order. The row cannot be serialized, so the fetch must
+// get the failure, exactly once.
+static void expect_one_reply_with_failure(bool waiter_first, const Status& failure) {
+    MockRuntimeState state;
+    MySQLResultBlockBuffer buffer(TUniqueId(), &state, 16);
+    PFetchDataResult result;
+    int calls = 0;
+    MockClosure done([&] { ++calls; });
+    auto ctx = GetResultBatchCtx::create_shared(&result, &done);
+    auto rows = std::make_shared<TFetchDataResult>();
+    rows->result_batch.rows.emplace_back("row");
+    ASSERT_TRUE((waiter_first ? buffer.get_batch(ctx) : buffer.add_batch(&state, rows)).ok());
+    EXPECT_EQ(calls, 0);
+    const auto status = waiter_first ? buffer.add_batch(&state, rows) : buffer.get_batch(ctx);
+    EXPECT_EQ(status.code(), failure.code()) << status;
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(result.has_row_batch());
+    EXPECT_EQ(result.status().status_code(), failure.code());
+    ASSERT_EQ(result.status().error_msgs_size(), 1);
+    EXPECT_NE(result.status().error_msgs(0).find(failure.msg()), std::string::npos)
+            << result.status().error_msgs(0);
+    buffer.cancel(Status::Cancelled("end"));
+    EXPECT_EQ(calls, 1);
+}
+
+// The buffer takes a waiting RPC out of its queue before it serializes the rows, so a failure must
+// still complete the RPC.
+TEST_F(GetResultBatchCtxTest, SerializeFailureCompletesFetchWaiter) {
+    // It takes a row of more than 2 GB to make the serialization fail for real.
+    const auto failure = Status::InternalError("injected serialization failure");
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "GetResultBatchCtx::on_data::serialize",
+            [&](auto&& args) { *try_any_cast<Status*>(args[0]) = failure; }, &guard);
+    sync_point->enable_processing();
+    Defer disable([&] { sync_point->disable_processing(); });
+
+    for (bool waiter_first : {false, true}) {
+        SCOPED_TRACE(waiter_first ? "the fetch waits for the rows" : "the rows wait for the fetch");
+        expect_one_reply_with_failure(waiter_first, failure);
     }
 }
 

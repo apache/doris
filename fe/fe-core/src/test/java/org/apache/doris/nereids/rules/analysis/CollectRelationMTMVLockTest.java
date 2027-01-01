@@ -50,6 +50,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.exploration.mv.InitMaterializationContextHook;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.protocol.ClientRequest;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -113,6 +114,7 @@ class CollectRelationMTMVLockTest {
         Mockito.when(internal.getDbNullable("views")).thenReturn(views);
         Mockito.when(views.getTableNullable("mv")).thenReturn(mv);
         ConnectContext connection = Mockito.mock(ConnectContext.class);
+        Mockito.when(connection.getCommand()).thenReturn(ClientRequest.QUERY);
         Mockito.when(connection.getEnv()).thenReturn(env);
         Mockito.when(connection.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(connection.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);

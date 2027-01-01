@@ -30,10 +30,6 @@ import org.apache.doris.analysis.ResourceTypeEnum;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TimeStampNsLiteral;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
-import org.apache.doris.arrowflight.results.FlightSqlChannel;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -55,21 +51,15 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.DummyMysqlChannel;
-import org.apache.doris.mysql.MysqlCapability;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlSslContext;
-import org.apache.doris.mysql.ProxyMysqlChannel;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.plugin.AuditEvent.AuditEventBuilder;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.InternalProtocolAdapter;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
@@ -87,7 +77,6 @@ import org.apache.doris.thrift.TUserIdentity;
 import org.apache.doris.transaction.TransactionEntry;
 import org.apache.doris.transaction.TransactionStatus;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
@@ -95,10 +84,8 @@ import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.xnio.StreamConnection;
 
 import java.math.BigInteger;
-import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -111,6 +98,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 
@@ -119,9 +107,9 @@ import javax.annotation.Nullable;
 // connect with its connection id.
 // Use `volatile` to make the reference change atomic.
 //
-// What only the wire protocol knows about (the MySQL channel and capabilities, the Arrow Flight
-// result cache and endpoints) lives in the ProtocolAdapter the context is created with. The
-// protocol-specific getters below delegate to it and keep their signatures for their callers.
+// What only the wire protocol knows about (e.g. the MySQL channel and capabilities) lives in the
+// ProtocolAdapter the context is created with. The code of a protocol gets at it through its own
+// adapter, e.g. MysqlProtocolAdapter.of(context).
 public class ConnectContext {
     private static final Logger LOG = LogManager.getLogger(ConnectContext.class);
 
@@ -201,7 +189,7 @@ public class ConnectContext {
     // Executor
     protected volatile StmtExecutor executor;
     // Command this connection is processing.
-    protected volatile MysqlCommand command;
+    protected volatile ClientRequest command;
     // Timestamp in millisecond last command starts at
     protected volatile long startTime;
     // Timestamp with nanosecond precision when the current command starts.
@@ -330,10 +318,6 @@ public class ConnectContext {
         return protocolAdapter.resultSender(this);
     }
 
-    public MysqlSslContext getMysqlSslContext() {
-        return MysqlProtocolAdapter.of(this).getSslContext();
-    }
-
     public TResultSinkType getResultSinkType() {
         return protocolAdapter.resultSinkType();
     }
@@ -390,7 +374,7 @@ public class ConnectContext {
         lastQueryId = null;
         setTraceId(null);
         insertResult = null;
-        command = MysqlCommand.COM_SLEEP;
+        command = ClientRequest.IDLE;
         returnRows = 0;
     }
 
@@ -434,7 +418,7 @@ public class ConnectContext {
         isKilled = false;
         resetSessionVariable();
         userVars = new HashMap<>();
-        command = MysqlCommand.COM_SLEEP;
+        command = ClientRequest.IDLE;
 
         sessionId = UUID.randomUUID().toString();
         if (!FeConstants.runningUnitTest) {
@@ -442,35 +426,22 @@ public class ConnectContext {
         }
     }
 
-    /** An internal context: it speaks MySQL to a channel that discards everything. */
+    /** An internal context: a session of this frontend itself, without a client. */
     public ConnectContext() {
-        this(null, false);
-    }
-
-    public ConnectContext(StreamConnection connection) {
-        this(connection, false);
-    }
-
-    public ConnectContext(StreamConnection connection, boolean isProxy, String sessionId) {
-        this(connection, isProxy);
-        // used for binding new created temporary table with its original session
-        this.sessionId = sessionId;
-    }
-
-    public ConnectContext(StreamConnection connection, boolean isProxy) {
-        if (connection != null) {
-            protocolAdapter = new MysqlProtocolAdapter(new MysqlChannel(connection, this));
-        } else if (isProxy) {
-            protocolAdapter = new MysqlProtocolAdapter(new ProxyMysqlChannel());
-            this.isProxy = isProxy;
-        } else {
-            protocolAdapter = new MysqlProtocolAdapter(new DummyMysqlChannel());
-        }
-        init();
+        this(new InternalProtocolAdapter());
     }
 
     public ConnectContext(ProtocolAdapter protocolAdapter) {
         this.protocolAdapter = protocolAdapter;
+        init();
+    }
+
+    /**
+     * For an adapter whose connection needs the session that it serves. {@code newProtocolAdapter} may only keep a
+     * reference to the session, which is not initialized yet.
+     */
+    public ConnectContext(Function<ConnectContext, ProtocolAdapter> newProtocolAdapter) {
+        protocolAdapter = newProtocolAdapter.apply(this);
         init();
     }
 
@@ -484,8 +455,8 @@ public class ConnectContext {
     }
 
     private ConnectContext(ConnectContext parent) {
-        protocolAdapter = new MysqlProtocolAdapter(new DummyMysqlChannel());
-        command = MysqlCommand.COM_QUERY;
+        protocolAdapter = new InternalProtocolAdapter();
+        command = ClientRequest.QUERY;
         state = new QueryState();
         sessionVariable = VariableMgr.cloneSessionVariable(parent.sessionVariable);
         userVars.putAll(parent.userVars);
@@ -507,23 +478,16 @@ public class ConnectContext {
         sessionId = parent.sessionId;
     }
 
-    /** The context of a MySQL client connection. */
-    public static ConnectContext forMysql(StreamConnection connection) {
-        return new ConnectContext(connection);
-    }
-
     /**
-     * The context the master builds to run a statement forwarded by another frontend. Its
-     * channel collects the MySQL packets of the result so they can be handed back to the
-     * frontend the client is connected to.
+     * The context the master builds to run a statement forwarded by another frontend. {@code adapter}
+     * collects the encoded result so it can be handed back to the frontend the client is connected to.
      */
-    public static ConnectContext forMysqlProxy(String sessionId) {
-        return new ConnectContext(null, true, sessionId);
-    }
-
-    /** The context of an Arrow Flight SQL session, identified by its bearer token. */
-    public static ConnectContext forFlight(String peerIdentity) {
-        return new ConnectContext(new FlightProtocolAdapter(peerIdentity));
+    public static ConnectContext forProxy(ProtocolAdapter adapter, String sessionId) {
+        ConnectContext context = new ConnectContext(adapter);
+        context.isProxy = true;
+        // used for binding new created temporary table with its original session
+        context.sessionId = sessionId;
+        return context;
     }
 
     public Map<String, String> getConnectAttributes() {
@@ -536,22 +500,6 @@ public class ConnectContext {
             return;
         }
         this.connectAttributes = new HashMap<>(connectAttributes);
-    }
-
-    public boolean isCursorFetchRequested() {
-        return MysqlProtocolAdapter.of(this).isCursorFetchRequested();
-    }
-
-    public void setCursorFetchRequested(boolean cursorFetchRequested) {
-        MysqlProtocolAdapter.of(this).setCursorFetchRequested(cursorFetchRequested);
-    }
-
-    public ByteBuffer getPrepareExecuteBuffer() {
-        return MysqlProtocolAdapter.of(this).getPrepareExecuteBuffer();
-    }
-
-    public void setPrepareExecuteBuffer(ByteBuffer prepareExecuteBuffer) {
-        MysqlProtocolAdapter.of(this).setPrepareExecuteBuffer(prepareExecuteBuffer);
     }
 
     public boolean isTxnModel() {
@@ -845,11 +793,11 @@ public class ConnectContext {
         this.connectScheduler = connectScheduler;
     }
 
-    public MysqlCommand getCommand() {
+    public ClientRequest getCommand() {
         return command;
     }
 
-    public void setCommand(MysqlCommand command) {
+    public void setCommand(ClientRequest command) {
         this.command = command;
     }
 
@@ -947,57 +895,6 @@ public class ConnectContext {
         this.loginTime = System.currentTimeMillis();
     }
 
-    // Arrow Flight SQL only.
-    public void addPreparedQuery(String preparedStatementId, PreparedQuery preparedQuery) {
-        FlightProtocolAdapter.of(this).addPreparedQuery(preparedStatementId, preparedQuery);
-    }
-
-    public PreparedQuery getPreparedQuery(String preparedStatementId) {
-        return FlightProtocolAdapter.of(this).getPreparedQuery(preparedStatementId);
-    }
-
-    public void removePreparedQuery(String preparedStatementId) {
-        FlightProtocolAdapter.of(this).removePreparedQuery(preparedStatementId);
-    }
-
-    public void setRunningQuery(String runningQuery) {
-        FlightProtocolAdapter.of(this).setRunningQuery(runningQuery);
-    }
-
-    public String getRunningQuery() {
-        return FlightProtocolAdapter.of(this).getRunningQuery();
-    }
-
-    public void addFlightSqlEndpointsLocation(FlightSqlEndpointsLocation flightSqlEndpointsLocation) {
-        FlightProtocolAdapter.of(this).addEndpointsLocation(flightSqlEndpointsLocation);
-    }
-
-    public List<FlightSqlEndpointsLocation> getFlightSqlEndpointsLocations() {
-        return FlightProtocolAdapter.of(this).getEndpointsLocations();
-    }
-
-    /**
-     * Whether the result of the statement being executed comes from this frontend, or is left
-     * on the backends for the client to pull; see {@link ProtocolAdapter#returnsResultFromLocal}.
-     */
-    public boolean isReturnResultFromLocal() {
-        return protocolAdapter.returnsResultFromLocal(this);
-    }
-
-    // The bearer token of an Arrow Flight SQL session, null for any other connection.
-    public String getPeerIdentity() {
-        return protocolAdapter instanceof FlightProtocolAdapter
-                ? ((FlightProtocolAdapter) protocolAdapter).getPeerIdentity() : null;
-    }
-
-    public FlightSqlChannel getFlightSqlChannel() {
-        return FlightProtocolAdapter.of(this).getChannel();
-    }
-
-    public MysqlChannel getMysqlChannel() {
-        return MysqlProtocolAdapter.of(this).getChannel();
-    }
-
     public String getClientIP() {
         return getRemoteHostPortString();
     }
@@ -1008,18 +905,6 @@ public class ConnectContext {
 
     public void setState(QueryState state) {
         this.state = state;
-    }
-
-    public MysqlCapability getCapability() {
-        return MysqlProtocolAdapter.of(this).getCapability();
-    }
-
-    public void setCapability(MysqlCapability capability) {
-        MysqlProtocolAdapter.of(this).setCapability(capability);
-    }
-
-    public MysqlCapability getServerCapability() {
-        return MysqlProtocolAdapter.of(this).getServerCapability();
     }
 
     public String getDefaultCatalog() {
@@ -1113,65 +998,13 @@ public class ConnectContext {
         protocolAdapter.afterStatement(this);
     }
 
-    // Arrow Flight SQL only: the executors of queries whose results the client pulls from the
-    // backend later, see FlightProtocolAdapter. A connection of any other protocol has none.
-    public void addFlightSqlDeferredExecutor(StmtExecutor executor) {
-        FlightProtocolAdapter.of(this).addDeferredExecutor(executor);
-    }
-
-    public void closeFlightSqlDeferredExecutors() {
-        if (protocolAdapter instanceof FlightProtocolAdapter) {
-            ((FlightProtocolAdapter) protocolAdapter).closeDeferredExecutors();
-        }
-    }
-
-    // A request that failed after deferring its query: the query is cancelled on the backends, then
-    // its executor finalized (see FlightProtocolAdapter.cancelDeferredExecutors). Returns the ids of the
-    // queries it cancelled.
-    public List<TUniqueId> cancelFlightSqlDeferredExecutors(Status cancelReason) {
-        if (protocolAdapter instanceof FlightProtocolAdapter) {
-            return ((FlightProtocolAdapter) protocolAdapter).cancelDeferredExecutors(cancelReason);
-        }
-        return Collections.emptyList();
-    }
-
     /**
      * Releases what the protocol still holds for this session, when the connection leaves the pool
-     * (see {@link ConnectPoolMgr#unregisterConnection}): for Arrow Flight SQL the channel-cached
-     * results and the deferred executors, after which the session keeps none and runs no command
-     * (see {@code FlightProtocolAdapter.tearDown}); nothing for a MySQL connection. Idempotent.
+     * (see {@link ConnectPoolMgr#unregisterConnection} and {@link ProtocolAdapter#releaseSession}).
+     * Idempotent.
      */
     public void releaseProtocolSession() {
         protocolAdapter.releaseSession(this);
-    }
-
-    // A snapshot; empty for a connection of any other protocol.
-    @VisibleForTesting
-    public List<StmtExecutor> getFlightSqlDeferredExecutors() {
-        return protocolAdapter instanceof FlightProtocolAdapter
-                ? ((FlightProtocolAdapter) protocolAdapter).getDeferredExecutors() : Collections.emptyList();
-    }
-
-    // Called by the timeout checker for a sleeping connection that is not past wait_timeout yet:
-    // finalizes each deferred query whose own bound has passed since it started (see
-    // FlightProtocolAdapter.takeExpiredDeferredExecutors), not the ones whose bound has not, and
-    // not the connection. The bound counts from the query's start, not from startTime: the
-    // session's later commands (a session option, a metadata request) move startTime on without
-    // finishing that query, and must not keep its coordinator alive either.
-    private void reapIdleFlightSqlDeferredExecutors(long now) {
-        if (!(protocolAdapter instanceof FlightProtocolAdapter)) {
-            return;
-        }
-        List<StmtExecutor> expired = ((FlightProtocolAdapter) protocolAdapter).takeExpiredDeferredExecutors(now);
-        for (StmtExecutor deferredExecutor : expired) {
-            LOG.warn("release deferred arrow flight query {} of idle connection, connectionId: {}, remote: {}, "
-                            + "deferred for: {}ms, bound: {}ms",
-                    DebugUtil.printId(deferredExecutor.getDeferredQueryId()),
-                    connectionId, getRemoteHostPortString(), now - deferredExecutor.getDeferredStartTimeMs(),
-                    FlightProtocolAdapter.deferredBoundMs(deferredExecutor,
-                            Config.arrow_flight_deferred_query_idle_timeout_second));
-        }
-        FlightProtocolAdapter.finalizeDeferredExecutors(expired);
     }
 
     /**
@@ -1425,13 +1258,13 @@ public class ConnectContext {
         long delta = now - startTime;
         boolean killFlag = false;
         boolean killConnection = false;
-        if (command == MysqlCommand.COM_SLEEP) {
+        if (command.kind() == ClientRequest.Kind.IDLE) {
             if (delta > sessionVariable.getWaitTimeoutS() * 1000L) {
                 // Need kill this connection.
                 killFlag = true;
                 killConnection = true;
             } else {
-                reapIdleFlightSqlDeferredExecutors(now);
+                protocolAdapter.onIdle(this, now);
             }
         } else {
             String timeoutTag = "query";
@@ -1634,7 +1467,7 @@ public class ConnectContext {
     }
 
     public boolean supportHandleByFe() {
-        return protocolAdapter.supportsFeSideResult() && getCommand() != MysqlCommand.COM_STMT_EXECUTE;
+        return protocolAdapter.supportsFeSideResult() && getCommand().kind() != ClientRequest.Kind.EXECUTE;
     }
 
     public void setCloudCluster(String cluster) {
@@ -1944,14 +1777,6 @@ public class ConnectContext {
 
     public boolean isProxy() {
         return isProxy;
-    }
-
-    public void setMysqlHandshakePacket(MysqlHandshakePacket mysqlHandshakePacket) {
-        MysqlProtocolAdapter.of(this).setHandshakePacket(mysqlHandshakePacket);
-    }
-
-    public byte[] getAuthPluginData() {
-        return MysqlProtocolAdapter.of(this).getAuthPluginData();
     }
 
     @Override

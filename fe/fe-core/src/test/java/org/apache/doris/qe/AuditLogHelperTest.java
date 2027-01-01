@@ -28,7 +28,6 @@ import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -39,6 +38,7 @@ import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableComma
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.plugin.audit.AuditLoader;
 import org.apache.doris.plugin.audit.AuditLogBuilder;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
 import com.google.common.base.Strings;
@@ -197,6 +197,19 @@ public class AuditLogHelperTest {
             Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, SqlModeHelper.readingMode());
             return null;
         });
+    }
+
+    @Test
+    public void testCommandTypeIsTheTextOfTheRequest() {
+        for (FakeClientRequest request : FakeClientRequest.values()) {
+            ConnectContext ctx = createMockContext(false, false);
+            ctx.setCommand(request);
+            ctx.getState().setNoop();
+            AuditEvent event = captureAuditEvent(ctx, "SELECT 1", null);
+            Assertions.assertEquals(request.toString(), event.commandType);
+            // Preparing a statement sends its own answer, which leaves the state at NOOP, but it succeeded.
+            Assertions.assertEquals(request == FakeClientRequest.PREPARE ? "OK" : "NOOP", event.state, request.name());
+        }
     }
 
     @Test
@@ -504,7 +517,7 @@ public class AuditLogHelperTest {
         ConnectContext ctx = createSlowInsertContext(false);
         try {
             ctx.setThreadLocalInfo();
-            ctx.setCommand(MysqlCommand.COM_STMT_PREPARE);
+            ctx.setCommand(FakeClientRequest.PREPARE);
             String sql = "INSERT INTO dst SELECT a FROM src";
             StatementBase parsed = new NereidsParser().parseSQL(sql).get(0);
             ctx.getState().setNoop();

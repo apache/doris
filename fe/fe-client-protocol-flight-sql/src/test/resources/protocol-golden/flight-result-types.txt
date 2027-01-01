@@ -1,0 +1,96 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The Arrow field of a result column over Arrow Flight SQL, for each Doris type:
+#
+#   Doris type | field that the backend sends | field that the frontend announces, if it differs
+#
+# The frontend announces the schema of a query before the query runs, in GetSchema and in Prepare. A
+# client that goes by it cannot read a column that arrives as something else.
+# ArrowFlightResultTypeTest in be/test/format/arrow checks the backend against this file, and
+# FlightResultTypeTest in this module checks the frontend.
+#
+# A type is written as Arrow C++ prints it, an extension type as name(storage type). "not null" marks
+# a field without NULLs, and brackets hold the metadata "doris_type". The session has the time zone
+# Asia/Shanghai. "refused": the backend cannot send the column, the query fails. "nothing": the
+# frontend cannot describe the column, only the result can.
+
+BOOLEAN                              | bool
+TINYINT                              | int8
+SMALLINT                             | int16
+INT                                  | int32
+BIGINT                               | int64
+LARGEINT                             | string [LARGEINT]
+FLOAT                                | float
+DOUBLE                               | double
+# DECIMALV2 always has the same precision and scale, whatever SQL declares.
+DECIMALV2(10, 2)                     | decimal128(27, 9)
+DECIMALV3(9, 2)                      | decimal128(9, 2)
+DECIMALV3(18, 4)                     | decimal128(18, 4)
+DECIMALV3(38, 10)                    | decimal128(38, 10)
+DECIMALV3(76, 20)                    | decimal256(76, 20)
+
+DATEV1                               | string
+DATEV2                               | date32[day]
+DATETIMEV1                           | string
+# The scale decides the unit.
+DATETIMEV2(0)                        | timestamp[s]
+DATETIMEV2(1)                        | timestamp[ms]
+DATETIMEV2(3)                        | timestamp[ms]
+DATETIMEV2(4)                        | timestamp[us]
+DATETIMEV2(6)                        | timestamp[us]
+TIMESTAMPTZ(0)                       | timestamp[s, tz=Asia/Shanghai]
+TIMESTAMPTZ(1)                       | timestamp[ms, tz=Asia/Shanghai]
+TIMESTAMPTZ(3)                       | timestamp[ms, tz=Asia/Shanghai]
+TIMESTAMPTZ(4)                       | timestamp[us, tz=Asia/Shanghai]
+TIMESTAMPTZ(6)                       | timestamp[us, tz=Asia/Shanghai]
+TIMESTAMP_NS                         | timestamp[ns]
+TIME(0)                              | double
+TIME(6)                              | double
+
+CHAR(10)                             | string
+VARCHAR(10)                          | string
+STRING                               | string
+VARBINARY(10)                        | binary
+JSONB                                | string [JSON]
+VARIANT                              | arrow.parquet.variant(struct<metadata: binary not null, value: binary not null>) [VARIANT]
+IPV4                                 | int32 [IPV4]
+IPV6                                 | string [IPV6]
+UUID                                 | arrow.uuid(fixed_size_binary[16]) [UUID]
+BITMAP                               | binary
+HLL                                  | binary
+QUANTILE_STATE                       | binary
+
+# The children carry the metadata, too.
+ARRAY<LARGEINT>                      | list<item: string [LARGEINT]>
+MAP<STRING, INT>                     | map<entries: struct<key: string not null, value: int32> not null>
+STRUCT<a: IPV4, b: TIMESTAMPTZ(3)>   | struct<a: int32 [IPV4], b: timestamp[ms, tz=Asia/Shanghai]>
+ARRAY<MAP<UUID, STRUCT<v: VARIANT>>> | list<item: map<entries: struct<key: arrow.uuid(fixed_size_binary[16]) not null [UUID], value: struct<v: arrow.parquet.variant(struct<metadata: binary not null, value: binary not null>) [VARIANT]>> not null>>
+
+# An aggregate state arrives in the type that the function stores it in, which is text for most of
+# them. The backend cannot send a state of fixed length, and the frontend describes the state of
+# group_concat only. The states in a table are never NULL. Those that a query makes can be, and have
+# NULL after the type here.
+AGG_STATE<group_concat(STRING)>      | string not null
+AGG_STATE<group_concat(STRING)> NULL | string
+AGG_STATE<sum(BIGINT)>               | string not null | nothing
+AGG_STATE<sum(BIGINT)> NULL          | string          | nothing
+AGG_STATE<count(BIGINT)>             | refused         | nothing
+NULL                                 | bool            | nothing
+GEOMETRY                             | refused         | nothing
+GEOGRAPHY                            | refused         | nothing
+FILE                                 | refused         | nothing

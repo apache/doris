@@ -35,7 +35,6 @@ import org.apache.doris.datasource.mvcc.MvccReadSelector;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.systable.SysTable;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -47,6 +46,7 @@ import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.cache.CacheProxy;
 import org.apache.doris.qe.cache.SqlCacheVersionProvider;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -106,7 +106,7 @@ public class SqlCacheContext {
 
     private volatile List<Expr> resultExprs;
     private volatile List<String> colLabels;
-    private volatile List<FieldInfo> fieldInfos;
+    private volatile List<ResultColumn> fieldInfos;
 
     private volatile PUniqueId cacheKeyMd5;
     private volatile ResultSet resultSetInFe;
@@ -579,11 +579,11 @@ public class SqlCacheContext {
         this.colLabels = ImmutableList.copyOf(colLabels);
     }
 
-    public List<FieldInfo> getFieldInfos() {
+    public List<ResultColumn> getFieldInfos() {
         return fieldInfos;
     }
 
-    public void setFieldInfos(List<FieldInfo> fieldInfos) {
+    public void setFieldInfos(List<ResultColumn> fieldInfos) {
         this.fieldInfos = fieldInfos;
     }
 

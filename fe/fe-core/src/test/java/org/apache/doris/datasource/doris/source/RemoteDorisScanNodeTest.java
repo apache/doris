@@ -303,10 +303,10 @@ public class RemoteDorisScanNodeTest {
         RemoteDorisScanNode node = scanNode();
         node.executeFlightSqlQuery(hostAndPort, USER, PASSWORD, "select 1", 10);
 
-        // An Arrow Flight SQL query keeps its coordinator past the statement (deferForArrowFlight):
+        // An Arrow Flight SQL query keeps its coordinator past the statement (BackendResult.needsFrontend):
         // the BE reads the remote query after the statement ended, so the statement's end must not
         // close the session; the coordinator's close does, later.
-        statementContext.handOverScanNodesToDeferredCoordinator(Collections.singletonList(node));
+        statementContext.handOverToDeferredCoordinator(Collections.singletonList(node));
         statementContext.close();
         Assertions.assertTrue(remote.closedSessions.isEmpty());
         Assertions.assertTrue(node.coordinatorMustOutliveDispatch());

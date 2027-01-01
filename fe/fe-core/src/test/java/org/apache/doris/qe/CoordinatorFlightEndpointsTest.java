@@ -17,14 +17,13 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
-import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
 import org.apache.doris.planner.ResultSink;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TUniqueId;
@@ -43,61 +42,54 @@ public class CoordinatorFlightEndpointsTest {
 
     @Test
     public void parallelInstancesShareOneEndpointPerBackend() throws Exception {
-        List<FlightSqlEndpointsLocation> endpoints = endpoints(true, false, 1, 8);
-        Assertions.assertEquals(1, endpoints.size());
-        Assertions.assertEquals(QUERY_ID, endpoints.get(0).getFinstId());
+        List<BackendResult.Part> parts = resultParts(true, ResultDelivery.PULLED, 1, 8);
+        Assertions.assertEquals(1, parts.size());
+        Assertions.assertEquals(QUERY_ID, parts.get(0).resultId());
     }
 
     @Test
     public void parallelEndpointsRetainAllResultBackendsInOrder() throws Exception {
-        List<FlightSqlEndpointsLocation> endpoints = endpoints(true, false, 6, 8);
-        Assertions.assertEquals(6, endpoints.size());
-        for (int i = 0; i < endpoints.size(); i++) {
-            Assertions.assertEquals(QUERY_ID, endpoints.get(i).getFinstId());
+        List<BackendResult.Part> parts = resultParts(true, ResultDelivery.PULLED, 6, 8);
+        Assertions.assertEquals(6, parts.size());
+        for (int i = 0; i < parts.size(); i++) {
+            Assertions.assertEquals(QUERY_ID, parts.get(i).resultId());
             Assertions.assertEquals(new TNetworkAddress("127.0.0.1", 8100 + i),
-                    endpoints.get(i).getResultInternalServiceAddr());
+                    parts.get(i).backend().getBrpcAddress());
         }
     }
 
     @Test
     public void sharedFlightAddressDoesNotMergeDifferentBackends() throws Exception {
-        List<FlightSqlEndpointsLocation> endpoints = endpoints(true, false, 2, 2);
-        Assertions.assertEquals(2, endpoints.size());
-        Assertions.assertEquals(endpoints.get(0).getResultFlightServerAddr(),
-                endpoints.get(1).getResultFlightServerAddr());
-        Assertions.assertNotEquals(endpoints.get(0).getResultInternalServiceAddr(),
-                endpoints.get(1).getResultInternalServiceAddr());
+        List<BackendResult.Part> parts = resultParts(true, ResultDelivery.PULLED, 2, 2);
+        Assertions.assertEquals(2, parts.size());
+        Assertions.assertEquals(parts.get(0).backend().getArrowFlightAddress(),
+                parts.get(1).backend().getArrowFlightAddress());
+        Assertions.assertNotEquals(parts.get(0).backend().getBrpcAddress(),
+                parts.get(1).backend().getBrpcAddress());
     }
 
     @Test
     public void nonParallelEndpointsKeepDistinctInstanceIds() throws Exception {
-        List<FlightSqlEndpointsLocation> endpoints = endpoints(false, false, 1, 2);
-        Assertions.assertEquals(2, endpoints.size());
-        Assertions.assertEquals(new TUniqueId(2, 0), endpoints.get(0).getFinstId());
-        Assertions.assertEquals(new TUniqueId(2, 1), endpoints.get(1).getFinstId());
+        List<BackendResult.Part> parts = resultParts(false, ResultDelivery.PULLED, 1, 2);
+        Assertions.assertEquals(2, parts.size());
+        Assertions.assertEquals(new TUniqueId(2, 0), parts.get(0).resultId());
+        Assertions.assertEquals(new TUniqueId(2, 1), parts.get(1).resultId());
     }
 
+    // This frontend fetches the rows itself, as it does for a query of its own.
     @Test
-    public void localResultDoesNotRequireTokenOrPublishFlightEndpoints() throws Exception {
-        Assertions.assertTrue(endpoints(true, true, 2, 8).isEmpty());
+    public void relayedResultHasNoPartsToPull() throws Exception {
+        Assertions.assertTrue(resultParts(true, ResultDelivery.RELAYED, 2, 8).isEmpty());
     }
 
-    private List<FlightSqlEndpointsLocation> endpoints(boolean parallel, boolean local,
+    private List<BackendResult.Part> resultParts(boolean parallel, ResultDelivery resultDelivery,
             int backendCount, int instancesPerBackend) throws Exception {
-        ConnectContext context = ConnectContext.forFlight("test-peer-identity");
-        if (!local) {
-            Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
-            TokenManager tokens = new TokenManager();
-            tokens.replay(List.of(new TokenManager.TokenEntry("T1", "active")), "T1");
-            Mockito.when(env.getTokenManager()).thenReturn(tokens);
-            context.setEnv(env);
-            // A query's result stays on the backends; the coordinator registers where to pull it.
-            FlightProtocolAdapter.of(context).beforeQuery(context);
-        }
+        ConnectContext context = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
         context.getSessionVariable().setEnableParallelResultSink(parallel);
         CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);
         setContextField(coordinatorContext, "connectContext", context);
         setContextField(coordinatorContext, "dataSink", Mockito.mock(ResultSink.class));
+        setContextField(coordinatorContext, "resultDelivery", resultDelivery);
         PipelineDistributedPlan plan = Mockito.mock(PipelineDistributedPlan.class, Mockito.RETURNS_DEEP_STUBS);
         List<AssignedJob> jobs = new ArrayList<>();
         for (int i = 0; i < backendCount; i++) {
@@ -117,7 +109,7 @@ public class CoordinatorFlightEndpointsTest {
         Coordinator coordinator = Mockito.mock(Coordinator.class, Mockito.CALLS_REAL_METHODS);
         Mockito.doReturn(QUERY_ID).when(coordinator).getQueryId();
         coordinator.processTopSink(coordinatorContext, plan);
-        return context.getFlightSqlEndpointsLocations();
+        return coordinator.getResultParts();
     }
 
     private void setContextField(CoordinatorContext context, String name, Object value) throws Exception {

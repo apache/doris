@@ -20,12 +20,12 @@ package org.apache.doris.nereids;
 import org.apache.doris.analysis.ExplainOptions;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -38,7 +38,7 @@ class NereidsPlannerFeResultTest extends TestWithFeService {
         String originalCloudId = Config.cloud_unique_id;
         String originalZone = connectContext.getSessionVariable().getTimeZone();
         boolean originalFold = connectContext.getSessionVariable().isEnableFoldConstantByBe();
-        MysqlCommand originalCommand = connectContext.getCommand();
+        ClientRequest originalCommand = connectContext.getCommand();
         ConnectContext originalContext = connectContext;
         connectContext = Mockito.spy(originalContext);
         Mockito.doThrow(new ComputeGroupException("No compute group",
@@ -49,7 +49,7 @@ class NereidsPlannerFeResultTest extends TestWithFeService {
         connectContext.setThreadLocalInfo();
         try {
             Config.cloud_unique_id = "fe_result_planning_test";
-            connectContext.setCommand(MysqlCommand.COM_QUERY);
+            connectContext.setCommand(ClientRequest.QUERY);
             connectContext.getSessionVariable().setEnableFoldConstantByBe(false);
             for (String[] boundary : new String[][] {
                     {"+08:00", "9999-12-31 23:59:59+00:00"},

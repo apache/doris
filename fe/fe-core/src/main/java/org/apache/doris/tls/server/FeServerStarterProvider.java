@@ -18,12 +18,13 @@
 package org.apache.doris.tls.server;
 
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.protocol.ClientProtocol;
 
 import java.io.IOException;
 import java.net.ServerSocket;
 
 // FE startup splits at the starter provider boundary. OSS and TLS-enabled builds
-// return different protocol starters while DorisFE and QeService keep a stable
+// return different protocol starters while FrontendBootstrap and QeService keep a stable
 // startup flow.
 public interface FeServerStarterProvider {
     ServerStarter createThriftServerStarter(int port);
@@ -35,7 +36,9 @@ public interface FeServerStarterProvider {
         return createThriftServerStarter(port);
     }
 
-    ServerStarter createMysqlServerStarter(int port, ConnectScheduler scheduler);
-
-    ServerStarter createFlightServerStarter(int port);
+    /**
+     * Creates the server of a client protocol. What {@link ClientProtocol#createServer} returns has no TLS, so a
+     * provider with TLS creates a server of its own for a protocol that uses it.
+     */
+    ServerStarter createClientServerStarter(ClientProtocol protocol, ConnectScheduler scheduler);
 }

@@ -19,7 +19,6 @@ package org.apache.doris.nereids.trees.plans.physical;
 
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.common.util.DebugUtil;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DataTrait;
@@ -39,6 +38,7 @@ import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.InternalService.PCacheValue;
 import org.apache.doris.qe.ResultSet;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -54,7 +54,7 @@ public class PhysicalSqlCache extends PhysicalLeaf
         implements SqlCache, TreeStringPlan, ComputeResultSet, BlockFuncDepsPropagation {
     private final TUniqueId queryId;
     private final List<String> columnLabels;
-    private final List<FieldInfo> fieldInfos;
+    private final List<ResultColumn> fieldInfos;
     private final List<Expr> resultExprs;
     private final Optional<ResultSet> resultSet;
     private final List<InternalService.PCacheValue> cacheValues;
@@ -63,7 +63,7 @@ public class PhysicalSqlCache extends PhysicalLeaf
 
     /** PhysicalSqlCache */
     public PhysicalSqlCache(TUniqueId queryId,
-            List<String> columnLabels, List<FieldInfo> fieldInfos, List<Expr> resultExprs,
+            List<String> columnLabels, List<ResultColumn> fieldInfos, List<Expr> resultExprs,
             Optional<ResultSet> resultSet, List<InternalService.PCacheValue> cacheValues,
             String backendAddress, String planBody) {
         super(PlanType.PHYSICAL_SQL_CACHE, Optional.empty(),
@@ -98,7 +98,7 @@ public class PhysicalSqlCache extends PhysicalLeaf
         return columnLabels;
     }
 
-    public List<FieldInfo> getFieldInfos() {
+    public List<ResultColumn> getFieldInfos() {
         return fieldInfos;
     }
 

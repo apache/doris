@@ -19,168 +19,17 @@
 
 #include <gen_cpp/Data_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
-#include <gen_cpp/internal_service.pb.h>
 
 #include <utility>
 
 #include "common/cast_set.h"
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
-#include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 
 namespace doris {
-
-void GetArrowResultBatchCtx::on_failure(const Status& status) {
-    DCHECK(!status.ok()) << "status is ok, errmsg=" << status;
-    status.to_protobuf(_result->mutable_status());
-    _done->Run();
-}
-
-void GetArrowResultBatchCtx::on_close(int64_t packet_seq, int64_t /* returned_rows */) {
-    Status status;
-    status.to_protobuf(_result->mutable_status());
-    _result->set_packet_seq(packet_seq);
-    _result->set_eos(true);
-    _done->Run();
-}
-
-Status GetArrowResultBatchCtx::on_data(const std::shared_ptr<Block>& block,
-                                       const int64_t packet_seq, ResultBlockBufferBase* buffer) {
-    if (_result != nullptr) {
-        auto* arrow_buffer = assert_cast<ArrowFlightResultBlockBuffer*>(buffer);
-        size_t uncompressed_bytes = 0, compressed_bytes = 0;
-        int64_t compressed_time = 0;
-        SCOPED_TIMER(arrow_buffer->_serialize_batch_ns_timer);
-        auto status =
-                block->serialize(arrow_buffer->_be_exec_version, _result->mutable_block(),
-                                 &uncompressed_bytes, &compressed_bytes, &compressed_time,
-                                 arrow_buffer->_fragment_transmission_compression_type, false);
-        // The waiter is no longer queued. A failed serialization must still complete this RPC.
-        if (!status.ok()) {
-            _result->clear_block();
-            on_failure(status);
-            return status;
-        }
-        COUNTER_UPDATE(arrow_buffer->_uncompressed_bytes_counter, uncompressed_bytes);
-        COUNTER_UPDATE(arrow_buffer->_compressed_bytes_counter, compressed_bytes);
-        _result->set_packet_seq(packet_seq);
-        _result->set_eos(false);
-        if (packet_seq == 0) {
-            _result->set_timezone(arrow_buffer->_timezone);
-        }
-    } else {
-        _result->set_empty_batch(true);
-        _result->set_packet_seq(packet_seq);
-        _result->set_eos(false);
-    }
-    Status st = Status::OK();
-    /// The size limit of proto buffer message is 2G
-    if (_result->ByteSizeLong() > _max_msg_size) {
-        st = Status::InternalError("Message size exceeds 2GB: {}", _result->ByteSizeLong());
-        _result->clear_block();
-    }
-    st.to_protobuf(_result->mutable_status());
-
-    _done->Run();
-    return Status::OK();
-}
-
-Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* arrow_schema) {
-    std::lock_guard<std::mutex> lock(_lock);
-    if (!_status.ok()) {
-        return _status;
-    }
-
-    // normal path end
-    if (_arrow_schema != nullptr) {
-        *arrow_schema = _arrow_schema;
-        return Status::OK();
-    }
-
-    if (_is_close) {
-        return Status::RuntimeError(fmt::format("Closed ()", print_id(_fragment_id)));
-    }
-    return Status::InternalError(fmt::format("Get Arrow Schema Abnormal Ending (), ()",
-                                             print_id(_fragment_id), _status));
-}
-
-ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, RuntimeState* state,
-                                                           std::shared_ptr<arrow::Schema> schema,
-                                                           int buffer_size)
-        : ResultBlockBuffer<GetArrowResultBatchCtx>(id, state, buffer_size),
-          _arrow_schema(std::move(schema)),
-          _profile("ResultBlockBuffer " + print_id(_fragment_id)),
-          _timezone_obj(state->timezone_obj()),
-          _query_id(state->query_id()),
-          _query_ctx(state->get_query_ctx() ? state->get_query_ctx()->weak_from_this()
-                                            : std::weak_ptr<QueryContext> {}) {
-    _serialize_batch_ns_timer = ADD_TIMER(&_profile, "SerializeBatchNsTime");
-    _uncompressed_bytes_counter = ADD_COUNTER(&_profile, "UncompressedBytes", TUnit::BYTES);
-    _compressed_bytes_counter = ADD_COUNTER(&_profile, "CompressedBytes", TUnit::BYTES);
-}
-
-void ArrowFlightResultBlockBuffer::cancel_query(const Status& reason) {
-    cancel(reason);
-    // The result buffer can be keyed by a fragment instance id rather than the query id.
-    // Keep only a weak query reference, and cancel outside the buffer/map locks.
-    if (auto query_ctx = _query_ctx.lock()) {
-        query_ctx->cancel(reason);
-    }
-}
-
-Status ArrowFlightResultBlockBuffer::get_arrow_batch(std::shared_ptr<Block>* result, bool* eos) {
-    *result = nullptr;
-    *eos = false;
-    std::unique_lock<std::mutex> l(_lock);
-    Defer defer {[&]() { _update_dependency(); }};
-    if (!_status.ok()) {
-        return _status;
-    }
-
-    if (!_arrow_data_arrival.wait_for(l, std::chrono::milliseconds(20), [&] {
-            return !_result_batch_queue.empty() || !_status.ok() || _is_close;
-        })) {
-        // Let the reader check RPC cancellation without treating an empty wait as EOF.
-        return Status::OK();
-    }
-
-    if (!_status.ok()) {
-        return _status;
-    }
-
-    if (!_result_batch_queue.empty()) {
-        *result = std::move(_result_batch_queue.front());
-        _result_batch_queue.pop_front();
-
-        for (auto it : _instance_rows_in_queue.front()) {
-            _instance_rows[it.first] -= it.second;
-        }
-        _instance_rows_in_queue.pop_front();
-        _packet_num++;
-        return Status::OK();
-    }
-
-    // normal path end
-    if (_is_close) {
-        *eos = true;
-        if (!_status.ok()) {
-            return _status;
-        }
-        std::stringstream ss;
-        _profile.pretty_print(&ss);
-        LOG(INFO) << fmt::format(
-                "ResultBlockBuffer finished, fragment_id={}, is_close={}, is_cancelled={}, "
-                "packet_num={}, peak_memory_usage={}, profile={}",
-                print_id(_fragment_id), _is_close, !_status.ok(), _packet_num,
-                _mem_tracker->peak_consumption(), ss.str());
-        return Status::OK();
-    }
-    return Status::InternalError(
-            fmt::format("Get Arrow Batch Abnormal Ending (), ()", print_id(_fragment_id), _status));
-}
 
 VArrowFlightResultWriter::VArrowFlightResultWriter(std::shared_ptr<ResultBlockBufferBase> sinker,
                                                    const VExprContextSPtrs& output_vexpr_ctxs,

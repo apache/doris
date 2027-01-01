@@ -19,16 +19,19 @@
 
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_split.h>
+#include <fmt/format.h>
 #include <gen_cpp/HeartbeatService_types.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/config.h"
 #include "runtime/cluster_info.h"
+#include "testutil/protocol_sample.h"
 #include "testutil/test_config.h"
 
 namespace doris::flight {
@@ -156,6 +159,37 @@ TEST_F(FlightTicketTest, AcceptsLegacyAndSignedTicketsDuringUpgrade) {
     EXPECT_TRUE(decode(body + "&c2VsZWN0IDE=").ok());
     EXPECT_TRUE(decode("1-2&::1&8060&").ok());
     EXPECT_FALSE(decode("1-2&::1&bad-port&").ok());
+}
+
+// The frontend makes these tickets: its FlightTicketFormatTest compares them with the same file.
+TEST_F(FlightTicketTest, ReadsTheTicketsOfTheFrontend) {
+    const auto lines = test::read_protocol_sample(
+            "fe/fe-client-protocol-flight-sql/src/test/resources/protocol-golden/"
+            "flight-tickets.txt");
+    // What the next ticket was made from. The token and the times come first and hold for all.
+    std::map<std::string, std::string> made_from;
+    int tickets = 0;
+    for (const std::string& line : lines) {
+        const std::pair<std::string, std::string> field =
+                absl::StrSplit(line, absl::MaxSplits(": ", 1));
+        if (field.first != "ticket") {
+            made_from[field.first] = field.second;
+            continue;
+        }
+        SCOPED_TRACE(field.second);
+        cluster.cluster_id = std::stoi(made_from["cluster"]);
+        publish({entry(made_from["token id"], made_from["token"])});
+        const auto result = decode(field.second, std::stoll(made_from["issued"]));
+        ASSERT_TRUE(result.ok()) << result.status();
+        const QueryStatement& statement = **result;
+        EXPECT_EQ(fmt::format("{} {}", statement.query_id.hi, statement.query_id.lo),
+                  made_from["id"]);
+        EXPECT_EQ(statement.result_addr.hostname, made_from["host"]);
+        EXPECT_EQ(std::to_string(statement.result_addr.port), made_from["port"]);
+        EXPECT_TRUE(decode(field.second, std::stoll(made_from["expires"])).ok());
+        ++tickets;
+    }
+    EXPECT_GT(tickets, 0);
 }
 
 } // namespace doris::flight

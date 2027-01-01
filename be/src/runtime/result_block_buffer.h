@@ -17,13 +17,10 @@
 
 #pragma once
 
-#include <arrow/type.h>
-#include <cctz/time_zone.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/Types_types.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <list>
@@ -34,22 +31,11 @@
 #include "common/status.h"
 #include "runtime/runtime_state.h"
 
-namespace google::protobuf {
-class Closure;
-} // namespace google::protobuf
-
-namespace brpc {
-class Controller;
-}
-
 namespace doris {
 
 class Dependency;
 
-class GetArrowResultBatchCtx;
 class Block;
-
-class PFetchDataResult;
 
 class ResultBlockBufferBase {
 public:
@@ -71,6 +57,9 @@ public:
     // it equals fragment_instance_id.
     [[nodiscard]] virtual const TUniqueId& buffer_id() const = 0;
 
+    // The query that fills this buffer.
+    [[nodiscard]] virtual const TUniqueId& query_id() const = 0;
+
     [[nodiscard]] virtual std::shared_ptr<MemTrackerLimiter> mem_tracker() = 0;
     virtual void set_dependency(const TUniqueId& id,
                                 std::shared_ptr<Dependency> result_sink_dependency) = 0;
@@ -91,20 +80,25 @@ public:
     void cancel(const Status& reason) override;
 
     [[nodiscard]] const TUniqueId& buffer_id() const override { return _fragment_id; }
+    [[nodiscard]] const TUniqueId& query_id() const override { return _query_id; }
     [[nodiscard]] std::shared_ptr<MemTrackerLimiter> mem_tracker() override { return _mem_tracker; }
     void set_dependency(const TUniqueId& id,
                         std::shared_ptr<Dependency> result_sink_dependency) override;
 
 protected:
-    friend class GetArrowResultBatchCtx;
     ResultBlockBuffer(RuntimeState* state)
             : ResultBlockBuffer<ResultCtxType>(TUniqueId(), state, 0) {}
     void _update_dependency();
+    // Called with _lock held when there is something new to read: a batch, the end, or an error.
+    // This class answers the RPCs in _waiting_rpc. A subclass whose readers block a thread wakes
+    // them here.
+    virtual void _wake_blocked_readers() {}
 
     using ResultQueue = std::list<std::shared_ptr<InBlockType>>;
 
-    // result's query id
+    // see buffer_id()
     TUniqueId _fragment_id;
+    const TUniqueId _query_id;
     bool _is_close;
     Status _status;
     // Producer. blocking queue for result batch waiting to sent to FE by _waiting_rpc.
@@ -116,9 +110,6 @@ protected:
     // Determine whether to merge multiple batches based on the size of each batch to avoid getting an excessively large batch after merging.
     size_t _last_batch_bytes = 0;
 
-    // get arrow flight result is a sync method, need wait for data ready and return result.
-    // TODO, waiting for data will block pipeline, so use a request pool to save requests waiting for data.
-    std::condition_variable _arrow_data_arrival;
     // Consumer. RPCs which FE waiting for result. when _fe_result_batch_queue filled, the rpc could be sent.
     std::deque<std::shared_ptr<ResultCtxType>> _waiting_rpc;
 

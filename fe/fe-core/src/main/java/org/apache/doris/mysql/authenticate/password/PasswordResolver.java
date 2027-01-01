@@ -17,33 +17,20 @@
 
 package org.apache.doris.mysql.authenticate.password;
 
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.mysql.authenticate.CredentialExchange;
 
 import java.io.IOException;
 import java.util.Optional;
 
+/** Gets the credential that an authenticator needs from the client that is logging in. */
 public interface PasswordResolver {
     // TODO(authentication): rename this interface to CredentialResolver after legacy
     // password-only authenticators are migrated.
-    Optional<Password> resolvePassword(ConnectContext context, MysqlChannel channel,
-            MysqlSerializer serializer,
-            MysqlAuthPacket authPacket,
-            MysqlHandshakePacket handshakePacket) throws IOException;
 
-    default Optional<AuthenticateRequest> resolveAuthenticateRequest(String userName, ConnectContext context,
-            MysqlChannel channel, MysqlSerializer serializer, MysqlAuthPacket authPacket,
-            MysqlHandshakePacket handshakePacket) throws IOException {
-        return resolvePassword(context, channel, serializer, authPacket, handshakePacket)
-                .map(password -> AuthenticateRequest.builder()
-                        .userName(userName)
-                        .password(password)
-                        .remoteHost(channel.getRemoteIp())
-                        .clientType("mysql")
-                        .build());
-    }
+    /**
+     * @return empty if the login is over, because the client is gone or has been told that it cannot log in
+     */
+    Optional<AuthenticateRequest> resolveAuthenticateRequest(String userName, CredentialExchange exchange)
+            throws IOException;
 }

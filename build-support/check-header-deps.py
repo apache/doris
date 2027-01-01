@@ -60,10 +60,10 @@ import re
 import sys
 
 INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
-# Generated headers are conventionally angle-included; they never include project
-# headers back, so capturing the edge (without resolving it) is enough to let a
-# rule name a gen_cpp header as a forbidden target.
-GEN_INCLUDE = re.compile(r"^\s*#\s*include\s+<(gen_cpp/[^>]+)>")
+# Generated headers and those of the Arrow Flight SQL library are conventionally
+# angle-included; they never include project headers back, so capturing the edge
+# (without resolving it) is enough to let a rule name one as a forbidden target.
+ANGLE_INCLUDE = re.compile(r"^\s*#\s*include\s+<((?:gen_cpp|arrow/flight/sql)/[^>]+)>")
 SOURCE_ROOTS = ("be/src", "be/test")
 INCLUDE_ROOT = "be/src"
 
@@ -138,6 +138,27 @@ RULES = [
         "storage/index/inverted/query/engine/",
         set(),
         "the SNII format implements the query SPI without including the engine",
+    ),
+    *[
+        (
+            f"{layer}/",
+            server,
+            set(),
+            "Arrow Flight SQL is one of the protocols clients connect with, and its "
+            "server is built on top of these layers; only the startup code in service/ "
+            "knows it. A path back ties the query engine, and with it every other "
+            "protocol, to that server",
+        )
+        for layer in ("core", "exec", "format", "format_v2", "runtime", "udf")
+        for server in ("service/arrow_flight/", "arrow/flight/sql/")
+    ],
+    (
+        "runtime/",
+        "exec/sink/writer/",
+        set(),
+        "the result writers in exec/ fill the result buffers in runtime/, not the "
+        "other way round; what both need, such as how a protocol answers a read, "
+        "belongs in runtime/ with the buffer",
     ),
     (
         "runtime/exec_env.h",
@@ -456,12 +477,12 @@ RULES = [
 ]
 
 # Third-party bans, (header, banned include, why). The include graph above only
-# follows quoted project includes and <gen_cpp/...>, so forbidden *third-party*
-# edges get their own single-file check: the named header must not include the
-# banned spelling (a trailing '/' bans the whole directory, otherwise the match
-# is exact; angle and quoted forms are both caught). These are headers whose
-# formatting/queueing bodies were deliberately moved out of line -- the ban keeps
-# the heavy third-party template machinery from re-entering every includer.
+# follows quoted includes, <gen_cpp/...> and <arrow/flight/sql/...>, so all other
+# *third-party* edges get their own single-file check: the named header must not
+# include the banned spelling (a trailing '/' bans the whole directory, otherwise
+# the match is exact; angle and quoted forms are both caught). These are headers
+# whose formatting/queueing bodies were deliberately moved out of line -- the ban
+# keeps the heavy third-party template machinery from re-entering every includer.
 # (header, banned include spelling or prefix, why). A header ending in "/" names
 # every header under it; a banned spelling ending in "/" bans the whole subtree.
 ANGLE_BANS = [
@@ -658,7 +679,7 @@ def load_includes():
                     includes[path] = [
                         match.group(1)
                         for match in (
-                            INCLUDE.match(line) or GEN_INCLUDE.match(line)
+                            INCLUDE.match(line) or ANGLE_INCLUDE.match(line)
                             for line in handle
                         )
                         if match

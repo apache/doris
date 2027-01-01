@@ -17,9 +17,7 @@
 
 package org.apache.doris.qe;
 
-import org.apache.doris.mysql.MysqlEofPacket;
-import org.apache.doris.mysql.MysqlErrPacket;
-import org.apache.doris.mysql.MysqlOkPacket;
+import org.apache.doris.qe.QueryState.MysqlStateType;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -28,15 +26,15 @@ public class QueryStateTest {
     @Test
     public void testNormal() {
         QueryState state = new QueryState();
-        Assertions.assertTrue(state.toResponsePacket() instanceof MysqlOkPacket);
+        Assertions.assertEquals(MysqlStateType.OK, state.getStateType());
         state.setEof();
-        Assertions.assertTrue(state.toResponsePacket() instanceof MysqlEofPacket);
+        Assertions.assertEquals(MysqlStateType.EOF, state.getStateType());
         state.setError("abc");
-        Assertions.assertTrue(state.toResponsePacket() instanceof MysqlErrPacket);
+        Assertions.assertEquals(MysqlStateType.ERR, state.getStateType());
         Assertions.assertEquals("abc", state.getErrorMessage());
 
         state.reset();
-        Assertions.assertTrue(state.toResponsePacket() instanceof MysqlOkPacket);
+        Assertions.assertEquals(MysqlStateType.OK, state.getStateType());
 
     }
 

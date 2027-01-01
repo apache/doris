@@ -18,7 +18,7 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.mysql.MysqlPassword;
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.base.Strings;

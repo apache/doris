@@ -34,7 +34,6 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.foundation.format.FormatOptions;
-import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
@@ -99,6 +98,7 @@ import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.qe.cache.CacheAnalyzer;
+import org.apache.doris.qe.protocol.ResultColumn;
 import org.apache.doris.statistics.query.QueryStatsRecorder;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TQueryCacheParam;
@@ -895,7 +895,7 @@ public class NereidsPlanner extends Planner {
         // set output exprs
         logicalPlanAdapter.setResultExprs(root.getOutputExprs());
         ArrayList<String> columnLabels = Lists.newArrayListWithExpectedSize(physicalPlan.getOutput().size());
-        List<FieldInfo> fieldInfos = Lists.newArrayListWithExpectedSize(physicalPlan.getOutput().size());
+        List<ResultColumn> fieldInfos = Lists.newArrayListWithExpectedSize(physicalPlan.getOutput().size());
         for (NamedExpression output : physicalPlan.getOutput()) {
             Optional<Column> column = Optional.empty();
             Optional<TableIf> table = Optional.empty();
@@ -905,7 +905,7 @@ public class NereidsPlanner extends Planner {
                 table = slotReference.getOneLevelTable();
             }
             columnLabels.add(output.getName());
-            FieldInfo fieldInfo = new FieldInfo(
+            ResultColumn fieldInfo = new ResultColumn(
                     table.isPresent() ? (table.get().getDatabase() != null
                             ? table.get().getDatabase().getFullName() : "") : "",
                     !output.getQualifier().isEmpty() ? output.getQualifier().get(output.getQualifier().size() - 1)

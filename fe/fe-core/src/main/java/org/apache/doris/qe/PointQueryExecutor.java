@@ -34,7 +34,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -43,6 +42,7 @@ import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.InternalService.KeyTuple;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.rpc.TCustomProtocolFactory;
@@ -325,7 +325,7 @@ public class PointQueryExecutor implements CoordInterface {
             Preconditions.checkNotNull(shortCircuitQueryContext.serializedDescTable);
 
             boolean allowLightweight = Config.enable_lightweight_lookup_request
-                    && ConnectContext.get().command == MysqlCommand.COM_STMT_EXECUTE
+                    && ConnectContext.get().command.kind() == ClientRequest.Kind.EXECUTE
                     && shortCircuitQueryContext.cacheID != null;
 
             includeQueryContext = !allowLightweight;
@@ -417,7 +417,7 @@ public class PointQueryExecutor implements CoordInterface {
         InternalService.PTabletKeyLookupRequest.Builder requestBuilder
                 = InternalService.PTabletKeyLookupRequest.newBuilder()
                 .setTabletId(tabletID)
-                .setIsBinaryRow(ConnectContext.get().command == MysqlCommand.COM_STMT_EXECUTE);
+                .setIsBinaryRow(ConnectContext.get().command.kind() == ClientRequest.Kind.EXECUTE);
 
         if (includeQueryContext) {
             requestBuilder.setDescTbl(shortCircuitQueryContext.serializedDescTable)
@@ -437,7 +437,7 @@ public class PointQueryExecutor implements CoordInterface {
         // Only set cacheID for prepared statement execute phase,
         // otherwise leading to many redundant cost in BE side
         if (shortCircuitQueryContext.cacheID != null
-                && ConnectContext.get().command == MysqlCommand.COM_STMT_EXECUTE) {
+                && ConnectContext.get().command.kind() == ClientRequest.Kind.EXECUTE) {
             InternalService.UUID.Builder uuidBuilder = InternalService.UUID.newBuilder();
             uuidBuilder.setUuidHigh(shortCircuitQueryContext.cacheID.getMostSignificantBits());
             uuidBuilder.setUuidLow(shortCircuitQueryContext.cacheID.getLeastSignificantBits());

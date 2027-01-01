@@ -17,18 +17,28 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.proto.Types.PUniqueId;
+import org.apache.doris.qe.cache.CacheAnalyzer;
+import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.List;
 import java.util.UUID;
 
 public class SqlCacheTest extends TestWithFeService {
@@ -60,6 +70,49 @@ public class SqlCacheTest extends TestWithFeService {
         );
         PUniqueId key3 = cacheContext3.doComputeCacheKeyMd5(ImmutableSet.of(), sessionVariable);
         Assertions.assertNotEquals(key1, key3);
+    }
+
+    // The cache keeps rows in the text format of a plain query, which is not what a prepared statement answers with.
+    @Test
+    public void testPreparedStatementsNeitherReadNorFillTheCache() throws Exception {
+        String sql = "select 300";
+        MetricRepo.init();
+        NereidsSqlCacheManager cacheManager = Env.getCurrentEnv().getSqlCacheManager();
+        CacheAnalyzer analyzer = Mockito.mock(CacheAnalyzer.class);
+        Mockito.when(analyzer.getCache()).thenReturn(Mockito.mock(SqlCache.class));
+        Mockito.when(analyzer.getScanTables()).thenReturn(List.of());
+        connectContext.getSessionVariable().setEnableSqlCache(true);
+        try {
+            for (FakeClientRequest request : FakeClientRequest.values()) {
+                int cached = request == FakeClientRequest.PREPARE || request == FakeClientRequest.EXECUTE ? 0 : 1;
+                connectContext.setCommand(ClientRequest.QUERY);
+                cacheManager.getSqlCaches().invalidateAll();
+                executeNereidsSql(sql);
+                Assertions.assertEquals(1, cacheManager.getSqlCaches().asMap().size());
+
+                connectContext.setCommand(request);
+                StatementContext statementContext = connectContext.getStatementContext();
+                Assertions.assertEquals(cached == 1, cacheManager.tryParseSql(connectContext, sql).isPresent(),
+                        request.name());
+                long searches = MetricRepo.COUNTER_SQL_SQL_CACHE_TOTAL_SEARCH_TIMES.getValue();
+                List<StatementBase> statements = Deencapsulation.invoke(new ConnectProcessor(connectContext) {},
+                        "parseFromSqlCache", sql);
+                Assertions.assertEquals(cached == 1, statements != null, request.name());
+                Assertions.assertEquals(cached, MetricRepo.COUNTER_SQL_SQL_CACHE_TOTAL_SEARCH_TIMES.getValue() - searches,
+                        request.name());
+
+                connectContext.setStatementContext(statementContext);
+                cacheManager.getSqlCaches().invalidateAll();
+                cacheManager.tryAddFeSqlCache(connectContext, sql);
+                Assertions.assertEquals(cached, cacheManager.getSqlCaches().asMap().size(), request.name());
+                cacheManager.getSqlCaches().invalidateAll();
+                cacheManager.tryAddBeCache(connectContext, sql, analyzer);
+                Assertions.assertEquals(cached, cacheManager.getSqlCaches().asMap().size(), request.name());
+            }
+        } finally {
+            connectContext.setCommand(ClientRequest.IDLE);
+            cacheManager.getSqlCaches().invalidateAll();
+        }
     }
 
     @Test

@@ -272,6 +272,8 @@ file_changed_be_ut() {
             [[ "${af}" == 'thirdparty'* ]] ||
             [[ "${af}" == 'bin/start_be.sh' ]] ||
             [[ "${af}" == 'bin/stop_be.sh' ]] ||
+            # Unit tests of the backend read these files, too.
+            [[ "${af}" == 'fe/'*'/src/test/resources/protocol-golden/'* ]] ||
             [[ "${af}" == 'run-be-ut.sh' ]]; then
             echo "be-ut related file changed, return need" && return 0
         fi

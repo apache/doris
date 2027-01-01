@@ -27,7 +27,7 @@
 #include "core/data_type/define_primitive_type.h"
 #include "exec/sink/writer/result_writer.h"
 #include "exprs/vexpr_fwd.h"
-#include "runtime/result_block_buffer.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/runtime_profile.h"
 #include "util/mysql_row_buffer.h"
 
@@ -35,34 +35,6 @@ namespace doris {
 class RuntimeState;
 
 class Block;
-
-class GetResultBatchCtx {
-public:
-    using ResultType = TFetchDataResult;
-    ENABLE_FACTORY_CREATOR(GetResultBatchCtx)
-    GetResultBatchCtx(PFetchDataResult* result, google::protobuf::Closure* done)
-            : _result(result), _done(done) {}
-#ifdef BE_TEST
-    GetResultBatchCtx() = default;
-#endif
-    MOCK_FUNCTION ~GetResultBatchCtx() = default;
-    MOCK_FUNCTION void on_failure(const Status& status);
-    MOCK_FUNCTION void on_close(int64_t packet_seq, int64_t returned_rows = 0);
-    MOCK_FUNCTION Status on_data(const std::shared_ptr<TFetchDataResult>& t_result,
-                                 int64_t packet_seq, ResultBlockBufferBase* buffer);
-
-private:
-#ifndef BE_TEST
-    const int32_t _max_msg_size = std::numeric_limits<int32_t>::max();
-#else
-    int32_t _max_msg_size = std::numeric_limits<int32_t>::max();
-#endif
-
-    PFetchDataResult* _result = nullptr;
-    google::protobuf::Closure* _done = nullptr;
-};
-
-using MySQLResultBlockBuffer = ResultBlockBuffer<GetResultBatchCtx>;
 
 class VMysqlResultWriter final : public ResultWriter {
 public:

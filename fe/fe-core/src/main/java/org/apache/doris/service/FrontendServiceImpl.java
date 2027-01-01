@@ -20,7 +20,6 @@ package org.apache.doris.service;
 import org.apache.doris.analysis.PartitionExprUtil;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
 import org.apache.doris.auth.certificate.CertificateAuthDecision;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthFactory;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthService;
@@ -131,13 +130,13 @@ import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.HttpStreamParams;
 import org.apache.doris.qe.MasterCatalogExecutor;
 import org.apache.doris.qe.MasterOpExecutor;
-import org.apache.doris.qe.MysqlConnectProcessor;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.statistics.analysis.AnalysisManager;
@@ -1149,7 +1148,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TStatus cancelFlightQuery(TUniqueId resultId) throws TException {
-        return FlightSqlQueryCancellation.INSTANCE.cancel(resultId);
+        return RemoteResultCancellation.INSTANCE.cancel(resultId);
     }
 
     @Override
@@ -1234,11 +1233,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return shortcut;
         }
         logForwardRequest(params);
-        ConnectContext context = createForwardContext(params, requester);
-        // createForwardContext() always builds a MySQL proxy context: the master replays the
-        // forwarded statement over a ProxyMysqlChannel and hands the packets back to the
-        // origin FE, whatever protocol the client is speaking there.
-        ConnectProcessor processor = new MysqlConnectProcessor(context);
+        ConnectProcessor processor = exeEnv.getClientProtocols().newForwardReplay(params.getSessionId());
+        ConnectContext context = processor.getConnectContext();
+        initForwardContext(context, params, requester);
         Runnable clearCallback = registerProxyQuery(params, context);
         try {
             return executeForward(params, context, processor);
@@ -1378,8 +1375,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
     }
 
-    private ConnectContext createForwardContext(TMasterOpRequest params, Frontend requester) {
-        ConnectContext context = ConnectContext.forMysqlProxy(params.getSessionId());
+    private void initForwardContext(ConnectContext context, TMasterOpRequest params, Frontend requester) {
         // Set current connected FE to the client address, so that we can know where
         // this request come from.
         context.setCurrentConnectedFEIp(params.getClientNodeHost());
@@ -1388,7 +1384,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (Config.isCloudMode() && !Strings.isNullOrEmpty(params.getCloudCluster())) {
             context.setCloudCluster(params.getCloudCluster());
         }
-        return context;
     }
 
     private Runnable registerProxyQuery(TMasterOpRequest params, ConnectContext context) {

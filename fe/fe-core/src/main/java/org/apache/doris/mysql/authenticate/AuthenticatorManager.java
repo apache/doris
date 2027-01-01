@@ -31,11 +31,6 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.ClassLoaderUtils;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlProto;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.authenticate.integration.AuthenticationIntegrationAuthenticator;
 import org.apache.doris.mysql.authenticate.password.ClearPassword;
 import org.apache.doris.mysql.authenticate.password.Password;
@@ -62,7 +57,8 @@ import java.util.Properties;
 import java.util.ServiceLoader;
 
 /**
- * Shared login strategy with a MySQL adapter for the legacy credential exchanges and error packets.
+ * Login strategy that the client protocols share. A protocol either has the credential when it calls, or gives the
+ * strategy a {@link CredentialExchange} to get it with.
  *
  * <p>The compatibility rules are:
  * <ul>
@@ -73,7 +69,6 @@ import java.util.ServiceLoader;
  */
 public class AuthenticatorManager {
     private static final Logger LOG = LogManager.getLogger(AuthenticatorManager.class);
-    private static final String OIDC_CLIENT_PLUGIN_NAME = "authentication_openid_connect_client";
     static final String OPERATIONAL_AUTHENTICATION_FAILURE_MESSAGE =
             "Authentication failed because no configured authentication method succeeded due to service "
                     + "or configuration issues; check FE logs for details";
@@ -83,8 +78,6 @@ public class AuthenticatorManager {
     private static volatile Authenticator defaultAuthenticator = null;
     private static volatile Authenticator authTypeAuthenticator = null;
     private static volatile String authTypeIdentifier = null;
-    private final MysqlAuthPacketCredentialExtractor authPacketCredentialExtractor =
-            new MysqlAuthPacketCredentialExtractor();
 
     public AuthenticatorManager(String type) {
         String normalizedType = normalizeAuthTypeIdentifier(type);
@@ -173,33 +166,29 @@ public class AuthenticatorManager {
 
     public boolean authenticate(ConnectContext context,
                                 String userName,
-                                MysqlChannel channel,
-                                MysqlSerializer serializer,
-                                MysqlAuthPacket authPacket,
-                                MysqlHandshakePacket handshakePacket) throws IOException {
+                                CredentialExchange exchange) throws IOException {
 
-        String remoteIp = context.getMysqlChannel().getRemoteIp();
+        String remoteIp = exchange.remoteIp();
         CertificateAuthDecision certDecision = CERT_RUNTIME_AUTH_SERVICE.authenticateLive(
-                userName, remoteIp, channel.getClientCertificate());
+                userName, remoteIp, exchange.clientCertificate());
         if (certDecision.isReject()) {
             context.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR,
                     certDecision.getErrorMessage() == null ? "TLS certificate verification failed"
                             : certDecision.getErrorMessage());
-            MysqlProto.sendResponsePacket(context);
+            exchange.sendOutcome();
             return false;
         }
         if (certDecision.shouldSkipPasswordVerification()
                 && Env.getCurrentEnv().getAuth().getAuthenticationBinding(userName, remoteIp) == null) {
-            return finishSuccessfulAuthentication(context, remoteIp,
+            return finishSuccessfulAuthentication(context, exchange, remoteIp,
                     new AuthenticateResponse(true, certDecision.getUserIdentity()), false);
         }
         UserIdentity preferredUserIdentity = certDecision.isVerified() ? certDecision.getUserIdentity() : null;
 
-        LoginCredentials credentials = new LoginCredentials(channel.isSslMode(),
-                authenticator -> resolveAuthenticateRequest(authenticator, userName, context, channel, serializer,
-                        authPacket, handshakePacket),
-                (authenticator, primary) -> resolveAuthenticationChainRequest(authenticator, primary, context,
-                        userName, channel, serializer, authPacket, handshakePacket));
+        LoginCredentials credentials = new LoginCredentials(exchange.isSecure(),
+                authenticator -> authenticator.getPasswordResolver().resolveAuthenticateRequest(userName, exchange),
+                (authenticator, primary) -> resolveAuthenticationChainRequest(authenticator, primary, userName,
+                        exchange));
         LoginResult result = authenticate(userName, remoteIp, preferredUserIdentity, credentials);
         if (result.status() == LoginStatus.NO_REQUEST) {
             return false;
@@ -207,17 +196,18 @@ public class AuthenticatorManager {
         if (result.status() == LoginStatus.AUTHENTICATOR_TLS_REQUIRED) {
             context.getState().setError(ErrorCode.ERR_SECURE_TRANSPORT_REQUIRED,
                     AuthenticationTransportPolicy.SECURE_TRANSPORT_REQUIRED);
-            MysqlProto.sendResponsePacket(context);
+            exchange.sendOutcome();
             return false;
         }
         if (result.status() == LoginStatus.TOKEN_TLS_REQUIRED) {
             setInsecureOidcTransportError(context);
         }
         if (result.response() != null) {
-            return finishSuccessfulAuthentication(context, result.remoteIp(), result.response(),
+            return finishSuccessfulAuthentication(context, exchange, result.remoteIp(), result.response(),
                     result.status() == LoginStatus.CHAIN_SUCCESS);
         }
-        return reportAuthenticationFailure(context, userName, result.remoteIp(), result.password(), result.failures());
+        return reportAuthenticationFailure(context, exchange, userName, result.remoteIp(), result.password(),
+                result.failures());
     }
 
     /**
@@ -381,17 +371,6 @@ public class AuthenticatorManager {
         context.setSessionContext(SessionContext.of(response.getDelegatedCredential()));
     }
 
-    private Optional<AuthenticateRequest> resolveAuthenticateRequest(Authenticator authenticator,
-            String userName,
-            ConnectContext context,
-            MysqlChannel channel,
-            MysqlSerializer serializer,
-            MysqlAuthPacket authPacket,
-            MysqlHandshakePacket handshakePacket) throws IOException {
-        return authenticator.getPasswordResolver().resolveAuthenticateRequest(userName, context, channel, serializer,
-                authPacket, handshakePacket);
-    }
-
     private AuthenticateResponse authenticateWith(Authenticator authenticator,
             AuthenticateRequest request) throws IOException {
         AuthenticateResponse response = authenticator.authenticate(request);
@@ -458,37 +437,39 @@ public class AuthenticatorManager {
     }
 
     @VisibleForTesting
-    boolean refuseIfAccountLocked(ConnectContext context, UserIdentity userIdentity) throws IOException {
+    boolean refuseIfAccountLocked(ConnectContext context, CredentialExchange exchange, UserIdentity userIdentity)
+            throws IOException {
         if (checkAccountLock(userIdentity) == null) {
             return false;
         }
-        reportAccountLocked(context, userIdentity);
+        reportAccountLocked(context, exchange, userIdentity);
         return true;
     }
 
-    private void reportAccountLocked(ConnectContext context, UserIdentity userIdentity) throws IOException {
+    private void reportAccountLocked(ConnectContext context, CredentialExchange exchange, UserIdentity userIdentity)
+            throws IOException {
         context.getState().setError(ErrorCode.ERR_ACCOUNT_HAS_BEEN_LOCKED,
                 ErrorCode.ERR_ACCOUNT_HAS_BEEN_LOCKED.formatErrorMsg(userIdentity.getQualifiedUser(),
                         userIdentity.getHost()));
-        MysqlProto.sendResponsePacket(context);
+        exchange.sendOutcome();
     }
 
     @VisibleForTesting
-    boolean finishSuccessfulAuthentication(ConnectContext context, String remoteIp,
+    boolean finishSuccessfulAuthentication(ConnectContext context, CredentialExchange exchange, String remoteIp,
             AuthenticateResponse response, boolean setOkState) throws IOException {
         ErrorCode error = validateSuccessfulAuthentication(response, remoteIp);
         if (error == ErrorCode.ERR_ACCESS_DENIED_ERROR) {
-            return reportAuthenticationFailure(context, response.getUserIdentity().getQualifiedUser(), remoteIp,
-                    null, List.of());
+            return reportAuthenticationFailure(context, exchange, response.getUserIdentity().getQualifiedUser(),
+                    remoteIp, null, List.of());
         }
         if (error == ErrorCode.ERR_ACCOUNT_HAS_BEEN_LOCKED) {
-            reportAccountLocked(context, response.getUserIdentity());
+            reportAccountLocked(context, exchange, response.getUserIdentity());
             return false;
         }
         if (Env.getCurrentEnv().getAuth().isSecureInitialization()) {
             try {
                 AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
-                if (context.getMysqlChannel().isProxiedConnection()) {
+                if (exchange.isProxied()) {
                     protocol = AuthenticationProtocol.PROXIED_MYSQL;
                 }
                 boolean resetRequired = Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(
@@ -496,7 +477,7 @@ public class AuthenticatorManager {
                 response.setPasswordResetRequired(response.isPasswordResetRequired() || resetRequired);
             } catch (AuthenticationException e) {
                 context.getState().setError(e.errorCode, e.getMessage());
-                MysqlProto.sendResponsePacket(context);
+                exchange.sendOutcome();
                 return false;
             }
         }
@@ -558,32 +539,27 @@ public class AuthenticatorManager {
     }
 
     private Optional<AuthenticateRequest> resolveAuthenticationChainRequest(Authenticator authenticator,
-            AuthenticateRequest primary, ConnectContext context, String userName, MysqlChannel channel,
-            MysqlSerializer serializer, MysqlAuthPacket authPacket, MysqlHandshakePacket handshakePacket)
-            throws IOException {
-        AuthenticateRequest normalized = normalizeAuthenticationChainRequest(userName, channel, authPacket, primary);
+            AuthenticateRequest primary, String userName, CredentialExchange exchange) throws IOException {
+        AuthenticateRequest normalized = normalizeAuthenticationChainRequest(userName, exchange, primary);
         if (CredentialType.CLEAR_TEXT_PASSWORD.equals(normalized.getCredentialType())
                 || normalized.getPassword() instanceof ClearPassword) {
             return Optional.of(normalized);
         }
-        if (!channel.isSslMode() && authenticator instanceof AuthenticationIntegrationAuthenticator
+        if (!exchange.isSecure() && authenticator instanceof AuthenticationIntegrationAuthenticator
                 && ((AuthenticationIntegrationAuthenticator) authenticator).requiresTlsForClearPasswordExchange()) {
             // Try the existing credential without asking the client to send a new clear credential.
             return Optional.of(normalized);
         }
-        return resolveAuthenticateRequest(authenticator, userName, context, channel, serializer, authPacket,
-                handshakePacket);
+        return authenticator.getPasswordResolver().resolveAuthenticateRequest(userName, exchange);
     }
 
-    private AuthenticateRequest normalizeAuthenticationChainRequest(String userName, MysqlChannel channel,
-            MysqlAuthPacket authPacket, AuthenticateRequest primaryRequest) {
-        Optional<AuthenticateRequest> authPacketRequest =
-                authPacketCredentialExtractor.extractAuthenticateRequest(userName, channel, authPacket);
-        if (authPacketRequest.isPresent()) {
-            return authPacketRequest.get();
+    private AuthenticateRequest normalizeAuthenticationChainRequest(String userName, CredentialExchange exchange,
+            AuthenticateRequest primaryRequest) {
+        Optional<AuthenticateRequest> volunteeredToken = exchange.volunteeredToken(userName);
+        if (volunteeredToken.isPresent()) {
+            return volunteeredToken.get();
         }
-        if (!OIDC_CLIENT_PLUGIN_NAME.equals(authPacket.getPluginName())
-                || !(primaryRequest.getPassword() instanceof ClearPassword)) {
+        if (!exchange.offersToken() || !(primaryRequest.getPassword() instanceof ClearPassword)) {
             return primaryRequest;
         }
         ClearPassword clearPassword = (ClearPassword) primaryRequest.getPassword();
@@ -599,12 +575,13 @@ public class AuthenticatorManager {
                 .build();
     }
 
-    private boolean reportAuthenticationFailure(ConnectContext context, String userName, String remoteIp,
-            Password password, List<AuthenticationFailureSummary> failureSummaries) throws IOException {
+    private boolean reportAuthenticationFailure(ConnectContext context, CredentialExchange exchange, String userName,
+            String remoteIp, Password password, List<AuthenticationFailureSummary> failureSummaries)
+            throws IOException {
         logAuthenticationFailureSummary(userName, remoteIp, failureSummaries);
         ensureAuthenticationErrorReported(context, userName, remoteIp, password, failureSummaries);
         if (context.getState().getStateType() == QueryState.MysqlStateType.ERR) {
-            MysqlProto.sendResponsePacket(context);
+            exchange.sendOutcome();
         }
         return false;
     }

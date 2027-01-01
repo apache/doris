@@ -44,10 +44,11 @@ doris_find_jdk() {
     return 1
 }
 
-# The FE entry-point class is compiled with the package's minimum JDK.
+# The FE is compiled with the package's minimum JDK. Takes the path of doris-fe.jar and reads a class
+# that this jar has in every release: the entry point DorisFE has moved to doris-fe-server.jar.
 doris_packaged_fe_java_major() {
     local class_bytes high low
-    class_bytes=$(unzip -p "$1" org/apache/doris/DorisFE.class |
+    class_bytes=$(unzip -p "$1" org/apache/doris/catalog/Env.class |
         od -An -tu1 -v | awk 'NR == 1 {print $7, $8}') || return 1
     read -r high low <<<"${class_bytes}"
     [[ -n "${high}" && -n "${low}" ]] || return 1

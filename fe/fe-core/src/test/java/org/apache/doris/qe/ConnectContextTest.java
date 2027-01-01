@@ -38,12 +38,13 @@ import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.SessionContext;
-import org.apache.doris.mysql.MysqlCapability;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUniqueId;
@@ -131,7 +132,7 @@ public class ConnectContextTest {
         ctx.setQueryId(queryId);
         ctx.setTraceId("old_trace");
         ctx.setConnectScheduler(connectScheduler);
-        ctx.setCommand(MysqlCommand.COM_QUERY);
+        ctx.setCommand(ClientRequest.QUERY);
         ctx.updateReturnRows(10);
         ctx.setOrUpdateInsertResult(1, "label", "test_db", "test_table", TransactionStatus.VISIBLE, 1, 0);
 
@@ -157,7 +158,7 @@ public class ConnectContextTest {
         Assertions.assertEquals(nextPreparedStmtId, ctx.getPreparedStmtId());
         Assertions.assertTrue(initialPreparedStmtId != ctx.getPreparedStmtId());
         Assertions.assertNull(ctx.getInsertResult());
-        Assertions.assertEquals(MysqlCommand.COM_SLEEP, ctx.getCommand());
+        Assertions.assertEquals(ClientRequest.IDLE, ctx.getCommand());
         Assertions.assertEquals(0, ctx.getReturnRows());
     }
 
@@ -171,34 +172,6 @@ public class ConnectContextTest {
         processor.handleResetConnection();
 
         Assertions.assertEquals(0, ctx.getState().serverStatus);
-    }
-
-    @Test
-    public void testHandleStmtResetReturnsOkForKnownStatement() throws Exception {
-        ConnectContext ctx = new ConnectContext();
-        ctx.getSessionVariable().enableServeSidePreparedStatement = true;
-        ctx.addPreparedStatementContext("1", new PreparedStatementContext(null, ctx, null, "select 1"));
-        ConnectProcessor processor = new ConnectProcessor(ctx) {
-        };
-
-        ctx.getState().reset();
-        processor.handleStmtResetById(1);
-
-        Assertions.assertEquals(MysqlStateType.OK, ctx.getState().getStateType());
-    }
-
-    @Test
-    public void testHandleStmtResetReturnsErrorForUnknownStatement() {
-        ConnectContext ctx = new ConnectContext();
-        ConnectProcessor processor = new ConnectProcessor(ctx) {
-        };
-
-        ctx.getState().reset();
-        processor.handleStmtResetById(1);
-
-        Assertions.assertEquals(MysqlStateType.ERR, ctx.getState().getStateType());
-        Assertions.assertEquals(ErrorCode.ERR_UNKNOWN_STMT_HANDLER, ctx.getState().getErrorCode());
-        Assertions.assertTrue(ctx.getState().getErrorMessage().contains("mysqld_stmt_reset"));
     }
 
     @Test
@@ -270,11 +243,6 @@ public class ConnectContextTest {
             // State
             Assertions.assertNotNull(ctx.getState());
 
-            // Capability
-            Assertions.assertEquals(MysqlCapability.DEFAULT_CAPABILITY, ctx.getServerCapability());
-            ctx.setCapability(new MysqlCapability(10));
-            Assertions.assertEquals(new MysqlCapability(10), ctx.getCapability());
-
             // Kill flag
             Assertions.assertFalse(ctx.isKilled());
             ctx.setKilled();
@@ -289,9 +257,6 @@ public class ConnectContextTest {
             ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("testUser", "%"));
             Assertions.assertEquals("testUser", ctx.getQualifiedUser());
 
-            // Serializer
-            Assertions.assertNotNull(ctx.getMysqlChannel().getSerializer());
-
             // Session variable
             Assertions.assertNotNull(ctx.getSessionVariable());
 
@@ -305,8 +270,8 @@ public class ConnectContextTest {
             Assertions.assertEquals(101, ctx.getConnectionId());
 
             // command
-            ctx.setCommand(MysqlCommand.COM_PING);
-            Assertions.assertEquals(MysqlCommand.COM_PING, ctx.getCommand());
+            ctx.setCommand(FakeClientRequest.OTHER);
+            Assertions.assertEquals(FakeClientRequest.OTHER, ctx.getCommand());
 
             // LoginTime
             ctx.loginTime = 1694002396223L;
@@ -322,7 +287,7 @@ public class ConnectContextTest {
             Assertions.assertEquals("2023-09-06 20:13:16", row.get(4));
             Assertions.assertEquals("internal", row.get(5));
             Assertions.assertEquals("testDb", row.get(6));
-            Assertions.assertEquals("Ping", row.get(7));
+            Assertions.assertEquals("OTHER", row.get(7));
             Assertions.assertEquals("1", row.get(8));
             Assertions.assertEquals("OK", row.get(9));
             Assertions.assertEquals("", row.get(10));
@@ -379,17 +344,60 @@ public class ConnectContextTest {
             Assertions.assertEquals(columns.size(), mysqlRow.size());
             Assertions.assertEquals("MySQL", mysqlRow.get(mysqlRow.size() - 1));
 
-            List<String> flightRow = ConnectContext.forFlight("peer-identity").toThreadInfo(false)
-                    .toRow(-1, 0, Optional.empty());
+            List<String> flightRow = new ConnectContext(new FakeFlightProtocolAdapter("peer-identity"))
+                    .toThreadInfo(false).toRow(-1, 0, Optional.empty());
             Assertions.assertEquals(columns.size(), flightRow.size());
             Assertions.assertEquals("ArrowFlightSQL", flightRow.get(flightRow.size() - 1));
         }
     }
 
     @Test
+    public void testProcessListShowsTheTextOfTheRequest() throws Exception {
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9030));
+            ConnectContext ctx = new ConnectContext();
+            Assertions.assertEquals("Sleep", commandInProcessList(ctx));
+            for (FakeClientRequest request : FakeClientRequest.values()) {
+                ctx.setCommand(request);
+                Assertions.assertEquals(request.toString(), commandInProcessList(ctx));
+            }
+            Assertions.assertEquals("Query", commandInProcessList(ctx.createInternalQueryContext()));
+            ctx.resetConnection();
+            Assertions.assertEquals("Sleep", commandInProcessList(ctx));
+        }
+    }
+
+    private static String commandInProcessList(ConnectContext ctx) {
+        return ctx.toThreadInfo(false).toRow(1, 1000, Optional.of("+08:00")).get(7);
+    }
+
+    @Test
+    public void testOnlyAnIdleSessionEndsAtWaitTimeout() {
+        for (FakeClientRequest request : FakeClientRequest.values()) {
+            ConnectContext ctx = new ConnectContext();
+            int waitTimeoutS = ctx.getSessionVariable().getWaitTimeoutS();
+            ctx.getSessionVariable().setQueryTimeoutS(waitTimeoutS + 10);
+            StmtExecutor running = Mockito.mock(StmtExecutor.class);
+            ctx.setExecutor(running);
+            ctx.setCommand(request);
+            ctx.setStartTime();
+
+            ctx.checkTimeout(ctx.getStartTime() + (waitTimeoutS + 5) * 1000L);
+            boolean idle = request == FakeClientRequest.IDLE;
+            Assertions.assertEquals(idle, ctx.isKilled(), request.name());
+            Mockito.verify(running, Mockito.times(idle ? 1 : 0)).cancel(Mockito.any());
+
+            ctx.checkTimeout(ctx.getStartTime() + (waitTimeoutS + 15) * 1000L);
+            Assertions.assertEquals(idle, ctx.isKilled(), request.name());
+            Mockito.verify(running, Mockito.times(idle ? 2 : 1)).cancel(Mockito.any());
+        }
+    }
+
+    @Test
     public void testSleepTimeout() {
         ConnectContext ctx = new ConnectContext();
-        ctx.setCommand(MysqlCommand.COM_SLEEP);
+        ctx.setCommand(ClientRequest.IDLE);
 
         // sleep no time out
         ctx.setStartTime();
@@ -425,7 +433,7 @@ public class ConnectContextTest {
     @Test
     public void testOtherTimeout() {
         ConnectContext ctx = new ConnectContext();
-        ctx.setCommand(MysqlCommand.COM_QUERY);
+        ctx.setCommand(ClientRequest.QUERY);
 
         // sleep no time out
         Assertions.assertFalse(ctx.isKilled());
@@ -810,63 +818,5 @@ public class ConnectContextTest {
         ctx.setConnectAttributes(null);
         Assertions.assertNotNull(ctx.getConnectAttributes());
         Assertions.assertTrue(ctx.getConnectAttributes().isEmpty());
-    }
-
-    // Arrow Flight SQL keeps a query's coordinator alive across GetFlightInfo -> DoGet (see #62259).
-    // closeFlightSqlDeferredExecutors() is the single place that releases those deferred coordinators
-    // (and with them the external-table batch SplitSource and the query queue slot). The following
-    // tests pin the leak-prevention contract of that method: every deferred executor is finalized,
-    // the list is cleared so nothing is finalized twice or retained, and one failing executor does
-    // not strand the others' resources.
-
-    @Test
-    public void testCloseFlightSqlDeferredExecutorsFinalizesEachExecutor() {
-        ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
-        StmtExecutor deferred1 = Mockito.mock(StmtExecutor.class);
-        StmtExecutor deferred2 = Mockito.mock(StmtExecutor.class);
-        ctx.addFlightSqlDeferredExecutor(deferred1);
-        ctx.addFlightSqlDeferredExecutor(deferred2);
-
-        ctx.closeFlightSqlDeferredExecutors();
-
-        // Both deferred coordinators must be finalized, otherwise their SplitSource and query queue
-        // slot leak after the DoGet phase.
-        Mockito.verify(deferred1).finalizeArrowFlightQuery();
-        Mockito.verify(deferred2).finalizeArrowFlightQuery();
-    }
-
-    @Test
-    public void testCloseFlightSqlDeferredExecutorsClearsListSoSecondCallIsNoOp() {
-        ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
-        StmtExecutor deferred = Mockito.mock(StmtExecutor.class);
-        ctx.addFlightSqlDeferredExecutor(deferred);
-
-        // More than one teardown path can fire for the same connection (e.g. the next query cleans
-        // up, then the connection is later torn down). The list must be cleared after the first
-        // call so the executor is finalized exactly once and is not retained (leaked) afterwards.
-        ctx.closeFlightSqlDeferredExecutors();
-        ctx.closeFlightSqlDeferredExecutors();
-
-        Mockito.verify(deferred, Mockito.times(1)).finalizeArrowFlightQuery();
-    }
-
-    @Test
-    public void testCloseFlightSqlDeferredExecutorsFinalizesRemainingWhenOneFails() {
-        ConnectContext ctx = ConnectContext.forFlight("test-peer-identity");
-        StmtExecutor failing = Mockito.mock(StmtExecutor.class);
-        StmtExecutor healthy = Mockito.mock(StmtExecutor.class);
-        Mockito.doThrow(new RuntimeException("finalize failed")).when(failing).finalizeArrowFlightQuery();
-        ctx.addFlightSqlDeferredExecutor(failing);
-        ctx.addFlightSqlDeferredExecutor(healthy);
-
-        // A single bad coordinator must not abort the cleanup: the call must not throw, and the
-        // healthy executor must still be finalized so its resources are released.
-        ctx.closeFlightSqlDeferredExecutors();
-        Mockito.verify(healthy).finalizeArrowFlightQuery();
-
-        // The list is cleared up front, so neither executor is reprocessed on a later teardown.
-        ctx.closeFlightSqlDeferredExecutors();
-        Mockito.verify(failing, Mockito.times(1)).finalizeArrowFlightQuery();
-        Mockito.verify(healthy, Mockito.times(1)).finalizeArrowFlightQuery();
     }
 }

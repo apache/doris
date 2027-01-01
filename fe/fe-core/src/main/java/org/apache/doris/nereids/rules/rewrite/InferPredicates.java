@@ -17,7 +17,6 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -39,6 +38,7 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.nereids.util.PredicateInferUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.protocol.ClientRequest;
 
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
@@ -81,7 +81,7 @@ public class InferPredicates extends DefaultPlanRewriter<JobContext> implements 
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
         // Preparing stmt requires that the predicate cannot be changed, so no predicate inference is performed.
         ConnectContext connectContext = jobContext.getCascadesContext().getConnectContext();
-        if (connectContext != null && connectContext.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
+        if (connectContext != null && connectContext.getCommand().kind() == ClientRequest.Kind.PREPARE) {
             return plan;
         }
         pullUpPredicates = new PullUpPredicates(false, jobContext.getCascadesContext());

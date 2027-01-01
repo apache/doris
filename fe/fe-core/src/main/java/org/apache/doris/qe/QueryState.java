@@ -18,10 +18,6 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.common.ErrorCode;
-import org.apache.doris.mysql.MysqlEofPacket;
-import org.apache.doris.mysql.MysqlErrPacket;
-import org.apache.doris.mysql.MysqlOkPacket;
-import org.apache.doris.mysql.MysqlPacket;
 
 // query state used to record state of query, maybe query status is better
 public class QueryState {
@@ -48,7 +44,8 @@ public class QueryState {
     private boolean isQuery = false;
     private long affectedRows = 0;
     private int warningRows = 0;
-    // make it public for easy to use
+    // Status flags for the response to a MySQL client, see MysqlServerStatusFlag. Nothing but the MySQL protocol
+    // gives them a meaning. Public for ease of use.
     public int serverStatus = 0;
     private boolean isNereids = true;
     private boolean isInternal = false;
@@ -172,24 +169,6 @@ public class QueryState {
 
     public ShowResultSet getResultSet() {
         return this.rs;
-    }
-
-    public MysqlPacket toResponsePacket() {
-        MysqlPacket packet = null;
-        switch (stateType) {
-            case OK:
-                packet = new MysqlOkPacket(this);
-                break;
-            case EOF:
-                packet = new MysqlEofPacket(this);
-                break;
-            case ERR:
-                packet = new MysqlErrPacket(this);
-                break;
-            default:
-                break;
-        }
-        return packet;
     }
 
     @Override

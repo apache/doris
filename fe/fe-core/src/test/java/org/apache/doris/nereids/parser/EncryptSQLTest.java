@@ -32,7 +32,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.MysqlConnectProcessor;
+import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
@@ -55,7 +55,7 @@ public class EncryptSQLTest extends ParserTestBase {
     ConnectContext ctx = ConnectContext.get();
     WorkloadRuntimeStatusMgr mgr = Env.getCurrentEnv().getWorkloadRuntimeStatusMgr();
     List<AuditEvent> auditEvents = Deencapsulation.getField(mgr, "queryAuditEventList");
-    MysqlConnectProcessor processor = new MysqlConnectProcessor(ctx);
+    ConnectProcessor processor = new ConnectProcessor(ctx) {};
     Env env = AccessTestUtil.fetchAdminCatalog();
 
     @Test

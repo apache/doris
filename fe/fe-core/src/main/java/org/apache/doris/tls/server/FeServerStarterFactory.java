@@ -18,6 +18,7 @@
 package org.apache.doris.tls.server;
 
 import org.apache.doris.qe.ConnectScheduler;
+import org.apache.doris.qe.protocol.ClientProtocol;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -34,8 +35,8 @@ public final class FeServerStarterFactory {
     private FeServerStarterFactory() {
     }
 
-    public static ServerStarter createMysqlServerStarter(int port, ConnectScheduler scheduler) {
-        return provider().createMysqlServerStarter(port, scheduler);
+    public static ServerStarter createClientServerStarter(ClientProtocol protocol, ConnectScheduler scheduler) {
+        return provider().createClientServerStarter(protocol, scheduler);
     }
 
     public static ServerStarter createThriftServerStarter(int port) {
@@ -53,10 +54,6 @@ public final class FeServerStarterFactory {
     public static boolean supportsPrivateFileKeys() {
         ServerStarter selected = thriftStarter;
         return selected != null && selected.supportsPrivateFileKeys();
-    }
-
-    public static ServerStarter createFlightServerStarter(int port) {
-        return provider().createFlightServerStarter(port);
     }
 
     private static FeServerStarterProvider provider() {

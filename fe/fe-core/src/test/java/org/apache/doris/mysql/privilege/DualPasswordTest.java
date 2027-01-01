@@ -33,7 +33,7 @@ import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.metric.LongCounterMetric;
 import org.apache.doris.metric.Metric.MetricUnit;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlPassword;
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateUserCommand;

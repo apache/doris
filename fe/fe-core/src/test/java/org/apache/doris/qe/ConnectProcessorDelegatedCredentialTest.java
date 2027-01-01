@@ -27,6 +27,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.OptionalLong;
 
 class ConnectProcessorDelegatedCredentialTest {
@@ -114,8 +115,11 @@ class ConnectProcessorDelegatedCredentialTest {
         }
 
         @Override
-        public void executeQuery(String originStmt) {
+        protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
+                SessionVariable sessionVariable) {
             executed = true;
+            // Nothing to run.
+            return null;
         }
 
         @Override

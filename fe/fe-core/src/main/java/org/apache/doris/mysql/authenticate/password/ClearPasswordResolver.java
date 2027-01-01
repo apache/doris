@@ -17,66 +17,16 @@
 
 package org.apache.doris.mysql.authenticate.password;
 
-import org.apache.doris.authentication.CredentialType;
-import org.apache.doris.common.ErrorCode;
-import org.apache.doris.common.ErrorReport;
-import org.apache.doris.mysql.MysqlAuthPacket;
-import org.apache.doris.mysql.MysqlAuthSwitchPacket;
-import org.apache.doris.mysql.MysqlChannel;
-import org.apache.doris.mysql.MysqlClearTextPacket;
-import org.apache.doris.mysql.MysqlHandshakePacket;
-import org.apache.doris.mysql.MysqlProto;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.authenticate.AuthenticateRequest;
-import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.mysql.authenticate.CredentialExchange;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
 public class ClearPasswordResolver implements PasswordResolver {
     @Override
-    public Optional<Password> resolvePassword(ConnectContext context, MysqlChannel channel, MysqlSerializer serializer,
-            MysqlAuthPacket authPacket,
-            MysqlHandshakePacket handshakePacket) throws IOException {
-        // server send authentication switch packet to request password clear text.
-        // https://dev.mysql.com/doc/internals/en/authentication-method-change.html
-        serializer.reset();
-        MysqlAuthSwitchPacket mysqlAuthSwitchPacket = new MysqlAuthSwitchPacket();
-        mysqlAuthSwitchPacket.writeTo(serializer);
-        channel.sendAndFlush(serializer.toByteBuffer());
-
-        // Server receive password clear text.
-        ByteBuffer authSwitchResponse = channel.fetchOnePacket();
-        if (authSwitchResponse == null) {
-            return Optional.empty();
-        }
-        MysqlClearTextPacket clearTextPacket = new MysqlClearTextPacket();
-        if (!clearTextPacket.readFrom(authSwitchResponse)) {
-            ErrorReport.report(ErrorCode.ERR_NOT_SUPPORTED_AUTH_MODE);
-            MysqlProto.sendResponsePacket(context);
-            return Optional.empty();
-        }
-        return Optional.of(new ClearPassword(clearTextPacket.getPassword()));
-    }
-
-    @Override
-    public Optional<AuthenticateRequest> resolveAuthenticateRequest(String userName, ConnectContext context,
-            MysqlChannel channel, MysqlSerializer serializer, MysqlAuthPacket authPacket,
-            MysqlHandshakePacket handshakePacket) throws IOException {
-        Optional<Password> password = resolvePassword(context, channel, serializer, authPacket, handshakePacket);
-        if (!password.isPresent()) {
-            return Optional.empty();
-        }
-        ClearPassword clearPassword = (ClearPassword) password.get();
-        return Optional.of(AuthenticateRequest.builder()
-                .userName(userName)
-                .password(clearPassword)
-                .remoteHost(channel.getRemoteIp())
-                .clientType("mysql")
-                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
-                .credential(clearPassword.getPassword().getBytes(StandardCharsets.UTF_8))
-                .build());
+    public Optional<AuthenticateRequest> resolveAuthenticateRequest(String userName, CredentialExchange exchange)
+            throws IOException {
+        return exchange.clearPassword(userName);
     }
 }

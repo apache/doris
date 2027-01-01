@@ -18,8 +18,8 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.DescriptorTable;
+import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.StorageBackend;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.common.AnalysisException;
@@ -45,6 +45,8 @@ import org.apache.doris.planner.ResultSink;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.SchemaScanNode;
 import org.apache.doris.qe.QueryStatisticsItem.FragmentInstanceInfo;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.runtime.LoadProcessor;
 import org.apache.doris.qe.runtime.MultiFragmentsPipelineTask;
 import org.apache.doris.qe.runtime.PipelineExecutionTask;
@@ -71,6 +73,7 @@ import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -98,10 +101,13 @@ public class Coordinator implements CoordInterface {
 
     private final boolean needEnqueue;
 
+    // Where the rows of a query stay that the client pulls, see getResultParts.
+    private List<BackendResult.Part> resultParts = ImmutableList.of();
+
     // sql execution
     public Coordinator(ConnectContext context,
-            NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator) {
-        this.coordinatorContext = CoordinatorContext.buildForSql(planner, this);
+            NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator, ResultDelivery resultDelivery) {
+        this.coordinatorContext = CoordinatorContext.buildForSql(planner, this, resultDelivery);
         this.needEnqueue = true;
 
         DataSink dataSink = coordinatorContext.dataSink;
@@ -120,7 +126,7 @@ public class Coordinator implements CoordInterface {
     // load, with JobId
     public Coordinator(ConnectContext context,
             NereidsPlanner planner, StatsErrorEstimator statsErrorEstimator, long jobId) {
-        this.coordinatorContext = CoordinatorContext.buildForSql(planner, this);
+        this.coordinatorContext = CoordinatorContext.buildForSql(planner, this, ResultDelivery.RELAYED);
         this.needEnqueue = true;
 
         // we don't need to check the dataSink, Because setting jobId means this must be a load operation
@@ -545,7 +551,7 @@ public class Coordinator implements CoordInterface {
     protected void processTopSink(
             CoordinatorContext coordinatorContext, PipelineDistributedPlan topPlan) throws AnalysisException {
         recordLoadSinkCoordinator(coordinatorContext, topPlan);
-        setForArrowFlight(coordinatorContext, topPlan);
+        resultParts = locateResultParts(coordinatorContext, topPlan);
         setForBroker(coordinatorContext, topPlan);
     }
 
@@ -569,36 +575,42 @@ public class Coordinator implements CoordInterface {
         }
     }
 
-    private void setForArrowFlight(CoordinatorContext coordinatorContext, PipelineDistributedPlan topPlan) {
-        ConnectContext connectContext = coordinatorContext.connectContext;
-        DataSink dataSink = coordinatorContext.dataSink;
-        if (dataSink instanceof ResultSink || dataSink instanceof ResultFileSink) {
-            // The client pulls the result from the backend (Arrow Flight SQL); register where.
-            if (connectContext != null && !connectContext.isReturnResultFromLocal()) {
-                Set<Long> resultBackendIds = new HashSet<>();
-                for (AssignedJob instance : topPlan.getInstanceJobs()) {
-                    BackendWorker worker = (BackendWorker) instance.getAssignedWorker();
-                    Backend backend = worker.getBackend();
-                    if (backend.getArrowFlightSqlPort() < 0) {
-                        throw new IllegalStateException("be arrow_flight_sql_port cannot be empty.");
-                    }
-                    TUniqueId finstId;
-                    if (connectContext.getSessionVariable().enableParallelResultSink()) {
-                        // Parallel instances on a BE share one query-id buffer, so their tickets
-                        // cannot be published as independently consumable result partitions.
-                        if (!resultBackendIds.add(worker.id())) {
-                            continue;
-                        }
-                        finstId = getQueryId();
-                    } else {
-                        finstId = instance.instanceId();
-                    }
-                    connectContext.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(finstId,
-                            backend.getArrowFlightAddress(), backend.getBrpcAddress(),
-                            topPlan.getFragmentJob().getFragment().getOutputExprs()));
-                }
+    private List<BackendResult.Part> locateResultParts(
+            CoordinatorContext coordinatorContext, PipelineDistributedPlan topPlan) {
+        if (coordinatorContext.resultDelivery != ResultDelivery.PULLED) {
+            return ImmutableList.of();
+        }
+        boolean parallelResultSink = coordinatorContext.connectContext.getSessionVariable().enableParallelResultSink();
+        Set<Long> resultBackendIds = new HashSet<>();
+        ImmutableList.Builder<BackendResult.Part> parts = ImmutableList.builder();
+        for (AssignedJob instance : topPlan.getInstanceJobs()) {
+            BackendWorker worker = (BackendWorker) instance.getAssignedWorker();
+            Backend backend = worker.getBackend();
+            if (backend.getArrowFlightSqlPort() < 0) {
+                throw new IllegalStateException("be arrow_flight_sql_port cannot be empty.");
+            }
+            if (!parallelResultSink) {
+                parts.add(new BackendResult.Part(instance.instanceId(), backend));
+            } else if (resultBackendIds.add(worker.id())) {
+                // Parallel instances on a BE share one query-id buffer, so their results
+                // cannot be published as independently consumable partitions.
+                parts.add(new BackendResult.Part(getQueryId(), backend));
             }
         }
+        return parts.build();
+    }
+
+    /**
+     * Where the rows of the query are, for a query whose client pulls them from the backends
+     * ({@link ResultDelivery#PULLED}); none for any other. Known once {@link #exec} has returned.
+     */
+    public List<BackendResult.Part> getResultParts() {
+        return resultParts;
+    }
+
+    /** The expressions of the columns of the query's result. */
+    public List<Expr> getResultOutputExprs() {
+        return coordinatorContext.topDistributedPlan.getFragmentJob().getFragment().getOutputExprs();
     }
 
     private void setForInsert(long jobId) {

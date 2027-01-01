@@ -21,19 +21,27 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.PBackendServiceGrpc;
+import org.apache.doris.proto.Types;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
+import io.grpc.Server;
+import io.grpc.netty.NettyServerBuilder;
+import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.net.InetSocketAddress;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Unit tests for BackendServiceClient to verify that it uses
@@ -270,5 +278,45 @@ public class BackendServiceClientTest {
         Assertions.assertSame(expectedFuture, actualFuture);
         Mockito.verify(stub).syncTabletMeta(request);
         client.shutdown();
+    }
+
+    /**
+     * An Arrow Flight SQL request that fails tells the backend to stop its query and ends without waiting for the
+     * answer. Here it even ends before the client has connected, and the order must reach the backend all the same.
+     */
+    @Test
+    public void testCancellationOutlivesTheRequestThatSendsIt() throws Exception {
+        Server backend = NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+                .addService(new PBackendServiceGrpc.PBackendServiceImplBase() {
+                    @Override
+                    public void cancelPlanFragment(InternalService.PCancelPlanFragmentRequest request,
+                            StreamObserver<InternalService.PCancelPlanFragmentResult> answer) {
+                        answer.onNext(InternalService.PCancelPlanFragmentResult.newBuilder()
+                                .setStatus(Types.PStatus.newBuilder().setStatusCode(TStatusCode.OK.getValue()))
+                                .build());
+                        answer.onCompleted();
+                    }
+                }).build().start();
+        BackendServiceClient client = new BackendServiceClient(
+                new TNetworkAddress("127.0.0.1", backend.getPort()), "127.0.0.1", executor);
+        try {
+            InternalService.PCancelPlanFragmentRequest order = InternalService.PCancelPlanFragmentRequest.newBuilder()
+                    .setFinstId(Types.PUniqueId.newBuilder().setHi(1).setLo(2)).build();
+            Context.CancellableContext request = Context.current().withCancellation();
+            ListenableFuture<InternalService.PCancelPlanFragmentResult> answer = request.call(() -> {
+                Context current = Context.current();
+                ListenableFuture<InternalService.PCancelPlanFragmentResult> sent =
+                        client.cancelPlanFragmentAsync(order);
+                Assertions.assertSame(current, Context.current(), "the rest of the request keeps its context");
+                return sent;
+            });
+            request.cancel(null);
+
+            Assertions.assertEquals(TStatusCode.OK.getValue(),
+                    answer.get(30, TimeUnit.SECONDS).getStatus().getStatusCode());
+        } finally {
+            client.shutdown();
+            backend.shutdownNow();
+        }
     }
 }

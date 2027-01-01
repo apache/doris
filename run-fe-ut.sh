@@ -136,7 +136,8 @@ Usage: $0 <options>
 
   Environment variables:
      EXTRA_FE_MODULES     Optional FE feature modules in feature=module_path format, separated by commas.
-     FE_UT_JAVA_OPTS      Forked fe-core JVM options (set to empty for a baseline run).
+     FE_UT_JAVA_OPTS      JVM options for the forked tests of fe-core and of the modules built on it
+                         (set to empty for a baseline run).
                          Default: -XX:ActiveProcessorCount=2 -XX:TieredStopAtLevel=1
 
   Eg.
@@ -197,6 +198,9 @@ EXTRA_FE_MODULES="${EXTRA_FE_MODULES:-}"
 parse_extra_fe_modules "${EXTRA_FE_MODULES}"
 
 FE_MODULES=("fe-common" "fe-core")
+# The client protocols and fe-server depend on fe-core and not the other way around, so -am never
+# reaches them.
+FE_MODULES+=("fe-client-protocol-flight-sql" "fe-client-protocol-mysql" "fe-server")
 # fe-connector-adbc is not upstream of fe-core, so -am cannot discover its tests
 # unless the module is named explicitly.
 FE_MODULES+=("fe-connector/fe-connector-adbc")

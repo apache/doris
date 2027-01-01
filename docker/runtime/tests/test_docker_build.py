@@ -96,7 +96,7 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
             java_class = bytes.fromhex("cafebabe0000") + (java_major + 44).to_bytes(2, "big")
             jar = io.BytesIO()
             with zipfile.ZipFile(jar, "w") as output:
-                output.writestr("org/apache/doris/DorisFE.class", java_class)
+                output.writestr("org/apache/doris/catalog/Env.class", java_class)
             info = tarfile.TarInfo(f"apache-doris-{version}-bin-{arch}/fe/lib/doris-fe.jar")
             info.size = jar.tell()
             jar.seek(0)

@@ -28,7 +28,7 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.metric.MetricRepo;
-import org.apache.doris.mysql.MysqlPassword;
+import org.apache.doris.mysql.authenticate.password.MysqlPassword;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.base.Preconditions;

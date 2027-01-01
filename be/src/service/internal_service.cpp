@@ -73,8 +73,6 @@
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/rowid_fetcher.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
-#include "exec/sink/writer/varrow_flight_result_writer.h"
-#include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/function/dictionary_factory.h"
 #include "format/arrow/arrow_row_batch.h"
 #include "format/jni/jni_reader.h"
@@ -93,14 +91,15 @@
 #include "load/routine_load/routine_load_task_executor.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
+#include "runtime/arrow_flight_result_block_buffer.h"
 #include "runtime/cache/result_cache.h"
 #include "runtime/cdc_client_mgr.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/fold_constant_executor.h"
 #include "runtime/fragment_mgr.h"
+#include "runtime/mysql_result_block_buffer.h"
 #include "runtime/query_context.h"
-#include "runtime/result_block_buffer.h"
 #include "runtime/result_buffer_mgr.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
@@ -704,7 +703,7 @@ void PInternalService::cancel_plan_fragment(google::protobuf::RpcController* /*c
         // LIMIT_REACH/FINISHED can leave valid unread results; only an abort may discard them.
         if (!actual_cancel_status.ok() && !actual_cancel_status.is<ErrorCode::LIMIT_REACH>() &&
             !actual_cancel_status.is<ErrorCode::FINISHED>()) {
-            _exec_env->result_mgr()->cancel_arrow_flight_buffers(query_id, actual_cancel_status);
+            _exec_env->result_mgr()->cancel_query_buffers(query_id, actual_cancel_status);
         }
 
         // TODO: the logic seems useless, cancel only return Status::OK. remove it
@@ -727,6 +726,10 @@ void PInternalService::fetch_data(google::protobuf::RpcController* controller,
     Status st = ExecEnv::GetInstance()->result_mgr()->find_buffer(unique_id, buffer);
     if (!st.ok()) {
         LOG(WARNING) << "Result buffer not found! finst ID: " << print_id(unique_id);
+        // The client can read so slowly that its unread rows have been dropped
+        // (result_buffer_cancelled_interval_time). Without a reply the FE waits until the query
+        // timeout. Below, get_batch() completes the RPC itself, also when it fails.
+        ctx->on_failure(st);
         return;
     }
     if (st = buffer->get_batch(ctx); !st.ok()) {

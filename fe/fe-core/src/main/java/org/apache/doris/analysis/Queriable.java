@@ -17,7 +17,7 @@
 
 package org.apache.doris.analysis;
 
-import org.apache.doris.mysql.FieldInfo;
+import org.apache.doris.qe.protocol.ResultColumn;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -36,7 +36,7 @@ public interface Queriable {
 
     ArrayList<String> getColLabels();
 
-    default List<FieldInfo> getFieldInfos() {
+    default List<ResultColumn> getFieldInfos() {
         return null;
     }
 

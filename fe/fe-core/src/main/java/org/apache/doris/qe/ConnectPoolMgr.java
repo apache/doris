@@ -141,7 +141,7 @@ public class ConnectPoolMgr {
             conns.incrementAndGet();
             connectionMap.put(ctx.getConnectionId(), ctx);
             if (flight) {
-                peerIdentity2ConnectionId.put(ctx.getPeerIdentity(), ctx.getConnectionId());
+                peerIdentity2ConnectionId.put(ctx.getProtocolAdapter().sessionKey(), ctx.getConnectionId());
             }
         }
         return -1;
@@ -168,8 +168,8 @@ public class ConnectPoolMgr {
 
     public void unregisterConnection(ConnectContext ctx) {
         // First, before any bookkeeping that could fail: what the protocol holds for the session -
-        // for Arrow Flight SQL the channel-cached results and the deferred query coordinators
-        // (see FlightProtocolAdapter.tearDown) - is released whether or not the connection is
+        // for Arrow Flight SQL the channel-cached results and a query the backends still need this
+        // frontend for (see FlightProtocolAdapter.tearDown) - is released whether or not the connection is
         // still in the pool, so an abandoned session is cleaned up rather than leaked.
         ctx.releaseProtocolSession();
         ctx.closeTxn();
@@ -183,7 +183,7 @@ public class ConnectPoolMgr {
             }
             if (isFlight(ctx)) {
                 // Only this connection's own entry.
-                peerIdentity2ConnectionId.remove(ctx.getPeerIdentity(), ctx.getConnectionId());
+                peerIdentity2ConnectionId.remove(ctx.getProtocolAdapter().sessionKey(), ctx.getConnectionId());
                 numberFlightConnection.decrementAndGet();
             }
             numberConnection.decrementAndGet();

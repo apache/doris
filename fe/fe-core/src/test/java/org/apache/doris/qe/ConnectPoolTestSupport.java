@@ -21,6 +21,9 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
+import org.apache.doris.qe.protocol.InternalProtocolAdapter;
+import org.apache.doris.qe.protocol.ProtocolAdapter;
 
 import org.mockito.Mockito;
 
@@ -47,17 +50,25 @@ public final class ConnectPoolTestSupport {
         return env;
     }
 
-    /** A MySQL connection of {@code user}, registrable in a pool. */
+    /**
+     * A MySQL connection of {@code user}, registrable in a pool. It has an {@link InternalProtocolAdapter}, which the
+     * pool cannot tell from that of a client.
+     */
     public static ConnectContext mysqlConnection(Env env, UserIdentity user) {
-        ConnectContext ctx = new ConnectContext();
-        ctx.setEnv(env);
-        ctx.setCurrentUserIdentity(user);
-        return ctx;
+        return connection(env, user, new InternalProtocolAdapter());
     }
 
-    /** An Arrow Flight SQL session of {@code user} under the bearer token {@code peerIdentity}, registrable in a pool. */
+    /**
+     * An Arrow Flight SQL session of {@code user} under the bearer token {@code peerIdentity}, registrable in a pool.
+     * It has a {@link FakeFlightProtocolAdapter}.
+     */
     public static ConnectContext flightSession(Env env, UserIdentity user, String peerIdentity) {
-        ConnectContext ctx = ConnectContext.forFlight(peerIdentity);
+        return connection(env, user, new FakeFlightProtocolAdapter(peerIdentity));
+    }
+
+    /** A connection of {@code user} that speaks the protocol of {@code adapter}, registrable in a pool. */
+    public static ConnectContext connection(Env env, UserIdentity user, ProtocolAdapter adapter) {
+        ConnectContext ctx = new ConnectContext(adapter);
         ctx.setEnv(env);
         ctx.setCurrentUserIdentity(user);
         return ctx;

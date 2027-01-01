@@ -26,10 +26,17 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -39,6 +46,9 @@ import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
+import org.apache.doris.qe.protocol.FakeFlightProtocolAdapter;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -262,6 +272,33 @@ class ShortCircuitPointQueryTest extends TestWithFeService
         Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
     }
 
+    // A point query that is executed again puts its new values on the slots noted here.
+    @Test
+    void testOnlyAnExecutionNotesTheSlotsOfItsParameters() {
+        try {
+            for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.IDLE, FakeClientRequest.QUERY,
+                    FakeClientRequest.PREPARE, FakeClientRequest.EXECUTE}) {
+                connectContext.setCommand(request);
+                LogicalPlanAdapter statement = (LogicalPlanAdapter) new NereidsParser()
+                        .parseSQL("select * from tbl_point_query where `key` = ?").get(0);
+                StatementContext statementContext = statement.getStatementContext();
+                statementContext.setConnectContext(connectContext);
+                connectContext.setStatementContext(statementContext);
+                PlaceholderId parameter = statementContext.getPlaceholders().get(0).getPlaceholderId();
+                statementContext.getIdToPlaceholderRealExpr().put(parameter, new IntegerLiteral(1));
+
+                CascadesContext.initContext(statementContext, statement.getLogicalPlan(), PhysicalProperties.ANY)
+                        .newAnalyzer().analyze();
+
+                SlotReference slot = statementContext.getIdToComparisonSlot().get(parameter);
+                Assertions.assertEquals(request == FakeClientRequest.EXECUTE ? "key" : null,
+                        slot == null ? null : slot.getName(), request.name());
+            }
+        } finally {
+            connectContext.setCommand(ClientRequest.IDLE);
+        }
+    }
+
     @Test
     void testRemoteOlapTableDoesNotUseShortCircuit() throws Exception {
         Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
@@ -300,11 +337,11 @@ class ShortCircuitPointQueryTest extends TestWithFeService
 
     @Test
     void testArrowFlightSqlConnectionDoesNotUseShortCircuit() throws Exception {
-        // The short circuit hands its rows back through PointQueryExecutor, which registers no
-        // FlightSqlEndpointsLocation and leaves no Arrow result on the BE, so GetFlightInfo used to fail
+        // The short circuit hands its rows back through PointQueryExecutor, which leaves no Arrow result on
+        // the BE that a client could be sent to, so GetFlightInfo used to fail
         // with "fetch arrow flight schema failed, no FlightSqlEndpointsLocations" and drop the row.
         // An Arrow Flight SQL connection has to plan the normal execution path. See #67368.
-        ConnectContext flightContext = ConnectContext.forFlight("test-peer-identity");
+        ConnectContext flightContext = new ConnectContext(new FakeFlightProtocolAdapter("test-peer-identity"));
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setRemoteIP(connectContext.getRemoteIP());
         flightContext.setEnv(Env.getCurrentEnv());

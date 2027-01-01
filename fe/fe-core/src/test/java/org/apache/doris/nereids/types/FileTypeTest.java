@@ -20,11 +20,9 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ColumnToThrift;
 import org.apache.doris.catalog.KeysType;
-import org.apache.doris.catalog.MysqlColType;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
@@ -36,12 +34,8 @@ import org.apache.doris.thrift.TTypeDesc;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.stream.Collectors;
 
@@ -218,35 +212,6 @@ public class FileTypeTest {
         Column catalogRestored = GsonUtilsCatalog.GSON.fromJson(GsonUtilsCatalog.GSON.toJson(column), Column.class);
         Assertions.assertEquals("FILE", catalogRestored.getType().toSql());
         Assertions.assertEquals(6, catalogRestored.getChildren().size());
-    }
-
-    @Test
-    public void testMysqlMetadata() throws Exception {
-        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_STRING, PrimitiveType.FILE.toMysqlType());
-        Assertions.assertEquals(Integer.MAX_VALUE, Type.FILE.getColumnSize());
-        Assertions.assertEquals(Type.FILE.getColumnSize().intValue(), Type.FILE.getColumnStringRepSize());
-        MysqlSerializer serializer = MysqlSerializer.newInstance();
-        serializer.writeField("f", Type.FILE);
-        ByteBuffer packet = serializer.toByteBuffer().order(ByteOrder.LITTLE_ENDIAN);
-        for (int i = 0; i < 6; i++) {
-            int length = packet.get() & 0xff;
-            packet.position(packet.position() + length);
-        }
-        Assertions.assertEquals(12, packet.get() & 0xff);
-        Assertions.assertEquals(33, packet.getShort());
-        long declaredLength = Integer.toUnsignedLong(packet.getInt());
-        byte[] inline = new byte[1024 * 1024];
-        Arrays.fill(inline, (byte) 0xff);
-        String encodedInline = Base64.getEncoder().encodeToString(inline);
-        String json = "{\"uri\":null,\"offset\":null,\"size\":null,\"content_type\":null,"
-                + "\"checksum\":null,\"inline\":\"" + encodedInline + "\"}";
-        Assertions.assertTrue(declaredLength >= json.getBytes(StandardCharsets.UTF_8).length);
-        long maxEncodedInline = 4L * ((ScalarType.MAX_VARBINARY_LENGTH + 2L) / 3);
-        Assertions.assertTrue(declaredLength >= maxEncodedInline + json.length() - encodedInline.length());
-        Assertions.assertTrue(declaredLength > Integer.MAX_VALUE);
-        Assertions.assertTrue(declaredLength <= 0xffff_ffffL);
-        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_STRING.getCode(), packet.get() & 0xff);
-        Assertions.assertEquals(0, packet.getShort());
     }
 
     @Test

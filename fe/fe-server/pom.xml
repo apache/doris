@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<project xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.apache.doris</groupId>
+        <version>${revision}</version>
+        <artifactId>fe</artifactId>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+    <artifactId>fe-server</artifactId>
+    <packaging>jar</packaging>
+    <name>Doris FE Server</name>
+    <description>The entry point of the FE, which puts the kernel and the client protocols together</description>
+    <properties>
+        <fe_ut_parallel>1</fe_ut_parallel>
+        <!-- Set by run-fe-ut.sh; direct Maven invocations keep the JVM defaults. -->
+        <fe.ut.jvm.args></fe.ut.jvm.args>
+    </properties>
+    <profiles>
+        <profile>
+            <id>ut_parallel</id>
+            <activation>
+                <property>
+                    <name>env.FE_UT_PARALLEL</name>
+                </property>
+            </activation>
+            <properties>
+                <fe_ut_parallel>${env.FE_UT_PARALLEL}</fe_ut_parallel>
+            </properties>
+        </profile>
+    </profiles>
+    <dependencies>
+        <!-- provided: the FE's lib directory has fe-core and its third-party jars from fe-core's own package. This
+             module ships only its own jar: a third-party jar that it needs has to be a dependency of fe-core. -->
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>fe-core</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>fe-client-protocol-flight-sql</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>fe-client-protocol-mysql</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- The test utilities of fe-core, such as TestWithFeService. -->
+        <dependency>
+            <groupId>${project.groupId}</groupId>
+            <artifactId>fe-core</artifactId>
+            <version>${project.version}</version>
+            <classifier>tests</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.mockito</groupId>
+            <artifactId>mockito-inline</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+    <build>
+        <finalName>doris-fe-server</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <release>21</release>
+                </configuration>
+            </plugin>
+            <!-- The same as in fe-core: a JVM for each test class, because the tests share the FE's singletons, and
+                 the options that Arrow and Gson need. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <forkCount>${fe_ut_parallel}</forkCount>
+                    <reuseForks>false</reuseForks>
+                    <useFile>false</useFile>
+                    <argLine>
+                        -Xmx1024m ${fe.ut.jvm.args}
+                        --add-opens=java.base/jdk.internal.vm=ALL-UNNAMED
+                        --add-reads=org.apache.arrow.flight.core=ALL-UNNAMED
+                        --add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED
+                        @{argLine}
+                    </argLine>
+                </configuration>
+            </plugin>
+            <!-- The one module that may depend on the client protocols. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-only-fe-server-has-client-protocols</id>
+                        <configuration>
+                            <skip>true</skip>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

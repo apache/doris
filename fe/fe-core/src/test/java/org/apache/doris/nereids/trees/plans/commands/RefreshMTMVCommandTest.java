@@ -32,7 +32,6 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRefreshHints;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
@@ -51,6 +50,7 @@ import org.apache.doris.nereids.util.SqlLiteralUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStatusCode;
 
@@ -755,7 +755,7 @@ public class RefreshMTMVCommandTest {
             Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
 
             ConnectContext callerCtx = new ConnectContext();
-            callerCtx.setCommand(MysqlCommand.COM_QUERY);
+            callerCtx.setCommand(ClientRequest.QUERY);
             callerCtx.setStartTime();
             callerCtx.getSessionVariable().setQueryTimeoutS(1);
             long startTime = callerCtx.getStartTime();
@@ -802,7 +802,7 @@ public class RefreshMTMVCommandTest {
         Mockito.when(failMtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
 
         ConnectContext failCallerCtx = new ConnectContext();
-        failCallerCtx.setCommand(MysqlCommand.COM_QUERY);
+        failCallerCtx.setCommand(ClientRequest.QUERY);
         failCallerCtx.setStartTime();
         failCallerCtx.getSessionVariable().setQueryTimeoutS(1);
         StmtExecutor failOuterExecutor = Mockito.spy(new StmtExecutor(failCallerCtx, "SELECT 1"));
@@ -840,7 +840,7 @@ public class RefreshMTMVCommandTest {
         Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
 
         ConnectContext callerCtx = new ConnectContext();
-        callerCtx.setCommand(MysqlCommand.COM_QUERY);
+        callerCtx.setCommand(ClientRequest.QUERY);
         callerCtx.setStartTime();
         callerCtx.getSessionVariable().setQueryTimeoutS(3600);
         long startTime = callerCtx.getStartTime();

@@ -17,10 +17,10 @@
 
 package org.apache.doris.httpv2;
 
-import org.apache.doris.DorisFE;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.httpv2.config.SpringLog4j2Config;
+import org.apache.doris.service.FrontendBootstrap;
 import org.apache.doris.service.FrontendOptions;
 
 import org.apache.logging.log4j.LogManager;
@@ -171,8 +171,8 @@ public class HttpServer extends SpringBootServletInitializer {
         // To avoid some unexpected behavior.
         System.setProperty("spring.devtools.restart.enabled", "false");
         // Value of `DORIS_HOME_DIR` is null in unit test.
-        if (DorisFE.DORIS_HOME_DIR != null) {
-            System.setProperty("spring.http.multipart.location", DorisFE.DORIS_HOME_DIR);
+        if (FrontendBootstrap.DORIS_HOME_DIR != null) {
+            System.setProperty("spring.http.multipart.location", FrontendBootstrap.DORIS_HOME_DIR);
         }
         System.setProperty("spring.banner.image.location", "doris-logo.png");
         if (FeConstants.runningUnitTest) {
@@ -187,7 +187,7 @@ public class HttpServer extends SpringBootServletInitializer {
         this.applicationContext = new SpringApplicationBuilder()
                 .sources(HttpServer.class)
                 .properties(properties)
-                // Disable the automatic shutdown hook registration, there is a shutdown hook in DorisFE.
+                // Disable the automatic shutdown hook registration, there is a shutdown hook in FrontendBootstrap.
                 .registerShutdownHook(false)
                 .run();
     }

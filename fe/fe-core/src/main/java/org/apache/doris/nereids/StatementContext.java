@@ -59,7 +59,6 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -106,6 +105,7 @@ import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShortCircuitQueryContext;
 import org.apache.doris.qe.cache.CacheAnalyzer;
+import org.apache.doris.qe.protocol.ClientRequest;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.Backend;
 
@@ -300,11 +300,13 @@ public class StatementContext implements Closeable {
     // between planning and dispatch (a SQL block rule on the scan, an INSERT whose transaction
     // cannot begin), a load job created from the plan. close() stops what is still registered here
     // as the fallback (stop() is idempotent, so a coordinator that already closed costs nothing).
-    // A coordinator that outlives the statement on purpose - an Arrow Flight SQL query kept alive
-    // until DoGet, StmtExecutor.deferForArrowFlight - takes its nodes out first
-    // (handOverScanNodesToDeferredCoordinator). Guarded by its own monitor: registered on the
+    // A coordinator that outlives the statement on purpose takes its nodes out first
+    // (handOverToDeferredCoordinator). Guarded by its own monitor: registered on the
     // planning thread, closed on the statement's thread or the forwarded-request finally.
     private final Set<ScanNode> scanNodesToStopAtClose = Collections.newSetFromMap(new IdentityHashMap<>());
+    // Whether a coordinator that outlives the statement has taken over what the statement would
+    // release at its end (handOverToDeferredCoordinator).
+    private boolean handedOverToCoordinator = false;
 
     // placeholder params for prepared statement
     private List<Placeholder> placeholders = new ArrayList<>();
@@ -1183,8 +1185,8 @@ public class StatementContext implements Closeable {
             return false;
         }
         if (connectContext != null) {
-            MysqlCommand command = connectContext.getCommand();
-            if (command == MysqlCommand.COM_STMT_PREPARE || command == MysqlCommand.COM_STMT_EXECUTE) {
+            ClientRequest.Kind request = connectContext.getCommand().kind();
+            if (request == ClientRequest.Kind.PREPARE || request == ClientRequest.Kind.EXECUTE) {
                 return false;
             }
         }
@@ -1931,15 +1933,17 @@ public class StatementContext implements Closeable {
     }
 
     /**
-     * The coordinator of the statement outlives it on purpose (an Arrow Flight SQL query kept alive
-     * until the client has pulled its result, see {@code StmtExecutor.deferForArrowFlight}) and
-     * takes over these nodes: their {@link ScanNode#stop()} runs when that coordinator closes, not
-     * when this statement ends.
+     * The coordinator of the statement outlives it on purpose, because the backends still need it
+     * while the client pulls the rows from them ({@code BackendResult.needsFrontend}). It takes over
+     * these nodes, whose {@link ScanNode#stop()} runs when that coordinator closes, and the connector
+     * scope their scans read through, which the query-finish callback closes. The end of this
+     * statement releases neither.
      */
-    public void handOverScanNodesToDeferredCoordinator(Collection<ScanNode> scanNodes) {
+    public void handOverToDeferredCoordinator(Collection<ScanNode> scanNodes) {
         synchronized (scanNodesToStopAtClose) {
             scanNodesToStopAtClose.removeAll(scanNodes);
         }
+        handedOverToCoordinator = true;
     }
 
     // The fallback of scanNodesToStopAtClose. Never throws: this runs on the statement's teardown
@@ -1971,16 +1975,16 @@ public class StatementContext implements Closeable {
         // Command.run and only read metadata. (Every scan registers that callback when it starts planning splits,
         // also under EXPLAIN or a plan that fails later; StmtExecutor runs it when the attempt ends.) close() runs
         // in ConnectProcessor's per-statement finally (direct connection) and the forwarded-request finally (master
-        // side), so it covers them. Guarded by isReturnResultFromLocal so an arrow-flight statement (which returns
-        // results asynchronously and defers cleanup to its own query-finish close) is not closed early here.
+        // side), so it covers them. A query that outlives the statement still reads through the scope, so its own
+        // query-finish close closes it (handOverToDeferredCoordinator).
         // Idempotent (closeAll is close-once), so a statement whose scope the callback already closed is a no-op;
         // a split producer still running after the close is refused by the closed scope.
-        if (connectorStatementScope != null && connectContext != null && connectContext.isReturnResultFromLocal()) {
+        if (connectorStatementScope != null && !handedOverToCoordinator) {
             connectorStatementScope.closeAll();
         }
-        // Always release temporary pre-lookup watches at statement end. Remote Arrow Flight
-        // queries (!isReturnResultFromLocal()) only defer coordinator/scan cleanup for DoGet
-        // and never publish SQL cache entries after execute() returns.
+        // Always release temporary pre-lookup watches at statement end. A query that outlives the
+        // statement only defers coordinator/scan cleanup and never publishes SQL cache entries
+        // after execute() returns.
         if (sqlCacheContext != null) {
             sqlCacheContext.clearWatchedMetadataVersions();
         }

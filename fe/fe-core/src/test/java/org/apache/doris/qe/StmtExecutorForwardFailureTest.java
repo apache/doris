@@ -19,18 +19,20 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.FakeClientRequest;
+import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
-
-import java.nio.ByteBuffer;
 
 public class StmtExecutorForwardFailureTest extends TestWithFeService {
     @Test
@@ -44,13 +46,13 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
         DdlException rejected = Assertions.assertThrows(DdlException.class,
                 () -> command.run(connectContext, executor));
         Assertions.assertTrue(rejected.getMessage().contains("read only"));
-        ByteBuffer errorPacket = ByteBuffer.wrap(new byte[] {(byte) 0xff, 1, 2});
+        TMasterOpResult result = new TMasterOpResult().setPacket(new byte[] {(byte) 0xff, 1, 2});
 
         try (MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
                 (master, construction) -> {
                     Mockito.when(master.getProxyStatus()).thenReturn(QueryState.MysqlStateType.ERR.name());
                     Mockito.when(master.getErrMsg()).thenReturn(rejected.getMessage());
-                    Mockito.when(master.getOutputPacket()).thenReturn(errorPacket);
+                    Mockito.when(master.getForwardResult()).thenReturn(result);
                 })) {
             Deencapsulation.invoke(executor, "forwardToMaster");
 
@@ -58,9 +60,36 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
             Assertions.assertEquals(originalVersionComment, GlobalVariable.versionComment);
             Assertions.assertEquals(QueryState.MysqlStateType.ERR.name(), executor.getProxyStatus());
             Assertions.assertEquals(rejected.getMessage(), executor.getProxyErrMsg());
-            Assertions.assertSame(errorPacket, executor.getOutputPacket());
+            Assertions.assertSame(result, executor.getForwardResult());
         } finally {
             GlobalVariable.versionComment = originalVersionComment;
+        }
+    }
+
+    @Test
+    public void testAStatementIsForwardedToRunItButNotToPrepareIt() throws Exception {
+        try {
+            for (FakeClientRequest request : new FakeClientRequest[] {FakeClientRequest.QUERY,
+                    FakeClientRequest.PREPARE}) {
+                connectContext.setCommand(request);
+                connectContext.getState().reset();
+                StmtExecutor executor = Mockito.spy(new StmtExecutor(connectContext, "select 1"));
+                Mockito.doReturn(true).when(executor).isForwardToMaster();
+                try (MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class)) {
+                    if (request == FakeClientRequest.QUERY) {
+                        executor.execute();
+                        Assertions.assertEquals(1, masters.constructed().size());
+                    } else {
+                        UserException refused = Assertions.assertThrows(UserException.class, executor::execute);
+                        Assertions.assertEquals("Forward master command is not supported for prepare statement",
+                                refused.getDetailMessage());
+                        Assertions.assertTrue(masters.constructed().isEmpty());
+                    }
+                }
+            }
+        } finally {
+            connectContext.setCommand(ClientRequest.IDLE);
+            connectContext.getState().reset();
         }
     }
 

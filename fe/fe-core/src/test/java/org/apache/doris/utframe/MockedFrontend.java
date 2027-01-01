@@ -17,10 +17,14 @@
 
 package org.apache.doris.utframe;
 
-import org.apache.doris.DorisFE;
-import org.apache.doris.DorisFE.StartupOptions;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DatasourcePrintableMap;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.ConnectProcessor;
+import org.apache.doris.qe.protocol.ClientProtocols;
+import org.apache.doris.qe.protocol.InternalProtocolAdapter;
+import org.apache.doris.service.FrontendBootstrap;
+import org.apache.doris.service.FrontendBootstrap.StartupOptions;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
@@ -32,6 +36,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 
 /*
@@ -182,7 +187,10 @@ public class MockedFrontend {
             // And it also cost time to start up.
             options.enableHttpServer = false;
             options.enableQeService = false;
-            DorisFE.start(frontend.getRunningDir(), frontend.getRunningDir(), args, options);
+            // No client can connect. A statement that a test forwards runs in a session without a client too.
+            ClientProtocols protocols = new ClientProtocols(List.of(), sessionId -> new ConnectProcessor(
+                    ConnectContext.forProxy(new InternalProtocolAdapter(), sessionId)) {});
+            FrontendBootstrap.start(frontend.getRunningDir(), frontend.getRunningDir(), args, protocols, options);
         }
     }
 
@@ -200,7 +208,7 @@ public class MockedFrontend {
 
     private void waitForServerReady(long timeoutMs) throws FeStartException {
         long left = timeoutMs;
-        while (!DorisFE.isServerReady() && left > 0) {
+        while (!FrontendBootstrap.isServerReady() && left > 0) {
             System.out.println("FE services are not ready");
             try {
                 Thread.sleep(100);
@@ -210,7 +218,7 @@ public class MockedFrontend {
             left -= 100;
         }
 
-        if (left <= 0 && !DorisFE.isServerReady()) {
+        if (left <= 0 && !FrontendBootstrap.isServerReady()) {
             throw new FeStartException("fe start failed");
         }
     }

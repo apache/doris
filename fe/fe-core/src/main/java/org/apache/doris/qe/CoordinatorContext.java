@@ -25,7 +25,6 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
@@ -40,6 +39,8 @@ import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.protocol.ClientRequest;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.runtime.LoadProcessor;
 import org.apache.doris.qe.runtime.QueryProcessor;
 import org.apache.doris.resource.workloadgroup.QueryQueue;
@@ -98,6 +99,8 @@ public class CoordinatorContext {
     public final TQueryGlobals queryGlobals;
     public final TQueryOptions queryOptions;
     public final TDescriptorTable descriptorTable;
+    // How the rows of a query travel. Means nothing for a load, which returns none.
+    public final ResultDelivery resultDelivery;
     public final TNetworkAddress coordinatorAddress
             = new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port);
     // public final TNetworkAddress directConnectFrontendAddress;
@@ -141,7 +144,8 @@ public class CoordinatorContext {
             ExecutionProfile executionProfile,
             TQueryGlobals queryGlobals,
             TQueryOptions queryOptions,
-            TDescriptorTable descriptorTable) {
+            TDescriptorTable descriptorTable,
+            ResultDelivery resultDelivery) {
         this.connectContext = connectContext;
         this.fragments = fragments;
         this.distributedPlans = distributedPlans;
@@ -155,6 +159,7 @@ public class CoordinatorContext {
         this.queryGlobals = queryGlobals;
         this.queryOptions = queryOptions;
         this.descriptorTable = descriptorTable;
+        this.resultDelivery = resultDelivery;
 
         this.coordinator = Objects.requireNonNull(coordinator, "coordinator can not be null");
     }
@@ -182,6 +187,7 @@ public class CoordinatorContext {
         this.queryGlobals = queryGlobals;
         this.descriptorTable = descriptorTable;
         this.executionProfile = executionProfile;
+        this.resultDelivery = ResultDelivery.RELAYED;
 
         this.connectContext = ConnectContext.get();
         this.runtimeFilters = ImmutableList.of();
@@ -290,7 +296,8 @@ public class CoordinatorContext {
         return (QueryProcessor) jobProcessor;
     }
 
-    public static CoordinatorContext buildForSql(NereidsPlanner planner, Coordinator coordinator) {
+    public static CoordinatorContext buildForSql(NereidsPlanner planner, Coordinator coordinator,
+            ResultDelivery resultDelivery) {
         ConnectContext connectContext = planner.getCascadesContext().getConnectContext();
         TQueryOptions queryOptions = initQueryOptions(
                 connectContext, planner.getQueryOptions().getBeExecVersion());
@@ -308,7 +315,8 @@ public class CoordinatorContext {
                 coordinator, connectContext,
                 planner.getDistributedPlans().valueList(),
                 planner.getFragments(), planner.getRuntimeFilters(), planner.getTopnFilters(),
-                planner.getScanNodes(), executionProfile, queryGlobals, queryOptions, descriptorTable
+                planner.getScanNodes(), executionProfile, queryGlobals, queryOptions, descriptorTable,
+                resultDelivery
         );
     }
 
@@ -353,7 +361,7 @@ public class CoordinatorContext {
             LOG.info("try set timeout less than 1", new RuntimeException(""));
         }
         queryOptions.setFeProcessUuid(ExecuteEnv.getInstance().getProcessUUID());
-        queryOptions.setMysqlRowBinaryFormat(context.getCommand() == MysqlCommand.COM_STMT_EXECUTE);
+        queryOptions.setMysqlRowBinaryFormat(context.getCommand().kind() == ClientRequest.Kind.EXECUTE);
 
         setOptionsFromUserProperty(context, queryOptions);
         return queryOptions;
