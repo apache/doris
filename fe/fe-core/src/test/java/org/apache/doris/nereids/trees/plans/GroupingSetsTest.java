@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.plans;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class GroupingSetsTest extends TestWithFeService {
@@ -44,6 +45,21 @@ public class GroupingSetsTest extends TestWithFeService {
                 + "\"storage_format\" = \"V2\",\n"
                 + "\"disable_auto_compaction\" = \"false\"\n"
                 + ");");
+        createTable("CREATE TABLE t_decimal (id INT NOT NULL, v DECIMAL(38,37) NOT NULL) "
+                + "ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1')");
+    }
+
+    @Test
+    public void testOutOfRangeDecimalPredicatesKeepGroupingNullability() {
+        Plan plan = PlanChecker.from(connectContext).analyze("SELECT v, v = 10, v IN (10), "
+                + "v BETWEEN 10 AND 11, v <=> 10 FROM t_decimal "
+                + "GROUP BY GROUPING SETS ((v), ())").getPlan();
+        // The empty grouping set makes the base column nullable after comparison binding.
+        for (int i = 0; i < 4; i++) {
+            Assertions.assertTrue(plan.getOutput().get(i).nullable());
+        }
+        Assertions.assertFalse(plan.getOutput().get(4).nullable());
     }
 
     // grouping sets

@@ -103,12 +103,38 @@ class SimplifyArithmeticComparisonRuleTest extends ExpressionRewriteTestHelper {
         ComparisonPredicate inverseOverflows = new GreaterThan(new Add(source, increment), limit);
         Assertions.assertEquals(inverseOverflows,
                 SimplifyArithmeticComparisonRule.simplify(inverseOverflows, context));
+        DecimalV3Literal limitWithinResult = new DecimalV3Literal(resultType,
+                BigDecimal.valueOf(-99999).setScale(29));
+        ComparisonPredicate inverseExceedsSource = new GreaterThan(new Add(source, increment), limitWithinResult);
+        Assertions.assertEquals(inverseExceedsSource,
+                SimplifyArithmeticComparisonRule.simplify(inverseExceedsSource, context));
 
         DecimalV3Type smallType = DecimalV3Type.createDecimalV3Type(10, 2);
         SlotReference smallValue = new SlotReference("small", smallType);
         DecimalV3Literal smallConstant = new DecimalV3Literal(smallType, new BigDecimal("1.00"));
         ComparisonPredicate lossless = new GreaterThan(new Add(smallValue, smallConstant), smallConstant);
         Assertions.assertNotEquals(lossless, SimplifyArithmeticComparisonRule.simplify(lossless, context));
+
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext connectContext = new ConnectContext();
+        connectContext.getSessionVariable().enableDecimal256 = true;
+        connectContext.setThreadLocalInfo();
+        try {
+            DecimalV3Type wideType = DecimalV3Type.createDecimalV3Type(76, 75);
+            SlotReference wideValue = new SlotReference("wide", wideType);
+            DecimalV3Literal wideConstant = new DecimalV3Literal(wideType,
+                    BigDecimal.valueOf(2).setScale(75));
+            for (Expression arithmetic : ImmutableList.of(
+                    new Add(wideValue, wideConstant), new Subtract(wideValue, wideConstant))) {
+                ComparisonPredicate predicate = new GreaterThan(arithmetic, wideConstant);
+                Assertions.assertEquals(predicate, SimplifyArithmeticComparisonRule.simplify(predicate, context));
+            }
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleExecutor;
@@ -33,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -66,6 +69,8 @@ import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -1073,6 +1078,36 @@ class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
         Assertions.assertNotEquals(projection, coerced);
         Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
                 SimplifyComparisonPredicate.simplify(new EqualTo(coerced, one)));
+    }
+
+    @Test
+    void outOfRangeIntegerComparisonKeepsOriginalDecimalBounds() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference source = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of());
+        boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
+        try {
+            for (boolean newBehavior : ImmutableList.of(false, true)) {
+                GlobalVariable.enableNewTypeCoercionBehavior = newBehavior;
+                ComparisonPredicate equality = (ComparisonPredicate) FoldConstantRuleOnFE.evaluate(
+                        TypeCoercionUtils.processComparisonPredicate(new EqualTo(source, new IntegerLiteral(10))),
+                        context);
+                ComparisonPredicate lessThan = (ComparisonPredicate) FoldConstantRuleOnFE.evaluate(
+                        TypeCoercionUtils.processComparisonPredicate(new LessThan(source, new IntegerLiteral(10))),
+                        context);
+                ComparisonPredicate greaterThan = (ComparisonPredicate) FoldConstantRuleOnFE.evaluate(
+                        TypeCoercionUtils.processComparisonPredicate(new GreaterThan(source, new IntegerLiteral(-10))),
+                        context);
+                Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
+                        SimplifyComparisonPredicate.simplify(equality));
+                Assertions.assertEquals(ExpressionUtils.trueOrNull(source),
+                        SimplifyComparisonPredicate.simplify(lessThan));
+                Assertions.assertEquals(ExpressionUtils.trueOrNull(source),
+                        SimplifyComparisonPredicate.simplify(greaterThan));
+            }
+        } finally {
+            GlobalVariable.enableNewTypeCoercionBehavior = previous;
+        }
     }
 
     private enum RangeLimitResult {

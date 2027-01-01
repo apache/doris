@@ -32,81 +32,41 @@ import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.BoundStar;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.DereferenceExpression;
-import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.GreaterThan;
-import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsFalse;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.IsTrue;
-import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.MatchAll;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.MatchPhrase;
 import org.apache.doris.nereids.trees.expressions.Not;
-import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
-import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
-import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
-import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
-import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 public class ExpressionAnalyzerTest {
-
-    @Test
-    void testOutOfRangeDecimalColumnComparisonBeforeCoercion() {
-        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
-        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
-                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of());
-        ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of()),
-                null, true, true);
-        for (Expression ten : ImmutableList.of(new IntegerLiteral(10),
-                new DecimalV3Literal(new BigDecimal("10.0")))) {
-            Assertions.assertEquals(ExpressionUtils.falseOrNull(column),
-                    ExpressionAnalyzer.foldOutOfRangeDecimalComparison(new EqualTo(column, ten)).get());
-            Assertions.assertEquals(ExpressionUtils.falseOrNull(column),
-                    ExpressionAnalyzer.foldOutOfRangeDecimalComparison(new EqualTo(ten, column)).get());
-            Assertions.assertEquals(ExpressionUtils.trueOrNull(column),
-                    ExpressionAnalyzer.foldOutOfRangeDecimalComparison(new LessThan(column, ten)).get());
-            Assertions.assertEquals(ExpressionUtils.trueOrNull(column),
-                    ExpressionAnalyzer.foldOutOfRangeDecimalComparison(new GreaterThan(ten, column)).get());
-            Assertions.assertEquals(BooleanLiteral.FALSE,
-                    ExpressionAnalyzer.foldOutOfRangeDecimalComparison(new NullSafeEqual(column, ten)).get());
-            Assertions.assertEquals(ExpressionUtils.falseOrNull(column),
-                    analyzer.visitInPredicate(new InPredicate(column, List.of(ten)), null));
-        }
-        Assertions.assertEquals(ExpressionUtils.trueOrNull(column),
-                ExpressionAnalyzer.foldOutOfRangeDecimalComparison(
-                        new GreaterThan(column, new IntegerLiteral(-10))).get());
-        Assertions.assertFalse(ExpressionAnalyzer.foldOutOfRangeDecimalComparison(
-                new EqualTo(column, new IntegerLiteral(9))).isPresent());
-    }
 
     @Test
     void testVariantMatchInputBoundary() {

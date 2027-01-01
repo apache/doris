@@ -58,7 +58,6 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
-import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
@@ -66,11 +65,9 @@ import org.apache.doris.nereids.trees.expressions.IntegralDivide;
 import org.apache.doris.nereids.trees.expressions.IsFalse;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.IsTrue;
-import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.Not;
-import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -96,12 +93,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
-import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
@@ -113,7 +107,6 @@ import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
@@ -136,7 +129,6 @@ import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -979,41 +971,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         cp = (ComparisonPredicate) cp.withChildren(left, right);
         return isEqualityBetweenJoinChildren(cp)
                 ? TypeCoercionUtils.processJoinComparisonPredicate(cp)
-                : processScalarComparisonPredicate(cp);
-    }
-
-    private static Expression processScalarComparisonPredicate(ComparisonPredicate cp) {
-        return foldOutOfRangeDecimalComparison(cp)
-                .orElseGet(() -> TypeCoercionUtils.processComparisonPredicate(cp));
-    }
-
-    static Optional<Expression> foldOutOfRangeDecimalComparison(ComparisonPredicate predicate) {
-        ComparisonPredicate cp = predicate.left() instanceof NumericLiteral ? predicate.commute() : predicate;
-        if (!cp.left().isColumnFromTable() || !(cp.left().getDataType() instanceof DecimalV3Type)
-                || !(cp.right() instanceof DecimalV3Literal || cp.right() instanceof IntegerLikeLiteral)) {
-            return Optional.empty();
-        }
-        DecimalV3Type type = (DecimalV3Type) cp.left().getDataType();
-        if (!DecimalV3Type.narrowToDecimal128IfDisabled(type).equals(type)) {
-            return Optional.empty();
-        }
-        Optional<Pair<BigDecimal, BigDecimal>> range = TypeCoercionUtils.getDataTypeMinMaxValue(type);
-        if (!range.isPresent()) {
-            return Optional.empty();
-        }
-        BigDecimal value = ((NumericLiteral) cp.right()).getBigDecimalValue();
-        boolean below = value.compareTo(range.get().first) < 0;
-        boolean above = value.compareTo(range.get().second) > 0;
-        if (!below && !above) {
-            return Optional.empty();
-        }
-        // Decide against the original column range before a coercion cast rounds an impossible value into it.
-        if (cp instanceof NullSafeEqual) {
-            return Optional.of(BooleanLiteral.FALSE);
-        }
-        boolean result = (below && (cp instanceof GreaterThan || cp instanceof GreaterThanEqual))
-                || (above && (cp instanceof LessThan || cp instanceof LessThanEqual));
-        return Optional.of(result ? ExpressionUtils.trueOrNull(cp.left()) : ExpressionUtils.falseOrNull(cp.left()));
+                : TypeCoercionUtils.processComparisonPredicate(cp);
     }
 
     private boolean isEqualityBetweenJoinChildren(ComparisonPredicate comparisonPredicate) {
@@ -1043,7 +1001,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             for (WhenClause whenClause : caseWhen.getWhenClauses()) {
                 Expression operand = whenClause.getOperand().accept(this, context);
                 Expression result = whenClause.getResult().accept(this, context);
-                Expression equalTo = processScalarComparisonPredicate(
+                Expression equalTo = TypeCoercionUtils.processComparisonPredicate(
                         new EqualTo(analyzedValue, operand));
                 newWhenClauses.add(new WhenClause(equalTo, result));
             }
@@ -1108,13 +1066,6 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             registerFlightPredicateTypes(inPredicate, rewrittenChildren, context);
         }
         InPredicate newInPredicate = inPredicate.withChildren(rewrittenChildren);
-        if (rewrittenChildren.size() == 2) {
-            Optional<Expression> outOfRange = foldOutOfRangeDecimalComparison(
-                    new EqualTo(rewrittenChildren.get(0), rewrittenChildren.get(1)));
-            if (outOfRange.isPresent()) {
-                return outOfRange.get();
-            }
-        }
         return TypeCoercionUtils.processInPredicate(newInPredicate);
     }
 
@@ -1128,11 +1079,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         }
         if (lowerBound.equals(upperBound)) {
             // rewrite `x between a and a` to `x = a`
-            return processScalarComparisonPredicate(new EqualTo(compareExpr, lowerBound));
+            return TypeCoercionUtils.processComparisonPredicate(new EqualTo(compareExpr, lowerBound));
         } else {
             return new And(
-                    processScalarComparisonPredicate(new GreaterThanEqual(compareExpr, lowerBound)),
-                    processScalarComparisonPredicate(new LessThanEqual(compareExpr, upperBound)));
+                    TypeCoercionUtils.processComparisonPredicate(new GreaterThanEqual(compareExpr, lowerBound)),
+                    TypeCoercionUtils.processComparisonPredicate(new LessThanEqual(compareExpr, upperBound)));
         }
     }
 

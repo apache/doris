@@ -1536,7 +1536,7 @@ public class TypeCoercionUtils {
         return Optional.empty();
     }
 
-    private static Optional<DecimalV3Literal> exactIntegerForDecimalSlot(
+    private static Optional<Cast> exactIntegerForDecimalSlot(
             Expression decimalColumn, Expression integerConstant) {
         if (!decimalColumn.isColumnFromTable() || !(decimalColumn.getDataType() instanceof DecimalV3Type)
                 || !(integerConstant instanceof IntegerLikeLiteral)) {
@@ -1548,9 +1548,9 @@ public class TypeCoercionUtils {
             return Optional.empty();
         }
         BigDecimal value = ((IntegerLikeLiteral) integerConstant).getBigDecimalValue().setScale(type.getScale());
-        // Derived aliases may inline to arithmetic or rounded casts; only physical columns are stable here.
+        // Keep the implicit cast until folding so grouping expressions retain their original identity.
         return value.precision() <= type.getPrecision()
-                ? Optional.of(new DecimalV3Literal(type, value)) : Optional.empty();
+                ? Optional.of(new Cast(integerConstant, type).asComparisonCoercion()) : Optional.empty();
     }
 
     /**
@@ -1613,11 +1613,11 @@ public class TypeCoercionUtils {
         left = comparisonPredicate.left();
         right = comparisonPredicate.right();
 
-        Optional<DecimalV3Literal> rightDecimal = exactIntegerForDecimalSlot(left, right);
+        Optional<Cast> rightDecimal = exactIntegerForDecimalSlot(left, right);
         if (rightDecimal.isPresent()) {
             return comparisonPredicate.withChildren(left, rightDecimal.get());
         }
-        Optional<DecimalV3Literal> leftDecimal = exactIntegerForDecimalSlot(right, left);
+        Optional<Cast> leftDecimal = exactIntegerForDecimalSlot(right, left);
         if (leftDecimal.isPresent()) {
             return comparisonPredicate.withChildren(leftDecimal.get(), right);
         }

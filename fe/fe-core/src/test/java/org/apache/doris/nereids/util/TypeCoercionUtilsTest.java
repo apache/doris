@@ -1298,6 +1298,10 @@ public class TypeCoercionUtilsTest {
                                 TypeCoercionUtils.processComparisonPredicate(predicate);
                         Assertions.assertEquals(type, result.left().getDataType());
                         Assertions.assertEquals(type, result.right().getDataType());
+                        Cast implicitInteger = (Cast) (predicate.left() instanceof SlotReference
+                                ? result.right() : result.left());
+                        Assertions.assertTrue(implicitInteger.isComparisonCoercion());
+                        Assertions.assertEquals(new IntegerLiteral(value), implicitInteger.child());
                     }
                 }
                 for (int value : ImmutableList.of(-10, 10)) {
@@ -1315,6 +1319,20 @@ public class TypeCoercionUtilsTest {
                 GlobalVariable.enableNewTypeCoercionBehavior = previous;
             }
         }
+    }
+
+    @Test
+    public void testDecimalIntegerComparisonRetainsGroupingExpressionIdentity() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(3, 2);
+        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of());
+        ComparisonPredicate integer = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new LessThan(column, new IntegerLiteral(1)));
+        ComparisonPredicate decimal = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new LessThan(column, new DecimalV3Literal(new BigDecimal("1.00"))));
+        // GROUPING SETS must distinguish the integer coercion from an explicit decimal literal.
+        Assertions.assertNotEquals(integer, decimal);
+        Assertions.assertEquals(new Cast(new IntegerLiteral(1), type).asComparisonCoercion(), integer.right());
     }
 
     @Test
