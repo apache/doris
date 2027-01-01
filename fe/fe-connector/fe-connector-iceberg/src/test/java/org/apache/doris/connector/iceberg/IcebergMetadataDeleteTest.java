@@ -271,6 +271,33 @@ public class IcebergMetadataDeleteTest {
     }
 
     @Test
+    public void v1MetadataChangeAfterStagingIsCleanable() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        long baseSnapshot = table.currentSnapshot().snapshotId();
+        String boundIdentity = IcebergWritePlanProvider.writeMetadataIdentity(table);
+        AtomicInteger checks = new AtomicInteger();
+        java.util.function.BooleanSupplier changeMode = () -> {
+            if (checks.incrementAndGet() == 4) {
+                reload(catalog).updateProperties().set(TableProperties.UPDATE_MODE, "merge-on-read").commit();
+            }
+            return false;
+        };
+
+        org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                org.apache.doris.connector.spi.DorisConnectorException.class,
+                () -> metadata(catalog).deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), boundIdentity, changeMode));
+        Assertions.assertInstanceOf(org.apache.iceberg.exceptions.CleanableFailure.class, error);
+        Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+        Assertions.assertEquals(4, checks.get());
+        Assertions.assertEquals(baseSnapshot, reload(catalog).currentSnapshot().snapshotId());
+        Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet"), dataFilePaths(reload(catalog)));
+    }
+
+    @Test
     public void v1PartialFileDeleteReportsUnsupportedPredicateWithoutCommit() {
         InMemoryCatalog catalog = freshCatalog();
         PartitionSpec spec = PartitionSpec.unpartitioned();

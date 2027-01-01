@@ -2470,6 +2470,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                             boundWriteMetadataIdentity, isCancelled)));
         } catch (IcebergConnectorTransaction.MetadataDeleteSnapshotChangedException e) {
             throw new DorisConnectorException(e.getMessage(), e);
+        } catch (IcebergConnectorTransaction.PrecommitWriteValidationException e) {
+            throw e;
         } catch (ValidationException e) {
             // A racing writer turned a candidate file into a partial match (or another writer already removed
             // it): nothing was committed, so the row-level path still produces the right result.

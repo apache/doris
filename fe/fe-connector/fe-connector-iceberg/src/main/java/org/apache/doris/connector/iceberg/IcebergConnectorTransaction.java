@@ -62,6 +62,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -449,6 +450,16 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
     }
 
+    static final class PrecommitWriteValidationException extends DorisConnectorException implements CleanableFailure {
+        PrecommitWriteValidationException(String message) {
+            super(message);
+        }
+
+        PrecommitWriteValidationException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /**
      * Revalidates pinned writer metadata at the final Iceberg metadata CAS, including each retry after a
      * concurrent commit causes the SDK transaction to refresh and replay its pending updates.
@@ -524,13 +535,17 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                                 currentMetadata, delegate.io(), delegate.locationProvider()),
                         tableName);
                 if (writeSchemaContext != null) {
-                    writeSchemaContext.validateCurrentSchema(
-                            currentTable, requireCurrentPartitionSpec);
+                    try {
+                        writeSchemaContext.validateCurrentSchema(currentTable, requireCurrentPartitionSpec);
+                    } catch (DorisConnectorException e) {
+                        // A definite precommit refusal must let Iceberg clean staged manifests on retry.
+                        throw new PrecommitWriteValidationException(e.getMessage(), e);
+                    }
                 }
                 if (boundWriteMetadataIdentity != null
                         && !IcebergWritePlanProvider.matchesWriteMetadataIdentity(currentTable,
                                 boundWriteMetadataIdentity)) {
-                    throw new DorisConnectorException(
+                    throw new PrecommitWriteValidationException(
                             "Iceberg write metadata changed after the write was bound; retry the statement");
                 }
                 checkRequiredSnapshot(currentMetadata);
