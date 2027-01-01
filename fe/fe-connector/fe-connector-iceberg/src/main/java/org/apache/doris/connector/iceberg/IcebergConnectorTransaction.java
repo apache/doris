@@ -63,6 +63,7 @@ import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -502,7 +503,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         @Override
         public TableMetadata refresh() {
-            TableMetadata refreshed = delegate.refresh();
+            TableMetadata refreshed = refreshBeforeCommit();
             IcebergEncryptionRead.checkWrite(refreshed);
             checkFormat(refreshed);
             checkRequiredSnapshot(refreshed);
@@ -518,7 +519,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             if (writeSchemaContext != null || boundWriteMetadataIdentity != null || requiredSnapshotId != null) {
                 // Context-free rewrites reuse the SDK's refresh/CAS retry; these extra fences need current metadata.
                 TableMetadata refreshedMetadata = Preconditions.checkNotNull(
-                        delegate.refresh(), "Iceberg table %s no longer exists", tableName);
+                        refreshBeforeCommit(), "Iceberg table %s no longer exists", tableName);
                 IcebergEncryptionRead.checkWrite(refreshedMetadata);
                 checkFormat(refreshedMetadata);
                 String metadataFileLocation = Preconditions.checkNotNull(
@@ -526,8 +527,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         "Iceberg table %s has no current metadata file", tableName);
                 // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
                 // the table-identity fence observe the replacement UUID instead of trusting a cached object.
-                TableMetadata currentMetadata =
-                        TableMetadataParser.read(delegate.io(), metadataFileLocation);
+                TableMetadata currentMetadata = readCurrentMetadata(metadataFileLocation);
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 checkFormat(currentMetadata);
                 Table currentTable = new BaseTable(
@@ -551,6 +551,39 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 checkRequiredSnapshot(currentMetadata);
             }
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+        }
+
+        private TableMetadata refreshBeforeCommit() {
+            try {
+                TableMetadata refreshed = delegate.refresh();
+                if (refreshed == null && admittedFormat == 1 && requiredSnapshotId != null) {
+                    throw new PrecommitWriteValidationException(
+                            "Iceberg table disappeared before metadata delete; retry the statement");
+                }
+                return refreshed;
+            } catch (RuntimeException e) {
+                if (admittedFormat != 1 || requiredSnapshotId == null || e instanceof CleanableFailure
+                        || e instanceof CommitStateUnknownException) {
+                    throw e;
+                }
+                // A pre-publication refresh refusal must release staged manifests before the caller retries.
+                throw new PrecommitWriteValidationException(
+                        "Iceberg table could not refresh before metadata delete; retry the statement", e);
+            }
+        }
+
+        private TableMetadata readCurrentMetadata(String metadataFileLocation) {
+            try {
+                return TableMetadataParser.read(delegate.io(), metadataFileLocation);
+            } catch (RuntimeException e) {
+                if (admittedFormat != 1 || requiredSnapshotId == null || e instanceof CleanableFailure
+                        || e instanceof CommitStateUnknownException) {
+                    throw e;
+                }
+                // A lost metadata file before publication is retryable and must release staged manifests.
+                throw new PrecommitWriteValidationException(
+                        "Iceberg metadata disappeared before metadata delete; retry the statement", e);
+            }
         }
 
         private void checkFormat(TableMetadata metadata) {

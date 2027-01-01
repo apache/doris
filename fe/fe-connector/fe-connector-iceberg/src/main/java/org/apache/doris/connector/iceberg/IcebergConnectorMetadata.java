@@ -99,6 +99,7 @@ import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionUtil;
@@ -2528,7 +2529,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             LOG.info("Skipping metadata delete of {}: the table already carries delete files.", table.name());
             return OptionalLong.empty();
         }
-        if (!matchesWholeFilesOnly(scanTable, deleteExpr) || isCancelled.getAsBoolean()) {
+        if (!matchesWholeFilesOnly(scanTable, deleteExpr, formatV1, session) || isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
         }
         // The load above is a metadata snapshot; re-read it immediately before committing so a drop/recreate or
@@ -2673,8 +2674,25 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * run — must satisfy its own spec's strict partition projection or the strict metrics evaluator.
      *
      */
-    private static boolean matchesWholeFilesOnly(Table table, Expression deleteExpr) {
+    private static boolean matchesWholeFilesOnly(Table table, Expression deleteExpr, boolean formatV1,
+            ConnectorSession session) {
         boolean caseSensitive = false;
+        Set<Integer> referenced = formatV1
+                ? Binder.boundReferences(table.schema().asStruct(), deleteExpr, caseSensitive)
+                : Collections.emptySet();
+        if (formatV1) {
+            // Iceberg strict projections can overstate whole-file coverage for transformed values at boundaries.
+            if (table.specs().values().stream().flatMap(spec -> spec.fields().stream())
+                    .anyMatch(field -> referenced.contains(field.sourceId()) && !field.transform().isIdentity())) {
+                return false;
+            }
+            // ORC local timestamp decoding can skip a DST hour even when stored file bounds select it entirely.
+            if (!IcebergTimeUtils.resolveSessionZone(session).getRules().isFixedOffset()
+                    && referenced.stream().anyMatch(id -> Types.TimestampType.withoutZone()
+                            .equals(table.schema().findType(id)))) {
+                return false;
+            }
+        }
         if (ExpressionUtil.selectsPartitions(deleteExpr, table, caseSensitive)) {
             return true;
         }
@@ -2692,8 +2710,15 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 PartitionSpec spec = task.spec();
                 Evaluator evaluator = evaluators.computeIfAbsent(spec.specId(), specId -> new Evaluator(
                         spec.partitionType(), Projections.strict(spec, caseSensitive).project(deleteExpr)));
-                if (!evaluator.eval(file.partition()) && !metricsEvaluator.eval(file)) {
-                    return false;
+                if (!evaluator.eval(file.partition())) {
+                    // Missing null counts cannot prove a nullable field has no hidden rows in a v1 file.
+                    if (formatV1 && referenced.stream().anyMatch(id -> table.schema().findField(id).isOptional()
+                            && (file.nullValueCounts() == null || file.nullValueCounts().get(id) == null))) {
+                        return false;
+                    }
+                    if (!metricsEvaluator.eval(file)) {
+                        return false;
+                    }
                 }
             }
             return true;
