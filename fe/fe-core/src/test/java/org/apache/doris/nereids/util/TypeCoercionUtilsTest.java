@@ -1343,6 +1343,29 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
+    public void testDerivedDecimalAliasKeepsNormalIntegerCoercion() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference derivedAlias = new SlotReference("q", type);
+        Assertions.assertFalse(derivedAlias.isColumnFromTable());
+        for (boolean newBehavior : ImmutableList.of(false, true)) {
+            boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
+            GlobalVariable.enableNewTypeCoercionBehavior = newBehavior;
+            try {
+                for (ComparisonPredicate predicate : ImmutableList.of(
+                        new EqualTo(derivedAlias, new IntegerLiteral(-9)),
+                        new EqualTo(new IntegerLiteral(-9), derivedAlias))) {
+                    ComparisonPredicate result = (ComparisonPredicate)
+                            TypeCoercionUtils.processComparisonPredicate(predicate);
+                    Assertions.assertNotEquals(type, result.left().getDataType());
+                    Assertions.assertNotEquals(type, result.right().getDataType());
+                }
+            } finally {
+                GlobalVariable.enableNewTypeCoercionBehavior = previous;
+            }
+        }
+    }
+
+    @Test
     public void testProcessComparisonPredicateDowngrade() {
         // DecimalV2 slot vs DecimalV3 literal
         EqualTo decimalDowngrade = new EqualTo(

@@ -44,7 +44,6 @@ import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
 import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
-import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
@@ -64,8 +63,8 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
@@ -1528,7 +1527,7 @@ public class TypeCoercionUtils {
 
     private static Optional<DecimalV3Literal> exactIntegerForDecimalSlot(
             Expression decimalColumn, Expression integerConstant) {
-        if (!(decimalColumn instanceof SlotReference) || !(decimalColumn.getDataType() instanceof DecimalV3Type)
+        if (!decimalColumn.isColumnFromTable() || !(decimalColumn.getDataType() instanceof DecimalV3Type)
                 || !(integerConstant instanceof IntegerLikeLiteral)) {
             return Optional.empty();
         }
@@ -1538,7 +1537,7 @@ public class TypeCoercionUtils {
             return Optional.empty();
         }
         BigDecimal value = ((IntegerLikeLiteral) integerConstant).getBigDecimalValue().setScale(type.getScale());
-        // Keep the shortcut on slots; arithmetic expressions need their normal coercion.
+        // Derived aliases may inline to arithmetic or rounded casts; only physical columns are stable here.
         return value.precision() <= type.getPrecision()
                 ? Optional.of(new DecimalV3Literal(type, value)) : Optional.empty();
     }
