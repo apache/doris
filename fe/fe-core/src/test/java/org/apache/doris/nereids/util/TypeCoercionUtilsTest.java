@@ -1253,6 +1253,31 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
+    public void testDecimalMaxScaleComparedWithIntegerZero() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 38);
+        SlotReference column = new SlotReference("v", type);
+        IntegerLiteral zero = new IntegerLiteral(0);
+        for (boolean newBehavior : ImmutableList.of(false, true)) {
+            boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
+            GlobalVariable.enableNewTypeCoercionBehavior = newBehavior;
+            try {
+                for (ComparisonPredicate predicate : ImmutableList.of(
+                        new EqualTo(column, zero), new LessThan(column, zero),
+                        new EqualTo(zero, column), new GreaterThan(zero, column))) {
+                    ComparisonPredicate result = (ComparisonPredicate)
+                            TypeCoercionUtils.processComparisonPredicate(predicate);
+                    Assertions.assertEquals(type, result.left().getDataType());
+                    Assertions.assertEquals(type, result.right().getDataType());
+                    Assertions.assertEquals(column, predicate.left() instanceof SlotReference
+                            ? result.left() : result.right());
+                }
+            } finally {
+                GlobalVariable.enableNewTypeCoercionBehavior = previous;
+            }
+        }
+    }
+
+    @Test
     public void testProcessComparisonPredicateDowngrade() {
         // DecimalV2 slot vs DecimalV3 literal
         EqualTo decimalDowngrade = new EqualTo(

@@ -64,6 +64,7 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
@@ -1583,6 +1584,23 @@ public class TypeCoercionUtils {
         comparisonPredicate = TypeCoercionUtils.processCharacterLiteralInBinaryOperator(comparisonPredicate);
         left = comparisonPredicate.left();
         right = comparisonPredicate.right();
+
+        // A representable integer constant must not reduce the scale of a decimal column.
+        // For DECIMAL(38,38), widening with integer zero would round -1e-38 to zero.
+        if (left.getDataType() instanceof DecimalV3Type && right instanceof IntegerLikeLiteral) {
+            DecimalV3Type type = (DecimalV3Type) left.getDataType();
+            BigDecimal value = ((IntegerLikeLiteral) right).getBigDecimalValue().setScale(type.getScale());
+            if (value.precision() <= type.getPrecision()) {
+                return comparisonPredicate.withChildren(left, new DecimalV3Literal(type, value));
+            }
+        }
+        if (right.getDataType() instanceof DecimalV3Type && left instanceof IntegerLikeLiteral) {
+            DecimalV3Type type = (DecimalV3Type) right.getDataType();
+            BigDecimal value = ((IntegerLikeLiteral) left).getBigDecimalValue().setScale(type.getScale());
+            if (value.precision() <= type.getPrecision()) {
+                return comparisonPredicate.withChildren(new DecimalV3Literal(type, value), right);
+            }
+        }
 
         boolean timeStampNsDateLikePair = isTimeStampNsAndDateLikePair(
                 left.getDataType(), right.getDataType());
