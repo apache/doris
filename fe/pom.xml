@@ -430,7 +430,6 @@ under the License.
         <stax2-api.version>4.3.2</stax2-api.version>
         <xz.version>1.12</xz.version>
         <aliyun-java-auth.version>0.4.2</aliyun-java-auth.version>
-        <ofs-sdk-definition.version>1.0.5</ofs-sdk-definition.version>
         <commons-daemon.version>1.6.1</commons-daemon.version>
         <opentelemetry-semconv.version>1.45.0</opentelemetry-semconv.version>
         <kotlin.version>2.4.21</kotlin.version>
@@ -706,11 +705,6 @@ under the License.
                 <groupId>com.aliyun</groupId>
                 <artifactId>aliyun-java-core</artifactId>
                 <version>${aliyun-java-auth.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.qcloud</groupId>
-                <artifactId>ofs-sdk-definition</artifactId>
-                <version>${ofs-sdk-definition.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.github.luben</groupId>
