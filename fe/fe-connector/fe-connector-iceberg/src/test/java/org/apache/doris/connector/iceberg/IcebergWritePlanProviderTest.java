@@ -110,6 +110,8 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -1152,15 +1154,17 @@ public class IcebergWritePlanProviderTest {
         Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
     }
 
-    @Test
-    public void uuidlessV1RestWriteFailsBeforeOpeningTransaction() {
-        Table table = new BaseTable(new MutableMetadataOperations(
-                v1Metadata("file:///tmp/v1_table/metadata/v1.metadata.json", 1234L, null, 0L)), "db1.v1_table");
+    @ParameterizedTest
+    @ValueSource(strings = {IcebergCatalogProperties.TYPE_REST, IcebergCatalogProperties.TYPE_HADOOP})
+    public void uuidlessV1WriteFailsBeforeOpeningTransaction(String flavor) {
+        MutableMetadataOperations operations = new MutableMetadataOperations(
+                v1Metadata("memory:///v1_table/metadata/v1.metadata.json", 1234L, null, 0L));
+        Table table = new BaseTable(operations, "db1.v1_table");
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = table;
         RecordingConnectorContext context = contextWithStorage();
         IcebergConnectorTransaction transaction = new IcebergConnectorTransaction(42L, ops, context,
-                null, IcebergCatalogProperties.TYPE_REST);
+                null, flavor);
         WriteSession session = new WriteSession(transaction);
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> transaction.beginWrite(session, "db1", "v1_table",
@@ -1168,8 +1172,10 @@ public class IcebergWritePlanProviderTest {
                                 Optional.empty())));
         Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
         Assertions.assertNull(transaction.getTransaction());
-        Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateRestWriteUuid(
+        Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(
                 table, IcebergCatalogProperties.TYPE_HMS));
+        operations.metadata = operations.metadata.withUUID();
+        Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(table, flavor));
     }
 
     /** V1 metadata without a table UUID, as written before Iceberg assigned one to every table. */

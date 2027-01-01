@@ -292,7 +292,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         ? null : tracked.retainLease();
                 this.table = loaded;
                 try {
-                    validateRestWriteUuid(loaded, catalogFlavor);
+                    validateWriteUuid(loaded, catalogFlavor);
                     IcebergEncryptionRead.checkWrite(loaded);
                     IcebergEncryptionRead.checkRestWrite(loaded, catalogFlavor, context);
                     validateBoundWriteGeneration(ctx, loaded);
@@ -303,7 +303,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                     }
                     applyBeginGuards(ctx, tableName);
                     Transaction opened = openTransaction(loaded, ctx.isOverwrite());
-                    validateRestWriteUuid(opened.table(), catalogFlavor);
+                    validateWriteUuid(opened.table(), catalogFlavor);
                     IcebergEncryptionRead.checkWrite(opened.table());
                     IcebergEncryptionRead.checkRestWrite(opened.table(), catalogFlavor, context);
                     // BaseTable.newTransaction refreshes metadata. Fence that second load too, closing the
@@ -359,12 +359,16 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
     }
 
-    static void validateRestWriteUuid(Table candidate, String catalogFlavor) {
-        if (IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor) && candidate instanceof HasTableOperations) {
+    static void validateWriteUuid(Table candidate, String catalogFlavor) {
+        boolean rest = IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor);
+        if ((rest || IcebergCatalogProperties.TYPE_HADOOP.equals(catalogFlavor))
+                && candidate instanceof HasTableOperations) {
             TableMetadata metadata = ((HasTableOperations) candidate).operations().current();
-            // REST commits require a UUID; refuse before native files or SDK manifests can be staged.
+            // REST commits require a UUID. Hadoop catalogs can reuse a numbered metadata path
+            // for another table between the last identity check and the final rename.
             if (metadata.formatVersion() == 1 && metadata.uuid() == null) {
-                throw new DorisConnectorException("Iceberg REST format v1 writes require a table UUID");
+                throw new DorisConnectorException("Iceberg " + (rest ? "REST" : "Hadoop")
+                        + " format v1 writes require a table UUID");
             }
         }
     }
