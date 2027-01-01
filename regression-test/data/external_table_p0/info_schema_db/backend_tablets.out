@@ -2,3 +2,7 @@
 -- !1 --
 true
 
+-- !compression_type --
+zlib	COMPRESS_LZ4	ZLIB
+zstd	COMPRESS_LZ4	ZSTD
+
