@@ -26,7 +26,9 @@ import com.google.common.collect.Lists;
 import org.apache.log4j.Logger;
 
 import java.math.BigDecimal;
+import java.sql.Array;
 import java.sql.Date;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -37,6 +39,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 public class PostgreSQLJdbcExecutor extends BaseJdbcExecutor {
     private static final Logger LOG = Logger.getLogger(PostgreSQLJdbcExecutor.class);
@@ -118,10 +121,30 @@ public class PostgreSQLJdbcExecutor extends BaseJdbcExecutor {
                     return toDorisTimestamp(offsetDateTime.toInstant());
                 }
             case ARRAY:
-                java.sql.Array array = resultSet.getArray(columnIndex + 1);
-                return array == null ? null : convertArrayToList(array.getArray());
+                return readArray(resultSet.getArray(columnIndex + 1), type.getChildTypes().get(0).getType());
             default:
                 throw new IllegalArgumentException("Unsupported column type: " + type.getType());
+        }
+    }
+
+    private List<?> readArray(Array array, Type elementType) throws SQLException {
+        if (array == null) {
+            return null;
+        }
+        try {
+            if (elementType == Type.STRING && array.getBaseType() == Types.NUMERIC) {
+                // pgJDBC cannot decode numeric NaN as BigDecimal. Preserve the driver's text instead.
+                List<String> values = new ArrayList<>();
+                try (ResultSet elements = array.getResultSet()) {
+                    while (elements.next()) {
+                        values.add(elements.getString(2));
+                    }
+                }
+                return values;
+            }
+            return convertArrayToList(array.getArray());
+        } finally {
+            array.free();
         }
     }
 
@@ -187,7 +210,8 @@ public class PostgreSQLJdbcExecutor extends BaseJdbcExecutor {
 
         for (int i = 0; i < length; i++) {
             Object element = java.lang.reflect.Array.get(array, i);
-            list.add(element);
+            // PostgreSQL UUID maps to STRING in Doris, including at the leaves of nested arrays.
+            list.add(element instanceof UUID ? element.toString() : element);
         }
 
         return list;
