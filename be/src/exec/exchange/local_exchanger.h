@@ -97,9 +97,7 @@ public:
                 // destructors. By then `_shared_state->exchanger` may already be null (libc++'s
                 // unique_ptr clears itself before deleting), so use the exchanger captured at
                 // construction: the ExchangerBase members used here outlive the derived queues.
-                if (_exchanger->_free_block_limit == 0 ||
-                    _exchanger->_free_blocks.size_approx() <
-                            _exchanger->_free_block_limit * _exchanger->_num_sources) {
+                if (_exchanger->can_cache_free_block(_exchanger->_free_blocks.size_approx())) {
                     _data_block.clear_column_data();
                     // Free blocks is used to improve memory efficiency. Failure during pushing back
                     // free block will not incur any bad result so just ignore the return value.
@@ -158,6 +156,12 @@ public:
     virtual void finalize();
 
     virtual std::string data_queue_debug_string(int i) = 0;
+
+    bool can_cache_free_block(size_t cached_blocks) const {
+        const int limit = _free_block_limit.load();
+        // Widen before multiplication. For example, 2 sources * 2^30 blocks exceeds int32.
+        return limit == 0 || cached_blocks < static_cast<size_t>(limit) * _num_sources;
+    }
 
     void set_low_memory_mode() {
         _free_block_limit = 0;
