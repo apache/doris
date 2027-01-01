@@ -27,6 +27,7 @@
 #include "core/column/column_const.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type_serde/arrow_parent_nulls.h"
 #include "core/data_type_serde/arrow_validation.h"
 #include "core/data_type_serde/complex_type_deserialize_util.h"
 #include "core/data_type_serde/data_type_serde.h"
@@ -291,6 +292,11 @@ Status DataTypeStructSerDe::deserialize_one_cell_from_json(IColumn& column, Slic
 
     // check stuff:
     if (field_pos < elem_size) {
+        // Roll back subcolumns 0..field_pos - 1 before an outer Nullable inserts defaults.
+        const auto rollback_cols = static_cast<size_t>(field_pos);
+        for (size_t j = 0; j < rollback_cols; j++) {
+            struct_column.get_column(j).pop_back(1);
+        }
         return Status::InvalidArgument(
                 "Actual struct field number {} is less than schema field number {}.", field_pos,
                 elem_size);
@@ -561,8 +567,13 @@ Status DataTypeStructSerDe::read_column_from_arrow(IColumn& column, const arrow:
                                        struct_column.tuple_size(), concrete_struct->num_fields());
     }
     for (auto i = 0; i < struct_column.tuple_size(); ++i) {
-        RETURN_IF_ERROR(elem_serdes_ptrs[i]->read_column_from_arrow(
-                struct_column.get_column(i), concrete_struct->field(i).get(), start, end, ctz));
+        // The fields of a NULL struct row are unspecified and are not decoded.
+        std::shared_ptr<arrow::Array> field;
+        RETURN_IF_ERROR(mask_arrow_children_hidden_by_null_parents(
+                *concrete_struct, start, end, concrete_struct->field(i),
+                [](int64_t row) { return std::pair<int64_t, int64_t>(row, row + 1); }, &field));
+        RETURN_IF_ERROR(elem_serdes_ptrs[i]->read_column_from_arrow(struct_column.get_column(i),
+                                                                    field.get(), start, end, ctz));
     }
     return Status::OK();
 }

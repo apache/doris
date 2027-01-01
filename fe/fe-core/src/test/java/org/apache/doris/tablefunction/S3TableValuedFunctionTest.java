@@ -52,6 +52,7 @@ import org.mockito.Mockito;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
@@ -78,6 +79,25 @@ public class S3TableValuedFunctionTest {
         ConnectContext.remove();
         if (previousContext != null) {
             previousContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testPathStyleUrisUseSameS3Object() throws Exception {
+        String endpoint = "http://127.0.0.1:9000";
+        String path = "test-bucket/nested/data.csv";
+        for (String uri : Arrays.asList(endpoint + "/" + path, "s3://" + path)) {
+            Map<String, String> properties = new HashMap<>(PROPERTIES);
+            properties.put("uri", uri);
+            properties.put("s3.endpoint", endpoint);
+            properties.put("use_path_style", "true");
+
+            S3TableValuedFunction tvf = new S3TableValuedFunction(properties);
+            Map<String, String> backend = tvf.getBackendConnectProperties();
+            Assertions.assertEquals("s3://" + path, tvf.getFilePath(), uri);
+            Assertions.assertEquals(tvf.getFilePath(), backend.get("uri"), uri);
+            Assertions.assertEquals(endpoint, backend.get("AWS_ENDPOINT"), uri);
+            Assertions.assertEquals("true", backend.get("use_path_style"), uri);
         }
     }
 

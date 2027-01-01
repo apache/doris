@@ -256,13 +256,13 @@ class RegressionTest {
             futures.add(future)
         }
 
-        List<Future> dockerFutures = Lists.newArrayList()
+        List<Future> remainingFutures = Lists.newArrayList()
         scriptSources.eachWithIndex { source, i ->
 //            log.info("Prepare scripts [${i + 1}/${totalFile}]".toString())
             def future = scriptExecutors.submit {
                 runScript(config, source, recorder, GroupExecType.DOCKER)
             }
-            dockerFutures.add(future)
+            remainingFutures.add(future)
         }
 
         // wait all scripts
@@ -274,30 +274,18 @@ class RegressionTest {
             }
         }
 
-        if (!config.runNonConcurrent) {
-            return
-        }
-        
-        log.info('Start to run single scripts')
-        futures.clear()
-        scriptSources.eachWithIndex { source, i ->
-//            log.info("Prepare scripts [${i + 1}/${totalFile}]".toString())
-            def future = scriptExecutors.submit {
-                runScript(config, source, recorder, GroupExecType.SINGLE)
-            }
-            futures.add(future)
-        }
-
-        // wait all scripts
-        for (Future future : dockerFutures) {
-            try {
-                future.get()
-            } catch (Throwable t) {
-                // do nothing, because already save to Recorder
+        if (config.runNonConcurrent) {
+            log.info('Start to run single scripts')
+            scriptSources.each { source ->
+                def future = scriptExecutors.submit {
+                    runScript(config, source, recorder, GroupExecType.SINGLE)
+                }
+                remainingFutures.add(future)
             }
         }
 
-        for (Future future : futures) {
+        // Docker scripts are submitted even when single scripts are disabled.
+        for (Future future : remainingFutures) {
             try {
                 future.get()
             } catch (Throwable t) {

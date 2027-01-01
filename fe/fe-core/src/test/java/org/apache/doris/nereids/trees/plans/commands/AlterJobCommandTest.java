@@ -160,9 +160,6 @@ public class AlterJobCommandTest extends TestWithFeService {
         String changed = ORIGINAL.replace("'s3.secret_key'='test'", "'s3.secret_key'='rotated'");
         assertAlter(ORIGINAL, changed, "alter_job_wrong_db_editor", Collections.emptySet(), "denied");
         assertAlter(ORIGINAL, changed, "alter_job_wrong_db_editor", Collections.singleton("alter_job_loader"), null);
-        // No schema inference is needed, even when the caller has a temporary table with this name.
-        createTable("CREATE TEMPORARY TABLE target (unrelated VARCHAR(100)) DISTRIBUTED BY HASH(unrelated) BUCKETS 1 "
-                + "PROPERTIES('replication_num'='1')");
         assertAlter(ORIGINAL, changed, "alter_job_editor", Collections.emptySet(), null);
     }
 

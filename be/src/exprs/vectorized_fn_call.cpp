@@ -221,7 +221,7 @@ Status VectorizedFnCall::open(RuntimeState* state, VExprContext* context,
     if (scope == FunctionContext::FRAGMENT_LOCAL) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
     }
-    _open_finished = true;
+    _mark_open_finished(scope);
     return Status::OK();
 }
 
@@ -829,7 +829,6 @@ Status VectorizedFnCall::evaluate_ann_range_search(
     AnnRangeSearchParams params = range_search_runtime.to_range_search_params();
 
     params.roaring = &row_bitmap;
-    params.rows_of_segment = rows_of_segment;
     DCHECK(params.roaring != nullptr);
     DCHECK(params.query_value != nullptr);
     segment_v2::AnnRangeSearchResult result;

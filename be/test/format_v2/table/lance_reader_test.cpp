@@ -263,7 +263,8 @@ VExprContextSPtr create_runtime_range_conjunct(
 }
 
 Status write_lance_record_batch(const std::filesystem::path& dataset_uri,
-                                const std::shared_ptr<arrow::RecordBatch>& batch) {
+                                const std::shared_ptr<arrow::RecordBatch>& batch,
+                                const ::lance::WriteParams& write_params = {}) {
     auto batch_reader = arrow::RecordBatchReader::Make({batch}, batch->schema());
     if (!batch_reader.ok()) {
         return Status::InternalError("create Arrow record batch reader failed: {}",
@@ -276,8 +277,8 @@ Status write_lance_record_batch(const std::filesystem::path& dataset_uri,
         return Status::InternalError("export Arrow record batch reader failed: {}",
                                      export_status.message());
     }
-    static_cast<void>(
-            ::lance::Dataset::write(dataset_uri.string(), &stream, ::lance::WriteMode::Create));
+    static_cast<void>(::lance::Dataset::write(dataset_uri.string(), &stream,
+                                              ::lance::WriteMode::Create, write_params));
     return Status::OK();
 }
 
@@ -3944,6 +3945,358 @@ TEST(LanceTableReaderTypeTest, ReadsNumericTypesFromAllTypesFixture) {
     EXPECT_TRUE(seen_rows[3]);
     EXPECT_TRUE(seen_rows[4]);
     EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256FromLance) {
+    const auto dataset_uri =
+            std::filesystem::temp_directory_path() /
+            ("doris_lance_low_precision_decimal256_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+             ".lance");
+    Defer cleanup {[&] {
+        std::error_code error;
+        std::filesystem::remove_all(dataset_uri, error);
+    }};
+
+    struct DecimalCase {
+        int precision;
+        int scale;
+        PrimitiveType doris_type;
+        const char* unscaled;
+        const char* formatted;
+        const char* zero;
+    };
+    const DecimalCase cases[] = {
+            {7, 3, TYPE_DECIMAL32, "12345", "12.345", "0.000"},
+            {9, 0, TYPE_DECIMAL32, "999999999", "999999999", "0"},
+            {10, 0, TYPE_DECIMAL64, "9999999999", "9999999999", "0"},
+            {18, 0, TYPE_DECIMAL64, "999999999999999999", "999999999999999999", "0"},
+            {19, 0, TYPE_DECIMAL128I, "9999999999999999999", "9999999999999999999", "0"},
+            {38, 0, TYPE_DECIMAL128I, "99999999999999999999999999999999999999",
+             "99999999999999999999999999999999999999", "0"},
+            {39, 0, TYPE_DECIMAL256, "999999999999999999999999999999999999999",
+             "999999999999999999999999999999999999999", "0"},
+    };
+    arrow::FieldVector fields;
+    std::vector<std::shared_ptr<arrow::Array>> arrays;
+    Columns columns;
+    for (const auto& [precision, scale, doris_type, unscaled, formatted, zero] : cases) {
+        const auto name = fmt::format("decimal_{}", precision);
+        auto type = arrow::decimal256(precision, scale);
+        arrow::Decimal256Builder builder(type);
+        auto value = arrow::Decimal256::FromString(unscaled);
+        ASSERT_TRUE(value.ok()) << value.status().ToString();
+        ASSERT_TRUE(builder.Append(*value).ok());
+        ASSERT_TRUE(builder.Append(-*value).ok());
+        ASSERT_TRUE(builder.Append(arrow::Decimal256(0)).ok());
+        ASSERT_TRUE(builder.AppendNull().ok());
+        auto array = builder.Finish();
+        ASSERT_TRUE(array.ok()) << array.status().ToString();
+        fields.push_back(arrow::field(name, type));
+        arrays.push_back(*array);
+        columns.push_back(projected_column(name, nullable_type(doris_type, precision, scale)));
+    }
+    const auto batch = arrow::RecordBatch::Make(arrow::schema(fields), 4, arrays);
+    const auto write_status = write_lance_record_batch(dataset_uri, batch);
+    ASSERT_TRUE(write_status.ok()) << write_status.to_string();
+
+    const auto range = make_latest_lance_range(dataset_uri);
+    TFileScanRangeParams scan_params;
+    LanceTableReader schema_reader;
+    std::vector<std::string> names;
+    std::vector<DataTypePtr> types;
+    const auto schema_status = schema_reader.fetch_schema(range, scan_params, &names, &types);
+    ASSERT_TRUE(schema_status.ok()) << schema_status.to_string();
+    ASSERT_EQ(columns.size(), names.size());
+    ASSERT_EQ(columns.size(), types.size());
+    for (size_t i = 0; i < columns.size(); ++i) {
+        EXPECT_EQ(columns[i].name, names[i]);
+        EXPECT_TRUE(columns[i].type->equals(*types[i])) << types[i]->get_name();
+    }
+
+    TQueryGlobals query_globals;
+    RuntimeState state(query_globals);
+    TQueryOptions query_options;
+    query_options.__set_batch_size(4);
+    state.set_query_options(query_options);
+    RuntimeProfile profile("lance_low_precision_decimal256");
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+    ASSERT_TRUE(prepare_range(&reader, range).ok());
+
+    Block block;
+    add_output_columns(&block, columns);
+    size_t rows = 0;
+    bool eos = false;
+    while (!eos) {
+        const auto read_status = reader.get_block(&block, &eos);
+        ASSERT_TRUE(read_status.ok()) << read_status.to_string();
+        if (eos) {
+            break;
+        }
+        ASSERT_LE(rows + block.rows(), 4);
+        for (size_t i = 0; i < columns.size(); ++i) {
+            const auto& column = *block.get_by_position(i).column;
+            const std::array<std::string, 3> expected = {
+                    cases[i].formatted, std::string("-") + cases[i].formatted, cases[i].zero};
+            for (size_t row = 0; row < block.rows(); ++row) {
+                const auto index = rows + row;
+                EXPECT_EQ(index == 3, column.is_null_at(row));
+                if (index < expected.size()) {
+                    EXPECT_EQ(expected[index], types[i]->to_string(column, row));
+                }
+            }
+        }
+        rows += block.rows();
+    }
+    EXPECT_EQ(4, rows);
+    EXPECT_TRUE(reader.close().ok());
+}
+
+template <typename ListBuilder>
+void expect_decimal256_in_sliced_list() {
+    const auto decimal_type = arrow::decimal256(7, 3);
+    auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
+    ListBuilder builder(arrow::default_memory_pool(), values);
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(10'000'000)).ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(-12345)).ok());
+    ASSERT_TRUE(values->AppendNull().ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(-10'000'000)).ok());
+    auto array = builder.Finish();
+    ASSERT_TRUE(array.ok()) << array.status().ToString();
+    const auto sliced = (*array)->Slice(1, 1);
+    ASSERT_EQ(1, sliced->offset());
+    const auto batch = arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("values", sliced->type())}), 1, {sliced});
+
+    const auto value_type = nullable_type(TYPE_DECIMAL32, 7, 3);
+    const Columns columns {
+            projected_column("values", make_nullable(std::make_shared<DataTypeArray>(value_type)))};
+    TQueryGlobals query_globals;
+    RuntimeState state(query_globals);
+    Block block;
+    add_output_columns(&block, columns);
+    size_t rows = 0;
+    const auto status = convert_record_batch_for_test(&state, columns, batch, &block, &rows);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_EQ(1, rows);
+    const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    ASSERT_FALSE(nullable.is_null_at(0));
+    const auto& list = assert_cast<const ColumnArray&>(nullable.get_nested_column());
+    EXPECT_EQ((ColumnArray::Offsets64 {2}), list.get_offsets());
+    const auto& decimals = assert_cast<const ColumnNullable&>(list.get_data());
+    ASSERT_EQ(2, decimals.size());
+    EXPECT_FALSE(decimals.is_null_at(0));
+    EXPECT_TRUE(decimals.is_null_at(1));
+    EXPECT_EQ("-12.345", value_type->to_string(decimals, 0));
+}
+
+TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedList) {
+    expect_decimal256_in_sliced_list<arrow::ListBuilder>();
+}
+
+TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedLargeList) {
+    expect_decimal256_in_sliced_list<arrow::LargeListBuilder>();
+}
+
+TEST(LanceTableReaderTypeTest, NarrowsOnlyRetainedDecimal256ListSpan) {
+    const auto decimal_type = arrow::decimal256(7, 3);
+    auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
+    arrow::ListBuilder builder(arrow::default_memory_pool(), values);
+    for (int64_t row = 0; row < 1024; ++row) {
+        ASSERT_TRUE(builder.Append().ok());
+        ASSERT_TRUE(values->Append(arrow::Decimal256(12345 + row)).ok());
+        ASSERT_TRUE(values->AppendNull().ok());
+    }
+    auto array = builder.Finish();
+    ASSERT_TRUE(array.ok()) << array.status().ToString();
+    const auto sliced = (*array)->Slice(511, 1);
+    const auto& input = static_cast<const arrow::ListArray&>(*sliced);
+    ASSERT_EQ(2048, input.values()->length());
+    ASSERT_EQ(2, input.value_length(0));
+
+    // The original 2,048 values would need 32 KiB of Decimal128 data alone.
+    arrow::ProxyMemoryPool proxy(arrow::default_memory_pool());
+    arrow::CappedMemoryPool pool(&proxy, 1024);
+    std::shared_ptr<arrow::Array> normalized;
+    const auto status = normalize_lance_arrow_array_for_test(arrow::field("values", sliced->type()),
+                                                             sliced, &normalized, &pool);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(normalized->ValidateFull().ok());
+    const auto& list = static_cast<const arrow::ListArray&>(*normalized);
+    EXPECT_EQ(0, list.offset());
+    EXPECT_EQ(0, list.value_offset(0));
+    EXPECT_EQ(2, list.value_offset(1));
+    const auto& decimals = static_cast<const arrow::Decimal128Array&>(*list.values());
+    ASSERT_EQ(2, decimals.length());
+    EXPECT_EQ("12.856", decimals.FormatValue(0));
+    EXPECT_TRUE(decimals.IsNull(1));
+}
+
+TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullFixedSizeListFromLance) {
+    const auto dataset_uri =
+            std::filesystem::temp_directory_path() /
+            ("doris_lance_null_decimal_list_" +
+             std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+             ".lance");
+    Defer cleanup {[&] {
+        std::error_code error;
+        std::filesystem::remove_all(dataset_uri, error);
+    }};
+
+    const auto decimal_type = arrow::decimal256(7, 3);
+    const auto list_type = arrow::fixed_size_list(arrow::field("item", decimal_type, false), 1);
+    auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
+    arrow::FixedSizeListBuilder builder(arrow::default_memory_pool(), values, list_type);
+    const uint8_t valid[] = {1, 0, 1};
+    ASSERT_TRUE(builder.AppendValues(3, valid).ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(12345)).ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(10'000'000)).ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(-67890)).ok());
+    auto array = builder.Finish();
+    ASSERT_TRUE(array.ok()) << array.status().ToString();
+    const auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("values", list_type)}),
+                                                3, {*array});
+    ::lance::WriteParams write_params;
+    write_params.data_storage_version = "2.0";
+    const auto write_status = write_lance_record_batch(dataset_uri, batch, write_params);
+    ASSERT_TRUE(write_status.ok()) << write_status.to_string();
+
+    const auto decimal = nullable_type(TYPE_DECIMAL32, 7, 3);
+    const Columns columns {
+            projected_column("values", make_nullable(std::make_shared<DataTypeArray>(decimal)))};
+    TQueryGlobals query_globals;
+    RuntimeState state(query_globals);
+    RuntimeProfile profile("lance_null_decimal_list");
+    TFileScanRangeParams scan_params;
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+    ASSERT_TRUE(prepare_range(&reader, make_latest_lance_range(dataset_uri)).ok());
+
+    Block block;
+    add_output_columns(&block, columns);
+    bool eos = false;
+    const auto read_status = reader.get_block(&block, &eos);
+    ASSERT_TRUE(read_status.ok()) << read_status.to_string();
+    ASSERT_FALSE(eos);
+    ASSERT_EQ(3, block.rows());
+    const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    EXPECT_FALSE(nullable.is_null_at(0));
+    EXPECT_TRUE(nullable.is_null_at(1));
+    EXPECT_FALSE(nullable.is_null_at(2));
+    const auto& list = assert_cast<const ColumnArray&>(nullable.get_nested_column());
+    ASSERT_EQ(1, list.get_offsets()[0]);
+    EXPECT_EQ("12.345", decimal->to_string(list.get_data(), 0));
+    ASSERT_EQ(1, list.get_offsets()[2] - list.get_offsets()[1]);
+    EXPECT_EQ("-67.890", decimal->to_string(list.get_data(), list.get_offsets()[1]));
+    EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullStructContainingList) {
+    const auto decimal_type = arrow::decimal256(7, 3);
+    const auto list_type = arrow::fixed_size_list(arrow::field("item", decimal_type, false), 1);
+    auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
+    arrow::FixedSizeListBuilder builder(arrow::default_memory_pool(), values, list_type);
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(12345)).ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256::GetMinSentinel()).ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(-67890)).ok());
+    auto list = builder.Finish();
+    ASSERT_TRUE(list.ok()) << list.status().ToString();
+    const auto list_field = arrow::field("list", list_type, false);
+    const auto struct_type = arrow::struct_({list_field});
+    const auto validity = arrow::Buffer::FromString(std::string(1, '\x05'));
+    const auto array = std::make_shared<arrow::StructArray>(
+            struct_type, 3, arrow::ArrayVector {*list}, validity, 1);
+    std::shared_ptr<arrow::Array> normalized;
+    const auto status = normalize_lance_arrow_array_for_test(arrow::field("value", struct_type),
+                                                             array, &normalized);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(normalized->ValidateFull().ok());
+    const auto& strct = static_cast<const arrow::StructArray&>(*normalized);
+    EXPECT_FALSE(strct.IsNull(0));
+    EXPECT_TRUE(strct.IsNull(1));
+    EXPECT_FALSE(strct.IsNull(2));
+    const auto& normalized_list = static_cast<const arrow::FixedSizeListArray&>(*strct.field(0));
+    EXPECT_FALSE(normalized_list.list_type()->value_field()->nullable());
+    const auto& decimals = static_cast<const arrow::Decimal128Array&>(*normalized_list.values());
+    EXPECT_EQ("12.345", decimals.FormatValue(0));
+    EXPECT_FALSE(decimals.IsNull(1));
+    EXPECT_EQ("-67.890", decimals.FormatValue(2));
+}
+
+TEST(LanceTableReaderTypeTest, NormalizesOnlyVisibleDecimal256MapKeys) {
+    const auto decimal_type = arrow::decimal256(7, 3);
+    arrow::Decimal256Builder keys_builder(decimal_type);
+    ASSERT_TRUE(keys_builder.Append(arrow::Decimal256(10'000'000)).ok());
+    ASSERT_TRUE(keys_builder.Append(arrow::Decimal256(-12345)).ok());
+    ASSERT_TRUE(keys_builder.Append(arrow::Decimal256::GetMinSentinel()).ok());
+    auto keys = keys_builder.Finish();
+    ASSERT_TRUE(keys.ok()) << keys.status().ToString();
+    arrow::Int32Builder integers;
+    ASSERT_TRUE(integers.AppendValues({1, 2, 3}).ok());
+    auto items = integers.Finish();
+    ASSERT_TRUE(items.ok()) << items.status().ToString();
+    ASSERT_TRUE(integers.AppendValues({0, 1, 2, 3}).ok());
+    auto offsets = integers.Finish();
+    ASSERT_TRUE(offsets.ok()) << offsets.status().ToString();
+    const auto type = arrow::map(decimal_type, arrow::int32());
+    const auto validity = arrow::Buffer::FromString(std::string(1, '\x03'));
+    auto map = arrow::MapArray::FromArrays(type, *offsets, *keys, *items,
+                                           arrow::default_memory_pool(), validity);
+    ASSERT_TRUE(map.ok()) << map.status().ToString();
+
+    std::shared_ptr<arrow::Array> normalized;
+    const auto status = normalize_lance_arrow_array_for_test(arrow::field("map", type),
+                                                             (*map)->Slice(1, 2), &normalized);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(normalized->ValidateFull().ok());
+    const auto& result = static_cast<const arrow::MapArray&>(*normalized);
+    EXPECT_FALSE(result.IsNull(0));
+    EXPECT_TRUE(result.IsNull(1));
+    EXPECT_FALSE(result.map_type()->key_field()->nullable());
+    const auto& result_keys = static_cast<const arrow::Decimal128Array&>(*result.keys());
+    ASSERT_EQ(1, result_keys.length());
+    EXPECT_FALSE(result_keys.IsNull(0));
+    EXPECT_EQ("-12.345", result_keys.FormatValue(0));
+}
+
+TEST(LanceTableReaderTypeTest, RejectsDecimal256ValuesOutsideDeclaredPrecision) {
+    const auto type = arrow::decimal256(7, 3);
+    // The last value is 2^128 + 1, which would fit the target precision after truncation.
+    for (const auto* unscaled :
+         {"10000000", "-10000000", "340282366920938463463374607431768211457"}) {
+        SCOPED_TRACE(unscaled);
+        auto value = arrow::Decimal256::FromString(unscaled);
+        ASSERT_TRUE(value.ok()) << value.status().ToString();
+        arrow::Decimal256Builder builder(type);
+        ASSERT_TRUE(builder.Append(*value).ok());
+        auto array = builder.Finish();
+        ASSERT_TRUE(array.ok()) << array.status().ToString();
+        std::shared_ptr<arrow::Array> normalized;
+        const auto status = normalize_lance_arrow_array_for_test(arrow::field("value", type),
+                                                                 *array, &normalized);
+        ASSERT_FALSE(status.ok());
+        EXPECT_NE(std::string::npos, status.to_string().find("out of range for decimal128(7, 3)"));
+    }
+}
+
+TEST(LanceTableReaderTypeTest, RejectsDecimal256MinimumBeforeNarrowing) {
+    const auto type = arrow::decimal256(7, 3);
+    arrow::Decimal256Builder builder(type);
+    ASSERT_TRUE(builder.Append(arrow::Decimal256::GetMinSentinel()).ok());
+    auto array = builder.Finish();
+    ASSERT_TRUE(array.ok()) << array.status().ToString();
+    std::shared_ptr<arrow::Array> normalized;
+    const auto status =
+            normalize_lance_arrow_array_for_test(arrow::field("value", type), *array, &normalized);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("out of range for decimal128(7, 3)"));
 }
 
 TEST(LanceTableReaderTypeTest, ReadsDecimalTypesFromAllTypesFixture) {

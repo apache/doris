@@ -410,30 +410,23 @@ public class BDBEnvironmentTest {
         File observerDir = new File(createTmpDir());
         observerEnvironment.setup(observerDir, observerNodeName, observerNodeHostPort, masterNodeHostPort);
 
-        String dbName = "1234";
-        Database masterDb = masterEnvironment.openDatabase(dbName);
-        DatabaseEntry key = new DatabaseEntry(randomBytes());
-        DatabaseEntry value = new DatabaseEntry(randomBytes());
-        Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, key, value));
+        try {
+            String dbName = "1234";
+            Database masterDb = masterEnvironment.openDatabase(dbName);
+            DatabaseEntry key = new DatabaseEntry(randomBytes());
+            DatabaseEntry value = new DatabaseEntry(randomBytes());
+            Assertions.assertEquals(OperationStatus.SUCCESS, masterDb.put(null, key, value));
 
-        for (BDBEnvironment followerEnvironment : followerEnvironments) {
-            Assertions.assertEquals(1, followerEnvironment.getDatabaseNames().size());
-            Database followerDb = followerEnvironment.openDatabase(dbName);
-            DatabaseEntry readValue = new DatabaseEntry();
-            Assertions.assertEquals(OperationStatus.SUCCESS, followerDb.get(null, key, readValue, LockMode.DEFAULT));
-            Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
+            // The master can commit before every replica has replayed the write.
+            for (BDBEnvironment followerEnvironment : followerEnvironments) {
+                assertDatabaseValueEventually(followerEnvironment, dbName, key, value);
+            }
+            assertDatabaseValueEventually(observerEnvironment, dbName, key, value);
+        } finally {
+            observerEnvironment.close();
+            followerEnvironments.forEach(BDBEnvironment::close);
+            masterEnvironment.close();
         }
-
-        Assertions.assertEquals(1, observerEnvironment.getDatabaseNames().size());
-        Database observerDb = observerEnvironment.openDatabase(dbName);
-        DatabaseEntry readValue = new DatabaseEntry();
-        Assertions.assertEquals(OperationStatus.SUCCESS, observerDb.get(null, key, readValue, LockMode.DEFAULT));
-        Assertions.assertEquals(new String(value.getData()), new String(readValue.getData()));
-
-        observerEnvironment.close();
-        followerEnvironments.stream().forEach(environment -> {
-            environment.close(); });
-        masterEnvironment.close();
 
         masterEnvironment.openReplicatedEnvironment(masterDir);
         for (int i = 0; i < 2; i++) {

@@ -142,26 +142,35 @@ private:
     Status _parse_next_json(size_t* size, bool* eof);
     // Applies json_root and validates the object/array shape required by strip_outer_array.
     Status _extract_json_value(size_t size, bool* eof, bool* is_empty_row);
-    Status _append_rows_from_current_value(Block* block, bool* is_empty_row, bool* eof);
-    Status _append_simple_json_rows(Block* block, bool* is_empty_row, bool* eof);
-    Status _append_flat_array_jsonpath_rows(Block* block, bool* is_empty_row, bool* eof);
-    Status _append_nested_jsonpath_row(Block* block, bool* is_empty_row, bool* eof);
-    Status _set_column_values_from_object(simdjson::ondemand::object* object_value, Block* block,
-                                          bool* valid);
+    Status _append_rows_from_current_value(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _append_simple_json_rows(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _append_flat_array_jsonpath_rows(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _append_nested_jsonpath_row(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _set_column_values_from_object(simdjson::ondemand::object* object_value,
+                                          MutableColumns& columns, bool* valid);
     Status _has_matching_jsonpath(simdjson::ondemand::object* object_value, bool* matches) const;
-    Status _write_columns_by_jsonpath(simdjson::ondemand::object* object_value, Block* block,
-                                      bool* valid);
+    Status _write_columns_by_jsonpath(simdjson::ondemand::object* object_value,
+                                      MutableColumns& columns, bool* valid);
     template <bool use_string_cache>
     Status _write_data_to_column(simdjson::ondemand::value& value, const DataTypePtr& type_desc,
                                  IColumn* column_ptr, const std::string& column_name,
                                  const DataTypeSerDeSPtr& serde, bool* valid);
     Status _fill_missing_column(const RequestedColumn& column, IColumn* column_ptr, bool* valid);
-    Status _append_null_for_malformed_json(Block* block);
-    Status _handle_json_error(const Status& status, Block* block, size_t original_rows,
-                              bool* is_empty_row);
+    Status _append_null_for_malformed_json(MutableColumns& columns, bool use_lazy_default);
+    Status _handle_json_error(const Status& status, MutableColumns& columns, size_t original_rows,
+                              bool* is_empty_row, bool use_lazy_default);
     Status _apply_filters(Block* file_block, size_t* rows);
-    void _truncate_block_to_rows(Block* block, size_t num_rows);
-    void _pop_back_last_inserted_value(Block* block, size_t column_index);
+    void _truncate_columns_to_rows(MutableColumns& columns, size_t num_rows);
+    void _init_column_fill_meta();
+    size_t _current_block_bytes(const MutableColumns& columns) const;
+    Status _read_batch_documents(MutableColumns& columns, size_t batch_size, size_t max_block_bytes,
+                                 bool use_lazy_default);
+    Status _read_document_into_columns(MutableColumns& columns, size_t original_rows,
+                                       bool use_lazy_default, size_t* doc_size, bool* is_empty_row);
+    void _fill_lazy_default_gap(IColumn* column_ptr, size_t column_index, size_t prev_size,
+                                size_t target_rows);
+    void _flush_lazy_default_columns(MutableColumns& columns, size_t target_rows,
+                                     bool finalize_missing_fields);
     size_t _column_index(std::string_view key, size_t key_index);
     bool _is_root_path_for_column(const RequestedColumn& column) const;
 
@@ -180,6 +189,20 @@ private:
     std::unordered_map<std::string, size_t, CaseInsensitiveStringHash, CaseInsensitiveStringEqual>
             _hive_slot_name_to_index;
     std::vector<size_t> _previous_positions;
+    // Non-nullable and non-STRING columns that are filled/validated eagerly on each row.
+    std::vector<size_t> _eager_missing_col_indices;
+    // Nullable STRING columns whose omitted values are deferred and filled via insert_many_defaults.
+    std::vector<size_t> _lazy_default_col_indices;
+    // Use periodic block byte checks when simple JSON reads only STRING columns (and optional
+    // skip_bitmap). Materialized string payload bytes stay bounded by raw JSON text, while fixed
+    // per-row column metadata (4B/5B per STRING column and sizeof(BitmapValue) for skip_bitmap)
+    // is accumulated via `_periodic_min_row_bytes` so wide sparse tables still trigger checks
+    // within the max_block_bytes / 16 cadence (e.g., 10,000 Nullable(STRING) cols at 1 MiB budget
+    // add 50 KiB/row and check every 2 rows instead of overshooting to 64 rows).
+    bool _use_periodic_byte_budget = false;
+    size_t _periodic_min_row_bytes = 0;
+    // Flat per-position missing-field masks used in lazy simple-JSON mode to avoid per-cell map lookups.
+    std::vector<std::vector<uint8_t>> _lazy_missing_masks;
 
     RuntimeProfile::Counter* _total_time = nullptr;
     RuntimeProfile::Counter* _open_time = nullptr;

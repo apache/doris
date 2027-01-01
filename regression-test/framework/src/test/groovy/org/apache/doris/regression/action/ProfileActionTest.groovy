@@ -23,6 +23,28 @@ import static org.junit.jupiter.api.Assertions.*
 
 class ProfileActionTest {
     @Test
+    void parseProfileListOnlyOnSuccess() {
+        assertEquals([], ProfileAction.parseProfileRows('{"code":0,"data":{"rows":[]}}'))
+        assertEquals([[id:42]], ProfileAction.parseProfileRows('{"code":0,"data":{"rows":[{"id":42}]}}'))
+        for (String body : ['{"code":0,"data":"private"}', '{"code":0,"data":{"rows":{}}}',
+                            '{"data":{"rows":[]}}', '[]', 'private']) {
+            def error = assertThrows(IllegalStateException) { ProfileAction.parseProfileRows(body) }
+            assertFalse(error.message.contains("private"))
+        }
+    }
+
+    @Test
+    void reportFeErrorsWithoutEchoingProfileData() {
+        for (String data : ['"private"', '{"rows":[]}']) {
+            def error = assertThrows(IllegalStateException) {
+                ProfileAction.parseProfileRows('{"code":401,"msg":"private","data":' + data + '}')
+            }
+            assertTrue(error.message.contains("401 (unauthorized)"))
+            assertFalse(error.message.contains("private"))
+        }
+    }
+
+    @Test
     void sumScannerCountersWithoutCountingTheMergedProfileTwice() {
         String profile = """
             MergedProfile:

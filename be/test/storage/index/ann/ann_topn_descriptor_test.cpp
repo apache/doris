@@ -148,7 +148,7 @@ TEST_F(VectorSearchTest, AnnTopNRuntimeEvaluateTopN) {
         properties["index_type"] = "hnsw";
         properties["metric_type"] = "l2_distance";
         properties["dim"] = "8"; // match the query vector dimension
-        auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+        auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 10);
         _ann_index_iterator->_ann_reader = pair.second;
     }
 

@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.property.storage;
 
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.property.storage.auth.OssEnvironmentCredentialsProvider;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 
@@ -27,7 +28,6 @@ import lombok.Getter;
 import lombok.Setter;
 import org.apache.commons.lang3.BooleanUtils;
 import org.apache.commons.lang3.StringUtils;
-import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 
 import java.net.URI;
@@ -303,14 +303,30 @@ public class OSSProperties extends AbstractS3CompatibleProperties {
     }
 
     @Override
+    protected String getAwsCredentialsProviderTypeForBackend() {
+        return null;
+    }
+
+    @Override
+    protected Map<String, String> doGetBackendConfigProperties() {
+        Map<String, String> backendProperties = super.doGetBackendConfigProperties();
+        // Select the BE OSS chain via provider=OSS without forwarding FE env credentials or
+        // forcing AWS_CREDENTIALS_PROVIDER_TYPE=ANONYMOUS when static keys are absent.
+        backendProperties.put("provider", "OSS");
+        if (StringUtils.isBlank(accessKey) && StringUtils.isBlank(secretKey)) {
+            backendProperties.remove("AWS_TOKEN");
+        }
+        return backendProperties;
+    }
+
+    @Override
     public AwsCredentialsProvider getAwsCredentialsProvider() {
         AwsCredentialsProvider credentialsProvider = super.getAwsCredentialsProvider();
         if (credentialsProvider != null) {
             return credentialsProvider;
         }
         if (StringUtils.isBlank(accessKey) && StringUtils.isBlank(secretKey)) {
-            // For anonymous access (no credentials required)
-            return AnonymousCredentialsProvider.create();
+            return new OssEnvironmentCredentialsProvider();
         }
         return null;
     }

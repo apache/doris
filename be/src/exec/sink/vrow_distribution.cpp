@@ -172,7 +172,7 @@ static TCreatePartitionResult cast_as_create_result(const TReplacePartitionResul
 }
 
 // use _partitions and replace them
-Status VRowDistribution::_replace_overwriting_partition() {
+Status VRowDistribution::_replace_overwriting_partition(const char* filter_map) {
     SCOPED_TIMER(_add_partition_request_timer); // also for replace_partition
     TReplacePartitionRequest request;
     TReplacePartitionResult result;
@@ -184,7 +184,14 @@ Status VRowDistribution::_replace_overwriting_partition() {
 
     // only request for partitions not recorded for replacement
     std::set<int64_t> id_deduper;
-    for (const auto* part : _partitions) {
+    for (size_t i = 0; i < _partitions.size(); ++i) {
+        // Skip only rows rejected by OlapTableBlockConvertor rather than checking _skip:
+        // find_tablets() also marks valid rows with no matching origin partition in _skip,
+        // and those rows must still reach the missing-origin error or auto-create path below.
+        if (filter_map != nullptr && filter_map[i] != 0) {
+            continue;
+        }
+        const auto* part = _partitions[i];
         if (part != nullptr) {
             if (_new_partition_ids.contains(part->id)) {
                 // this is a new partition. dont replace again.
@@ -360,16 +367,11 @@ Status VRowDistribution::_filter_block(Block* block,
 }
 
 Status VRowDistribution::_generate_rows_distribution_for_non_auto_partition(
-        Block* block, bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids) {
+        Block* block, const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids) {
     int num_rows = cast_set<int>(block->rows());
 
     RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                 _tablet_indexes, _skip));
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
-    }
+                                                 _tablet_indexes, _skip, nullptr, filter_map));
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
     return Status::OK();
 }
@@ -426,7 +428,7 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
 
 Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
         const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-        bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+        const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids,
         int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
     std::vector<uint16_t> partition_keys = _vpartition->get_partition_keys();
@@ -436,14 +438,8 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
     _missing_map.reserve(partition_col.column->size());
 
     RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                 _tablet_indexes, _skip, &_missing_map));
-
-    // the missing vals for auto partition are also skipped.
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
-    }
+                                                 _tablet_indexes, _skip, &_missing_map,
+                                                 filter_map));
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
 
     if (!_missing_map.empty()) {
@@ -455,7 +451,7 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
 
 Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-        bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+        const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids,
         int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
 
@@ -473,7 +469,8 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         _missing_map.reserve(partition_col.column->size());
 
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip, &_missing_map));
+                                                     _tablet_indexes, _skip, &_missing_map,
+                                                     filter_map));
 
         // allow and really need to create during auto-detect-overwriting.
         if (!_missing_map.empty()) {
@@ -482,9 +479,9 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         }
     } else {
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip));
+                                                     _tablet_indexes, _skip, nullptr, filter_map));
     }
-    RETURN_IF_ERROR(_replace_overwriting_partition());
+    RETURN_IF_ERROR(_replace_overwriting_partition(filter_map));
 
     // regenerate locations for new partitions & tablets
     _reset_find_tablets(num_rows);
@@ -492,7 +489,8 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         _state->query_options().enable_auto_create_when_overwrite) {
         // here _missing_map is just a placeholder
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip, &_missing_map));
+                                                     _tablet_indexes, _skip, &_missing_map,
+                                                     filter_map));
         if (VLOG_TRACE_IS_ON) {
             std::string tmp;
             for (auto v : _missing_map) {
@@ -502,12 +500,7 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         }
     } else {
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip));
-    }
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
+                                                     _tablet_indexes, _skip, nullptr, filter_map));
     }
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
     return Status::OK();
@@ -574,18 +567,19 @@ Status VRowDistribution::generate_rows_distribution(
         _vpartition->set_transformed_slots(partition_cols_idx);
     }
 
+    const char* filter_map = has_filtered_rows ? _block_convertor->filter_map() : nullptr;
     Status st = Status::OK();
     if (_vpartition->is_auto_detect_overwrite() && !_deal_batched) {
         // when overwrite, no auto create partition allowed.
         st = _generate_rows_distribution_for_auto_overwrite(input_block, block.get(),
-                                                            partition_cols_idx, has_filtered_rows,
+                                                            partition_cols_idx, filter_map,
                                                             row_part_tablet_ids, rows_stat_val);
     } else if (_vpartition->is_auto_partition() && !_deal_batched) {
         st = _generate_rows_distribution_for_auto_partition(input_block, block.get(),
-                                                            partition_cols_idx, has_filtered_rows,
+                                                            partition_cols_idx, filter_map,
                                                             row_part_tablet_ids, rows_stat_val);
     } else { // not auto partition
-        st = _generate_rows_distribution_for_non_auto_partition(block.get(), has_filtered_rows,
+        st = _generate_rows_distribution_for_non_auto_partition(block.get(), filter_map,
                                                                 row_part_tablet_ids);
     }
 

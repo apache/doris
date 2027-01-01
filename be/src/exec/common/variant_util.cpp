@@ -67,6 +67,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_variant.h"
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/column/variant_v2/column_variant_v2_typed_column.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
@@ -289,6 +290,25 @@ DataTypePtr get_base_type_of_array(const DataTypePtr& type) {
 }
 
 Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, ColumnPtr* result) {
+    const bool target_is_variant_v2 =
+            dynamic_cast<const DataTypeVariantV2*>(remove_nullable(type).get()) != nullptr;
+    // Keep the materialized scalar and its inner nulls. The SQL mask can change independently.
+    const auto primitive = arg.type->get_primitive_type();
+    if (target_is_variant_v2 && type->is_nullable() &&
+        is_supported_variant_typed_identity(primitive) && is_column_nullable(*arg.column)) {
+        const auto& leaf = assert_cast<const ColumnNullable&>(*arg.column);
+        RETURN_IF_CATCH_EXCEPTION({
+            auto typed = ColumnVariantV2::create_typed(arg.column, remove_nullable(arg.type));
+            // STRING projections preserve raw bytes. Hashing and encoding validate UTF-8.
+            if (primitive != TYPE_STRING) {
+                typed->validate_typed_rows();
+            }
+            *result = ColumnNullable::create(std::move(typed),
+                                             leaf.get_null_map_column().clone_resized(leaf.size()));
+        });
+        return Status::OK();
+    }
+
     ColumnsWithTypeAndName arguments {arg, {nullptr, type, type->get_name()}};
 
     // To prevent from null info lost, we should not call function since the function framework will wrap
@@ -298,8 +318,6 @@ Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, Co
     // ColumnVariantV2 owns its encoded/typed representation and its CAST implementation preserves
     // the outer null map. The manual root-wrapping path below is V1-only and would rebuild V2 as a
     // legacy ColumnVariant.
-    const bool target_is_variant_v2 =
-            dynamic_cast<const DataTypeVariantV2*>(remove_nullable(type).get()) != nullptr;
     if (type->get_primitive_type() == TYPE_VARIANT && !target_is_variant_v2) {
         // If source column is variant, so the nullable info is different from dst column
         if (arg.type->get_primitive_type() == TYPE_VARIANT) {

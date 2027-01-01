@@ -19,6 +19,10 @@
 
 #include "format_v2/table_reader.h"
 
+namespace doris {
+class BitmapValue;
+} // namespace doris
+
 namespace doris::format {
 
 // Adapts the existing file-load source/destination tuple protocol to a table reader.
@@ -50,6 +54,10 @@ protected:
 private:
     Status _init_source_columns();
     Status _materialize_missing_values();
+    Status _validate_destination_column(size_t dest_index, const SlotDescriptor* slot,
+                                        const IColumn& column, size_t rows,
+                                        const std::vector<BitmapValue>* skip,
+                                        ColumnUInt8::MutablePtr* keep);
     Status _convert(Block* output);
     Status _reject_row(size_t row, const std::string& reason);
 

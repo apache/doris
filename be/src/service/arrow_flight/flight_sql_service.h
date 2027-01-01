@@ -17,6 +17,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 #include "arrow/flight/sql/server.h"
 #include "arrow/result.h"
 #include "common/status.h"
@@ -24,6 +27,7 @@
 #include "service/arrow_flight/auth_server_middleware.h"
 
 namespace doris {
+class ClusterInfo;
 namespace flight {
 
 class FlightSqlServer : public arrow::flight::sql::FlightSqlServerBase {
@@ -40,6 +44,10 @@ public:
     Status join();
 
 private:
+    static arrow::Result<std::shared_ptr<QueryStatement>> decode_ticket(const std::string& ticket,
+                                                                        const ClusterInfo* cluster,
+                                                                        int64_t now_ms);
+
     class Impl;
     std::shared_ptr<Impl> _impl;
     bool _inited = false;

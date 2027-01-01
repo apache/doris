@@ -579,10 +579,6 @@ public class Config extends ConfigBase {
             "The maximum HTTP header size of Jetty, in bytes, the default value is 1MB."})
     public static int jetty_server_max_http_header_size = 1048576;
 
-    @ConfField(description = {"是否禁用 mini load，默认禁用",
-            "Whether to disable mini load, disabled by default"})
-    public static boolean disable_mini_load = true;
-
     @ConfField(description = {"mysql nio server 的 backlog 数量。"
             + "如果调大这个值，则需同时调整 /proc/sys/net/core/somaxconn 的值",
             "The backlog number of mysql nio server. "
@@ -632,6 +628,11 @@ public class Config extends ConfigBase {
 
     @ConfField(description = {"FE Arrow-Flight-SQL server 的端口号", "The port of FE Arrow-Flight-SQL server"})
     public static int arrow_flight_sql_port = 8070;
+
+    @ConfField(mutable = true, callback = FlightTicketLifetimeConfHandler.class, description = {
+            "打开 BE 结果流的 Arrow Flight 签名票据有效期，单位为秒，范围为 1 到 86400",
+            "Lifetime in seconds for opening a BE result stream with a signed Arrow Flight ticket (1 to 86400)"})
+    public static volatile int arrow_flight_ticket_lifetime_seconds = 10800;
 
     @ConfField(description = {"MySQL 服务的 IO 线程数", "The number of IO threads in MySQL service"})
     public static int mysql_service_io_threads_num = 4;
@@ -1831,11 +1832,8 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static boolean enable_access_file_without_broker = false;
 
-    /**
-     * Whether to allow the outfile function to export the results to the local disk.
-     * If set to true, there's risk to run out of FE disk capacity.
-     */
-    @ConfField
+    @Deprecated
+    @ConfField(description = "Deprecated and ignored. OUTFILE and EXPORT require remote storage.")
     public static boolean enable_outfile_to_local = false;
 
     /**

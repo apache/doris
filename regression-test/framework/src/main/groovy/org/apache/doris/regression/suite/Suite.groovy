@@ -690,21 +690,13 @@ class Suite implements GroovyInterceptable {
                 logger.info("Cluster ${clusterName} initialized successfully")
             }
 
-            // Wait for BE to report
-            Thread.sleep(5000)
+            if (!clusters.isEmpty()) {
+                // Wait for BE to report
+                Thread.sleep(5000)
+            }
 
-            Connection originConnection = context.threadLocalConn.get()
-            context.threadLocalConn.remove()
-            context.isMultiDockerClusterRunning = true
-            try {
+            context.withMultiDockerContext {
                 actionSupplier.call(clusters)
-            } finally {
-                context.isMultiDockerClusterRunning = false
-                if (originConnection == null) {
-                    context.threadLocalConn.remove()
-                } else {
-                    context.threadLocalConn.set(originConnection)
-                }
             }
         } finally {
             // Destroy clusters in reverse order

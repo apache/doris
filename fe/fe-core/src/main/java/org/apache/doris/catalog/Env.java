@@ -138,6 +138,7 @@ import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.journal.JournalCursor;
 import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.journal.bdbje.BDBEnvironment;
 import org.apache.doris.journal.bdbje.Timestamp;
 import org.apache.doris.load.DeleteHandler;
 import org.apache.doris.load.ExportJob;
@@ -267,6 +268,7 @@ import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
+import org.apache.doris.service.arrowflight.DorisFlightSqlService;
 import org.apache.doris.statistics.AnalysisManager;
 import org.apache.doris.statistics.FollowerColumnSender;
 import org.apache.doris.statistics.StatisticsAutoCollector;
@@ -315,8 +317,6 @@ import com.google.common.collect.Multimap;
 import com.google.common.collect.Queues;
 import com.google.common.collect.Sets;
 import com.sleepycat.je.rep.InsufficientLogException;
-import com.sleepycat.je.rep.NetworkRestore;
-import com.sleepycat.je.rep.NetworkRestoreConfig;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -3049,14 +3049,11 @@ public class Env {
                     hasLog = replayJournal(-1);
                     metaReplayState.setOk();
                 } catch (InsufficientLogException insufficientLogEx) {
-                    // Copy the missing log files from a member of the
-                    // replication group who owns the files
-                    LOG.error("catch insufficient log exception. please restart.", insufficientLogEx);
-                    NetworkRestore restore = new NetworkRestore();
-                    NetworkRestoreConfig config = new NetworkRestoreConfig();
-                    config.setRetainLogFiles(false);
-                    restore.execute(insufficientLogEx, config);
-                    System.exit(-1);
+                    // Exit, the missing log files will be copied from a member of the
+                    // replication group who owns the files when opening bdb environment after restart
+                    LOG.error("catch insufficient log exception. will exit and restore after restart.",
+                            insufficientLogEx);
+                    BDBEnvironment.exitForNetworkRestore(insufficientLogEx, "replay journal");
                 } catch (Throwable e) {
                     LOG.error("replayer thread catch an exception when replay journal.", e);
                     metaReplayState.setException(e);
@@ -6879,6 +6876,9 @@ public class Env {
      */
     public void setMutableConfigWithCallback(String key, String value) throws ConfigException {
         ConfigBase.setMutableConfig(key, value);
+        if ("arrow_flight_ticket_lifetime_seconds".equals(key) && Config.arrow_flight_sql_port != -1) {
+            DorisFlightSqlService.warnIfTicketLifetimeExceedsTokenRetention();
+        }
         if ("ldap_default_roles".equals(key)) {
             getAuth().getLdapManager().refresh(true, null);
         }

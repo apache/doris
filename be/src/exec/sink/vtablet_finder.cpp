@@ -37,8 +37,12 @@ namespace doris {
 Status OlapTabletFinder::find_tablets(RuntimeState* state, Block* block, int rows,
                                       std::vector<VOlapTablePartition*>& partitions,
                                       std::vector<uint32_t>& tablet_index, std::vector<bool>& skip,
-                                      std::vector<uint32_t>* miss_rows) {
+                                      std::vector<uint32_t>* miss_rows, const char* filter_map) {
     for (int index = 0; index < rows; index++) {
+        if (filter_map != nullptr && filter_map[index] != 0) {
+            skip[index] = true;
+            continue;
+        }
         _vpartition->find_partition(block, index, partitions[index]);
     }
 
@@ -46,6 +50,9 @@ Status OlapTabletFinder::find_tablets(RuntimeState* state, Block* block, int row
     qualified_rows.reserve(rows);
 
     for (int row_index = 0; row_index < rows; row_index++) {
+        if (filter_map != nullptr && filter_map[row_index] != 0) {
+            continue;
+        }
         if (partitions[row_index] == nullptr) [[unlikely]] {
             if (miss_rows != nullptr) {          // auto partition table
                 miss_rows->push_back(row_index); // already reserve memory outside

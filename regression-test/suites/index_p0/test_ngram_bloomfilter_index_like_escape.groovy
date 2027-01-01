@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import groovy.json.JsonSlurper
+import org.apache.doris.regression.action.ProfileAction
 
 suite("test_ngram_bloomfilter_index_like_escape") {
     // An NGRAM_BF index prunes a page whose bloom filter misses a token of the LIKE pattern, so
@@ -104,7 +104,7 @@ suite("test_ngram_bloomfilter_index_like_escape") {
         def base = 'http://' + context.config.feHttpAddress
         String profileId = ""
         for (int attempt = 0; attempt < 20 && profileId == ""; attempt++) {
-            def rows = new JsonSlurper().parseText(httpGet(base + "/rest/v1/query_profile/")).data.rows
+            def rows = ProfileAction.parseProfileRows(httpGet(base + "/rest/v1/query_profile/"))
             for (def row : rows) {
                 if (row["Sql Statement"].toString().contains(token)) {
                     profileId = row["Profile ID"].toString()

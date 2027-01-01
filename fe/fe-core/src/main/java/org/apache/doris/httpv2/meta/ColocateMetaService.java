@@ -17,7 +17,6 @@
 
 package org.apache.doris.httpv2.meta;
 
-import org.apache.doris.catalog.ColocateGroupSchema;
 import org.apache.doris.catalog.ColocateTableIndex;
 import org.apache.doris.catalog.ColocateTableIndex.GroupId;
 import org.apache.doris.catalog.Env;
@@ -27,20 +26,11 @@ import org.apache.doris.httpv2.rest.RestBaseController;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 
-import com.google.common.base.Preconditions;
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
-
-import java.lang.reflect.Type;
-import java.util.List;
 
 /*
  * the colocate meta define in {@link ColocateTableIndex}
@@ -56,16 +46,10 @@ import java.util.List;
  *      eg:
  *          POST    /api/colocate/group_stable?db_id=123&group_id=456  (mark group[123.456] as unstable)
  *          DELETE  /api/colocate/group_stable?db_id=123&group_id=456  (mark group[123.456] as stable)
- *
- * BucketSeqAction:
- *  change the backends per bucket sequence of a group
- *      eg:
- *          POST    /api/colocate/bucketseq?db_id=123&group_id=456
  */
 
 @RestController
 public class ColocateMetaService extends RestBaseController {
-    private static final Logger LOG = LogManager.getLogger(ColocateMetaService.class);
     private static final String GROUP_ID = "group_id";
     private static final String DB_ID = "db_id";
 
@@ -123,54 +107,5 @@ public class ColocateMetaService extends RestBaseController {
             colocateIndex.markGroupStable(groupId, true, null);
         }
         return ResponseEntityBuilder.ok();
-    }
-
-    @RequestMapping(path = "/api/colocate/bucketseq", method = RequestMethod.POST)
-    public Object bucketseq(HttpServletRequest request, HttpServletResponse response, @RequestBody String meta)
-            throws Exception {
-        if (needRedirect(request.getScheme())) {
-            return redirectToHttps(request);
-        }
-
-        executeWithoutPassword(request, response);
-        GroupId groupId = checkAndGetGroupId(request);
-
-        Type type = new TypeToken<List<List<Long>>>() {
-        }.getType();
-        List<List<Long>> backendsPerBucketSeq = new Gson().fromJson(meta, type);
-        LOG.info("get buckets sequence: {}", backendsPerBucketSeq);
-
-        ColocateGroupSchema groupSchema = Env.getCurrentColocateIndex().getGroupSchema(groupId);
-        if (backendsPerBucketSeq.size() != groupSchema.getBucketsNum()) {
-            return ResponseEntityBuilder.okWithCommonError("Invalid bucket num. expected: "
-                    + groupSchema.getBucketsNum() + ", actual: " + backendsPerBucketSeq.size());
-        }
-
-        List<Long> clusterBackendIds = Env.getCurrentSystemInfo().getAllBackendIds(true);
-        //check the Backend id
-        for (List<Long> backendIds : backendsPerBucketSeq) {
-            if (backendIds.size() != groupSchema.getReplicaAlloc().getTotalReplicaNum()) {
-                return ResponseEntityBuilder.okWithCommonError("Invalid backend num per bucket. expected: "
-                        + groupSchema.getReplicaAlloc().getTotalReplicaNum() + ", actual: " + backendIds.size());
-            }
-            for (Long beId : backendIds) {
-                if (!clusterBackendIds.contains(beId)) {
-                    return ResponseEntityBuilder.okWithCommonError("The backend " + beId
-                            + " does not exist or not available");
-                }
-            }
-        }
-
-        int bucketsNum = colocateIndex.getBackendsPerBucketSeq(groupId).size();
-        Preconditions.checkState(backendsPerBucketSeq.size() == bucketsNum,
-                backendsPerBucketSeq.size() + " vs. " + bucketsNum);
-        updateBackendPerBucketSeq(groupId, backendsPerBucketSeq);
-        LOG.info("the group {} backendsPerBucketSeq meta has been changed to {}", groupId, backendsPerBucketSeq);
-        return ResponseEntityBuilder.ok();
-    }
-
-    private void updateBackendPerBucketSeq(GroupId groupId, List<List<Long>> backendsPerBucketSeq)
-            throws Exception {
-        throw new Exception("Currently not support");
     }
 }

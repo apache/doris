@@ -43,7 +43,7 @@ class IndexIterator;
 class AnnIndexReader : public IndexReader {
 public:
     AnnIndexReader(const TabletIndex* index_meta,
-                   std::shared_ptr<IndexFileReader> index_file_reader);
+                   std::shared_ptr<IndexFileReader> index_file_reader, size_t rows_of_segment);
     ~AnnIndexReader() override = default;
 
     // Only INVERTED_INDEX_FILE_NOT_FOUND permits the caller to fall back to a scan.
@@ -83,6 +83,7 @@ private:
     AnnIndexType _index_type;
     AnnIndexMetric _metric_type;
     size_t _dim;
+    const size_t _rows_of_segment;
     DorisCallOnce<Status> _load_index_once;
 };
 

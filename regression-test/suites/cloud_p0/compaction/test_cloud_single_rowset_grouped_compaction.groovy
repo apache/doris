@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import java.util.Base64
-
 suite("test_cloud_single_rowset_grouped_compaction", "nonConcurrent") {
     if (!isCloudMode()) {
         logger.info("not cloud mode, skip this test")
@@ -39,30 +37,13 @@ suite("test_cloud_single_rowset_grouped_compaction", "nonConcurrent") {
     ]
 
     setBeConfigTemporary(customBeConfig) {
-        def metaServiceEndpoint = context.config.metaServiceHttpAddress
-
         def getRowsetMeta = { tabletId, int version ->
-            def rowsetMeta = null
-            getSegmentFilesFromMs(metaServiceEndpoint, tabletId, version) { responseCode, body ->
-                assertEquals(200, responseCode)
-                rowsetMeta = parseJson(body)
-            }
-            assertNotNull(rowsetMeta)
-            return rowsetMeta
+            getRowsetMetaAtVersion([TabletId: tabletId], version)
         }
 
-        def compareEncodedKeys = { String leftBase64, String rightBase64 ->
-            byte[] left = Base64.getDecoder().decode(leftBase64)
-            byte[] right = Base64.getDecoder().decode(rightBase64)
-            int commonLength = Math.min(left.length, right.length)
-            for (int i = 0; i < commonLength; ++i) {
-                int leftByte = Byte.toUnsignedInt(left[i])
-                int rightByte = Byte.toUnsignedInt(right[i])
-                if (leftByte != rightByte) {
-                    return leftByte <=> rightByte
-                }
-            }
-            return left.length <=> right.length
+        // getRowsetMetaAtVersion decodes each unsigned key byte to one ISO-8859-1 character.
+        def compareKeys = { String left, String right ->
+            left.compareTo(right)
         }
 
         def logCaseSection = { String description ->
@@ -238,11 +219,11 @@ suite("test_cloud_single_rowset_grouped_compaction", "nonConcurrent") {
                 def segmentKeyBounds = finalRowsetMeta.segments_key_bounds
                 assertEquals(finalInfo.segments, segmentKeyBounds.size())
                 segmentKeyBounds.eachWithIndex { keyBounds, int segmentId ->
-                    assertTrue(compareEncodedKeys(keyBounds.min_key, keyBounds.max_key) <= 0,
+                    assertTrue(compareKeys(keyBounds.min_key, keyBounds.max_key) <= 0,
                             "invalid key range at segment ${segmentId}")
                     if (segmentId > 0) {
                         def previousKeyBounds = segmentKeyBounds[segmentId - 1]
-                        assertTrue(compareEncodedKeys(
+                        assertTrue(compareKeys(
                                         previousKeyBounds.max_key, keyBounds.min_key) < 0,
                                 "overlapping key ranges at segments ${segmentId - 1} and " +
                                         "${segmentId}")

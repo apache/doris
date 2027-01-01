@@ -66,6 +66,8 @@ public:
               _type(std::move(type)),
               _name(std::move(name)) {}
 
+    bool is_constant() const override { return false; }
+
     const std::string& expr_name() const override { return _name; }
 
     Status execute_column_impl(VExprContext* /*context*/, const Block* /*block*/,
@@ -112,6 +114,8 @@ class MockBodyExpr final : public MockExprBase {
 public:
     MockBodyExpr(DataTypePtr type, std::string name)
             : MockExprBase(type), _type(std::move(type)), _name(std::move(name)) {}
+
+    bool is_constant() const override { return false; }
 
     const std::string& expr_name() const override { return _name; }
 
@@ -486,7 +490,7 @@ static void open_expr(const VExprSPtr& expr, VExprContext* context) {
     RuntimeState state;
     RowDescriptor row_desc;
     ASSERT_TRUE(expr->prepare(&state, row_desc, context).ok());
-    ASSERT_TRUE(expr->open(&state, context, FunctionContext::THREAD_LOCAL).ok());
+    ASSERT_TRUE(expr->open(&state, context, FunctionContext::FRAGMENT_LOCAL).ok());
 }
 
 static void open_expr_with_batch_size(const VExprSPtr& expr, VExprContext* context,
@@ -497,7 +501,7 @@ static void open_expr_with_batch_size(const VExprSPtr& expr, VExprContext* conte
     state.set_query_options(query_options);
     RowDescriptor row_desc;
     ASSERT_TRUE(expr->prepare(&state, row_desc, context).ok());
-    ASSERT_TRUE(expr->open(&state, context, FunctionContext::THREAD_LOCAL).ok());
+    ASSERT_TRUE(expr->open(&state, context, FunctionContext::FRAGMENT_LOCAL).ok());
 }
 
 TEST(ArrayMapFunctionTest, DeepClonePreservesStructLambdaArgument) {

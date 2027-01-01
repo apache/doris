@@ -247,6 +247,8 @@ public:
 
         std::atomic<int64_t> _value;
         TUnit::type _type;
+        // A merged counter may also be a child. Guarded by _counter_map_lock.
+        bool _is_root = false;
         int64_t _level;
     };
 
@@ -698,9 +700,11 @@ private:
     CounterMap _counter_map;
 
     // Map from parent counter name to a set of child counter name.
-    // All top level counters are the child of RuntimeProfile::ROOT_COUNTER (root).
+    // Top-level membership is stored on Counter instead of duplicating the names here.
     using ChildCounterMap = std::map<std::string, std::set<std::string>>;
     ChildCounterMap _child_counter_map;
+    void _merge_counter_links(const std::string& parent, const auto& children);
+    void _link_counter(const std::string& name, const std::string& parent, Counter* counter);
 
     // protects _counter_map, _counter_child_map and _bucketing_counters
     mutable std::mutex _counter_map_lock;
@@ -745,11 +749,6 @@ private:
     // this profile and its children.
     // Called recursively.
     void compute_time_in_profile(int64_t total_time);
-
-    // Print the child counters of the given counter name
-    static void print_child_counters(const std::string& prefix, const std::string& counter_name,
-                                     const CounterMap& counter_map,
-                                     const ChildCounterMap& child_counter_map, std::ostream* s);
 };
 
 // Utility class to update the counter at object construction and destruction.

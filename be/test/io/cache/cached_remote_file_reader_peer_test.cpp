@@ -4593,8 +4593,10 @@ TEST_F(CachedRemoteFileReaderAsyncPeerTest, async_write_sparse_peer_reads_around
 
     // miss-hit-miss: peer serves only the two misses; the cached middle block is read locally.
     const PeerSpanCounters counters;
+    const auto hits = _cache->_num_hit_blocks->get_value();
     FileCacheStatistics stats;
     EXPECT_EQ(read(0, 12, &stats), "ABCDefghIJKL");
+    EXPECT_EQ(_cache->_num_hit_blocks->get_value(), hits + 1);
     counters.expect_delta(1, 0);
     EXPECT_EQ(service.rpc_count.load(), 1);
     EXPECT_EQ(service.request_block_count.load(), 2);
@@ -4608,6 +4610,12 @@ TEST_F(CachedRemoteFileReaderAsyncPeerTest, async_write_sparse_peer_reads_around
     EXPECT_EQ(read(0, 12, &second_stats), "ABCDefghIJKL");
     EXPECT_EQ(service.rpc_count.load(), 1);
     EXPECT_EQ(second_stats.bytes_read_from_local, 12);
+
+    // A partial disk read still counts the complete cache block.
+    const auto hit_bytes = _cache->_total_hit_size_metrics->get_value();
+    FileCacheStatistics partial_stats;
+    EXPECT_EQ(read(5, 2, &partial_stats), "fg");
+    EXPECT_EQ(_cache->_total_hit_size_metrics->get_value(), hit_bytes + kPeerTestBlockSize);
 }
 
 TEST_F(CachedRemoteFileReaderAsyncPeerTest,
@@ -4637,8 +4645,10 @@ TEST_F(CachedRemoteFileReaderAsyncPeerTest, async_write_sparse_peer_failure_copi
 
     // Peer fails and storage returns the whole span; only the misses are taken from it.
     const PeerSpanCounters counters;
+    const auto hits = _cache->_num_hit_blocks->get_value();
     FileCacheStatistics stats;
     EXPECT_EQ(read(0, 12, &stats), kRemoteContent.substr(0, 12));
+    EXPECT_EQ(_cache->_num_hit_blocks->get_value(), hits + 1);
     counters.expect_delta(1, 0);
     EXPECT_EQ(service.rpc_count.load(), 1);
     EXPECT_EQ(service.request_block_count.load(), 2);
@@ -4666,8 +4676,10 @@ TEST_F(CachedRemoteFileReaderAsyncPeerTest, async_write_sparse_peer_reads_around
     Defer remove_entry {[&]() { index->remove_if(hash, 4, entry); }};
 
     const PeerSpanCounters counters;
+    const auto hits = _cache->_num_hit_blocks->get_value();
     FileCacheStatistics stats;
     EXPECT_EQ(read(0, 12, &stats), "ABCDWXYZIJKL");
+    EXPECT_EQ(_cache->_num_hit_blocks->get_value(), hits);
     counters.expect_delta(1, 0);
     EXPECT_EQ(service.request_block_count.load(), 2);
     EXPECT_EQ(stats.bytes_read_from_peer, 8);
@@ -4681,15 +4693,18 @@ TEST_F(CachedRemoteFileReaderAsyncPeerTest, async_write_middle_block_failure_rer
     MockPeerCacheService service(std::string(kPeerContent), {.use_attachment = true});
     start("async_peer_sparse_middle_not_found", &service);
     populate_cache_block_with_content(_cache, _file_path, 4, 4, kRemoteContent);
-    remove_cached_block_file(4);
+    populate_cache_block_with_content(_cache, _file_path, 8, 4, kRemoteContent);
+    remove_cached_block_file(8);
 
-    // The middle block hits NOT_FOUND: the span is reread from storage and self-heal runs.
+    // The second middle block fails. Storage overwrites the first local copy too.
     const PeerSpanCounters counters;
+    const auto hits = _cache->_num_hit_blocks->get_value();
     FileCacheStatistics stats;
-    EXPECT_EQ(read(0, 12, &stats), kRemoteContent.substr(0, 12));
+    EXPECT_EQ(read(0, 16, &stats), kRemoteContent);
+    EXPECT_EQ(_cache->_num_hit_blocks->get_value(), hits);
     counters.expect_delta(1, 1);
     EXPECT_EQ(service.rpc_count.load(), 0);
-    EXPECT_EQ(stats.bytes_read_from_remote, 12);
+    EXPECT_EQ(stats.bytes_read_from_remote, 16);
     EXPECT_EQ(stats.bytes_read_from_local, 0);
     // Self-heal invalidated the write epoch captured before it, so no write is persisted.
     EXPECT_EQ(stats.async_cache_write_submitted, 0);
@@ -4726,12 +4741,15 @@ TEST_F(CachedRemoteFileReaderAsyncPeerTest, async_write_whole_range_fallback_byp
     MockPeerCacheService service(std::string(kPeerContent), {.use_attachment = true});
     start("async_peer_whole_range_fallback", &service);
     populate_cache_block_with_content(_cache, _file_path, 0, 4, kRemoteContent);
-    remove_cached_block_file(0);
+    populate_cache_block_with_content(_cache, _file_path, 8, 4, kRemoteContent);
+    remove_cached_block_file(8);
 
-    // The prefix side hits NOT_FOUND, so the whole aligned range is reread from remote storage.
+    // A suffix failure forces a full reread, discarding the successful prefix hit.
     const PeerSpanCounters counters;
+    const auto hits = _cache->_num_hit_blocks->get_value();
     FileCacheStatistics stats;
     EXPECT_EQ(read(0, 12, &stats), kRemoteContent.substr(0, 12));
+    EXPECT_EQ(_cache->_num_hit_blocks->get_value(), hits);
     counters.expect_delta(1, 1);
     EXPECT_EQ(service.rpc_count.load(), 0);
     EXPECT_EQ(stats.bytes_read_from_remote, 12);

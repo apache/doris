@@ -966,7 +966,7 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
 
     if (index_meta->index_type() == IndexType::ANN) {
         _index_readers[index_meta->index_id()] =
-                std::make_shared<AnnIndexReader>(index_meta, index_file_reader);
+                std::make_shared<AnnIndexReader>(index_meta, index_file_reader, _num_rows);
         return Status::OK();
     }
 
