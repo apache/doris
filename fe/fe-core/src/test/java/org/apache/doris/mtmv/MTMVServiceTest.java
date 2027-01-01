@@ -34,8 +34,10 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 
 public class MTMVServiceTest {
@@ -222,5 +224,39 @@ public class MTMVServiceTest {
             Mockito.verify(jobManager, Mockito.times(1)).onCommit(downstream1);
             Mockito.verify(jobManager, Mockito.times(1)).onCommit(downstream2);
         }
+    }
+
+    @Test
+    public void testDropTableDispatchesToHooks() {
+        MTMVRelationManager relationManager = Mockito.mock(MTMVRelationManager.class);
+        MTMVJobManager jobManager = Mockito.mock(MTMVJobManager.class);
+        MTMVService service = new MTMVService(relationManager, jobManager);
+
+        MTMV baseTable = mockMv(InternalCatalog.INTERNAL_CATALOG_ID, 10L, 100L, "db_src", "t_base",
+                RefreshTrigger.MANUAL);
+        BaseTableInfo tableInfo = new BaseTableInfo(baseTable);
+
+        service.dropTable(tableInfo);
+        Mockito.verify(relationManager, Mockito.times(1)).dropTable(tableInfo);
+        Mockito.verify(jobManager, Mockito.times(1)).dropTable(tableInfo);
+    }
+
+    @Test
+    public void testDropTablesDispatchesToHooks() {
+        MTMVRelationManager relationManager = Mockito.mock(MTMVRelationManager.class);
+        MTMVJobManager jobManager = Mockito.mock(MTMVJobManager.class);
+        MTMVService service = new MTMVService(relationManager, jobManager);
+
+        MTMV baseTable1 = mockMv(InternalCatalog.INTERNAL_CATALOG_ID, 10L, 100L, "db_src", "t_base1",
+                RefreshTrigger.MANUAL);
+        MTMV baseTable2 = mockMv(InternalCatalog.INTERNAL_CATALOG_ID, 10L, 101L, "db_src", "t_base2",
+                RefreshTrigger.MANUAL);
+        BaseTableInfo info1 = new BaseTableInfo(baseTable1);
+        BaseTableInfo info2 = new BaseTableInfo(baseTable2);
+        List<BaseTableInfo> infos = Arrays.asList(info1, info2);
+
+        service.dropTables(infos);
+        Mockito.verify(relationManager, Mockito.times(1)).dropTables(infos);
+        Mockito.verify(jobManager, Mockito.times(1)).dropTables(infos);
     }
 }

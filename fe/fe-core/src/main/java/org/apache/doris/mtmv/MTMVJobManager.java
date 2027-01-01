@@ -21,7 +21,6 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
@@ -51,6 +50,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collection;
 import java.util.Optional;
 
 /**
@@ -184,7 +184,12 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     @Override
-    public void dropTable(Table table) {
+    public void dropTable(BaseTableInfo baseTableInfo) {
+
+    }
+
+    @Override
+    public void dropTables(Collection<BaseTableInfo> baseTableInfos) {
 
     }
 
