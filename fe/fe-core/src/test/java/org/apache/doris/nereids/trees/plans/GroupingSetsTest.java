@@ -204,21 +204,24 @@ public class GroupingSetsTest extends TestWithFeService {
 
     @Test
     public void testFinalIntegerCastAcrossProjectKeepsDecimalRange() {
-        String sql = "SELECT id FROM (SELECT id, v, CAST(a AS DOUBLE) AS x "
-                + "FROM t_decimal_narrow WHERE a = CAST(1.5 AS DECIMAL(38,37)) "
-                + "ORDER BY id LIMIT 2) p WHERE v < CAST(x AS TINYINT)";
-        Plan before = PlanChecker.from(connectContext).analyze(sql).getPlan();
-        Assertions.assertTrue(before.collectFirst(node -> node instanceof LogicalFilter
-                && ((LogicalFilter<?>) node).getConjuncts().stream()
-                    .anyMatch(predicate -> predicate instanceof LessThan)).isPresent());
-        Plan after = PlanChecker.from(connectContext).analyze(sql)
-                .applyCustom(new ConstantPropagation()).getPlan();
-        Assertions.assertFalse(after.collectFirst(node -> node instanceof LogicalFilter
-                && ((LogicalFilter<?>) node).getConjuncts().stream()
-                    .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), after.treeString());
-        Assertions.assertTrue(after.collectFirst(node -> node instanceof LogicalFilter
-                && ((LogicalFilter<?>) node).getConjuncts().contains(BooleanLiteral.TRUE)).isPresent(),
-                after.treeString());
+        for (String integer : ImmutableList.of("CAST(x AS TINYINT)", "CAST(ABS(x) AS TINYINT)",
+                "CAST(CAST(x AS TINYINT) AS SMALLINT)")) {
+            String sql = "SELECT id FROM (SELECT id, v, CAST(a AS DOUBLE) AS x "
+                    + "FROM t_decimal_narrow WHERE a = CAST(1.5 AS DECIMAL(38,37)) "
+                    + "ORDER BY id LIMIT 2) p WHERE v < " + integer;
+            Plan before = PlanChecker.from(connectContext).analyze(sql).getPlan();
+            Assertions.assertTrue(before.collectFirst(node -> node instanceof LogicalFilter
+                    && ((LogicalFilter<?>) node).getConjuncts().stream()
+                        .anyMatch(predicate -> predicate instanceof LessThan)).isPresent());
+            Plan after = PlanChecker.from(connectContext).analyze(sql)
+                    .applyCustom(new ConstantPropagation()).getPlan();
+            Assertions.assertFalse(after.collectFirst(node -> node instanceof LogicalFilter
+                    && ((LogicalFilter<?>) node).getConjuncts().stream()
+                        .anyMatch(predicate -> predicate instanceof LessThan)).isPresent(), after.treeString());
+            Assertions.assertTrue(after.collectFirst(node -> node instanceof LogicalFilter
+                    && ((LogicalFilter<?>) node).getConjuncts().contains(BooleanLiteral.TRUE)).isPresent(),
+                    after.treeString());
+        }
     }
 
     @Test
@@ -292,7 +295,8 @@ public class GroupingSetsTest extends TestWithFeService {
         for (String booleanProjection : ImmutableList.of(
                 "CAST(a AS DOUBLE) > CAST(0 AS DOUBLE)",
                 "CAST(a AS DOUBLE) > CAST(0 AS DOUBLE) AND CAST(a AS DOUBLE) < CAST(4 AS DOUBLE)",
-                "CAST(a AS DOUBLE) IS NOT NULL")) {
+                "CAST(a AS DOUBLE) IS NOT NULL",
+                "CAST(a AS DOUBLE) IN (CAST(0 AS DOUBLE), CAST(2 AS DOUBLE))")) {
             String branch = "SELECT " + booleanProjection + " x, id FROM t_decimal_pair WHERE a = 3";
             Plan identicalBoolean = PlanChecker.from(connectContext).analyze(
                     "SELECT x, id, COUNT(*) FROM (" + branch + " UNION ALL " + branch

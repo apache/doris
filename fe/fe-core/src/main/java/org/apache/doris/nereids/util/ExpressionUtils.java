@@ -1596,16 +1596,20 @@ public class ExpressionUtils {
             result = Optional.of((Literal) expr);
         } else if (expr instanceof Alias) {
             result = checkConstantExpr(((Alias) expr).child(), context, known, false);
-        } else if (expr.isConstant() && context.isPresent()) {
-            if (!alreadyProven && hasUnprovenBeDecimalCast(expr, context, known)) {
-                // Keep the symbolic uniform value for non-null proofs, but do not publish FE-rounded BE casts.
-                result = Optional.empty();
-            } else if (known.containsKey(expr)) {
-                result = known.get(expr);
-            } else {
-                Expression evalExpr = FoldConstantRule.evaluate(withVerifiedChildren(expr, known), context.get());
-                if (evalExpr instanceof Literal) {
-                    result = Optional.of((Literal) evalExpr);
+        } else if (context.isPresent()) {
+            // Verified descendants replace their original trees before checking constancy or folding.
+            Expression prepared = withVerifiedChildren(expr, known);
+            if (prepared.isConstant()) {
+                if (!alreadyProven && hasUnprovenBeDecimalCast(expr, context, known)) {
+                    // Keep the symbolic uniform value for non-null proofs, but do not publish FE-rounded BE casts.
+                    result = Optional.empty();
+                } else if (known.containsKey(expr)) {
+                    result = known.get(expr);
+                } else {
+                    Expression evalExpr = FoldConstantRule.evaluate(prepared, context.get());
+                    if (evalExpr instanceof Literal) {
+                        result = Optional.of((Literal) evalExpr);
+                    }
                 }
             }
         }
@@ -1614,14 +1618,18 @@ public class ExpressionUtils {
     }
 
     private static Expression withVerifiedChildren(Expression expr, Map<Expression, Optional<Literal>> known) {
+        Optional<Literal> verifiedValue = known.get(expr);
+        if (verifiedValue != null && verifiedValue.isPresent()) {
+            return verifiedValue.get();
+        }
         if (expr.arity() == 0) {
             return expr;
         }
         boolean changed = false;
         ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expr.arity());
         for (Expression child : expr.children()) {
-            Expression verified = known.getOrDefault(child, Optional.empty()).map(value -> (Expression) value)
-                    .orElse(child);
+            // A verified value can sit below a wrapper; do not fold its original subtree again.
+            Expression verified = withVerifiedChildren(child, known);
             changed |= verified != child;
             children.add(verified);
         }
@@ -1662,7 +1670,8 @@ public class ExpressionUtils {
         if (expr instanceof Abs && expr.getDataType().isFloatLikeType()) {
             return canKeepSymbolicUniform(expr.child(0), context, known);
         }
-        if (expr instanceof ComparisonPredicate || expr instanceof And || expr instanceof Or
+        if (expr instanceof ComparisonPredicate || expr instanceof InPredicate || expr instanceof And
+                || expr instanceof Or
                 || expr instanceof Not || expr instanceof IsNull) {
             // These operators are total for known numeric operands and preserve identical symbolic casts.
             return expr.children().stream().allMatch(child -> canKeepSymbolicUniform(child, context, known));
@@ -1688,7 +1697,9 @@ public class ExpressionUtils {
             return !hasSameIntegralValueAfterBeCast((Cast) expr, context, known);
         }
         if (expr instanceof Cast && ((Cast) expr).getDataType().isIntegralType()
-                && expr.child(0).anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+                && expr.child(0).getDataType().isFloatLikeType()
+                && containsUnverifiedBeDecimalCast(expr.child(0), known)) {
+            // Integer widening only needs the already verified child; its input is not a floating wrapper.
             return !hasSameWrappedIntegralValueAfterBeCast((Cast) expr, context, known);
         }
         if (expr instanceof Cast && ((Cast) expr).getDataType().isFloatType()
@@ -1704,6 +1715,22 @@ public class ExpressionUtils {
         }
         for (Expression child : expr.children()) {
             if (hasUnprovenBeDecimalCast(child, context, known)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsUnverifiedBeDecimalCast(Expression expr,
+            Map<Expression, Optional<Literal>> known) {
+        if (known.containsKey(expr) && known.get(expr).isPresent()) {
+            return false;
+        }
+        if (expr instanceof Cast && ((Cast) expr).requiresBeDecimalCast()) {
+            return true;
+        }
+        for (Expression child : expr.children()) {
+            if (containsUnverifiedBeDecimalCast(child, known)) {
                 return true;
             }
         }
@@ -1803,7 +1830,16 @@ public class ExpressionUtils {
         }
         Optional<BigInteger> feValue = integralValueOfFloat(outer.child(), outer.getDataType(), context, known);
         Optional<BigInteger> beValue = integralValueOfFloat(beChild.get(), outer.getDataType(), context, known);
-        return feValue.isPresent() && feValue.equals(beValue);
+        if (!feValue.isPresent() || !feValue.equals(beValue)) {
+            return false;
+        }
+        Literal verified = outer.getDataType().isLargeIntType() ? Literal.of(feValue.get())
+                : Literal.convertToTypedLiteral(feValue.get(), outer.getDataType());
+        if (verified != null) {
+            // Cache the final integer after both paths agree, so enclosing casts reuse this proof.
+            known.put(outer, Optional.of(verified));
+        }
+        return true;
     }
 
     private static Optional<BigInteger> integralValueOfFloat(Expression floating, DataType integralType,

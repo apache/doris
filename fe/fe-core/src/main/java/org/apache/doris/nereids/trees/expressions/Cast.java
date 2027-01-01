@@ -219,6 +219,10 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     private static boolean containsBeDecimalCast(DataType source, DataType target) {
+        if (source.isDecimalV2Type() && target.isFloatLikeType()) {
+            // BE divides the unscaled V2 integer in binary64 before narrowing, which can differ from FE rounding.
+            return true;
+        }
         if (source.isDecimalV3Type()) {
             // FE and BE may round DecimalV3 to floating point differently; BE also owns V2 cast errors.
             return target.isFloatLikeType() || target.isDecimalV2Type();

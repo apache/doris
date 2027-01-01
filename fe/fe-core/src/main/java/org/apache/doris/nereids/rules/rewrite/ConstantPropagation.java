@@ -526,12 +526,12 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         }
         // BE-owned floating values are absent from literal constants but can still prove a final integer cast.
         return expression.anyMatch(node -> node instanceof Cast && ((Cast) node).getDataType().isIntegralType()
-                && node.child(0) instanceof Slot
-                && childUniformValue((Slot) node.child(0), context)
-                    .filter(value -> value.isConstant() && value.getDataType().isFloatLikeType()
-                            && value.anyMatch(part -> part instanceof Cast
-                                    && ((Cast) part).requiresBeDecimalCast()))
-                    .isPresent());
+                && node.child(0).getDataType().isFloatLikeType()
+                && node.child(0).anyMatch(part -> part instanceof Slot && childUniformValue((Slot) part, context)
+                        .filter(value -> value.isConstant() && value.getDataType().isFloatLikeType()
+                                && value.anyMatch(cast -> cast instanceof Cast
+                                        && ((Cast) cast).requiresBeDecimalCast()))
+                        .isPresent()));
     }
 
     private Optional<Expression> childUniformValue(Slot slot, ExpressionRewriteContext context) {
@@ -554,16 +554,16 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return Optional.empty();
         }
         Expression floating = outer.child();
-        if (floating instanceof Slot) {
-            // A projected float may retain a BE decimal cast as its symbolic uniform value.
-            floating = childUniformValue((Slot) floating, context).orElse(floating);
-        }
         if (!floating.getDataType().isFloatLikeType()
                 || !floating.getDataType().equals(outer.child().getDataType())
-                || !floating.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast())) {
+                || !floating.anyMatch(node -> node instanceof Cast && ((Cast) node).requiresBeDecimalCast()
+                    || node instanceof Slot && childUniformValue((Slot) node, context)
+                        .filter(value -> value.isConstant() && value.anyMatch(cast -> cast instanceof Cast
+                                && ((Cast) cast).requiresBeDecimalCast()))
+                        .isPresent())) {
             return Optional.empty();
         }
-        return concretizeBeFloatingExpression(floating, constants).flatMap(concreteFloating -> {
+        return concretizeBeFloatingExpression(floating, constants, context).flatMap(concreteFloating -> {
             Cast concreteOuter = (Cast) outer.withChildren(ImmutableList.of(concreteFloating));
             // Only substitute the whole integer cast when BE and FE agree on its final value.
             if (ExpressionUtils.hasUnprovenBeDecimalCast(concreteOuter, Optional.of(context))) {
@@ -574,7 +574,8 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         });
     }
 
-    private Optional<Expression> concretizeBeFloatingExpression(Expression expression, Map<Slot, Literal> constants) {
+    private Optional<Expression> concretizeBeFloatingExpression(Expression expression, Map<Slot, Literal> constants,
+            ExpressionRewriteContext context) {
         if (expression instanceof Cast && ((Cast) expression).requiresBeDecimalCast()) {
             Cast cast = (Cast) expression;
             return cast.getDataType().isFloatLikeType()
@@ -586,7 +587,13 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         }
         if (expression instanceof Slot) {
             Literal value = constants.get(expression);
-            return value instanceof NumericLiteral ? Optional.of(value) : Optional.empty();
+            if (value instanceof NumericLiteral) {
+                return Optional.of(value);
+            }
+            // A projection can preserve a symbolic BE value across LIMIT, including inside a floating wrapper.
+            return childUniformValue((Slot) expression, context)
+                    .filter(uniform -> uniform.isConstant() && uniform.getDataType().equals(expression.getDataType()))
+                    .flatMap(uniform -> concretizeBeFloatingExpression(uniform, constants, context));
         }
         if (!((expression instanceof Add || expression instanceof Subtract || expression instanceof Multiply
                 || expression instanceof Abs) && expression.getDataType().isFloatLikeType())
@@ -595,7 +602,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         }
         ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expression.arity());
         for (Expression child : expression.children()) {
-            Optional<Expression> concrete = concretizeBeFloatingExpression(child, constants);
+            Optional<Expression> concrete = concretizeBeFloatingExpression(child, constants, context);
             if (!concrete.isPresent()) {
                 return Optional.empty();
             }
@@ -644,6 +651,10 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         Cast cast = (Cast) expression;
         return knownNumericBound(cast.child(), constants).flatMap(value -> {
             DecimalV3Type target = (DecimalV3Type) cast.getDataType();
+            // A disabled Decimal256 type can exist in a cast tree, but constructing its literal is invalid.
+            if (!DecimalV3Type.narrowToDecimal128IfDisabled(target).equals(target)) {
+                return Optional.empty();
+            }
             // Apply each decimal cast before comparing the source range; later casts may round the known bound.
             BigDecimal converted = value.setScale(target.getScale(), RoundingMode.HALF_UP);
             return converted.precision() <= target.getPrecision()

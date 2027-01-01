@@ -108,6 +108,12 @@ class SimplifyArithmeticComparisonRuleTest extends ExpressionRewriteTestHelper {
         ComparisonPredicate inverseExceedsSource = new GreaterThan(new Add(source, increment), limitWithinResult);
         Assertions.assertEquals(inverseExceedsSource,
                 SimplifyArithmeticComparisonRule.simplify(inverseExceedsSource, context));
+        DecimalV3Literal positiveLimit = new DecimalV3Literal(resultType,
+                BigDecimal.valueOf(99999).setScale(29));
+        ComparisonPredicate subtractInverseExceedsSource = new GreaterThan(
+                new Subtract(source, increment), positiveLimit);
+        Assertions.assertEquals(subtractInverseExceedsSource,
+                SimplifyArithmeticComparisonRule.simplify(subtractInverseExceedsSource, context));
 
         DecimalV3Type smallType = DecimalV3Type.createDecimalV3Type(10, 2);
         SlotReference smallValue = new SlotReference("small", smallType);
