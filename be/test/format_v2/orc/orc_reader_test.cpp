@@ -6840,7 +6840,13 @@ TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
         type->addStructField("id", ::orc::createPrimitiveType(::orc::INT));
         type->addStructField("a.b", ::orc::createPrimitiveType(::orc::TIMESTAMP));
         type->addStructField("instant", ::orc::createPrimitiveType(::orc::TIMESTAMP_INSTANT));
-        type->addStructField("a", ::orc::Type::buildTypeFromString("struct<b:int>"));
+        type->addStructField("a",
+                             ::orc::Type::buildTypeFromString(
+                                     "struct<b:int,ts:timestamp,other:timestamp,payload:string>"));
+        type->addStructField(
+                "arr", ::orc::Type::buildTypeFromString("array<struct<ts:timestamp,other:int>>"));
+        type->addStructField("mp", ::orc::Type::buildTypeFromString(
+                                           "map<string,struct<ts:timestamp,other:int>>"));
         auto stream = ::orc::writeLocalFile(path);
         ::orc::WriterOptions options;
         options.setTimezoneName("GMT");
@@ -6867,6 +6873,49 @@ TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
         auto& child = dynamic_cast<::orc::LongVectorBatch&>(*nested.fields[0]);
         child.numElements = ids.size();
         std::copy(ids.begin(), ids.end(), child.data.data());
+        for (size_t i : {1, 2}) {
+            auto& ts = dynamic_cast<::orc::TimestampVectorBatch&>(*nested.fields[i]);
+            ts.numElements = ids.size();
+            std::copy(seconds.begin(), seconds.end(), ts.data.data());
+            std::copy(nanos.begin(), nanos.end(), ts.nanoseconds.data());
+        }
+        auto& payload = dynamic_cast<::orc::StringVectorBatch&>(*nested.fields[3]);
+        payload.numElements = ids.size();
+        const std::string large_payload(3000, 'x');
+        for (size_t row = 0; row < ids.size(); ++row) {
+            set_string_value(payload, row, large_payload);
+        }
+        auto& array = dynamic_cast<::orc::ListVectorBatch&>(*root.fields[4]);
+        auto& array_elements = dynamic_cast<::orc::StructVectorBatch&>(*array.elements);
+        auto& array_ts = dynamic_cast<::orc::TimestampVectorBatch&>(*array_elements.fields[0]);
+        auto& array_other = dynamic_cast<::orc::LongVectorBatch&>(*array_elements.fields[1]);
+        auto& map = dynamic_cast<::orc::MapVectorBatch&>(*root.fields[5]);
+        auto& map_keys = dynamic_cast<::orc::StringVectorBatch&>(*map.keys);
+        auto& map_values = dynamic_cast<::orc::StructVectorBatch&>(*map.elements);
+        auto& map_ts = dynamic_cast<::orc::TimestampVectorBatch&>(*map_values.fields[0]);
+        auto& map_other = dynamic_cast<::orc::LongVectorBatch&>(*map_values.fields[1]);
+        for (size_t row = 0; row <= ids.size(); ++row) {
+            array.offsets[row] = row;
+            map.offsets[row] = row;
+        }
+        std::copy(seconds.begin(), seconds.end(), array_ts.data.data());
+        std::copy(nanos.begin(), nanos.end(), array_ts.nanoseconds.data());
+        std::copy(ids.begin(), ids.end(), array_other.data.data());
+        std::copy(seconds.begin(), seconds.end(), map_ts.data.data());
+        std::copy(nanos.begin(), nanos.end(), map_ts.nanoseconds.data());
+        std::copy(ids.begin(), ids.end(), map_other.data.data());
+        for (size_t row = 0; row < ids.size(); ++row) {
+            set_string_value(map_keys, row, "key");
+        }
+        array.numElements = ids.size();
+        array_elements.numElements = ids.size();
+        array_ts.numElements = ids.size();
+        array_other.numElements = ids.size();
+        map.numElements = ids.size();
+        map_keys.numElements = ids.size();
+        map_values.numElements = ids.size();
+        map_ts.numElements = ids.size();
+        map_other.numElements = ids.size();
         writer->add(*batch);
         writer->close();
     }
@@ -6902,6 +6951,109 @@ TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
                 EXPECT_EQ(
                         schema[column].type->to_string(*block.get_by_position(column).column, row),
                         expected[row]);
+            }
+        }
+    }
+
+    for (bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        TQueryOptions options;
+        options.__set_enable_orc_lazy_mat(lazy);
+        RuntimeState state {options, TQueryGlobals()};
+        state.set_timezone("+00:00");
+        auto reader = create_reader_for_path(path);
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        const auto& nested_field = schema[3];
+        DataTypes child_types {nested_field.children[0].type, nested_field.children[1].type,
+                               nested_field.children[3].type};
+        Strings child_names {nested_field.children[0].name, nested_field.children[1].name,
+                             nested_field.children[3].name};
+        auto projected_type =
+                make_nullable(std::make_shared<DataTypeStruct>(child_types, child_names));
+        Block block;
+        block.insert({schema[0].type->create_column(), schema[0].type, schema[0].name});
+        block.insert({projected_type->create_column(), projected_type, nested_field.name});
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(0)};
+        auto projection = make_projection(nested_field, false);
+        for (size_t child : {0, 1, 3}) {
+            projection.children.push_back(make_projection(nested_field.children[child]));
+        }
+        // The excluded timestamp sibling must not be decoded or promoted to a lazy leader.
+        request->non_predicate_columns = {std::move(projection)};
+        request->conjuncts.push_back(
+                VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
+        ASSERT_TRUE(reader->open(request).ok());
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 3);
+        EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, lazy ? 2 : 0);
+        const auto& result = assert_cast<const ColumnStruct&>(
+                assert_cast<const ColumnNullable&>(*block.get_by_position(1).column)
+                        .get_nested_column());
+        constexpr std::array<std::string_view, 3> expected {"1969-12-31 23:59:57.123456",
+                                                            "1969-12-31 23:59:55.000000",
+                                                            "1970-01-01 00:00:03.123456"};
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(nested_field.children[1].type->to_string(result.get_column(1), row),
+                      expected[row]);
+            EXPECT_EQ(nested_field.children[3].type->to_string(result.get_column(2), row),
+                      std::string(3000, 'x'));
+        }
+    }
+
+    for (size_t field_id : {4, 5}) {
+        for (bool lazy : {false, true}) {
+            SCOPED_TRACE(field_id);
+            SCOPED_TRACE(lazy);
+            TQueryOptions options;
+            options.__set_enable_orc_lazy_mat(lazy);
+            RuntimeState state {options, TQueryGlobals()};
+            state.set_timezone("+00:00");
+            auto reader = create_reader_for_path(path);
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto projection = make_projection(schema[field_id], false);
+            const size_t value_id = field_id == 4 ? 0 : 1;
+            auto value_projection = make_projection(schema[field_id].children[value_id], false);
+            value_projection.children.push_back(
+                    make_projection(schema[field_id].children[value_id].children[0]));
+            projection.children.push_back(std::move(value_projection));
+            format::ColumnDefinition projected;
+            ASSERT_TRUE(format::project_column_definition(schema[field_id], projection, &projected)
+                                .ok());
+            Block block;
+            block.insert({schema[0].type->create_column(), schema[0].type, schema[0].name});
+            block.insert({projected.type->create_column(), projected.type, projected.name});
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->predicate_columns = {field_projection(0)};
+            request->non_predicate_columns = {std::move(projection)};
+            request->conjuncts.push_back(VExprContext::create_shared(
+                    std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
+            ASSERT_TRUE(reader->open(request).ok());
+            size_t rows = 0;
+            bool eof = false;
+            ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+            ASSERT_EQ(rows, 3);
+            EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, lazy ? 2 : 0);
+            const auto& container =
+                    block.get_by_position(1).get_nullable_column().get_nested_column();
+            const auto& values = field_id == 4
+                                         ? assert_cast<const ColumnArray&>(container).get_data()
+                                         : assert_cast<const ColumnMap&>(container).get_values();
+            const auto& structs = assert_cast<const ColumnStruct&>(
+                    assert_cast<const ColumnNullable&>(values).get_nested_column());
+            constexpr std::array<std::string_view, 3> expected {"1969-12-31 23:59:57.123456",
+                                                                "1969-12-31 23:59:55.000000",
+                                                                "1970-01-01 00:00:03.123456"};
+            for (size_t row = 0; row < rows; ++row) {
+                EXPECT_EQ(schema[field_id].children[value_id].children[0].type->to_string(
+                                  structs.get_column(0), row),
+                          expected[row]);
             }
         }
     }

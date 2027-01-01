@@ -180,41 +180,41 @@ suite("test_iceberg_update_delete_basic", "p0,external,iceberg,external_docker,e
     sql "REFRESH TABLE test_orc_bigint_extremes"
     order_qt_orc_bigint_extremes "SELECT id, value FROM test_orc_bigint_extremes ORDER BY id"
 
-    String timestampTable = "orc_pre_epoch_update"
     def savedLazy = sql("SELECT @@enable_orc_lazy_materialization")[0][0]
     def savedZone = sql("SELECT @@time_zone")[0][0]
     try {
         sql "SET time_zone = 'Asia/Shanghai'"
-        sql "DROP TABLE IF EXISTS ${timestampTable}"
+        sql "DROP TABLE IF EXISTS orc_pre_epoch_update"
         sql """
-            CREATE TABLE ${timestampTable} (id INT, amount INT, event_time DATETIME(6))
+            CREATE TABLE orc_pre_epoch_update (id INT, amount INT, event_time DATETIME(6))
             ENGINE=iceberg PROPERTIES ("format-version" = "2", "write.format.default" = "orc")
         """
         String whole = "1969-12-31 23:59:55.000000"
         String fractional = "1969-12-31 23:59:57.123456"
         sql """
-            INSERT INTO ${timestampTable} VALUES
+            INSERT INTO orc_pre_epoch_update VALUES
             (0, 5, '${whole}'), (1, 5, '${fractional}'), (2, 5, '${whole}'), (3, 5, '${fractional}')
         """
-        sql "REFRESH TABLE ${timestampTable}"
-        String projection = "SELECT id, amount, CAST(event_time AS STRING) FROM ${timestampTable}"
+        sql "REFRESH TABLE orc_pre_epoch_update"
         for (boolean lazy : [false, true]) {
             sql "SET enable_orc_lazy_materialization = ${lazy}"
-            assertEquals([[1, 5, fractional], [2, 5, whole]],
-                         sql("${projection} WHERE id IN (1, 2) ORDER BY id"))
+            def query = "order_qt_orc_pre_epoch_before_${lazy ? 'lazy' : 'dense'}"
+            "${query}" """SELECT id, amount, CAST(event_time AS STRING)
+                          FROM orc_pre_epoch_update WHERE id IN (1, 2) ORDER BY id"""
         }
 
         sql "SET enable_orc_lazy_materialization = true"
-        sql "UPDATE ${timestampTable} SET amount = NULL WHERE id IN (1, 2)"
-        sql "REFRESH TABLE ${timestampTable}"
+        sql "UPDATE orc_pre_epoch_update SET amount = NULL WHERE id IN (1, 2)"
+        sql "REFRESH TABLE orc_pre_epoch_update"
+        order_qt_orc_pre_epoch_after_lazy """SELECT id, amount, CAST(event_time AS STRING)
+                                           FROM orc_pre_epoch_update WHERE id IN (1, 2) ORDER BY id"""
         // Read the new snapshot without lazy filtering to catch any shift persisted by UPDATE.
         sql "SET enable_orc_lazy_materialization = false"
-        assertEquals([[0, 5, whole], [1, null, fractional], [2, null, whole], [3, 5, fractional]],
-                     sql("${projection} ORDER BY id"))
+        order_qt_orc_pre_epoch_after_dense """SELECT id, amount, CAST(event_time AS STRING)
+                                            FROM orc_pre_epoch_update ORDER BY id"""
     } finally {
         sql "SET enable_orc_lazy_materialization = ${savedLazy}"
         sql "SET time_zone = '${savedZone}'"
-        sql "DROP TABLE IF EXISTS ${timestampTable}"
     }
 
     sql """drop database if exists ${dbName} force"""
