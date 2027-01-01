@@ -56,7 +56,7 @@ public class ExportJobStateTransfer implements Writable {
         this.jobId = job.getId();
         this.state = state;
         this.startTimeMs = job.getStartTimeMs();
-        this.finishTimeMs = job.getFinishTimeMs();
+        this.finishTimeMs = job.getFinishTimeForJournal();
         this.failMsg = job.getFailMsg();
         this.outFileInfo = job.getOutfileInfo();
     }
