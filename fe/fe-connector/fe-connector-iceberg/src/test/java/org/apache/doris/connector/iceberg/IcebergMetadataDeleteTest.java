@@ -271,6 +271,31 @@ public class IcebergMetadataDeleteTest {
     }
 
     @Test
+    public void v1ConcurrentSnapshotBeforeRefreshReportsRetry() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        AtomicInteger checks = new AtomicInteger();
+        // The second poll follows the initial whole-file proof and precedes the fresh metadata load.
+        java.util.function.BooleanSupplier concurrentAppend = () -> {
+            if (checks.incrementAndGet() == 2) {
+                reload(catalog).newAppend()
+                        .appendFile(dataFile(spec, "s3://b/db1/t1/b.parquet", 5L)).commit();
+            }
+            return false;
+        };
+        org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                org.apache.doris.connector.spi.DorisConnectorException.class,
+                () -> metadata(catalog).deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), null, concurrentAppend));
+        Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+        Assertions.assertEquals(2, checks.get());
+        Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet", "s3://b/db1/t1/b.parquet"),
+                dataFilePaths(reload(catalog)));
+    }
+
+    @Test
     public void v1MetadataChangeAfterStagingIsCleanable() {
         InMemoryCatalog catalog = freshCatalog();
         PartitionSpec spec = PartitionSpec.unpartitioned();

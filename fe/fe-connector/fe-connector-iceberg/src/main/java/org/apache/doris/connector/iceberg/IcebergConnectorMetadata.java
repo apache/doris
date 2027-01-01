@@ -2452,8 +2452,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * <p>The returned row count is iceberg's {@code deleted-records} summary minus the rows that the delete
      * files removed with those data files had already hidden (mirroring Trino's {@code executeDelete}), i.e. the
      * rows this statement deleted. As in the engines above, the commit applies the predicate to the table's
-     * current state: rows concurrently appended into a deleted partition are deleted as well, whereas a
-     * row-level Doris DELETE would only delete the rows it scanned.</p>
+     * current state for v2 and later: rows concurrently appended into a deleted partition can be deleted as
+     * well, whereas a row-level Doris DELETE would only delete the rows it scanned. V1 requires its proved
+     * snapshot to remain current.</p>
      */
     @Override
     public OptionalLong deleteUsingMetadata(ConnectorSession session, ConnectorTableHandle handle,
@@ -2536,6 +2537,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         table.refresh();
         validateBoundWriteGeneration(table, boundWriteMetadataIdentity);
         Snapshot refreshed = table.currentSnapshot();
+        // A v1 row-level fallback cannot safely recover when proof was made against an earlier snapshot.
+        if (formatV1 && (refreshed == null || refreshed.snapshotId() != base.snapshotId())) {
+            throw new IcebergConnectorTransaction.MetadataDeleteSnapshotChangedException(table.name());
+        }
         if (refreshed == null || hasLiveDeleteFiles(scanTable, refreshed)) {
             return OptionalLong.empty();
         }

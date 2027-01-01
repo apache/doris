@@ -73,6 +73,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
@@ -84,6 +85,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -93,6 +95,8 @@ import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
@@ -1084,6 +1088,54 @@ public class IcebergWritePlanProviderTest {
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
                 () -> writeContext.validateCurrentSchema(table, false));
         Assertions.assertTrue(ex.getMessage().contains("identity changed"), ex.getMessage());
+    }
+
+    @Test
+    public void uuidlessV1SnapshotAdvancePassesBeginAndCommitFences() throws Exception {
+        String metadataFile = "memory:///v1-ancestor-" + UUID.randomUUID() + "/v1.metadata.json";
+        TableMetadataParser.overwrite(v1Metadata(metadataFile, 1234L, null, 0L),
+                new InMemoryFileIO().newOutputFile(metadataFile));
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "v1_ancestor");
+        Table original = catalog.registerTable(id, metadataFile);
+        Assertions.assertNull(((HasTableOperations) original).operations().current().uuid());
+        String boundIdentity = IcebergWritePlanProvider.writeMetadataIdentity(original);
+        IcebergWriteSchemaContext schemaContext = IcebergWriteSchemaContext.create(
+                original, "db1.v1_ancestor", Optional.empty(), false, false);
+        DataFile first = DataFiles.builder(original.spec()).withPath("memory:///data/v1-first.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        catalog.loadTable(id).newAppend().appendFile(first).commit();
+        Table advanced = catalog.loadTable(id);
+        Assertions.assertNotNull(((HasTableOperations) advanced).operations().current().uuid());
+        Assertions.assertTrue(IcebergWritePlanProvider.matchesWriteMetadataIdentity(advanced, boundIdentity));
+
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = advanced;
+        RecordingConnectorContext context = contextWithStorage();
+        IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, ops, context);
+        txn.beginWrite(new WriteSession(txn), "db1", "v1_ancestor",
+                new IcebergWriteContext(WriteOperation.INSERT, false, Collections.emptyMap(), Optional.empty(),
+                        -1L, false, schemaContext, boundIdentity));
+        Assertions.assertNotNull(txn.getTransaction());
+        DataFile second = DataFiles.builder(advanced.spec()).withPath("memory:///data/v1-second.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        txn.getTransaction().newAppend().appendFile(second).commit();
+        Assertions.assertDoesNotThrow(() -> txn.getTransaction().commitTransaction());
+
+        Transaction fenced = IcebergConnectorTransaction.openTransaction(catalog.loadTable(id), context,
+                schemaContext, false, boundIdentity, null);
+        DataFile third = DataFiles.builder(advanced.spec()).withPath("memory:///data/v1-third.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        fenced.newAppend().appendFile(third).commit();
+        Assertions.assertDoesNotThrow(fenced::commitTransaction);
+        int count = 0;
+        try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
+            for (FileScanTask task : tasks) {
+                Assertions.assertNotNull(task.file());
+                count++;
+            }
+        }
+        Assertions.assertEquals(3, count);
     }
 
     @Test

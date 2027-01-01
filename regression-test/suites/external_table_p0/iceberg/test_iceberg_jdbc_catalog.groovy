@@ -261,6 +261,8 @@ suite("test_iceberg_jdbc_catalog", "p0,external") {
             }
         }
         check("v1_unchanged", "SELECT * FROM jdbc_v1 ORDER BY id")
+        sql "DELETE FROM jdbc_v1"
+        check("v1_whole_file_deleted", "SELECT COUNT(*) FROM jdbc_v1")
 
         sql """DROP TABLE IF EXISTS jdbc_cow"""
         sql """CREATE TABLE jdbc_cow (id INT) PROPERTIES (
