@@ -17,6 +17,7 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
@@ -29,6 +30,8 @@ import org.apache.doris.thrift.TIPv6Literal;
 import com.google.gson.annotations.SerializedName;
 import com.googlecode.ipv6.IPv6Address;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.regex.Pattern;
 
 public class IPv6Literal extends LiteralExpr {
@@ -134,6 +137,16 @@ public class IPv6Literal extends LiteralExpr {
             return false;
         }
         return parseAddress(this.value).equals(parseAddress(((IPv6Literal) obj).value));
+    }
+
+    @Override
+    public ByteBuffer getHashValue(PrimitiveType type) {
+        IPv6Address address = parseAddress(value);
+        ByteBuffer buffer = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.putLong(address.getLowBits());
+        buffer.putLong(address.getHighBits());
+        buffer.flip();
+        return buffer;
     }
 
     @Override
