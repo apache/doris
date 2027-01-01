@@ -120,7 +120,8 @@ private:
             int64_t partition_id, const TabletInfo& tablet_info, const TabletSharedPtr& tablet,
             const Version& version, const int64_t commit_tso, int64_t max_version,
             bool first_time_update, Status& res,
-            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings);
+            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings,
+            bool allow_clone = true);
     void _calculate_tbl_num_delta_rows(
             const std::unordered_map<int64_t, int64_t>& tablet_id_to_num_delta_rows);
 
