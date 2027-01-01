@@ -6955,6 +6955,42 @@ TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
         }
     }
 
+    {
+        TQueryOptions options;
+        options.__set_enable_orc_lazy_mat(true);
+        RuntimeState state {options, TQueryGlobals()};
+        state.set_timezone("+00:00");
+        auto reader = create_reader_for_path(path);
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(1)};
+        request->non_predicate_columns = {field_projection(0)};
+        request->conjuncts.push_back(VExprContext::create_shared(
+                std::make_shared<NullableDateTimeV2LowerPrecisionCastGreaterThanExpr>(
+                        0, remove_nullable(schema[1].type),
+                        make_datetime_v2(1969, 12, 31, 23, 59, 56))));
+        ASSERT_TRUE(reader->open(request).ok());
+        Block block = build_file_block({schema[1], schema[0]});
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 3);
+        EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, 2);
+        const auto& ids = assert_cast<const ColumnInt32&>(
+                block.get_by_position(1).get_nullable_column().get_nested_column());
+        constexpr std::array<int32_t, 3> expected_ids {1, 0, 4};
+        constexpr std::array<std::string_view, 3> expected_times {"1969-12-31 23:59:57.123456",
+                                                                  "1969-12-31 23:59:57.123456",
+                                                                  "1970-01-01 00:00:03.123456"};
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_EQ(ids.get_element(row), expected_ids[row]);
+            EXPECT_EQ(schema[1].type->to_string(*block.get_by_position(0).column, row),
+                      expected_times[row]);
+        }
+    }
+
     for (bool lazy : {false, true}) {
         SCOPED_TRACE(lazy);
         TQueryOptions options;
