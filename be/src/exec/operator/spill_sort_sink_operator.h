@@ -94,6 +94,9 @@ public:
     bool is_shuffled_operator() const override {
         return _sort_sink_operator->is_shuffled_operator();
     }
+    bool followed_by_shuffled_operator() const override {
+        return _sort_sink_operator->followed_by_shuffled_operator();
+    }
     Status set_child(OperatorPtr child) override {
         RETURN_IF_ERROR(DataSinkOperatorX<SpillSortSinkLocalState>::set_child(child));
         return _sort_sink_operator->set_child(child);

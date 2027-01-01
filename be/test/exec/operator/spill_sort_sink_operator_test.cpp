@@ -533,4 +533,18 @@ TEST_F(SpillSortSinkOperatorTest, SinkLargeDataWithSpill) {
     ASSERT_TRUE(st.ok()) << "sink eos failed: " << st.to_string();
 }
 
+TEST_F(SpillSortSinkOperatorTest, FollowedByShuffledOperatorForwarding) {
+    auto [source_operator, sink_operator] = _helper.create_operators();
+    ASSERT_NE(sink_operator, nullptr);
+
+    const auto tnode = _helper.create_test_plan_node();
+    EXPECT_FALSE(sink_operator->followed_by_shuffled_operator());
+
+    sink_operator->update_operator(tnode, true, false);
+    EXPECT_TRUE(sink_operator->followed_by_shuffled_operator());
+
+    sink_operator->update_operator(tnode, false, false);
+    EXPECT_FALSE(sink_operator->followed_by_shuffled_operator());
+}
+
 } // namespace doris

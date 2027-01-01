@@ -177,6 +177,9 @@ bool PartitionedAggSourceOperatorX::is_colocated_operator() const {
 bool PartitionedAggSourceOperatorX::is_shuffled_operator() const {
     return _agg_source_operator->is_shuffled_operator();
 }
+bool PartitionedAggSourceOperatorX::followed_by_shuffled_operator() const {
+    return _agg_source_operator->followed_by_shuffled_operator();
+}
 
 size_t PartitionedAggSourceOperatorX::revocable_mem_size(RuntimeState* state) const {
     auto& local_state = get_local_state(state);
