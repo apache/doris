@@ -45,6 +45,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.text.similarity.JaroWinklerDistance;
@@ -64,6 +65,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -121,14 +123,16 @@ public class VariableMgr {
     // Whenever a new session is established, the value in this object is copied to the session-level variable.
     private static SessionVariable defaultSessionVariable;
 
-    // The following 3 static fields are for checkpoint.
+    // The following 4 static fields are for checkpoint.
     // Because ctxByVarName, defaultSessionVariable and the variables in GlobalVariable are static variables,
     // and during the checkpoint process, we cannot modify any values in Serving Catalog, including these static
-    // variables. So we use three additional fields provided to the checkpoint thread.
+    // variables. So we use four additional fields provided to the checkpoint thread.
     private static SessionVariable defaultSessionVariableForCkpt;
     private static ImmutableMap<String, VarContext> ctxByVarNameForCkpt;
     // Variable name -> value, for the variables in GlobalVariable that are saved in the image.
     private static Map<String, Object> globalVariablesForCkpt;
+    // The names of those that this checkpoint has read, from the last image or from the edit log.
+    private static final Set<String> globalVariablesReadForCkpt = Sets.newHashSet();
 
     // Global read/write lock to protect access of globalSessionVariable.
     private static final ReadWriteLock rwlock = new ReentrantReadWriteLock();
@@ -299,6 +303,7 @@ public class VariableMgr {
             // This is a variable in `GlobalVariable`, whose static field belongs to the serving catalog.
             // There is no entry to replace for `version`, which can be set but is not saved in the image.
             globalVariablesForCkpt.replace(name, parsedValue);
+            globalVariablesReadForCkpt.add(name);
             return;
         }
         field.set(obj, parsedValue);
@@ -1270,6 +1275,19 @@ public class VariableMgr {
         defaultSessionVariableForCkpt = null;
         ctxByVarNameForCkpt = null;
         globalVariablesForCkpt = null;
+        globalVariablesReadForCkpt.clear();
+    }
+
+    public static boolean isNewTypeCoercionEnabled() {
+        return valueForThisThread(GlobalVariable.ENABLE_NEW_TYPE_COERCION_BEHAVIOR,
+                GlobalVariable.enableNewTypeCoercionBehavior);
+    }
+
+    // A checkpoint analyzes stored statements again. They need the value at that place of the image or the log.
+    // As long as the checkpoint has read none, take the live one.
+    private static boolean valueForThisThread(String name, boolean liveValue) {
+        return Env.isCheckpointThread() && globalVariablesReadForCkpt.contains(name)
+                ? (boolean) globalVariablesForCkpt.get(name) : liveValue;
     }
 
     @NotNull
