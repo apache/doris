@@ -63,6 +63,7 @@ import org.apache.iceberg.SortDirection;
 import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types.NestedField;
@@ -611,6 +612,13 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         // reject same-name recreation and every schema commit before a stale bound output can reach the sink.
         appendMetadataToken(identity, "uuid");
         appendMetadataToken(identity, tableUuid(table));
+        if (table instanceof BaseTable && ((BaseTable) table).operations().current().uuid() == null) {
+            TableMetadata metadata = ((BaseTable) table).operations().current();
+            // UUID-less v1 tables can share a schema; metadata location and time fence same-name replacement.
+            appendMetadataToken(identity, "legacy-metadata");
+            appendMetadataToken(identity, metadata.metadataFileLocation());
+            appendMetadataToken(identity, metadata.lastUpdatedMillis());
+        }
         appendMetadataToken(identity, "schema");
         appendMetadataToken(identity, table.schema().schemaId());
         appendMetadataToken(identity, "format");

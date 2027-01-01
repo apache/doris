@@ -1058,16 +1058,18 @@ public class IcebergWritePlanProviderTest {
                 new MutableMetadataOperations(v1Metadata(pinnedFile, 1234L, null, 0L));
         Assertions.assertNull(operations.current().uuid());
         Table table = new BaseTable(operations, "db1.v1_table");
-        Assertions.assertDoesNotThrow(() -> IcebergWritePlanProvider.writeMetadataIdentity(table));
+        String originalIdentity = IcebergWritePlanProvider.writeMetadataIdentity(table);
         IcebergWriteSchemaContext writeContext = IcebergWriteSchemaContext.create(
                 table, "db1.v1_table", Optional.empty(), false, false);
         Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
 
-        operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 2345L,
+        operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 1234L,
                 pinnedFile, 1234L);
+        Assertions.assertNotEquals(originalIdentity, IcebergWritePlanProvider.writeMetadataIdentity(table));
         Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
 
         operations.metadata = v1Metadata(pinnedFile, 3456L, null, 0L);
+        Assertions.assertNotEquals(originalIdentity, IcebergWritePlanProvider.writeMetadataIdentity(table));
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
                 () -> writeContext.validateCurrentSchema(table, false));
         Assertions.assertTrue(ex.getMessage().contains("identity changed"), ex.getMessage());
