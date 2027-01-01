@@ -17,8 +17,20 @@
 
 package org.apache.doris.regression.util
 
+import com.amazonaws.auth.AWSStaticCredentialsProvider
+import com.amazonaws.auth.BasicAWSCredentials
+import com.amazonaws.client.builder.AwsClientBuilder
+import com.amazonaws.services.s3.AmazonS3
+import com.amazonaws.services.s3.AmazonS3ClientBuilder
+import com.amazonaws.services.s3.model.GetObjectRequest
+import com.azure.storage.blob.BlobContainerClient
+import com.azure.storage.blob.BlobContainerClientBuilder
+import com.azure.storage.blob.models.ListBlobsOptions
+import com.azure.storage.common.StorageSharedKeyCredential
+import org.apache.doris.regression.suite.Suite
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.security.SecureRandom
 
@@ -314,73 +326,154 @@ class UniquePathGenerator {
     }
 }
 
-/**
- * Test helper class for managing temporary files/directories during export regression tests.
- * Automates the creation, collection, and cleanup of temporary directories (both local and remote).
- * <p>Key Responsibilities:
- * <ul>
- *   <li>Generate unique local/remote temporary directories using {@link UniquePathGenerator}</li>
- *   <li>Handle remote directory creation via {@link RemoteFileOperator}</li>
- *   <li>Facilitate file collection from remote hosts to local directory</li>
- *   <li>Automatically clean up temporary resources (local/remote) via {@link AutoCloseable} interface</li>
- * </ul>
- *
- * <p>Lifecycle:
- * <ol>
- *   <li>On initialization: Creates unique local and remote directories, initializes SSH operator</li>
- *   <li>During test: Use {@link #collect()} to download files from remote to local directory</li>
- *   <li>On cleanup (via try-with-resources or explicit close()): Deletes remote directory and local directory</li>
- * </ol>
- *
- * <p>Usage Example:
- * <pre>
- * // Initialize with target hosts
- * List<String> testHosts = Arrays.asList("192.168.1.10", "192.168.1.11");
- *
- * // Use try-with-resources to ensure automatic cleanup
- * try (ExportTestHelper testHelper = new ExportTestHelper(testHosts)) {
- *     // Test logic that generates files in testHelper.remoteDir on remote hosts
- *     runExportTest(testHelper.remoteDir);
- *
- *     // Collect generated files to local directory
- *     testHelper.collect();
- *
- *     // Verify exported files in testHelper.localDir
- *     assertExportedFiles(testHelper.localDir);
- * }
- * // Cleanup happens automatically here: remote and local dirs are deleted
- * </pre>
- */
-class ExportTestHelper implements AutoCloseable {
-    private static final Logger logger = LoggerFactory.getLogger(ExportTestHelper.class)
-    String localDir 
-    String remoteDir
-    RemoteFileOperator operator
-    boolean deleteTmpFile = false
+class ExportTestHelper {
+    private final String bucket
+    private final String endpoint
+    private final String region
+    private final String provider
+    private final String accessKey
+    private final String secretKey
+    private final boolean pathStyle
+    private final AmazonS3 s3
+    private final BlobContainerClient azure
 
-    public ExportTestHelper(List<String> hosts) {
-        localDir = UniquePathGenerator.generateUniqueLocalPath("/tmp", RemoteFileOperator.SAFETY_PREFIX+"_l")
-        remoteDir = UniquePathGenerator.generateUniqueLocalPath("/tmp", RemoteFileOperator.SAFETY_PREFIX)
-
-        operator = new RemoteFileOperator(hosts, "root")
-        operator.createRemoteDirectories(remoteDir)
-        deleteTmpFile = true
+    ExportTestHelper(Suite suite) {
+        this(suite, suite.getConf("exportMinioPort"))
     }
 
-    public void collect() {
-        operator.scpToLocal(remoteDir, localDir)
+    static ExportTestHelper forInputFixture(Suite suite) {
+        return new ExportTestHelper(suite, null)
     }
 
-    @Override
-    void close() throws Exception {
-        if (deleteTmpFile && operator) {
-            operator.deleteRemoteDirectories(remoteDir)
-            def localDirFile = new File(localDir);
-            if (localDirFile.exists() && localDir.contains(RemoteFileOperator.SAFETY_PREFIX)) {
-                if (localDirFile.deleteDir()) {
-                    logger.info("Successfully deleted local temporary directory: ${localDir}");
+    private ExportTestHelper(Suite suite, String minioPort) {
+        if (minioPort) {
+            bucket = suite.getConf("exportMinioBucket")
+            endpoint = "http://${suite.getConf('externalEnvIp')}:${minioPort}"
+            region = suite.getConf("exportMinioRegion")
+            provider = "S3"
+            accessKey = suite.getConf("exportMinioAccessKey")
+            secretKey = suite.getConf("exportMinioSecretKey")
+            pathStyle = true
+            s3 = createS3Client(suite, endpoint)
+            azure = null
+            return
+        }
+
+        bucket = suite.getS3BucketName()
+        region = suite.getS3Region()
+        provider = suite.getS3Provider()
+        accessKey = suite.getS3AK()
+        secretKey = suite.getS3SK()
+        pathStyle = false
+        String configuredEndpoint = suite.getS3Endpoint()
+        if ("azure".equalsIgnoreCase(provider)) {
+            if (configuredEndpoint == "azure-endpoint") {
+                configuredEndpoint = "${accessKey}.blob.core.windows.net"
+            }
+            if (!configuredEndpoint.contains("://")) {
+                configuredEndpoint = "https://${configuredEndpoint}"
+            }
+            azure = new BlobContainerClientBuilder()
+                    .endpoint(configuredEndpoint)
+                    .containerName(bucket)
+                    .credential(new StorageSharedKeyCredential(accessKey, secretKey))
+                    .buildClient()
+            s3 = null
+        } else {
+            azure = null
+            s3 = createS3Client(suite, configuredEndpoint)
+        }
+        endpoint = configuredEndpoint
+    }
+
+    private AmazonS3 createS3Client(Suite suite, String clientEndpoint) {
+        def credentials = new BasicAWSCredentials(accessKey, secretKey)
+        AmazonS3 client = AmazonS3ClientBuilder.standard()
+                .withEndpointConfiguration(new AwsClientBuilder.EndpointConfiguration(clientEndpoint, region))
+                .withCredentials(new AWSStaticCredentialsProvider(credentials))
+                .withPathStyleAccessEnabled(pathStyle)
+                .build()
+        suite.onFinish { client.shutdown() }
+        return client
+    }
+
+    String storageProperties() {
+        String properties = """
+            "s3.endpoint"="${endpoint}", "s3.region"="${region}",
+            "s3.access_key"="${accessKey}", "s3.secret_key"="${secretKey}",
+            "provider"="${provider}"
+        """
+        if (pathStyle) {
+            properties += ', "use_path_style"="true"'
+        }
+        return properties
+    }
+
+    String uri(String prefix) {
+        return "s3://${bucket}/${prefix}"
+    }
+
+    List<String> keys(String prefix) {
+        if (azure != null) {
+            return azure.listBlobs(new ListBlobsOptions().setPrefix(prefix), Duration.ofMinutes(1)).collect { it.name }
+        }
+        def result = []
+        def page = s3.listObjects(bucket, prefix)
+        while (true) {
+            result.addAll(page.objectSummaries.collect { it.key })
+            if (!page.truncated) {
+                return result
+            }
+            page = s3.listNextBatchOfObjects(page)
+        }
+    }
+
+    List<File> downloadFiles(String prefix, File directory) {
+        java.nio.file.Files.createDirectories(directory.toPath())
+        return keys(prefix).findAll { !it.endsWith("/") }.collect { key ->
+            File file = new File(directory, key.tokenize("/").last())
+            download(key, file)
+            file
+        }
+    }
+
+    private void download(String key, File file) {
+        if (azure != null) {
+            azure.getBlobClient(key).downloadToFile(file.absolutePath, true)
+        } else {
+            s3.getObject(new GetObjectRequest(bucket, key), file)
+        }
+    }
+
+    void deleteFiles(String prefix) {
+        keys(prefix).each { key ->
+            if (azure != null) {
+                azure.getBlobClient(key).delete()
+            } else {
+                s3.deleteObject(bucket, key)
+            }
+        }
+    }
+
+    static void withParquetOutfile(Suite suite, String query, Closure consumeFile) {
+        def helper = new ExportTestHelper(suite)
+        String prefix = "regression/outfile/${UUID.randomUUID()}/"
+        try {
+            suite.sql """${query} INTO OUTFILE 's3://${helper.bucket}/${prefix}part_' FORMAT AS PARQUET
+                PROPERTIES (${helper.storageProperties()})"""
+            def files = helper.keys(prefix)
+            assert !files.isEmpty()
+            for (String key : files) {
+                File file = File.createTempFile("doris-outfile-", ".parquet")
+                try {
+                    helper.download(key, file)
+                    consumeFile(file.absolutePath)
+                } finally {
+                    file.delete()
                 }
             }
+        } finally {
+            helper.deleteFiles(prefix)
         }
     }
 }
