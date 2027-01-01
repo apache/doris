@@ -48,7 +48,8 @@ public final class BootstrapAuthPolicy {
 
     public static boolean isRecoveryLogin(String userName, String host, AuthenticationProtocol protocol,
             boolean secureInitialization) {
-        if (!Config.skip_localhost_auth_check || !isBuiltinUser(userName)) {
+        if (!Config.skip_localhost_auth_check || !isBuiltinUser(userName)
+                || protocol == AuthenticationProtocol.PROXIED_MYSQL) {
             return false;
         }
         if (!secureInitialization) {
