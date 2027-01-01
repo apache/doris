@@ -932,8 +932,7 @@ public:
         std::vector<JsonbPath> json_path_list;
         json_path_list.resize(rdata_columns.size());
 
-        // A NULL document can skip every path. Cache constants only when reached.
-        std::vector<uint8_t> parsed(rdata_columns.size(), 0);
+        bool constants_parsed = false;
 
         // lambda function to parse json path for row i and path pi
         auto parse_json_path = [&](size_t i, size_t pi) -> Status {
@@ -953,8 +952,6 @@ public:
             }
 
             json_path_list[pi] = std::move(path);
-
-            parsed[pi] = 1;
             return Status::OK();
         };
 
@@ -970,6 +967,17 @@ public:
                 continue;
             }
 
+            // Validate every non-NULL constant on the first non-NULL document. A NULL
+            // path earlier in the list must not hide an invalid constant later on.
+            if (!constants_parsed) {
+                for (size_t pi = 0; pi < path_const.size(); ++pi) {
+                    if (path_const[pi] && !(r_null_maps[pi] && (*r_null_maps[pi])[0])) {
+                        RETURN_IF_ERROR(parse_json_path(i, pi));
+                    }
+                }
+                constants_parsed = true;
+            }
+
             size_t l_off = loffsets[data_index - 1];
             size_t l_size = loffsets[data_index] - l_off;
             const char* l_raw = reinterpret_cast<const char*>(&ldata[l_off]);
@@ -980,7 +988,7 @@ public:
                     continue;
                 }
 
-                if (!path_const[0] || !parsed[0]) {
+                if (!path_const[0]) {
                     RETURN_IF_ERROR(parse_json_path(i, 0));
                 }
 
@@ -1006,7 +1014,7 @@ public:
                         break;
                     }
 
-                    if (!path_const[pi] || !parsed[pi]) {
+                    if (!path_const[pi]) {
                         RETURN_IF_ERROR(parse_json_path(i, pi));
                     }
 
@@ -1255,16 +1263,21 @@ public:
         res.resize(size);
 
         JsonbPath path;
-        if (!path.seek(rdata.data, rdata.size)) {
-            return Status::InvalidArgument("Json path error: Invalid Json Path for value: {}",
-                                           std::string_view(rdata.data, rdata.size));
-        }
-
+        bool parsed = false;
         for (size_t i = 0; i < loffsets.size(); i++) {
             if (l_null_map && (*l_null_map)[i]) {
                 res[i] = 0;
                 null_map[i] = 1;
                 continue;
+            }
+
+            if (!parsed) {
+                if (!path.seek(rdata.data, rdata.size)) {
+                    return Status::InvalidArgument(
+                            "Json path error: Invalid Json Path for value: {}",
+                            std::string_view(rdata.data, rdata.size));
+                }
+                parsed = true;
             }
 
             const char* l_raw_str = reinterpret_cast<const char*>(&ldata[loffsets[i - 1]]);
@@ -1932,11 +1945,16 @@ public:
             }
         }
 
+        // A constant path is shared by all rows, including batches starting with NULLs.
+        if (!simd::contain_zero(null_map.data(), input_rows_count)) {
+            return create_all_null_result(return_data_type, block, result, input_rows_count);
+        }
+
         DorisVector<DorisVector<JsonbPath>> json_paths(keys_count);
         DorisVector<DorisVector<const JsonbValue*>> json_values(keys_count);
 
         RETURN_IF_ERROR(parse_paths_and_values(json_paths, json_values, arguments, input_rows_count,
-                                               json_path_columns, json_path_constant,
+                                               null_map, json_path_columns, json_path_constant,
                                                json_path_null_maps, json_value_columns,
                                                json_value_constant, json_value_null_maps));
 
@@ -2222,6 +2240,7 @@ public:
     Status parse_paths_and_values(DorisVector<DorisVector<JsonbPath>>& json_paths,
                                   DorisVector<DorisVector<const JsonbValue*>>& json_values,
                                   const ColumnNumbers& arguments, const size_t input_rows_count,
+                                  const NullMap& document_null_map,
                                   const std::vector<const ColumnString*>& json_path_columns,
                                   const std::vector<bool>& json_path_constant,
                                   const std::vector<const NullMap*>& json_path_null_maps,
@@ -2237,6 +2256,9 @@ public:
             json_values[index].resize(json_value_constant[index] ? 1 : input_rows_count, nullptr);
 
             for (size_t row_idx = 0; row_idx != json_paths[index].size(); ++row_idx) {
+                if (!json_path_constant[index] && document_null_map[row_idx]) {
+                    continue;
+                }
                 if (json_path_null_maps[index] && (*json_path_null_maps[index])[row_idx]) {
                     continue;
                 }

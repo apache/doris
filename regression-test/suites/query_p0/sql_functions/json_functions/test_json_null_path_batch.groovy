@@ -20,36 +20,53 @@ suite("test_json_null_path_batch") {
     sql "set short_circuit_evaluation=false"
     sql "DROP TABLE IF EXISTS test_json_null_path_batch"
     sql """CREATE TABLE test_json_null_path_batch (
-            id INT NOT NULL, j JSON NULL, f BOOLEAN NOT NULL
+            id INT NOT NULL, j JSON NULL, p STRING NULL
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num"="1")"""
     sql """INSERT INTO test_json_null_path_batch VALUES
-           (1,NULL,TRUE),(2,'{"k":1}',FALSE),(3,'null',TRUE)"""
+           (1,NULL,'bad'),(2,'{"k":1}',NULL),(3,'null','bad'),(4,'{"k":2}','\$.k')"""
     sql "SYNC"
 
-    // A uniform IF may forward the invalid path as a constant after filtering.
-    def path = "if(f,'bad','\$')"
-    for (def expr : ["json_length(j,${path})", "json_contains(j,j,${path})",
-                     "size(json_keys(j,${path}))", "length(json_extract_string(j,${path}))"]) {
-        def mixed = sql "SELECT ${expr} FROM test_json_null_path_batch WHERE id <= 2 ORDER BY id"
-        assertEquals(2, mixed.size())
-        assertNull(mixed[0][0])
-        assertNotNull(mixed[1][0])
-        def single = sql "SELECT ${expr} FROM test_json_null_path_batch WHERE id = 1"
-        assertEquals([[null]], single)
+    // Keep both the document and the nullable path in a scan to avoid FE folding.
+    def path = "if(id=1,'bad','\$.k')"
+    def exprs = ["json_length(j,${path})", "cast(json_contains(j,json_parse('1'),${path}) as int)",
+                 "size(json_keys(j,if(id=1,'bad','\$')))", "json_extract_string(j,${path})",
+                 "cast(json_extract_isnull(j,${path}) as int)"]
+    def query = "SELECT ${exprs.join(', ')} FROM test_json_null_path_batch"
+    qt_mixed "${query} WHERE id <= 2 ORDER BY id"
+    qt_single "${query} WHERE id = 1"
+    qt_contains """SELECT json_contains(j,json_parse('1'),'bad'),json_contains(json_parse('1'),j,'bad')
+                   FROM test_json_null_path_batch WHERE id=1"""
 
-        // Neither a preceding SQL NULL nor a JSON literal null suppresses a real error.
-        def invalid = expr.replace(path, "'bad'")
+    qt_cached """SELECT id, json_extract_string(j,'\$.k'), cast(json_extract_isnull(j,'\$.k') as int),
+                        json_extract_int(json_extract(j,'\$.k','\$.k'),'\$[1]')
+                 FROM test_json_null_path_batch WHERE id IN (1,2,4) ORDER BY id"""
+    qt_modify """SELECT id, json_extract_int(json_set(j,p,7),'\$.k')
+                 FROM test_json_null_path_batch WHERE id IN (1,4) ORDER BY id"""
+
+    def invalid = ["json_length(j,'bad')", "json_contains(j,j,'bad')", "json_keys(j,'bad')",
+                   "json_extract_string(j,'bad')", "json_extract(j,p,'bad')", "json_extract(j,'bad',p)"]
+    for (def prefix : ["json", "jsonb"]) {
+        invalid.add("${prefix}_extract_isnull(j,'bad')")
+        for (def op : ["insert", "set", "replace"]) {
+            invalid.add("${prefix}_${op}(j,'bad',1)")
+        }
+    }
+    for (def expr : invalid) {
+        qt_null_doc "SELECT ${expr} FROM test_json_null_path_batch WHERE id=1"
+        // Row 2 has a real document and a NULL path. Row 3 is JSON null, not SQL NULL.
         for (def condition : ["id <= 2", "id = 3"]) {
             test {
-                sql "SELECT ${invalid} FROM test_json_null_path_batch WHERE ${condition}"
+                sql "SELECT ${expr} FROM test_json_null_path_batch WHERE ${condition}"
                 exception "Invalid Json Path"
             }
         }
     }
-    for (def args : ["j,json_parse('1')", "json_parse('1'),j"]) {
-        def result = sql "SELECT json_contains(${args},'bad') FROM test_json_null_path_batch WHERE id=1"
-        assertEquals([[null]], result)
+    for (def restricted : ['$.*', '$[*]', '$**.k', '$[last to last]']) {
+        qt_skip "SELECT json_keys(j,'${restricted}') FROM test_json_null_path_batch WHERE id=1"
+        test {
+            sql "SELECT json_keys(j,'${restricted}') FROM test_json_null_path_batch WHERE id <= 2"
+            exception (restricted == '$[last to last]' ? "Invalid Json Path" : "path expressions may not contain")
+        }
     }
-    sql "DROP TABLE test_json_null_path_batch"
 }
