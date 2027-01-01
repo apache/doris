@@ -82,8 +82,6 @@ suite("test_sql_cache_over_arrow_flight") {
     }
 
     withGlobalLock("cache_last_version_interval_second") {
-        runOnMysql "ADMIN SET ALL FRONTENDS CONFIG ('cache_last_version_interval_second' = '0')"
-
         // The FE sql cache is a single Caffeine map shared by every session and bounded by
         // Config.sql_cache_manage_num, which defaults to 100. Caffeine admits a newcomer through a
         // window sized at 1% of that bound, so at the default a just cached statement is dropped
@@ -92,92 +90,89 @@ suite("test_sql_cache_over_arrow_flight") {
         // below would then be gone before the checks at the end of this suite, which is what made
         // it flaky. Raise the bound while this suite runs, like the other sql cache suites do, and
         // put it back afterwards so the rest of the run does not keep 10000 cached plans and their
-        // result rows alive in the FE heap.
-        def originalSqlCacheNum =
-                runOnMysql("ADMIN SHOW FRONTEND CONFIG LIKE 'sql_cache_manage_num'")[0][1].toString()
-        runOnMysql "ADMIN SET ALL FRONTENDS CONFIG ('sql_cache_manage_num' = '10000')"
+        // result rows alive in the FE heap. The interval is put back as well: at 0, every query of
+        // the suites that run later would be cached at once.
+        setFeConfigTemporary([cache_last_version_interval_second: 0, sql_cache_manage_num: 10000]) {
+            def dbName = context.dbName
+            runOnMysql "USE `${dbName}`"
+            runOnFlight "USE `${dbName}`"
+            runOnMysql "set enable_sql_cache=true"
+            runOnFlight "set enable_sql_cache=true"
+            // See note 2 above: without this the flight lookup always misses and the test is toothless.
+            runOnMysql "set sql_mode='ONLY_FULL_GROUP_BY'"
+            runOnFlight "set sql_mode='ONLY_FULL_GROUP_BY'"
 
-        def dbName = context.dbName
-        runOnMysql "USE `${dbName}`"
-        runOnFlight "USE `${dbName}`"
-        runOnMysql "set enable_sql_cache=true"
-        runOnFlight "set enable_sql_cache=true"
-        // See note 2 above: without this the flight lookup always misses and the test is toothless.
-        runOnMysql "set sql_mode='ONLY_FULL_GROUP_BY'"
-        runOnFlight "set sql_mode='ONLY_FULL_GROUP_BY'"
+            // The cache key is the catalog, the database, the user and the sql text, and the lookup
+            // additionally compares the session variables that affect the result. The statements below
+            // are byte identical on both connections, so assert the rest of the inputs match too.
+            assertEquals(runOnMysql("select database()")[0][0], runOnFlight("select database()")[0][0])
+            assertEquals(runOnMysql("select current_user()")[0][0], runOnFlight("select current_user()")[0][0])
+            assertEquals(runOnMysql("select @@sql_mode")[0][0], runOnFlight("select @@sql_mode")[0][0])
 
-        // The cache key is the catalog, the database, the user and the sql text, and the lookup
-        // additionally compares the session variables that affect the result. The statements below
-        // are byte identical on both connections, so assert the rest of the inputs match too.
-        assertEquals(runOnMysql("select database()")[0][0], runOnFlight("select database()")[0][0])
-        assertEquals(runOnMysql("select current_user()")[0][0], runOnFlight("select current_user()")[0][0])
-        assertEquals(runOnMysql("select @@sql_mode")[0][0], runOnFlight("select @@sql_mode")[0][0])
+            // 1. A constant result, cached in the FE itself (PhysicalOneRowRelation.computeResultInFe
+            // -> tryAddFeSqlCache). This replays through the resultSet branch of sendCachedValues,
+            // needs no table and no quiet window, and is the cheapest way to hit the bug.
+            def constantSql = "select 1 as c, 'x' as s"
+            primeSqlCacheOnMysql(constantSql)
+            def constantOnFlight = runOnFlight(constantSql)
+            assertEquals(1, constantOnFlight.size())
+            assertEquals(1, constantOnFlight[0][0] as int)
+            assertEquals("x", constantOnFlight[0][1].toString())
 
-        // 1. A constant result, cached in the FE itself (PhysicalOneRowRelation.computeResultInFe
-        // -> tryAddFeSqlCache). This replays through the resultSet branch of sendCachedValues,
-        // needs no table and no quiet window, and is the cheapest way to hit the bug.
-        def constantSql = "select 1 as c, 'x' as s"
-        primeSqlCacheOnMysql(constantSql)
-        def constantOnFlight = runOnFlight(constantSql)
-        assertEquals(1, constantOnFlight.size())
-        assertEquals(1, constantOnFlight[0][0] as int)
-        assertEquals("x", constantOnFlight[0][1].toString())
+            def tblName = "test_sql_cache_over_arrow_flight_tbl"
+            runOnMysql "DROP TABLE IF EXISTS ${tblName}"
+            runOnMysql """
+                CREATE TABLE ${tblName} (
+                    k INT,
+                    h HLL HLL_UNION,
+                    q QUANTILE_STATE QUANTILE_UNION
+                ) AGGREGATE KEY(k)
+                DISTRIBUTED BY HASH(k) BUCKETS 1
+                PROPERTIES("replication_num"="1")
+            """
+            runOnMysql "INSERT INTO ${tblName} SELECT 1, HLL_HASH('x'), TO_QUANTILE_STATE(1, 2048)"
 
-        def tblName = "test_sql_cache_over_arrow_flight_tbl"
-        runOnMysql "DROP TABLE IF EXISTS ${tblName}"
-        runOnMysql """
-            CREATE TABLE ${tblName} (
-                k INT,
-                h HLL HLL_UNION,
-                q QUANTILE_STATE QUANTILE_UNION
-            ) AGGREGATE KEY(k)
-            DISTRIBUTED BY HASH(k) BUCKETS 1
-            PROPERTIES("replication_num"="1")
-        """
-        runOnMysql "INSERT INTO ${tblName} SELECT 1, HLL_HASH('x'), TO_QUANTILE_STATE(1, 2048)"
+            // 2. A plain scalar result read from a table, cached on the BE. The failure was protocol
+            // specific, not type specific.
+            def scalarSql = "select k from ${tblName} order by k"
+            primeSqlCacheOnMysql(scalarSql)
+            def scalarOnFlight = runOnFlight(scalarSql)
+            assertEquals(1, scalarOnFlight.size())
+            assertEquals(1, scalarOnFlight[0][0] as int)
 
-        // 2. A plain scalar result read from a table, cached on the BE. The failure was protocol
-        // specific, not type specific.
-        def scalarSql = "select k from ${tblName} order by k"
-        primeSqlCacheOnMysql(scalarSql)
-        def scalarOnFlight = runOnFlight(scalarSql)
-        assertEquals(1, scalarOnFlight.size())
-        assertEquals(1, scalarOnFlight[0][0] as int)
+            // 3. The raw aggregate state columns from the issue. HLL and QUANTILE_STATE are carried as
+            // arrow binary (be/src/format/arrow/arrow_row_batch.cpp), so flight returns the serialized
+            // state, while the MySQL protocol keeps showing NULL under
+            // return_object_data_as_binary=false. Asserting both at once also proves the flight result
+            // is produced by the BE rather than replayed from the MySQL rows sitting in the cache.
+            def rawStateSql = "select h, q from ${tblName}"
+            primeSqlCacheOnMysql(rawStateSql)
+            def rawStateOnMysql = runOnMysql(rawStateSql)
+            assertEquals(1, rawStateOnMysql.size())
+            assertNull(rawStateOnMysql[0][0])
+            assertNull(rawStateOnMysql[0][1])
+            def rawStateOnFlight = runOnFlight(rawStateSql)
+            assertEquals(1, rawStateOnFlight.size())
+            assertTrue(isNonEmptyBinary(rawStateOnFlight[0][0]),
+                    "expect a non empty HLL state over arrow flight, but got: " + rawStateOnFlight[0][0])
+            assertTrue(isNonEmptyBinary(rawStateOnFlight[0][1]),
+                    "expect a non empty QUANTILE_STATE over arrow flight, but got: " + rawStateOnFlight[0][1])
 
-        // 3. The raw aggregate state columns from the issue. HLL and QUANTILE_STATE are carried as
-        // arrow binary (be/src/format/arrow/arrow_row_batch.cpp), so flight returns the serialized
-        // state, while the MySQL protocol keeps showing NULL under
-        // return_object_data_as_binary=false. Asserting both at once also proves the flight result
-        // is produced by the BE rather than replayed from the MySQL rows sitting in the cache.
-        def rawStateSql = "select h, q from ${tblName}"
-        primeSqlCacheOnMysql(rawStateSql)
-        def rawStateOnMysql = runOnMysql(rawStateSql)
-        assertEquals(1, rawStateOnMysql.size())
-        assertNull(rawStateOnMysql[0][0])
-        assertNull(rawStateOnMysql[0][1])
-        def rawStateOnFlight = runOnFlight(rawStateSql)
-        assertEquals(1, rawStateOnFlight.size())
-        assertTrue(isNonEmptyBinary(rawStateOnFlight[0][0]),
-                "expect a non empty HLL state over arrow flight, but got: " + rawStateOnFlight[0][0])
-        assertTrue(isNonEmptyBinary(rawStateOnFlight[0][1]),
-                "expect a non empty QUANTILE_STATE over arrow flight, but got: " + rawStateOnFlight[0][1])
+            // 4. The server side conversions the issue used as a workaround.
+            def convertedSql = "select hll_cardinality(h) as c, quantile_percent(q, 0.5) as p from ${tblName}"
+            primeSqlCacheOnMysql(convertedSql)
+            def convertedOnFlight = runOnFlight(convertedSql)
+            assertEquals(1, convertedOnFlight.size())
+            assertEquals(1L, convertedOnFlight[0][0] as long)
+            assertEquals(1.0d, convertedOnFlight[0][1] as double, 1e-9)
 
-        // 4. The server side conversions the issue used as a workaround.
-        def convertedSql = "select hll_cardinality(h) as c, quantile_percent(q, 0.5) as p from ${tblName}"
-        primeSqlCacheOnMysql(convertedSql)
-        def convertedOnFlight = runOnFlight(convertedSql)
-        assertEquals(1, convertedOnFlight.size())
-        assertEquals(1L, convertedOnFlight[0][0] as long)
-        assertEquals(1.0d, convertedOnFlight[0][1] as double, 1e-9)
-
-        // The flight queries must not have consumed the cache: a cached plan reaching a non MySQL
-        // connection is exactly the crash this test guards against, and the entries must still be
-        // there for the MySQL session afterwards.
-        assertTrue(hasSqlCache(constantSql))
-        assertTrue(hasSqlCache(scalarSql))
-        assertTrue(hasSqlCache(rawStateSql))
-        assertTrue(hasSqlCache(convertedSql))
-
-        runOnMysql "ADMIN SET ALL FRONTENDS CONFIG ('sql_cache_manage_num' = '${originalSqlCacheNum}')"
+            // The flight queries must not have consumed the cache: a cached plan reaching a non MySQL
+            // connection is exactly the crash this test guards against, and the entries must still be
+            // there for the MySQL session afterwards.
+            assertTrue(hasSqlCache(constantSql))
+            assertTrue(hasSqlCache(scalarSql))
+            assertTrue(hasSqlCache(rawStateSql))
+            assertTrue(hasSqlCache(convertedSql))
+        }
     }
 }

@@ -606,7 +606,8 @@ public class RefreshMTMVInfoAnalyzeTest {
                     {SessionVariable.SQL_SELECT_LIMIT, "1"},
                     {SessionVariable.SKIP_DELETE_SIGN, "true"},
                     {SessionVariable.SKIP_DELETE_PREDICATE, "true"},
-                    {SessionVariable.ENABLE_STRICT_CAST, "true"}
+                    {SessionVariable.ENABLE_STRICT_CAST, "true"},
+                    {SessionVariable.ENABLE_MOR_VALUE_PREDICATE_PUSHDOWN_TABLES, "*"}
             };
             for (String[] pair : rejectedPairs) {
                 RefreshMTMVInfo info = new RefreshMTMVInfo(

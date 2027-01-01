@@ -522,6 +522,18 @@ public class QueryCacheNormalizerTest extends TestWithFeService {
     }
 
     @Test
+    public void testMorValuePredicatePushdownChangesDigest() throws Exception {
+        String sql = "select v1, count(*) from db1.uniq_mor where v1 = 100 group by v1";
+        String digestWithoutPushdown = getDigest(sql);
+        connectContext.getSessionVariable().enableMorValuePredicatePushdownTables = "db1.uniq_mor";
+        try {
+            Assertions.assertNotEquals(digestWithoutPushdown, getDigest(sql));
+        } finally {
+            connectContext.getSessionVariable().enableMorValuePredicatePushdownTables = "";
+        }
+    }
+
+    @Test
     public void testRowTtlDisablesQueryCache() throws Exception {
         Assertions.assertTrue(normalize("select count(*) from db1.row_ttl").isEmpty());
     }

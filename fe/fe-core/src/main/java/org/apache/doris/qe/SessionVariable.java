@@ -2548,9 +2548,12 @@ public class SessionVariable implements Serializable, Writable {
     public boolean forcePushDownZonemapMinMax = false;
 
     // Comma-separated list of MOR tables to enable value predicate pushdown.
-    @VarAttrDef.VarAttr(name = ENABLE_MOR_VALUE_PREDICATE_PUSHDOWN_TABLES, needForward = true, description = "Comma-sep"
-            + "arated list of MOR tables to enable value predicate pushdown. "
-            + "Format: db1.tbl1,db2.tbl2 or * for all MOR tables.")
+    // A pushed-down value predicate filters each rowset before the merge, so a query can return an older version of an
+    // updated row. The SQL cache, the query cache and the condition cache must keep the two kinds of results apart.
+    @VarAttrDef.VarAttr(name = ENABLE_MOR_VALUE_PREDICATE_PUSHDOWN_TABLES, needForward = true,
+            affectQueryResultInExecution = true,
+            description = "Comma-separated list of MOR tables to enable value predicate pushdown. "
+                    + "Format: db1.tbl1,db2.tbl2 or * for all MOR tables.")
     public String enableMorValuePredicatePushdownTables = "";
 
     // Comma-separated list of MOR tables to read as DUP (skip merge, skip delete sign filter).
