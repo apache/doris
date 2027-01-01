@@ -1208,6 +1208,13 @@ OrcReader::OrcReader(std::shared_ptr<io::FileSystemProperties>& system_propertie
 
 OrcReader::~OrcReader() = default;
 
+#ifdef BE_TEST
+std::vector<uint64_t> OrcReader::_lazy_filter_type_ids_for_test() const {
+    const auto& ids = _state->active_row_reader_options.getFilterTypeIds();
+    return {ids.begin(), ids.end()};
+}
+#endif
+
 void OrcReader::set_batch_size(size_t batch_size) {
     _batch_size = std::max<size_t>(1, batch_size);
 }

@@ -6834,9 +6834,9 @@ TEST_F(NewOrcReaderTest, RowFilterFailureRetainsNextBatchContext) {
 
 TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
     const auto path = (_test_dir / "filtered_timestamps.orc").string();
+    auto type = ::orc::createStructType();
     {
         // A dotted root name and a nested path can resolve to the same SDK name.
-        auto type = ::orc::createStructType();
         type->addStructField("id", ::orc::createPrimitiveType(::orc::INT));
         type->addStructField("a.b", ::orc::createPrimitiveType(::orc::TIMESTAMP));
         type->addStructField("instant", ::orc::createPrimitiveType(::orc::TIMESTAMP_INSTANT));
@@ -7022,6 +7022,13 @@ TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
         request->conjuncts.push_back(
                 VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
         ASSERT_TRUE(reader->open(request).ok());
+        if (lazy) {
+            // Rejected-row counts stay the same even if ORC eagerly decodes the entire STRUCT.
+            const std::vector<uint64_t> expected_leaders {
+                    type->getSubtype(0)->getColumnId(),
+                    type->getSubtype(3)->getSubtype(1)->getColumnId()};
+            EXPECT_EQ(reader->_lazy_filter_type_ids_for_test(), expected_leaders);
+        }
         size_t rows = 0;
         bool eof = false;
         ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());

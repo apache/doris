@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_iceberg_update_delete_basic", "p0,external,iceberg,external_docker,external_docker_iceberg") {
     String enabled = context.config.otherConfigs.get("enableIcebergTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
@@ -208,6 +210,16 @@ suite("test_iceberg_update_delete_basic", "p0,external,iceberg,external_docker,e
         sql "REFRESH TABLE orc_pre_epoch_update"
         order_qt_orc_pre_epoch_after_lazy """SELECT id, amount, CAST(event_time AS STRING)
                                            FROM orc_pre_epoch_update WHERE id IN (1, 2) ORDER BY id"""
+        // Both updated rows match the query above. Select just one to force a rejection in the new file.
+        String token = "orc_lazy_" + UUID.randomUUID().toString().replace("-", "")
+        order_qt_orc_pre_epoch_after_filtered """
+            SELECT /*+ SET_VAR(enable_profile=true, profile_level=2) */
+                id, amount, CAST(event_time AS STRING) AS ${token}
+            FROM orc_pre_epoch_update WHERE id = 2
+        """
+        String profile = new ProfileAction(context).getProfileBySql(token, ["OrcFilteredRowsByLazyRead"])
+        assertTrue((profile =~ /OrcFilteredRowsByLazyRead:\s+(?:sum\s+)?[1-9]/).find(),
+                "Expected ORC lazy filtering after UPDATE")
         // Read the new snapshot without lazy filtering to catch any shift persisted by UPDATE.
         sql "SET enable_orc_lazy_materialization = false"
         order_qt_orc_pre_epoch_after_dense """SELECT id, amount, CAST(event_time AS STRING)
