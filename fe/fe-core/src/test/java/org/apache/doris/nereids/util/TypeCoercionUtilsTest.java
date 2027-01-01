@@ -1370,6 +1370,29 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
+    public void testUnresolvedIntegerBoundPreservesRangeAndDistinctIdentity() {
+        DecimalV3Type source = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", source.toCatalogDataType()), ImmutableList.of());
+        SlotReference integer = new SlotReference("i", TinyIntType.INSTANCE);
+        ComparisonPredicate comparison = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new LessThan(column, integer));
+        Cast coerced = (Cast) comparison.left();
+        Assertions.assertFalse(coerced.isComparisonCoercion());
+        Assertions.assertTrue(coerced.preservesComparisonRange());
+        Assertions.assertNotEquals(new Cast(column, coerced.getDataType()), coerced);
+        Assertions.assertEquals(new Cast(column, coerced.getDataType()), coerced.withoutDeferredComparisonRange());
+        Assertions.assertTrue(coerced.withChildren(ImmutableList.of(column)).preservesComparisonRange());
+        Assertions.assertTrue(coerced.withTargetType(DecimalV3Type.createDecimalV3Type(38, 34))
+                .preservesComparisonRange());
+
+        InPredicate in = (InPredicate) TypeCoercionUtils.processInPredicate(
+                new InPredicate(column, ImmutableList.of(integer)));
+        Assertions.assertTrue(((Cast) in.getCompareExpr()).preservesComparisonRange());
+        Assertions.assertFalse(((Cast) in.getCompareExpr()).isComparisonCoercion());
+    }
+
+    @Test
     public void testRepresentableIntegerComparisonCastIsNonNullable() {
         DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 38);
         SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),

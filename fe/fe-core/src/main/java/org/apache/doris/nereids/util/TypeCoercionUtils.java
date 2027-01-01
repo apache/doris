@@ -598,14 +598,20 @@ public class TypeCoercionUtils {
         return castWithCalendarRangeCheck(input, targetType, TypeCoercionUtils::castIfNotSameType);
     }
 
+    private enum ComparisonRangeMode {
+        NONE, DEFERRED, DISTINCT
+    }
+
     private static Expression castForComparisonType(Expression input, DataType targetType,
-            boolean preserveSourceRange) {
+            ComparisonRangeMode rangeMode) {
         Expression cast = castForCommonType(input, targetType);
-        if (preserveSourceRange && cast instanceof Cast && input.getDataType() instanceof DecimalV3Type
+        if (rangeMode != ComparisonRangeMode.NONE && cast instanceof Cast
+                && input.getDataType() instanceof DecimalV3Type
                 && (targetType.isFloatLikeType() || targetType instanceof DecimalV3Type
                 && ((DecimalV3Type) targetType).getScale() < ((DecimalV3Type) input.getDataType()).getScale())) {
-            // Only comparison coercion may discard the source range; explicit and projection casts really round.
-            return ((Cast) cast).asComparisonCoercion();
+            // Implicit comparisons retain source bounds for later folding; explicit and projection casts round.
+            return rangeMode == ComparisonRangeMode.DISTINCT
+                    ? ((Cast) cast).asComparisonCoercion() : ((Cast) cast).asDeferredComparisonRange();
         }
         return cast;
     }
@@ -712,23 +718,28 @@ public class TypeCoercionUtils {
                         < ((DecimalV3Type) input.getDataType()).getScale());
     }
 
-    private static boolean shouldPreserveSourceRange(Expression input, DataType targetType,
+    private static ComparisonRangeMode comparisonRangeMode(Expression input, DataType targetType,
             boolean oppositeCandidate, Optional<BigDecimal> oppositeExact) {
-        return needsDecimalSourceRange(input, targetType) && oppositeCandidate
-                && !isInteriorDecimalBound(oppositeExact, input.getDataType(), targetType);
+        if (!needsDecimalSourceRange(input, targetType) || !oppositeCandidate
+                || isInteriorDecimalBound(oppositeExact, input.getDataType(), targetType)) {
+            return ComparisonRangeMode.NONE;
+        }
+        return oppositeExact.isPresent() ? ComparisonRangeMode.DISTINCT : ComparisonRangeMode.DEFERRED;
     }
 
-    private static boolean shouldPreserveSourceRange(Expression input, Expression opposite, DataType targetType) {
-        if (!needsDecimalSourceRange(input, targetType)) {
-            return false;
+    private static ComparisonRangeMode comparisonRangeMode(
+            Expression input, Expression opposite, DataType targetType) {
+        if (!needsDecimalSourceRange(input, targetType) || opposite.getDataType().isFloatLikeType()) {
+            return ComparisonRangeMode.NONE;
         }
-        if (!opposite.isConstant() || opposite.getDataType().isFloatLikeType()) {
-            return false;
+        if (!opposite.isConstant()) {
+            // A later equality substitution can expose an out-of-range bound after GROUP BY binding.
+            return ComparisonRangeMode.DEFERRED;
         }
         Expression folded = foldSafeBound(opposite);
         // A typed NULL cannot constrain the decimal range, even behind an explicit cast.
-        return !folded.isNullLiteral() && !isInteriorDecimalBound(exactDecimalBound(opposite, folded),
-                input.getDataType(), targetType);
+        return comparisonRangeMode(input, targetType, !folded.isNullLiteral(),
+                exactDecimalBound(opposite, folded));
     }
 
     /** Materialize a common type with exact target matching, including character lengths. */
@@ -1781,9 +1792,9 @@ public class TypeCoercionUtils {
             // Column-to-column coercion must retain the same expression identity as an explicit cast.
             Expression originalLeft = left;
             left = castForComparisonType(left, commonType.get(),
-                    shouldPreserveSourceRange(left, right, commonType.get()));
+                    comparisonRangeMode(left, right, commonType.get()));
             right = castForComparisonType(right, commonType.get(),
-                    shouldPreserveSourceRange(right, originalLeft, commonType.get()));
+                    comparisonRangeMode(right, originalLeft, commonType.get()));
         } else {
             throw new AnalysisException("unsupported comparison predicate " + comparisonPredicate.toSql());
         }
@@ -1861,21 +1872,29 @@ public class TypeCoercionUtils {
         return optionalCommonType
                 .map(commonType -> {
                     Expression compare = fmtInPredicate.getCompareExpr();
-                    boolean preserveCompare = fmtInPredicate.getOptions().stream()
-                            .anyMatch(option -> shouldPreserveSourceRange(compare, option, commonType));
-                    boolean compareCandidate = fmtInPredicate.getOptions().stream()
+                    ComparisonRangeMode compareMode = ComparisonRangeMode.NONE;
+                    for (Expression option : fmtInPredicate.getOptions()) {
+                        ComparisonRangeMode mode = comparisonRangeMode(compare, option, commonType);
+                        if (mode.ordinal() > compareMode.ordinal()) {
+                            compareMode = mode;
+                        }
+                        if (compareMode == ComparisonRangeMode.DISTINCT) {
+                            break;
+                        }
+                    }
+                    boolean compareRelevant = fmtInPredicate.getOptions().stream()
                             .anyMatch(option -> needsDecimalSourceRange(option, commonType))
-                            && compare.isConstant()
                             && !compare.getDataType().isFloatLikeType();
-                    Expression foldedCompare = compareCandidate ? foldSafeBound(compare) : compare;
-                    compareCandidate = compareCandidate && !foldedCompare.isNullLiteral();
-                    Optional<BigDecimal> compareExact = compareCandidate
+                    boolean compareConstant = compareRelevant && compare.isConstant();
+                    Expression foldedCompare = compareConstant ? foldSafeBound(compare) : compare;
+                    boolean compareCandidate = compareRelevant && !foldedCompare.isNullLiteral();
+                    Optional<BigDecimal> compareExact = compareConstant && compareCandidate
                             ? exactDecimalBound(compare, foldedCompare) : Optional.empty();
                     ImmutableList.Builder<Expression> children = ImmutableList.builder();
-                    children.add(castForComparisonType(compare, commonType, preserveCompare));
+                    children.add(castForComparisonType(compare, commonType, compareMode));
                     for (Expression option : fmtInPredicate.getOptions()) {
                         children.add(castForComparisonType(option, commonType,
-                                shouldPreserveSourceRange(option, commonType, compareCandidate, compareExact)));
+                                comparisonRangeMode(option, commonType, compareCandidate, compareExact)));
                     }
                     return fmtInPredicate.withChildren(children.build());
                 })

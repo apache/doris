@@ -561,7 +561,7 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
         if (left instanceof Cast) {
             Cast cast = (Cast) left;
             left = cast.child();
-            if (!cast.isComparisonCoercion() && left.getDataType().isDecimalV3Type()
+            if (!cast.preservesComparisonRange() && left.getDataType().isDecimalV3Type()
                     && (cast.getDataType().isFloatLikeType() || cast.getDataType().isDecimalV2Type())) {
                 // An explicit cast can round or fail, so the source decimal bounds do not describe its result.
                 return cp;
@@ -575,7 +575,7 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
                 if (minMaxOpt.isPresent()) {
                     BigDecimal childMin = minMaxOpt.get().first;
                     BigDecimal childMax = minMaxOpt.get().second;
-                    if (!cast.isComparisonCoercion() && left.getDataType().isDecimalV3Type()
+                    if (!cast.preservesComparisonRange() && left.getDataType().isDecimalV3Type()
                             && cast.getDataType().isDecimalV3Type()
                             && ((DecimalV3Type) cast.getDataType()).getScale()
                                     < ((DecimalV3Type) left.getDataType()).getScale()) {

@@ -51,6 +51,7 @@ import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BoundStar;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.DefaultValueSlot;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -119,6 +120,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUsingJoin;
 import org.apache.doris.nereids.trees.plans.visitor.InferPlanOutputAlias;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -150,6 +152,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -772,7 +775,7 @@ public class BindExpression implements AnalysisRuleFactory {
         Set<Expression> havingExprs = having.getConjuncts();
         ImmutableSet.Builder<Expression> analyzedHaving = ImmutableSet.builder();
         ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(having, cascadesContext);
-        Map<Expression, Expression> bindUniqueIdReplaceMap
+        GroupByBindings bindUniqueIdReplaceMap
                 = getGroupByUniqueFuncReplaceMap(aggregate.getGroupByExpressions());
         for (Expression expression : havingExprs) {
             Expression boundExpr = havingAnalyzer.analyze(expression, rewriteContext);
@@ -803,7 +806,7 @@ public class BindExpression implements AnalysisRuleFactory {
                             .withQualifierOccupancyFrom(slots);
                 });
         ImmutableSet.Builder<Expression> boundConjuncts = ImmutableSet.builder();
-        Map<Expression, Expression> bindUniqueIdReplaceMap = getBelowAggregateGroupByUniqueFuncReplaceMap(having);
+        GroupByBindings bindUniqueIdReplaceMap = getBelowAggregateGroupByUniqueFuncReplaceMap(having);
         for (Expression expr : having.getConjuncts()) {
             Expression boundExpr = analyzer.analyze(expr);
             // logical plan builder not extract conjunction
@@ -1440,7 +1443,7 @@ public class BindExpression implements AnalysisRuleFactory {
                     return self.bindSlotByScope(unboundSlot, backupScope, bindRelationQualifierOnly)
                             .withQualifierOccupancyFrom(slots);
                 });
-        Map<Expression, Expression> bindUniqueIdReplaceMap = getBelowAggregateGroupByUniqueFuncReplaceMap(qualify);
+        GroupByBindings bindUniqueIdReplaceMap = getBelowAggregateGroupByUniqueFuncReplaceMap(qualify);
         for (Expression expr : qualify.getConjuncts()) {
             Expression boundExpr = analyzer.analyze(expr);
             // logical plan builder no extract conjunctions
@@ -1504,7 +1507,7 @@ public class BindExpression implements AnalysisRuleFactory {
             }
         };
 
-        Map<Expression, Expression> bindUniqueIdReplaceMap
+        GroupByBindings bindUniqueIdReplaceMap
                 = getGroupByUniqueFuncReplaceMap(aggregate.getGroupByExpressions());
         ExpressionRewriteContext rewriteContext = new ExpressionRewriteContext(qualify, cascadesContext);
         for (Expression expression : qualify.getConjuncts()) {
@@ -1614,15 +1617,71 @@ public class BindExpression implements AnalysisRuleFactory {
 
     private <T extends Expression> List<T> bindExprsUniqueIdWithGroupBy(List<T> expressions,
             List<Expression> groupByExpression) {
-        Map<Expression, Expression> replaceMap = getGroupByUniqueFuncReplaceMap(groupByExpression);
-        if (replaceMap.isEmpty()) {
+        GroupByBindings bindings = getGroupByUniqueFuncReplaceMap(groupByExpression);
+        if (bindings.isEmpty()) {
             return expressions;
         }
         ImmutableList.Builder<T> newExprBuilder = ImmutableList.builderWithExpectedSize(expressions.size());
         for (T expression : expressions) {
-            newExprBuilder.add(bindExprUniqueIdWithGroupBy(expression, replaceMap));
+            newExprBuilder.add(bindExprUniqueIdWithGroupBy(expression, bindings));
         }
         return newExprBuilder.build();
+    }
+
+    private static final class GroupByBindings {
+        private static final GroupByBindings EMPTY = new GroupByBindings(ImmutableMap.of(), ImmutableMap.of());
+
+        private final Map<Expression, Expression> volatileExpressions;
+        private final Map<Expression, Expression> comparisonExpressions;
+
+        private GroupByBindings(Map<Expression, Expression> volatileExpressions,
+                Map<Expression, Expression> comparisonExpressions) {
+            this.volatileExpressions = volatileExpressions;
+            this.comparisonExpressions = comparisonExpressions;
+        }
+
+        private boolean isEmpty() {
+            return volatileExpressions.isEmpty() && comparisonExpressions.isEmpty();
+        }
+    }
+
+    private static Expression withoutDeferredComparisonRange(
+            Expression expression, Map<Expression, Expression> cache) {
+        Expression cached = cache.get(expression);
+        if (cached != null) {
+            return cached;
+        }
+        if (!expression.containsType(Cast.class)) {
+            cache.put(expression, expression);
+            return expression;
+        }
+        ImmutableList.Builder<Expression> children = ImmutableList.builderWithExpectedSize(expression.arity());
+        boolean changed = false;
+        for (Expression child : expression.children()) {
+            Expression normalized = withoutDeferredComparisonRange(child, cache);
+            changed |= normalized != child;
+            children.add(normalized);
+        }
+        Expression normalized = changed ? expression.withChildren(children.build()) : expression;
+        if (normalized instanceof Cast) {
+            normalized = ((Cast) normalized).withoutDeferredComparisonRange();
+        }
+        cache.put(expression, normalized);
+        return normalized;
+    }
+
+    private static boolean hasNarrowingDecimalCast(Expression expression) {
+        return expression.containsType(Cast.class) && expression.anyMatch(node -> {
+            if (!(node instanceof Cast)) {
+                return false;
+            }
+            Cast cast = (Cast) node;
+            DataType source = cast.child().getDataType();
+            DataType target = cast.getDataType();
+            return source instanceof DecimalV3Type && (target.isFloatLikeType()
+                    || target instanceof DecimalV3Type && ((DecimalV3Type) target).getScale()
+                            < ((DecimalV3Type) source).getScale());
+        });
     }
 
     // for sql 'select a + random(),  a + random(10) + 1 from t group by a + random(), a +random(10)',
@@ -1638,20 +1697,38 @@ public class BindExpression implements AnalysisRuleFactory {
     //    b) let E2 = replace E1's sub expression using the group by replaced map M;
     //    c) let E3 = rewrite E2 with enable unique ids. then E3 is the bind unique id expression for E.
     private <T extends Expression> T bindExprUniqueIdWithGroupBy(T expression,
-            Map<Expression, Expression> bindUniqueIdReplaceMap) {
-        if (!expression.containsVolatileExpression() || bindUniqueIdReplaceMap.isEmpty()) {
+            GroupByBindings bindings) {
+        if (bindings.isEmpty()) {
             return expression;
         }
-
-        // first ignore unique id, then replace sub expression with group by expression
-        Expression resExpr = ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(expression, true);
-        resExpr = ExpressionUtils.replace(resExpr, bindUniqueIdReplaceMap);
-        // enable unique id back
-        resExpr = ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(resExpr, false);
+        Expression resExpr = expression;
+        boolean ignoreVolatileId = resExpr.containsVolatileExpression()
+                && !bindings.volatileExpressions.isEmpty();
+        if (ignoreVolatileId) {
+            // Match comparison casts while volatile IDs are still ignored.
+            resExpr = ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(resExpr, true);
+        }
+        if (!bindings.comparisonExpressions.isEmpty() && resExpr.containsType(Cast.class)) {
+            Map<Expression, Expression> cache = new IdentityHashMap<>();
+            Set<AggregateFunction> regularAggregates = Sets.newIdentityHashSet();
+            regularAggregates.addAll(PlanUtils.CollectNonWindowedAggFuncs.collect(resExpr));
+            // Only GROUP BY matching ignores the deferred bit; filters keep distinct comparison semantics.
+            resExpr = resExpr.rewriteDownShortCircuitDown(candidate -> {
+                Expression exact = bindings.comparisonExpressions.get(candidate);
+                return exact != null ? exact
+                        : bindings.comparisonExpressions.getOrDefault(
+                                withoutDeferredComparisonRange(candidate, cache), candidate);
+            }, candidate -> !regularAggregates.contains(candidate)
+                    && !candidate.equals(bindings.comparisonExpressions.get(candidate)), true);
+        }
+        if (ignoreVolatileId) {
+            resExpr = ExpressionUtils.replace(resExpr, bindings.volatileExpressions);
+            resExpr = ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(resExpr, false);
+        }
         return (T) resExpr;
     }
 
-    private Map<Expression, Expression> getBelowAggregateGroupByUniqueFuncReplaceMap(Plan plan) {
+    private GroupByBindings getBelowAggregateGroupByUniqueFuncReplaceMap(Plan plan) {
         while (true) {
             // include LogicalAggregate and LogicalRepeat
             if (plan instanceof Aggregate) {
@@ -1679,11 +1756,12 @@ public class BindExpression implements AnalysisRuleFactory {
             }
         }
 
-        return ImmutableMap.of();
+        return GroupByBindings.EMPTY;
     }
 
-    private Map<Expression, Expression> getGroupByUniqueFuncReplaceMap(List<Expression> groupByByExpressions) {
+    private GroupByBindings getGroupByUniqueFuncReplaceMap(List<Expression> groupByByExpressions) {
         Map<Expression, Expression> replaceMap = Maps.newHashMap();
+        Map<Expression, Expression> comparisonMap = Maps.newHashMap();
         for (Expression expression : groupByByExpressions) {
             if (expression.containsVolatileExpression()) {
                 Expression ignoreUniqueIdExpr = ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(expression,
@@ -1695,8 +1773,27 @@ public class BindExpression implements AnalysisRuleFactory {
                 //  the order by 'a + random()' will equal the first 'a + random()' in select list
                 replaceMap.putIfAbsent(ignoreUniqueIdExpr, expression);
             }
+            if (hasNarrowingDecimalCast(expression)) {
+                comparisonMap.putIfAbsent(expression, expression);
+                if (expression.containsVolatileExpression()) {
+                    comparisonMap.putIfAbsent(
+                            ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(expression, true), expression);
+                }
+            }
         }
-        return replaceMap;
+        if (!comparisonMap.isEmpty()) {
+            Map<Expression, Expression> cache = new IdentityHashMap<>();
+            for (Expression expression : groupByByExpressions) {
+                if (hasNarrowingDecimalCast(expression)) {
+                    comparisonMap.putIfAbsent(withoutDeferredComparisonRange(expression, cache), expression);
+                    if (expression.containsVolatileExpression()) {
+                        Expression ignored = ExpressionUtils.setIgnoreUniqueIdForVolatileExpression(expression, true);
+                        comparisonMap.putIfAbsent(withoutDeferredComparisonRange(ignored, cache), expression);
+                    }
+                }
+            }
+        }
+        return new GroupByBindings(replaceMap, comparisonMap);
     }
 
     private Plan bindRepeat(MatchingContext<LogicalRepeat<Plan>> ctx) {
@@ -1927,7 +2024,7 @@ public class BindExpression implements AnalysisRuleFactory {
                 inputChildrenScope, inputScope);
         Builder<OrderKey> boundOrderKeys = ImmutableList.builderWithExpectedSize(sort.getOrderKeys().size());
         FunctionRegistry functionRegistry = cascadesContext.getConnectContext().getEnv().getFunctionRegistry();
-        Map<Expression, Expression> bindUniqueIdReplaceMap = getBelowAggregateGroupByUniqueFuncReplaceMap(sort);
+        GroupByBindings bindUniqueIdReplaceMap = getBelowAggregateGroupByUniqueFuncReplaceMap(sort);
         for (OrderKey orderKey : sort.getOrderKeys()) {
             Expression boundKey;
             if (hasAggregateFunction(orderKey.getExpr(), functionRegistry)) {

@@ -30,7 +30,9 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
@@ -43,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -62,6 +65,7 @@ import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
@@ -207,6 +211,35 @@ class ConstantPropagationTest {
             Expression castComparison = new EqualTo(new Cast(value, target), new Cast(other, target));
             Expression rewritten = rewriteExpression(ExpressionUtils.and(knownValue, castComparison), true);
             Assertions.assertTrue(ExpressionUtils.extractConjunction(rewritten).contains(castComparison));
+        }
+    }
+
+    @Test
+    void testDeferredDecimalComparisonKeepsSourceRangeAfterIntegerSubstitution() {
+        SlotReference value = new SlotReference("v", DecimalV3Type.createDecimalV3Type(38, 38), false);
+        SlotReference integer = new SlotReference("i", TinyIntType.INSTANCE, false);
+        Expression knownInteger = new EqualTo(integer, new TinyIntLiteral((byte) 1));
+        Expression lessThan = TypeCoercionUtils.processComparisonPredicate(new LessThan(value, integer));
+        Assertions.assertTrue(((Cast) lessThan.child(0)).preservesComparisonRange());
+        Expression rewritten = rewriteExpression(ExpressionUtils.and(knownInteger, lessThan), true);
+        Assertions.assertTrue(ExpressionUtils.extractConjunction(rewritten).contains(knownInteger));
+        Assertions.assertTrue(ExpressionUtils.extractConjunction(rewritten).contains(BooleanLiteral.TRUE));
+
+        InPredicate in = (InPredicate) TypeCoercionUtils.processInPredicate(
+                new InPredicate(value, ImmutableList.of(integer, integer)));
+        Assertions.assertTrue(((Cast) in.getCompareExpr()).preservesComparisonRange());
+        Expression rewrittenIn = rewriteExpression(ExpressionUtils.and(knownInteger, in), true);
+        Assertions.assertTrue(ExpressionUtils.extractConjunction(rewrittenIn).contains(BooleanLiteral.FALSE));
+
+        Expression implicit = TypeCoercionUtils.processComparisonPredicate(new EqualTo(value, integer));
+        Expression explicit = TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(new Cast(value, implicit.child(0).getDataType()), integer));
+        Assertions.assertNotEquals(explicit, implicit);
+        for (Expression conjunction : ImmutableList.of(
+                ExpressionUtils.and(explicit, implicit), ExpressionUtils.and(implicit, explicit))) {
+            Assertions.assertEquals(2, ExpressionUtils.extractConjunction(conjunction).size());
+            Assertions.assertEquals(BooleanLiteral.FALSE,
+                    rewriteExpression(ExpressionUtils.and(knownInteger, conjunction), true));
         }
     }
 

@@ -90,6 +90,35 @@ public class GroupingSetsTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
                 "SELECT v < TRY_CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
                         + "GROUP BY CAST(v AS DECIMAL(38,35)) < TRY_CAST(0 AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) "
+                        + "< CAST(CRC32('x') % 2 AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT CAST(v AS DECIMAL(38,35)) < CAST(CRC32('x') % 2 AS DECIMAL(38,35)), "
+                        + "COUNT(*) FROM t_decimal "
+                        + "GROUP BY v < CAST(CRC32('x') % 2 AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT GROUPING(v < CAST(CRC32('x') % 2 AS DECIMAL(38,35))), COUNT(*) FROM t_decimal "
+                        + "GROUP BY GROUPING SETS ((CAST(v AS DECIMAL(38,35)) "
+                        + "< CAST(CRC32('x') % 2 AS DECIMAL(38,35))), ())").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT GROUPING(NOT (v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)))), "
+                        + "COUNT(*) FROM t_decimal GROUP BY GROUPING SETS "
+                        + "((CAST(v AS DECIMAL(38,35)) < CAST(CRC32('x') % 2 AS DECIMAL(38,35))), "
+                        + "(NOT (v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)))))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(RANDOM() AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(RANDOM() AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(RANDOM() AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY RANDOM(), CAST(v AS DECIMAL(38,35)) "
+                        + "< CAST(RANDOM() AS DECIMAL(38,35))").getPlan());
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(CRC32('x') % 2 AS DECIMAL(38,35)) "
+                        + "HAVING v < CAST(CRC32('x') % 2 AS DECIMAL(38,35)) "
+                        + "ORDER BY v < CAST(CRC32('x') % 2 AS DECIMAL(38,35))").getPlan());
         boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
         GlobalVariable.enableNewTypeCoercionBehavior = false;
         try {

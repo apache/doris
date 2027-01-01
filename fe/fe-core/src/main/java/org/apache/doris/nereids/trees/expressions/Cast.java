@@ -57,6 +57,8 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     protected final boolean isStrict;
     // Comparison-inserted casts retain the source range when folding an out-of-domain literal.
     protected final boolean isComparisonCoercion;
+    // An unresolved bound needs the source range after folding; GROUP BY matches it separately.
+    protected final boolean deferredComparisonRange;
 
     protected final DataType targetType;
 
@@ -69,7 +71,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     public Cast(Expression child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(ImmutableList.of(child), targetType, isExplicitType, isStrict, false);
+        this(ImmutableList.of(child), targetType, isExplicitType, isStrict, false, false);
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType) {
@@ -77,16 +79,17 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(child, targetType, isExplicitType, isStrict, false);
+        this(child, targetType, isExplicitType, isStrict, false, false);
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict,
-            boolean isComparisonCoercion) {
+            boolean isComparisonCoercion, boolean deferredComparisonRange) {
         super(child);
         this.targetType = Objects.requireNonNull(targetType, "targetType can not be null");
         this.isExplicitType = isExplicitType;
         this.isStrict = isStrict;
         this.isComparisonCoercion = isComparisonCoercion;
+        this.deferredComparisonRange = deferredComparisonRange;
     }
 
     @Override
@@ -144,7 +147,20 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     public Cast asComparisonCoercion() {
-        return new Cast(children, targetType, isExplicitType, isStrict, true);
+        return new Cast(children, targetType, isExplicitType, isStrict, true, false);
+    }
+
+    public Cast asDeferredComparisonRange() {
+        return new Cast(children, targetType, isExplicitType, isStrict, false, true);
+    }
+
+    public Cast withoutDeferredComparisonRange() {
+        return deferredComparisonRange
+                ? new Cast(children, targetType, isExplicitType, isStrict, isComparisonCoercion, false) : this;
+    }
+
+    public boolean preservesComparisonRange() {
+        return isComparisonCoercion || deferredComparisonRange;
     }
 
     @Override
@@ -381,13 +397,15 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     @Override
     public Cast withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new Cast(children, targetType, isExplicitType, isStrict, isComparisonCoercion);
+        return new Cast(children, targetType, isExplicitType, isStrict,
+                isComparisonCoercion, deferredComparisonRange);
     }
 
     /** Return this cast with a different immutable target type. */
     public Cast withTargetType(DataType targetType) {
         return this.targetType.equals(targetType)
-                ? this : new Cast(children, targetType, isExplicitType, isStrict, isComparisonCoercion);
+                ? this : new Cast(children, targetType, isExplicitType, isStrict,
+                        isComparisonCoercion, deferredComparisonRange);
     }
 
     @Override
@@ -423,12 +441,14 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         }
         Cast cast = (Cast) o;
         return isStrict == cast.isStrict && isComparisonCoercion == cast.isComparisonCoercion
+                && deferredComparisonRange == cast.deferredComparisonRange
                 && Objects.equals(targetType, cast.targetType);
     }
 
     @Override
     public int computeHashCode() {
-        return Objects.hash(super.computeHashCode(), targetType, isStrict, isComparisonCoercion);
+        return Objects.hash(super.computeHashCode(), targetType, isStrict,
+                isComparisonCoercion, deferredComparisonRange);
     }
 
     @Override
