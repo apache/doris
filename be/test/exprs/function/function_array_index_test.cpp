@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <bit>
+#include <cstdint>
 #include <string>
 
 #include "core/data_type/data_type_number.h"
@@ -23,6 +25,21 @@
 #include "exprs/function/function_test_util.h"
 
 namespace doris {
+
+TEST(function_array_index_test, array_contains_signed_zero) {
+    const auto neg_f = std::bit_cast<float>(uint32_t {0x80000000U});
+    const auto pos_f = std::bit_cast<float>(uint32_t {0});
+    const auto neg_d = std::bit_cast<double>(uint64_t {0x8000000000000000ULL});
+    const auto pos_d = std::bit_cast<double>(uint64_t {0});
+    for (const auto type : {TYPE_FLOAT, TYPE_DOUBLE}) {
+        InputTypeSet types = {TYPE_ARRAY, type, type};
+        DataSet rows = type == TYPE_FLOAT ? DataSet {{{TestArray {neg_f}, pos_f}, UInt8(1)},
+                                                     {{TestArray {pos_f}, neg_f}, UInt8(1)}}
+                                          : DataSet {{{TestArray {neg_d}, pos_d}, UInt8(1)},
+                                                     {{TestArray {pos_d}, neg_d}, UInt8(1)}};
+        ASSERT_TRUE((check_function<DataTypeUInt8, true>("array_contains", types, rows).ok()));
+    }
+}
 
 TEST(function_array_index_test, array_contains) {
     std::string func_name = "array_contains";
