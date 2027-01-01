@@ -204,6 +204,12 @@ public class CosObjStorage implements ObjStorage<COSClient> {
         ObjectStorageUri uri = ObjectStorageUri.parse(remotePath, isUsePathStyle(), getSupportedSchemes());
         try {
             ObjectMetadata metadata = getClient().getObjectMetadata(uri.bucket(), uri.key());
+            // COS Metadata Acceleration (OFS / POSIX) buckets return HTTP 200 with
+            // x-cos-file-mode-dir on bare directory keys; treat them as absent objects so
+            // deterministic HEAD listing does not emit directories as regular files.
+            if (metadata.isFileModeDir() && !uri.key().endsWith("/")) {
+                throw new FileNotFoundException("Object is a directory: " + remotePath);
+            }
             return new RemoteObject(uri.key(), uri.key(), metadata.getETag(), metadata.getContentLength(),
                     lastModifiedMs(metadata.getLastModified()));
         } catch (CosServiceException e) {

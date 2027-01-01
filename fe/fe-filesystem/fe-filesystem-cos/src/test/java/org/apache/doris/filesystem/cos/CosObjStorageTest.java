@@ -17,6 +17,8 @@
 
 package org.apache.doris.filesystem.cos;
 
+import org.apache.doris.filesystem.GlobListing;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
@@ -37,6 +39,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -223,6 +226,47 @@ class CosObjStorageTest {
         Assertions.assertEquals("etag-head", result.getEtag());
         Assertions.assertEquals(34L, result.getSize());
         Assertions.assertEquals(22334455L, result.getModificationTime());
+    }
+
+    @Test
+    void headObject_rejectsBarePosixDirectoryKeyAndAllowsTrailingSlashMarker() throws Exception {
+        COSClient mockCos = Mockito.mock(COSClient.class);
+        ObjectMetadata dirMetadata = new ObjectMetadata();
+        dirMetadata.setFileModeDir(true);
+        dirMetadata.setContentLength(0L);
+        Mockito.when(mockCos.getObjectMetadata("my-bucket-1234", "dir/sub")).thenReturn(dirMetadata);
+        Mockito.when(mockCos.getObjectMetadata("my-bucket-1234", "dir/sub/")).thenReturn(dirMetadata);
+
+        CosObjStorage storage = new TestableCosObjStorage(buildBasicProps(), mockCos);
+
+        Assertions.assertThrows(FileNotFoundException.class,
+                () -> storage.headObject("cos://my-bucket-1234/dir/sub"));
+        RemoteObject marker = storage.headObject("cos://my-bucket-1234/dir/sub/");
+        Assertions.assertEquals("dir/sub/", marker.getKey());
+    }
+
+    @Test
+    void globListWithLimit_skipsBarePosixDirectoryOnHead() throws Exception {
+        COSClient mockCos = Mockito.mock(COSClient.class);
+        ObjectMetadata dirMetadata = new ObjectMetadata();
+        dirMetadata.setFileModeDir(true);
+        dirMetadata.setContentLength(0L);
+        ObjectMetadata fileMetadata = new ObjectMetadata();
+        fileMetadata.setContentLength(42L);
+        fileMetadata.setETag("etag-ok");
+        fileMetadata.setLastModified(new Date(1000L));
+        Mockito.when(mockCos.getObjectMetadata("my-bucket-1234", "dir/sub")).thenReturn(dirMetadata);
+        Mockito.when(mockCos.getObjectMetadata("my-bucket-1234", "dir/ok.parquet")).thenReturn(fileMetadata);
+
+        try (CosFileSystem fs = new CosFileSystem(new TestableCosObjStorage(buildBasicProps(), mockCos))) {
+            GlobListing listing = fs.globListWithLimit(
+                    Location.of("cos://my-bucket-1234/dir/{sub,ok.parquet}"), null, 0L, 0L);
+            Assertions.assertEquals(1, listing.getFiles().size());
+            Assertions.assertEquals("cos://my-bucket-1234/dir/ok.parquet",
+                    listing.getFiles().get(0).location().uri());
+            Assertions.assertEquals(42L, listing.getFiles().get(0).length());
+        }
+        Mockito.verify(mockCos, Mockito.never()).listObjects(Mockito.any(ListObjectsRequest.class));
     }
 
     @Test

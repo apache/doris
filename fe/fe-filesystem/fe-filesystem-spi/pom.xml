@@ -36,7 +36,7 @@ under the License.
         Service Provider Interface (SPI) for Doris FE filesystem abstraction.
         Contains FileSystemProvider (ServiceLoader SPI entry point), the ObjStorage SPI layer
         for object-storage backends, and their supporting value types.
-        Zero third-party external dependencies — only JDK and Doris internal SPI interfaces.
+        Zero external runtime libraries — only JDK, host-provided Log4j2 API, and Doris internal SPI interfaces.
         This is the ONLY filesystem artifact compiled into fe-core.
     </description>
 
@@ -63,6 +63,11 @@ under the License.
             <groupId>${project.groupId}</groupId>
             <artifactId>fe-foundation</artifactId>
             <version>${project.version}</version>
+        </dependency>
+        <!-- Host-provided logging API (excluded from plugin zips); version managed by fe parent. -->
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
         </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
