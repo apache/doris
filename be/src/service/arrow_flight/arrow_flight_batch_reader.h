@@ -37,12 +37,9 @@ struct QueryStatement {
 public:
     TUniqueId query_id;
     TNetworkAddress result_addr; // BE brpc ip & port
-    std::string sql;
 
-    QueryStatement(TUniqueId query_id_, TNetworkAddress result_addr_, std::string sql_)
-            : query_id(std::move(query_id_)),
-              result_addr(std::move(result_addr_)),
-              sql(std::move(sql_)) {}
+    QueryStatement(TUniqueId query_id_, TNetworkAddress result_addr_)
+            : query_id(std::move(query_id_)), result_addr(std::move(result_addr_)) {}
 };
 
 class ArrowFlightBatchReaderBase : public arrow::RecordBatchReader {

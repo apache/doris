@@ -120,7 +120,7 @@ private:
             for (size_t i = 0; i < size; ++i) {
                 nulls[i] = (has_null && a.is_null_at(i)) ||
                            a.data[i] == std::numeric_limits<Arg>::min();
-                out[i] = nulls[i] ? Arg {} : -a.data[i];
+                out[i] = nulls[i] ? Arg {} : static_cast<Arg>(-a.data[i]);
             }
             return ColumnNullable::create(std::move(result), std::move(null_map));
         }

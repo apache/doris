@@ -27,6 +27,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 RUNTIME = Path(__file__).resolve().parents[1]
 ROOT = RUNTIME.parents[1]
@@ -84,7 +85,7 @@ class BuildFixture:
 
 
 class RuntimeBuildTest(BuildFixture, unittest.TestCase):
-    def archive(self, version="4.1.5", arch="arm64", include_ms=True):
+    def archive(self, version="4.1.5", arch="arm64", include_ms=True, java_major=17):
         path = self.work / "release.tar.gz"
         with tarfile.open(path, "w:gz") as archive:
             for role in (["fe", "be", "ms"] if include_ms else ["fe", "be"]):
@@ -92,6 +93,14 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
                 info = tarfile.TarInfo(f"apache-doris-{version}-bin-{arch}/{role}/payload")
                 info.size = len(data)
                 archive.addfile(info, io.BytesIO(data))
+            java_class = bytes.fromhex("cafebabe0000") + (java_major + 44).to_bytes(2, "big")
+            jar = io.BytesIO()
+            with zipfile.ZipFile(jar, "w") as output:
+                output.writestr("org/apache/doris/DorisFE.class", java_class)
+            info = tarfile.TarInfo(f"apache-doris-{version}-bin-{arch}/fe/lib/doris-fe.jar")
+            info.size = jar.tell()
+            jar.seek(0)
+            archive.addfile(info, jar)
         return path, hashlib.sha512(path.read_bytes()).hexdigest()
 
     def build(self, archive, digest, version="4.1.5", script="docker-build.sh", **overrides):
@@ -137,6 +146,8 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
         checkout = self.work / "checkout"
         runtime = checkout / "docker/runtime"
         runtime.mkdir(parents=True)
+        (checkout / "build-support").mkdir()
+        (checkout / "build-support/jdk-utils.sh").write_text((ROOT / "build-support/jdk-utils.sh").read_text())
         for script in ["docker-build.sh", "docker-build-ubi9.sh", "build-runtime.sh"]:
             (runtime / script).write_text((RUNTIME / script).read_text())
         for role in ["fe", "be", "ms"]:
@@ -166,6 +177,16 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
                     record = checkout / "output/runtime-images" / variant / f"runtime-test.{role}-4.1.5{suffix}-arm64.image.json"
                     self.assertEqual(json.loads(record.read_text())[0]["Id"], "sha256:fixture")
                     record.unlink()
+
+    def test_java21_release_selects_java21_for_every_image(self):
+        archive, digest = self.archive(java_major=21)
+        result = self.build(archive, digest, DORIS_BASE_IMAGE="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        builds = [call["args"] for call in self.read_calls() if call["args"][0] == "build"]
+        self.assertEqual(len(builds), 4)
+        for args in builds:
+            self.assertIn("JAVA_VERSION=21", args)
+        self.assertIn("apache/doris:base-8.0-ubuntu26.04-jdk21", builds[0])
 
     def test_ubi9_keeps_java8_and_custom_tags_and_forwards_pinned_inputs(self):
         archive, digest = self.archive("2.1.9", "x64-noavx2", include_ms=False)

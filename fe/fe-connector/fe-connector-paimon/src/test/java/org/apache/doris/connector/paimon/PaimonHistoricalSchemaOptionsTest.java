@@ -275,7 +275,7 @@ public class PaimonHistoricalSchemaOptionsTest {
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
             Assertions.assertEquals(Collections.singletonList("id=1"), metadata.listPartitionNames(null, pinned));
             Assertions.assertTrue(metadata.getTableStatistics(null, handle, snapshot).isPresent());
-            Table scan = new PaimonScanPlanProvider(catalogProperties, ops).resolveScanTable(pinned);
+            Table scan = new PaimonScanPlanProvider(catalogProperties, ops).tables.resolveScanTable(pinned);
             // Equal current/catalog values still carry an explicit override of the historical default.
             Assertions.assertEquals("32", scan.options().get("read.batch-size"));
             Assertions.assertEquals(Collections.singletonList("1:10"), readRows(scan));
@@ -399,13 +399,13 @@ public class PaimonHistoricalSchemaOptionsTest {
                     : metadata.resolveTimeTravel(null, handle, ConnectorTimeTravelSpec.snapshotId("1")).get();
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops);
-            FileStoreTable scan = (FileStoreTable) provider.resolveScanTable(pinned);
+            FileStoreTable scan = (FileStoreTable) provider.tables.resolveScanTable(pinned);
             String expectedName = current ? "renamed_value" : "value";
             Assertions.assertNotNull(scan.catalogEnvironment().catalogLoader());
             Assertions.assertEquals(Arrays.asList("id", expectedName), scan.rowType().getFieldNames());
             // A filesystem-only fixture skips loader removal; serialize the catalog-backed path too.
             FileStoreTable backend = InstantiationUtil.deserializeObject(
-                    InstantiationUtil.serializeObject(provider.tableForBackend(pinned, scan)),
+                    InstantiationUtil.serializeObject(provider.tables.tableForBackend(pinned, scan)),
                     getClass().getClassLoader());
             Assertions.assertNull(backend.catalogEnvironment().catalogLoader());
             Assertions.assertEquals(scan.schema(), backend.schema());
@@ -471,7 +471,7 @@ public class PaimonHistoricalSchemaOptionsTest {
                     metadata.getTableSchema(null, handle, snapshot).getColumns().get(1).getName());
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops);
-            Table scan = provider.resolveScanTable(pinned);
+            Table scan = provider.tables.resolveScanTable(pinned);
             String expectedName = current ? "renamed_value" : "value";
             String expectedRow = current ? latestRow : historicalRow;
             Assertions.assertEquals(Arrays.asList("id", expectedName), scan.rowType().getFieldNames());
@@ -483,7 +483,7 @@ public class PaimonHistoricalSchemaOptionsTest {
             List<String> expectedRows = "system".equals(selector)
                     ? systemBaseline : Collections.singletonList(expectedRow);
             Assertions.assertEquals(expectedRows, readRows(scan));
-            Assertions.assertEquals(expectedRows, readRows(provider.tableForBackend(pinned, scan)));
+            Assertions.assertEquals(expectedRows, readRows(provider.tables.tableForBackend(pinned, scan)));
         }
     }
 

@@ -24,6 +24,7 @@
 #include <limits>
 
 #include "common/config.h"
+#include "core/column/column_execute_util.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
@@ -182,16 +183,22 @@ Status DataTypeTimeV2SerDe::write_column_to_mysql_binary(const IColumn& column,
 
 // NOLINTBEGIN(readability-function-size)
 // NOLINTBEGIN(readability-function-cognitive-complexity)
-Status DataTypeTimeV2SerDe::from_string_batch(const ColumnString& col_str, ColumnNullable& col_res,
+Status DataTypeTimeV2SerDe::from_string_batch(const ColumnPtr& col_str, ColumnNullable& col_res,
                                               const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(col_str);
     auto& col_data = assert_cast<ColumnTimeV2&>(col_res.get_nested_column());
     auto& col_nullmap = col_res.get_null_map_column();
-    size_t row = col_str.size();
+    size_t row = str_view.size();
     col_res.resize(row);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
     for (size_t i = 0; i < row; ++i) {
-        auto str = col_str.get_data_at(i);
+        if (str_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
+            continue;
+        }
+        auto str = str_view.value_at(i);
         TimeValue::TimeType res;
         // set false to `is_strict`, it will not set error code cuz we dont need then speed up the process.
         // then we rely on return value to check success.
@@ -209,19 +216,21 @@ Status DataTypeTimeV2SerDe::from_string_batch(const ColumnString& col_str, Colum
     return Status::OK();
 }
 
-Status DataTypeTimeV2SerDe::from_string_strict_mode_batch(
-        const ColumnString& col_str, IColumn& col_res, const FormatOptions& options,
-        const NullMap::value_type* null_map) const {
-    size_t row = col_str.size();
+Status DataTypeTimeV2SerDe::from_string_strict_mode_batch(const ColumnPtr& col_str,
+                                                          IColumn& col_res,
+                                                          const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(col_str);
+    size_t row = str_view.size();
     col_res.resize(row);
     auto& col_data = assert_cast<ColumnTimeV2&>(col_res);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
     for (size_t i = 0; i < row; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
             continue;
         }
-        auto str = col_str.get_data_at(i);
+        auto str = str_view.value_at(i);
         TimeValue::TimeType res;
         CastToTimeV2::from_string_strict_mode<DatelikeParseMode::STRICT>(str, res, options.timezone,
                                                                          _scale, params);
@@ -491,17 +500,24 @@ Status DataTypeTimeV2SerDe::read_parquet_raw_predicate(
 }
 
 template <typename IntDataType>
-Status DataTypeTimeV2SerDe::from_int_batch(const typename IntDataType::ColumnType& int_col,
+Status DataTypeTimeV2SerDe::from_int_batch(const ColumnPtr& int_col,
                                            ColumnNullable& target_col) const {
+    auto int_view = ColumnView<IntDataType::PType>::create(int_col);
     auto& col_data = assert_cast<ColumnTimeV2&>(target_col.get_nested_column());
     auto& col_nullmap = target_col.get_null_map_column();
-    col_data.resize(int_col.size());
-    col_nullmap.resize(int_col.size());
+    const size_t rows = int_view.size();
+    col_data.resize(rows);
+    col_nullmap.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
-    for (size_t i = 0; i < int_col.size(); ++i) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (int_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
+            continue;
+        }
         TimeValue::TimeType val = 0;
-        if (CastToTimeV2::from_integer<DatelikeParseMode::NON_STRICT>(int_col.get_element(i), val,
+        if (CastToTimeV2::from_integer<DatelikeParseMode::NON_STRICT>(int_view.value_at(i), val,
                                                                       params)) [[likely]] {
             col_data.get_data()[i] = val;
             col_nullmap.get_data()[i] = false;
@@ -514,21 +530,24 @@ Status DataTypeTimeV2SerDe::from_int_batch(const typename IntDataType::ColumnTyp
 }
 
 template <typename IntDataType>
-Status DataTypeTimeV2SerDe::from_int_strict_mode_batch(
-        const typename IntDataType::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const {
+Status DataTypeTimeV2SerDe::from_int_strict_mode_batch(const ColumnPtr& int_col,
+                                                       IColumn& target_col) const {
+    auto int_view = ColumnView<IntDataType::PType>::create(int_col);
     auto& col_data = assert_cast<ColumnTimeV2&>(target_col);
-    col_data.resize(int_col.size());
+    const size_t rows = int_view.size();
+    col_data.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
-    for (size_t i = 0; i < int_col.size(); ++i) {
-        if (null_map && null_map[i]) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (int_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
             continue;
         }
+        const auto elem = int_view.value_at(i);
         TimeValue::TimeType val = 0;
-        CastToTimeV2::from_integer<DatelikeParseMode::STRICT>(int_col.get_element(i), val, params);
+        CastToTimeV2::from_integer<DatelikeParseMode::STRICT>(elem, val, params);
         if (!params.status.ok()) [[unlikely]] {
-            params.status.prepend(fmt::format("parse {} to time failed: ", int_col.get_element(i)));
+            params.status.prepend(fmt::format("parse {} to time failed: ", elem));
             return params.status;
         }
 
@@ -538,17 +557,24 @@ Status DataTypeTimeV2SerDe::from_int_strict_mode_batch(
 }
 
 template <typename FloatDataType>
-Status DataTypeTimeV2SerDe::from_float_batch(const typename FloatDataType::ColumnType& float_col,
+Status DataTypeTimeV2SerDe::from_float_batch(const ColumnPtr& float_col,
                                              ColumnNullable& target_col) const {
+    auto float_view = ColumnView<FloatDataType::PType>::create(float_col);
     auto& col_data = assert_cast<ColumnTimeV2&>(target_col.get_nested_column());
     auto& col_nullmap = target_col.get_null_map_column();
-    col_data.resize(float_col.size());
-    col_nullmap.resize(float_col.size());
+    const size_t rows = float_view.size();
+    col_data.resize(rows);
+    col_nullmap.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
-    for (size_t i = 0; i < float_col.size(); ++i) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (float_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
+            continue;
+        }
         TimeValue::TimeType val = 0;
-        if (CastToTimeV2::from_float<DatelikeParseMode::NON_STRICT>(float_col.get_data()[i], val,
+        if (CastToTimeV2::from_float<DatelikeParseMode::NON_STRICT>(float_view.value_at(i), val,
                                                                     _scale, params)) [[likely]] {
             col_data.get_data()[i] = val;
             col_nullmap.get_data()[i] = false;
@@ -561,23 +587,24 @@ Status DataTypeTimeV2SerDe::from_float_batch(const typename FloatDataType::Colum
 }
 
 template <typename FloatDataType>
-Status DataTypeTimeV2SerDe::from_float_strict_mode_batch(
-        const typename FloatDataType::ColumnType& float_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const {
+Status DataTypeTimeV2SerDe::from_float_strict_mode_batch(const ColumnPtr& float_col,
+                                                         IColumn& target_col) const {
+    auto float_view = ColumnView<FloatDataType::PType>::create(float_col);
     auto& col_data = assert_cast<ColumnTimeV2&>(target_col);
-    col_data.resize(float_col.size());
+    const size_t rows = float_view.size();
+    col_data.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
-    for (size_t i = 0; i < float_col.size(); ++i) {
-        if (null_map && null_map[i]) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (float_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
             continue;
         }
+        const auto elem = float_view.value_at(i);
         TimeValue::TimeType val = 0;
-        CastToTimeV2::from_float<DatelikeParseMode::STRICT>(float_col.get_data()[i], val, _scale,
-                                                            params);
+        CastToTimeV2::from_float<DatelikeParseMode::STRICT>(elem, val, _scale, params);
         if (!params.status.ok()) [[unlikely]] {
-            params.status.prepend(
-                    fmt::format("parse {} to time failed: ", float_col.get_data()[i]));
+            params.status.prepend(fmt::format("parse {} to time failed: ", elem));
             return params.status;
         }
 
@@ -587,19 +614,38 @@ Status DataTypeTimeV2SerDe::from_float_strict_mode_batch(
 }
 
 template <typename DecimalDataType>
-Status DataTypeTimeV2SerDe::from_decimal_batch(
-        const typename DecimalDataType::ColumnType& decimal_col, ColumnNullable& target_col) const {
+Status DataTypeTimeV2SerDe::from_decimal_batch(const ColumnPtr& decimal_col,
+                                               ColumnNullable& target_col) const {
+    auto decimal_view = ColumnView<DecimalDataType::PType>::create(decimal_col);
+    const auto unwrapped = remove_nullable(unpack_if_const(decimal_col).first);
+    const UInt32 scale =
+            assert_cast<const typename DecimalDataType::ColumnType&>(*unwrapped).get_scale();
+    const auto scale_multiplier = DecimalDataType::get_scale_multiplier(scale);
     auto& col_data = assert_cast<ColumnTimeV2&>(target_col.get_nested_column());
     auto& col_nullmap = target_col.get_null_map_column();
-    col_data.resize(decimal_col.size());
-    col_nullmap.resize(decimal_col.size());
+    const size_t rows = decimal_view.size();
+    col_data.resize(rows);
+    col_nullmap.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
-    for (size_t i = 0; i < decimal_col.size(); ++i) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (decimal_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
+            continue;
+        }
+        const auto elem = decimal_view.value_at(i);
+        const auto raw = [&]() {
+            if constexpr (DecimalDataType::PType == TYPE_DECIMALV2) {
+                return elem.value();
+            } else {
+                return elem.value;
+            }
+        }();
         TimeValue::TimeType val = 0;
         if (CastToTimeV2::from_decimal<DatelikeParseMode::NON_STRICT>(
-                    decimal_col.get_intergral_part(i), decimal_col.get_fractional_part(i),
-                    decimal_col.get_scale(), val, _scale, params)) [[likely]] {
+                    raw / scale_multiplier, raw % scale_multiplier, scale, val, _scale, params))
+                [[likely]] {
             col_data.get_data()[i] = val;
             col_nullmap.get_data()[i] = false;
         } else {
@@ -611,25 +657,38 @@ Status DataTypeTimeV2SerDe::from_decimal_batch(
 }
 
 template <typename DecimalDataType>
-Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch(
-        const typename DecimalDataType::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const {
+Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch(const ColumnPtr& decimal_col,
+                                                           IColumn& target_col) const {
+    auto decimal_view = ColumnView<DecimalDataType::PType>::create(decimal_col);
+    const auto unwrapped = remove_nullable(unpack_if_const(decimal_col).first);
+    const UInt32 scale =
+            assert_cast<const typename DecimalDataType::ColumnType&>(*unwrapped).get_scale();
+    const auto scale_multiplier = DecimalDataType::get_scale_multiplier(scale);
     auto& col_data = assert_cast<ColumnTimeV2&>(target_col);
-    col_data.resize(decimal_col.size());
+    const size_t rows = decimal_view.size();
+    col_data.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
-    for (size_t i = 0; i < decimal_col.size(); ++i) {
-        if (null_map && null_map[i]) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (decimal_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnTimeV2::default_value();
             continue;
         }
+        const auto elem = decimal_view.value_at(i);
+        const auto raw = [&]() {
+            if constexpr (DecimalDataType::PType == TYPE_DECIMALV2) {
+                return elem.value();
+            } else {
+                return elem.value;
+            }
+        }();
+        const auto int_part = raw / scale_multiplier;
+        const auto frac_part = raw % scale_multiplier;
         TimeValue::TimeType val = 0;
-        CastToTimeV2::from_decimal<DatelikeParseMode::STRICT>(
-                decimal_col.get_intergral_part(i), decimal_col.get_fractional_part(i),
-                decimal_col.get_scale(), val, _scale, params);
+        CastToTimeV2::from_decimal<DatelikeParseMode::STRICT>(int_part, frac_part, scale, val,
+                                                              _scale, params);
         if (!params.status.ok()) [[unlikely]] {
-            params.status.prepend(
-                    fmt::format("parse {}.{} to time failed: ", decimal_col.get_intergral_part(i),
-                                decimal_col.get_fractional_part(i)));
+            params.status.prepend(fmt::format("parse {}.{} to time failed: ", int_part, frac_part));
             return params.status;
         }
 
@@ -641,65 +700,53 @@ Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch(
 // NOLINTEND(readability-function-size)
 
 // instantiation of template functions
-template Status DataTypeTimeV2SerDe::from_int_batch<DataTypeInt8>(
-        const DataTypeInt8::ColumnType& int_col, ColumnNullable& target_col) const;
+template Status DataTypeTimeV2SerDe::from_int_batch<DataTypeInt8>(const ColumnPtr& int_col,
+                                                                  ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_batch<DataTypeInt16>(
-        const DataTypeInt16::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_batch<DataTypeInt32>(
-        const DataTypeInt32::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_batch<DataTypeInt64>(
-        const DataTypeInt64::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_batch<DataTypeInt128>(
-        const DataTypeInt128::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_strict_mode_batch<DataTypeInt8>(
-        const DataTypeInt8::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_strict_mode_batch<DataTypeInt16>(
-        const DataTypeInt16::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_strict_mode_batch<DataTypeInt32>(
-        const DataTypeInt32::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_strict_mode_batch<DataTypeInt64>(
-        const DataTypeInt64::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_int_strict_mode_batch<DataTypeInt128>(
-        const DataTypeInt128::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_float_batch<DataTypeFloat32>(
-        const DataTypeFloat32::ColumnType& float_col, ColumnNullable& target_col) const;
+        const ColumnPtr& float_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_float_batch<DataTypeFloat64>(
-        const DataTypeFloat64::ColumnType& float_col, ColumnNullable& target_col) const;
+        const ColumnPtr& float_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_float_strict_mode_batch<DataTypeFloat32>(
-        const DataTypeFloat32::ColumnType& float_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& float_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_float_strict_mode_batch<DataTypeFloat64>(
-        const DataTypeFloat64::ColumnType& float_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& float_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_batch<DataTypeDecimal32>(
-        const DataTypeDecimal32::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_batch<DataTypeDecimal64>(
-        const DataTypeDecimal64::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_batch<DataTypeDecimalV2>(
-        const DataTypeDecimalV2::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_batch<DataTypeDecimal128>(
-        const DataTypeDecimal128::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_batch<DataTypeDecimal256>(
-        const DataTypeDecimal256::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal32>(
-        const DataTypeDecimal32::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal64>(
-        const DataTypeDecimal64::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimalV2>(
-        const DataTypeDecimalV2::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal128>(
-        const DataTypeDecimal128::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeTimeV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal256>(
-        const DataTypeDecimal256::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 
 } // namespace doris

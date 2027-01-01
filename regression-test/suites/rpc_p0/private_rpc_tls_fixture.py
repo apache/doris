@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import resource
 import shutil
 import signal
@@ -78,11 +79,27 @@ def reserve_ports(used):
     raise RuntimeError("No unused loopback port range for private RPC TLS regression")
 
 
+def is_jdk21_home(home):
+    root = Path(home)
+    release = root / "release"
+    return (os.access(root / "bin/java", os.X_OK) and os.access(root / "bin/javac", os.X_OK)
+            and release.is_file() and re.search(r'^JAVA_VERSION="21\b', release.read_text(), re.MULTILINE) is not None)
+
+
 def engine_environment():
     # Regression runners can carry CI/cloud credentials; the test engines must not inherit them.
-    keep = {"PATH", "JAVA_HOME", "JDK_17", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "TZ",
+    keep = {"PATH", "JAVA_HOME", "LD_LIBRARY_PATH", "LANG", "LC_ALL", "TZ",
             "ASAN_OPTIONS", "UBSAN_OPTIONS"}
-    return {key: value for key, value in os.environ.items() if key in keep}
+    java_home = os.environ.get("DORIS_JDK_21") or os.environ.get("JDK_21")
+    if not java_home:
+        # The regression runner may itself use JDK 17.
+        java_home = os.environ.get("JAVA_HOME")
+        if not java_home or not is_jdk21_home(java_home):
+            raise RuntimeError("Private RPC TLS regression requires JDK 21 for the Doris child processes")
+    env = {key: value for key, value in os.environ.items() if key in keep}
+    env["JAVA_HOME"] = java_home
+    env["PATH"] = str(Path(java_home) / "bin") + os.pathsep + env["PATH"]
+    return env
 
 
 def link_immutable_jar(source, target):
@@ -101,11 +118,10 @@ def make_owned_tree_writable(root):
 
 def install_pme_column_key_provider(plugin, logs):
     source = (Path(__file__).parent.parent / "external_table_p0/iceberg/fixtures/FixtureColumnKeyProvider.java")
-    java_home = os.environ.get("JAVA_HOME") or os.environ.get("JDK_17")
-    javac = str(Path(java_home) / "bin/javac") if java_home else shutil.which("javac")
-    jar = str(Path(java_home) / "bin/jar") if java_home else shutil.which("jar")
-    if not javac or not jar:
-        raise RuntimeError("PME regression requires a JDK to build the fixture column-key provider")
+    env = engine_environment()
+    java_bin = Path(env["JAVA_HOME"]) / "bin"
+    javac = str(java_bin / "javac")
+    jar = str(java_bin / "jar")
     # Compile against the packaged API and install only in this owned child, never the parent package.
     classpath = os.pathsep.join(str(path) for path in sorted(plugin.rglob("*.jar")))
     target = plugin / "lib/pme-fixture-provider.jar"
@@ -114,11 +130,11 @@ def install_pme_column_key_provider(plugin, logs):
     with tempfile.TemporaryDirectory(prefix="pme-column-provider-") as temporary:
         with (logs / "column-key-provider.log").open("w") as output:
             subprocess.run([javac, "-cp", classpath, "-d", temporary, str(source)],
-                           check=True, timeout=60, env=engine_environment(),
+                           check=True, timeout=60, env=env,
                            stdout=output, stderr=subprocess.STDOUT)
             subprocess.run([jar, "--create", "--file", str(target),
                             "-C", temporary, "."], check=True, timeout=30,
-                           env=engine_environment(), stdout=output, stderr=subprocess.STDOUT)
+                           env=env, stdout=output, stderr=subprocess.STDOUT)
 
 
 def disable_core_dumps():
@@ -197,7 +213,7 @@ class Fixture:
                 if role == "fe":
                     # Both disposable FE endpoints use empty root passwords for this TLS regression.
                     config["allow_empty_password_for_root_admin"] = "true"
-                    config.update(JAVA_OPTS_FOR_JDK_17='"-Xms256m -Xmx1024m '
+                    config.update(JAVA_OPTS_FOR_JDK_21='"-Xms256m -Xmx1024m '
                                   '-XX:ActiveProcessorCount=2 -XX:-HeapDumpOnOutOfMemoryError"',
                                   meta_dir=node / "doris-meta", thrift_server_type="THREAD_POOL",
                                   enable_all_http_auth="true")
@@ -208,7 +224,7 @@ class Fixture:
                                   enable_java_support=str(self.profile == "pme").lower(),
                                   max_sys_mem_available_low_water_mark_bytes=0)
                     if self.profile == "pme":
-                        config["JAVA_OPTS_FOR_JDK_17"] = ('"-Xms256m -Xmx1024m '
+                        config["JAVA_OPTS_FOR_JDK_21"] = ('"-Xms256m -Xmx1024m '
                                                           '-XX:ActiveProcessorCount=2 '
                                                           '-XX:-HeapDumpOnOutOfMemoryError"')
                 if tls:

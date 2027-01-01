@@ -36,9 +36,18 @@ if [[ -z "$openssl_bin" ]] || ! "$openssl_bin" version >/dev/null 2>&1; then
     exec "$java_bin" --source 17 "$script_dir/GenerateTlsFixture.java" "$PWD"
 fi
 
+# The bundled OpenSSL can pass the version check but lack the default openssl.cnf.
+# Both requests use -subj, so the distinguished name section can be empty.
+cat > fixture-req.cnf <<'EOF'
+[req]
+distinguished_name = req_distinguished_name
+
+[req_distinguished_name]
+EOF
+
 # Test-only keys are regenerated per invocation; none is distributed with the fixture.
 for authority in ca untrusted-ca; do
-    "$openssl_bin" req -x509 -newkey rsa:2048 -nodes -days 2 -sha256 \
+    "$openssl_bin" req -config fixture-req.cnf -x509 -newkey rsa:2048 -nodes -days 2 -sha256 \
         -keyout "$authority.key" -out "$authority.pem" \
         -subj "/CN=Doris Test $authority" \
         -addext 'basicConstraints=critical,CA:TRUE' \
@@ -56,7 +65,7 @@ for peer in fe be dns-fe wrong-name untrusted; do
         # A DNS-only identity detects clients that accidentally validate the resolved IP instead.
         san='DNS:localhost'
     fi
-    "$openssl_bin" req -new -newkey rsa:2048 -nodes -sha256 \
+    "$openssl_bin" req -config fixture-req.cnf -new -newkey rsa:2048 -nodes -sha256 \
         -keyout "$peer.key" -out "$peer.csr" -subj "/CN=$peer"
     cat > "$peer.ext" <<EOF
 basicConstraints=critical,CA:FALSE

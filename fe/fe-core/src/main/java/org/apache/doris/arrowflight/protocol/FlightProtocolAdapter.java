@@ -259,6 +259,12 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      */
     @Override
     public void beforeQuery(ConnectContext ctx) {
+        // A follower cannot sign BE result tickets until it replays its first token snapshot.
+        // Reject the query before OUTFILE can delete existing files or the coordinator dispatches fragments.
+        // Ticket issuance reads the snapshot again to pick up any token rotation during execution.
+        if (ctx.getEnv().getTokenManager().getSnapshot() == null) {
+            throw new IllegalStateException("Flight signing token is not ready");
+        }
         returnResultFromLocal = false;
     }
 

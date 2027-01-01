@@ -25,6 +25,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -40,9 +41,11 @@
 #include "core/block/columns_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_executor.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/column/prepared_view.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_date.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -107,136 +110,48 @@ struct StrToDate {
         return {raw_str, str_size};
     }
 
-    static Status execute(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                          uint32_t result, size_t input_rows_count) {
-        auto result_null_map_column = ColumnUInt8::create(input_rows_count, 0);
-        NullMap& result_null_map = result_null_map_column->get_data();
+    static bool use_default_implementation_for_nulls() { return false; }
 
-        ColumnPtr argument_columns[2];
-        bool col_const[2];
-
-        // Update result null map from all input null maps
-        for (int i = 0; i < 2; ++i) {
-            const ColumnPtr& col = block.get_by_position(arguments[i]).column;
-            col_const[i] = is_column_const(*col);
+    static Status execute(FunctionContext*, Block& block, const ColumnNumbers& arguments,
+                          uint32_t result, size_t rows) {
+        // The FE chooses the slot type from the format. A date-only format
+        // such as "%Y-%m-%d" can produce DATEV2 even with two STRING inputs.
+        const auto type = block.get_by_position(result).type->get_primitive_type();
+        if (type == TYPE_DATEV2) {
+            return parse<TYPE_DATEV2>(block, arguments, result, rows);
         }
-
-        // Extract nested columns from const(nullable) wrappers
-        argument_columns[0] = col_const[0] ? static_cast<const ColumnConst&>(
-                                                     *block.get_by_position(arguments[0]).column)
-                                                     .convert_to_full_column()
-                                           : block.get_by_position(arguments[0]).column;
-        std::tie(argument_columns[1], col_const[1]) =
-                unpack_if_const(block.get_by_position(arguments[1]).column);
-
-        const auto* specific_str_column =
-                assert_cast<const ColumnString*>(argument_columns[0].get());
-        const auto* specific_char_column =
-                assert_cast<const ColumnString*>(argument_columns[1].get());
-
-        const auto& ldata = specific_str_column->get_chars();
-        const auto& loffsets = specific_str_column->get_offsets();
-
-        const auto& rdata = specific_char_column->get_chars();
-        const auto& roffsets = specific_char_column->get_offsets();
-
-        ColumnPtr res;
-        // Because of we cant distinguish by return_type when we find function. so the return_type may NOT be same with real return type
-        // which decided by FE. we directly use block column's type which decided by FE.
-        if (block.get_by_position(result).type->get_primitive_type() == TYPE_DATEV2) {
-            auto res_column = ColumnDateV2::create(input_rows_count);
-            if (col_const[1]) {
-                execute_impl_const_right<TYPE_DATEV2>(context, ldata, loffsets,
-                                                      specific_char_column->get_data_at(0),
-                                                      result_null_map, res_column->get_data());
-            } else {
-                execute_impl<TYPE_DATEV2>(context, ldata, loffsets, rdata, roffsets,
-                                          result_null_map, res_column->get_data());
-            }
-            res = std::move(res_column);
-        } else {
-            DCHECK(block.get_by_position(result).type->get_primitive_type() == TYPE_DATETIMEV2);
-
-            auto res_column = ColumnDateTimeV2::create(input_rows_count);
-            if (col_const[1]) {
-                execute_impl_const_right<TYPE_DATETIMEV2>(context, ldata, loffsets,
-                                                          specific_char_column->get_data_at(0),
-                                                          result_null_map, res_column->get_data());
-            } else {
-                execute_impl<TYPE_DATETIMEV2>(context, ldata, loffsets, rdata, roffsets,
-                                              result_null_map, res_column->get_data());
-            }
-            res = std::move(res_column);
-        }
-
-        // Wrap result in nullable column only if input has nullable arguments
-        if (block.get_by_position(result).type->is_nullable()) {
-            block.replace_by_position(
-                    result,
-                    ColumnNullable::create(std::move(res), std::move(result_null_map_column)));
-        } else {
-            block.replace_by_position(result, std::move(res));
-        }
-        return Status::OK();
+        DORIS_CHECK_EQ(type, TYPE_DATETIMEV2);
+        return parse<TYPE_DATETIMEV2>(block, arguments, result, rows);
     }
 
 private:
     template <PrimitiveType PType>
-    static void execute_impl(FunctionContext* context, const ColumnString::Chars& ldata,
-                             const ColumnString::Offsets& loffsets,
-                             const ColumnString::Chars& rdata,
-                             const ColumnString::Offsets& roffsets, NullMap& result_null_map,
-                             PaddedPODArray<typename PrimitiveTypeTraits<PType>::CppType>& res) {
-        size_t size = loffsets.size();
-        res.resize(size);
-        for (size_t i = 0; i < size; ++i) {
-            // Skip processing if result should be null (determined upfront)
-            if (result_null_map[i]) {
-                continue;
-            }
-            const char* l_raw_str = reinterpret_cast<const char*>(&ldata[loffsets[i - 1]]);
-            size_t l_str_size = loffsets[i] - loffsets[i - 1];
-
-            const char* r_raw_str = reinterpret_cast<const char*>(&rdata[roffsets[i - 1]]);
-            size_t r_str_size = roffsets[i] - roffsets[i - 1];
-            const StringRef format_str = rewrite_specific_format(r_raw_str, r_str_size);
-            _execute_inner_loop<PType>(l_raw_str, l_str_size, format_str.data, format_str.size,
-                                       result_null_map, context, res, i);
+    static Status parse(Block& block, const ColumnNumbers& arguments, uint32_t result,
+                        size_t rows) {
+        using Value = typename PrimitiveTypeTraits<PType>::CppType;
+        const auto input =
+                ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[0]).column);
+        auto format = make_prepared_view(
+                ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[1]).column),
+                [](StringRef fmt) { return rewrite_specific_format(fmt.data, fmt.size); });
+        if (block.get_by_position(result).type->is_nullable()) {
+            return ColumnExecutor::execute_binary<PType>(
+                    block, result, rows, input, format,
+                    [](StringRef text, StringRef fmt) -> std::optional<Value> {
+                        Value value {};
+                        if (!value.from_date_format_str(fmt.data, fmt.size, text.data, text.size)) {
+                            return std::nullopt;
+                        }
+                        return value;
+                    });
         }
-    }
-
-    template <PrimitiveType PType>
-    static void execute_impl_const_right(
-            FunctionContext* context, const ColumnString::Chars& ldata,
-            const ColumnString::Offsets& loffsets, const StringRef& rdata, NullMap& result_null_map,
-            PaddedPODArray<typename PrimitiveTypeTraits<PType>::CppType>& res) {
-        size_t size = loffsets.size();
-        res.resize(size);
-        const StringRef format_str = rewrite_specific_format(rdata.data, rdata.size);
-        for (size_t i = 0; i < size; ++i) {
-            // Skip processing if result should be null (determined upfront)
-            if (result_null_map[i]) {
-                continue;
-            }
-            const char* l_raw_str = reinterpret_cast<const char*>(&ldata[loffsets[i - 1]]);
-            size_t l_str_size = loffsets[i] - loffsets[i - 1];
-
-            _execute_inner_loop<PType>(l_raw_str, l_str_size, format_str.data, format_str.size,
-                                       result_null_map, context, res, i);
-        }
-    }
-
-    template <PrimitiveType PType>
-    static void _execute_inner_loop(
-            const char* l_raw_str, size_t l_str_size, const char* r_raw_str, size_t r_str_size,
-            NullMap& result_null_map, FunctionContext* context,
-            PaddedPODArray<typename PrimitiveTypeTraits<PType>::CppType>& res, size_t index) {
-        auto& ts_val =
-                *reinterpret_cast<typename PrimitiveTypeTraits<PType>::CppType*>(&res[index]);
-        if (!ts_val.from_date_format_str(r_raw_str, r_str_size, l_raw_str, l_str_size))
-                [[unlikely]] {
-            result_null_map[index] = 1;
-        }
+        // Legacy non-nullable slots keep the parser's value without a null map.
+        return ColumnExecutor::execute_binary<PType>(
+                block, result, rows, input, format, [](StringRef text, StringRef fmt) {
+                    Value value {};
+                    value.from_date_format_str(fmt.data, fmt.size, text.data, text.size);
+                    return value;
+                });
     }
 };
 

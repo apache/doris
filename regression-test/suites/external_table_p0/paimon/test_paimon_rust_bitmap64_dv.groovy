@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_bitmap64_dv", "p0,external") {
+suite("test_paimon_rust_bitmap64_dv", "p0,external,nonConcurrent") {
     if (!context.config.otherConfigs.get("enablePaimonTest")?.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
         return
@@ -28,7 +28,7 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
     def originalV2 = sql("SELECT @@enable_file_scanner_v2")[0][0]
     def originalJni = sql("SELECT @@force_jni_scanner")[0][0]
     def originalProfile = sql("SELECT @@enable_profile")[0][0]
-    try {
+    try (def point = paimonRustReaderPoint("test_paimon_rust_bitmap64_dv")) {
         sql "DROP CATALOG IF EXISTS test_paimon_rust_bitmap64_dv"
         sql """CREATE CATALOG test_paimon_rust_bitmap64_dv PROPERTIES (
                 'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='s3://warehouse/wh',

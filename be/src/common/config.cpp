@@ -82,6 +82,9 @@ DEFINE_Int32(brpc_port, "8060");
 
 DEFINE_Int32(arrow_flight_sql_port, "8050");
 
+// Disable only during rolling upgrades while unsigned FE tickets are still in use.
+DEFINE_Bool(enable_arrow_flight_ticket_signature_check, "true");
+
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DEFINE_Bool(enable_arrow_input_validation, "true");
 
@@ -659,6 +662,9 @@ DEFINE_String(tls_ca_certificate_path, "");
 DEFINE_Int32(tls_cert_refresh_interval_seconds, "3600");
 // Comma-separated excluded server protocols: brpc,thrift,http,arrowflight
 DEFINE_String(tls_excluded_protocols, "");
+// Comma-separated internal TLS client protocols that skip hostname verification.
+// Certificate-chain verification is still required.
+DEFINE_String(tls_client_skip_hostname_verification_protocols, "");
 // Required peer certificate DNS SAN allowlist for private protocols, syntax: brpc=a.com;thrift=b.com.
 // Empty means allow all peers. Once configured, the list acts as an allowlist and only peers whose
 // DNS SAN matches at least one configured entry for that protocol are allowed.
@@ -2201,13 +2207,13 @@ DEFINE_Validator(ann_index_build_min_segment_rows,
 DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
 DEFINE_Validator(ann_index_ivf_max_nlist,
                  [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
-// Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
-// vector and retain their physical rowids. Once such data is written, keep this enabled for
-// subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
-// Downgrading to a version without sparse ANN label support is unsupported. Readers do not
-// check this flag. Scalar distance evaluation returns NULL for empty arrays. ANN TopN ranks
-// indexed vectors only and does not pad LIMIT with empty rows for NULLS FIRST/LAST.
-DEFINE_mBool(enable_ann_index_empty_array, "false");
+// MoW DELETE can fill omitted ANN columns with empty arrays. These rows retain their
+// physical row IDs but have no ANN entry. Readers ignore this flag. Scalar distances
+// return NULL for empty arrays, and ANN TopN ranks only indexed vectors.
+// When upgrading from a version without sparse ANN support, keep this false on all BEs
+// until all FEs and BEs are upgraded. After storing empty arrays, do not downgrade to
+// such versions. Keep this enabled for compaction, index rebuilds and Group Commit WAL replay.
+DEFINE_mBool(enable_ann_index_empty_array, "true");
 
 DEFINE_mBool(enable_wal_tde, "false");
 

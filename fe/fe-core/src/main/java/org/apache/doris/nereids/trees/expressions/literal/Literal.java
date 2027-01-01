@@ -206,12 +206,16 @@ public abstract class Literal extends Expression implements LeafExpression {
             return new NullLiteral(targetType);
         }
         if (getDataType().isNumericType()) {
-            String desc = getStringValue();
-            if (numericOverflow(desc, targetType)) {
-                throw new CastException(String.format("%s can't cast to %s, overflow.", desc, targetType));
-            }
+            checkNumericOverflow(targetType);
         }
         return uncheckedCastTo(targetType, strictCast);
+    }
+
+    protected void checkNumericOverflow(DataType targetType) {
+        String desc = getStringValue();
+        if (numericOverflow(desc, targetType)) {
+            throw new CastException(String.format("%s can't cast to %s, overflow.", desc, targetType));
+        }
     }
 
     protected boolean numericOverflow(String desc, DataType targetType) {

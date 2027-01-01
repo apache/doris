@@ -132,8 +132,31 @@ public class PaimonRustReaderCapabilitiesTest {
                 new DataField(1, "v", DataTypes.INT()), new DataField(2, "seq", DataTypes.INT()),
                 new DataField(3, "seq2", DataTypes.INT()));
         Assertions.assertTrue(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
+        options.remove("fields.seq,seq2.sequence-group");
+        options.put("fields.seq.sequence-group", "v");
+        options.put("fields.seq2.sequence-group", "seq");
+        // The shared aggregate check also serves the writer. Only the expanded read rejects these groups.
+        TableSchema shared = schema(fields, options);
+        Assertions.assertTrue(PaimonRustReaderCapabilities.hasCompatibleAggregates(shared));
+        Assertions.assertFalse(PaimonRustReaderExpansion.compatibleOptions(shared, fields));
+        options.remove("fields.seq2.sequence-group");
         options.put("fields.seq.aggregate-function", "unknown_function");
         Assertions.assertFalse(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
+    }
+
+    @Test
+    public void sequenceListsMustResolveTheSameFieldsInBothReaders() {
+        for (String names : List.of("v,", ",v", "v,,id", " v", "v\001", "v ", "v\u0085", "\u00a0v", "v\u3000")) {
+            Assertions.assertFalse(canExpand(Map.of("sequence.field", names)));
+            for (String key : List.of("fields.v.sequence-group", "partial-update.remove-record-on-sequence-group")) {
+                Map<String, String> options = options("partial-update");
+                options.put(key, names);
+                Assertions.assertFalse(canExpand(options));
+            }
+            Map<String, String> options = options("partial-update");
+            options.put("fields." + names + ".sequence-group", "v");
+            Assertions.assertFalse(canExpand(options));
+        }
     }
 
     @Test
@@ -155,6 +178,12 @@ public class PaimonRustReaderCapabilitiesTest {
         Map<String, String> options = new HashMap<>();
         options.put("merge-engine", engine);
         return options;
+    }
+
+    private static boolean canExpand(Map<String, String> options) {
+        TableSchema schema = schema(List.of(new DataField(0, "id", DataTypes.INT().notNull()),
+                new DataField(1, "v", DataTypes.INT())), options);
+        return PaimonRustReaderExpansion.compatibleOptions(schema, schema.fields());
     }
 
     private static boolean compatible(DataType valueType, Map<String, String> options) {

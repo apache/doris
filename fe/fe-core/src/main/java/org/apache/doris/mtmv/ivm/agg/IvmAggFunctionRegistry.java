@@ -78,9 +78,9 @@ public class IvmAggFunctionRegistry {
      */
     public IvmAggTargetSpec buildTargetSpec(int ordinal, AggregateFunction function, Alias visibleAlias,
             Map<IvmAggColumnKey, Slot> aggColumnPool, List<NamedExpression> hiddenAggOutputs,
-            List<NamedExpression> internalAggOutputs, long minMaxTopK) {
-        return findProcessor(function).buildTargetSpec(ordinal, function, visibleAlias, aggColumnPool,
-                hiddenAggOutputs, internalAggOutputs, minMaxTopK);
+            List<NamedExpression> internalAggOutputs, long minMaxTopK, boolean allowLegacyTypes) {
+        return findProcessor(function, allowLegacyTypes).buildTargetSpec(ordinal, function, visibleAlias,
+                aggColumnPool, hiddenAggOutputs, internalAggOutputs, minMaxTopK);
     }
 
     /**
@@ -149,13 +149,13 @@ public class IvmAggFunctionRegistry {
         return processor;
     }
 
-    private IvmAggFunctionProcessor findProcessor(AggregateFunction function) {
+    private IvmAggFunctionProcessor findProcessor(AggregateFunction function, boolean allowLegacyTypes) {
         if (function.isDistinct()) {
             throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
                     "Aggregate DISTINCT is not supported for IVM: " + function.toSql());
         }
         for (IvmAggFunctionProcessor processor : processors) {
-            if (processor.supportsOriginalFunction(function)) {
+            if (processor.supportsOriginalFunction(function, allowLegacyTypes)) {
                 return processor;
             }
         }
@@ -165,6 +165,11 @@ public class IvmAggFunctionRegistry {
 
     /** Returns the supported function kind for an original aggregate function. */
     public IvmAggFunctionKind kindOf(AggregateFunction function) {
-        return findProcessor(function).handledFunctionKind();
+        return kindOf(function, false);
+    }
+
+    /** Returns the supported function kind for an original aggregate function. */
+    public IvmAggFunctionKind kindOf(AggregateFunction function, boolean allowLegacyTypes) {
+        return findProcessor(function, allowLegacyTypes).handledFunctionKind();
     }
 }

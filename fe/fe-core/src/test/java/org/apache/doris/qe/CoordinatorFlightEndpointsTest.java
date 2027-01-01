@@ -19,6 +19,8 @@ package org.apache.doris.qe;
 
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
@@ -76,7 +78,7 @@ public class CoordinatorFlightEndpointsTest {
     }
 
     @Test
-    public void localResultDoesNotPublishFlightEndpoints() throws Exception {
+    public void localResultDoesNotRequireTokenOrPublishFlightEndpoints() throws Exception {
         Assertions.assertTrue(endpoints(true, true, 2, 8).isEmpty());
     }
 
@@ -84,6 +86,11 @@ public class CoordinatorFlightEndpointsTest {
             int backendCount, int instancesPerBackend) throws Exception {
         ConnectContext context = ConnectContext.forFlight("test-peer-identity");
         if (!local) {
+            Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+            TokenManager tokens = new TokenManager();
+            tokens.replay(List.of(new TokenManager.TokenEntry("T1", "active")), "T1");
+            Mockito.when(env.getTokenManager()).thenReturn(tokens);
+            context.setEnv(env);
             // A query's result stays on the backends; the coordinator registers where to pull it.
             FlightProtocolAdapter.of(context).beforeQuery(context);
         }

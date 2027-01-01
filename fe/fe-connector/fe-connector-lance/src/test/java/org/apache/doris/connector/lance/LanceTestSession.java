@@ -22,7 +22,9 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -33,6 +35,7 @@ final class LanceTestSession implements ConnectorSession {
     private final String timeZone;
     private final boolean liveStatement;
     private final Map<String, Object> memo = new HashMap<>();
+    private final Set<String> planningKeys = new HashSet<>();
     private final Map<String, String> sessionProperties = new HashMap<>();
     private int beExecVersion = Integer.MAX_VALUE;
     private int loads;
@@ -106,6 +109,19 @@ final class LanceTestSession implements ConnectorSession {
                     memo.put(key, value);
                 }
                 return (T) value;
+            }
+
+            @Override
+            public <T> T computeIfAbsentForPlanning(String key, Supplier<T> loader) {
+                T value = computeIfAbsent(key, loader);
+                planningKeys.add(key);
+                return value;
+            }
+
+            @Override
+            public void endPlanning() {
+                planningKeys.forEach(memo::remove);
+                planningKeys.clear();
             }
         };
     }

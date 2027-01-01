@@ -46,7 +46,7 @@ suite("test_cloud_cluster") {
     println("the be unique id is " + beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
@@ -88,6 +88,7 @@ suite("test_cloud_cluster") {
     sql "use @regression_cluster_name1"
     sql "create database if not exists test_jdbc_url_db"
     sql "use test_jdbc_url_db"
+    sql "drop table if exists test_table"
     sql """
         CREATE TABLE test_table (
             class INT,
@@ -108,8 +109,8 @@ suite("test_cloud_cluster") {
     String newUrl = "jdbc:mysql://" + feEndPoint + "/" + "test_jdbc_url_db@regression_cluster_name0";
     println("newurl " + newUrl);
 
-    String user = "root";
-    String password = "";
+    String user = context.config.jdbcUser;
+    String password = context.config.jdbcPassword;
     def jdbcUrlWithTls = { String url ->
         if (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) {
             return Config.buildTlsJdbcUrl(url,
@@ -174,42 +175,20 @@ suite("test_cloud_cluster") {
         assertTrue(false);
     }
 
-    def executeMySQLCommand = { String command ->
-        try {
-            String line;
-            StringBuilder errMsg = new StringBuilder();
-            StringBuilder msg = new StringBuilder();
-            Process p = Runtime.getRuntime().exec(new String[]{"/bin/bash", "-c", command});
-
-            BufferedReader errInput = new BufferedReader(new InputStreamReader(p.getErrorStream()));
-            while ((line = errInput.readLine()) != null) {
-                errMsg.append(line);
-            }
-            assert errMsg.length() == 0: "error occurred!" + errMsg.toString();
-            errInput.close();
-
-            BufferedReader input = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            while ((line = input.readLine()) != null) {
-                msg.append(line);
-            }
-            println "msg: " + msg.toString()
-            assert msg.toString().contains("666888"): "error occurred!" + errMsg.toString();
-            input.close();
-        } catch (IOException e) {
-            e.printStackTrace();
-        }
+    def executeMySQLCommand = { String database, String statement ->
+        def endpoint = new URI(jdbcUrl.substring("jdbc:".length()))
+        def client = new ProcessBuilder("mysql", "-u", user, "-h", endpoint.host,
+                "-P", endpoint.port.toString(), "-D", database, "-e", statement)
+        client.environment().put("MYSQL_PWD", password ?: "")
+        def process = client.start()
+        def output = new StringBuffer()
+        def errors = new StringBuffer()
+        process.waitForProcessOutput(output, errors)
+        assert process.exitValue() == 0 && errors.length() == 0 : errors.toString()
+        assert output.toString().contains("666888") : "Missing row for " + database
     }
 
-    String jdbcUrlConfig = context.config.jdbcUrl;
-    String tempString = jdbcUrlConfig.substring(jdbcUrlConfig.indexOf("jdbc:mysql://") + 13);
-    String mysqlHost = tempString.substring(0, tempString.indexOf(":"));
-    String mysqlPort = tempString.substring(tempString.indexOf(":") + 1, tempString.indexOf("/"));
-    String cmd1 = "mysql -uroot -h" + mysqlHost + " -P" + mysqlPort + " -Dtest_jdbc_url_db@regression_cluster_name0 " + " -e \" select * from test_table \"";
-    executeMySQLCommand(cmd1);
-    String cmd2 = "mysql -uroot -h" + mysqlHost + " -P" + mysqlPort + " -D@regression_cluster_name0 " + " -e \" use test_jdbc_url_db; select * from test_table \"";
-    executeMySQLCommand(cmd2);
-    sql """
-        drop table if exists test_table
-    """
+    executeMySQLCommand("test_jdbc_url_db@regression_cluster_name0", "select * from test_table")
+    executeMySQLCommand("@regression_cluster_name0", "use test_jdbc_url_db; select * from test_table")
     }
 }

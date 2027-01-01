@@ -29,7 +29,9 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.persist.RecoverInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.GlobalVariable;
@@ -994,6 +996,15 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 }
             }
 
+            // Advance SQL revisions and clear stale sorted-partition ranges BEFORE exposing the
+            // recovered table so concurrent planners immediately observe post-recovery revisions
+            // and keep any fresh ranges populated after table.writeUnlock().
+            FullTableName recoveredFullName = new FullTableName(
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), table.getName());
+            Env.getCurrentEnv().invalidateSqlMetadataVersionsAboutTable(table.getId(), recoveredFullName);
+            if (table.getType() == TableType.OLAP) {
+                Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutTable(table.getId(), recoveredFullName);
+            }
             db.registerTable(table);
             if (isReplay) {
                 iterator.remove();

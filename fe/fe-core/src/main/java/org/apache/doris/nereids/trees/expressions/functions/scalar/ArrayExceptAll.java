@@ -56,6 +56,13 @@ public class ArrayExceptAll extends ScalarFunction implements ExplicitlyCastable
         return new ArrayExceptAll(getFunctionParams(children));
     }
 
+    /**
+     * Returns whether {@code array_except_all} supports elements of the given data type.
+     */
+    public static boolean supportsElementType(DataType itemType) {
+        return ArrayFunctionUtils.isSupportedByArrayEqualityFunctions(itemType);
+    }
+
     @Override
     public void checkLegalityBeforeTypeCoercion() {
         for (Expression argument : getArguments()) {
@@ -64,7 +71,7 @@ public class ArrayExceptAll extends ScalarFunction implements ExplicitlyCastable
                 continue;
             }
             DataType itemType = ((ArrayType) argumentType).getItemType();
-            if (!ArrayFunctionUtils.isSupportedByArrayEqualityFunctions(itemType)) {
+            if (!supportsElementType(itemType)) {
                 throw new AnalysisException("array_except_all does not support element type " + itemType.toSql());
             }
         }

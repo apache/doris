@@ -236,7 +236,7 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*  cos_url  */
     def cos_repoName1 = "${objPrefix}_repo_cos_prefix_1"
     // url is : cos://bucket/prefix/
-    createRepository("${cos_repoName1}", "cos.endpoint", s3_endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "true", "cos://${bucket}/test_" + System.currentTimeMillis())
+    createRepository("${cos_repoName1}", "cos.endpoint", s3_endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "false", "cos://${bucket}/test_" + System.currentTimeMillis())
 
     def cosDbName1 = currentDBName + "${objPrefix}_cos_1"
     createDBAndTbl("${cosDbName1}")

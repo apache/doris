@@ -111,6 +111,19 @@ suite('test_ms_alter_obj_info', 'p0, docker') {
                     assertTrue(json.code.equalsIgnoreCase("OK"))
         }
 
+        // Register the node in this instance before using its cloud_unique_id.
+        def node = [cloud_unique_id: cloudUniqueId, ip: "127.0.0.1", heartbeat_port: 9050]
+        def computeGroup = [type: "COMPUTE", cluster_name: "compute_name_1", cluster_id: "compute_id_1", nodes: [node]]
+        httpTest {
+            endpoint msHttpPort
+            uri "/MetaService/http/add_cluster?token=${token}"
+            body jsonOutput.toJson([instance_id: instance_id, cluster: computeGroup])
+            check { respCode, body ->
+                assertEquals(200, respCode)
+                assertEquals("OK", parseJson(body).code)
+            }
+        }
+
         def json
         get_instance_api.call(msHttpPort, instance_id) {
             respCode, body ->

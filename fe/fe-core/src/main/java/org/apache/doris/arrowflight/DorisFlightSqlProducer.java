@@ -30,6 +30,7 @@ import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.UploadDeadlin
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.IncrWindowNotReadyException;
 import org.apache.doris.common.Status;
@@ -46,6 +47,7 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.tls.server.TlsProtocolSet;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -115,8 +117,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -180,6 +180,14 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         // Keep the info code registered even without a manifest: SqlInfoBuilder rejects unknown codes.
         sqlInfoBuilder.withFlightSqlServerArrowVersion(
                 arrowVersion == null || arrowVersion.isEmpty() ? "unknown" : arrowVersion);
+    }
+
+    public static Location createAdvertisedLocation(String host, int port) {
+        if (Config.enable_tls
+                && TlsProtocolSet.isProtocolIncluded(TlsProtocolSet.Protocol.ARROWFLIGHT)) {
+            return Location.forGrpcTls(host, port);
+        }
+        return Location.forGrpcInsecure(host, port);
     }
 
     private static ByteBuffer serializeMetadata(final Schema schema) {
@@ -334,14 +342,17 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                                 .toRuntimeException();
                     }
 
+                    Env env = connectContext.getEnv();
+                    FlightTicketSigner signer = new FlightTicketSigner(env.getTokenManager().getSnapshot(),
+                            env.getClusterId(), System.currentTimeMillis(),
+                            Config.arrow_flight_ticket_lifetime_seconds);
                     List<FlightEndpoint> endpoints = Lists.newArrayList();
                     for (FlightSqlEndpointsLocation endpointLoc : connectContext.getFlightSqlEndpointsLocations()) {
                         TUniqueId tid = endpointLoc.getFinstId();
-                        // Ticket contains the IP and Brpc Port of the Doris BE node where the query result is located.
-                        final ByteString handle = ByteString.copyFromUtf8(
-                                DebugUtil.printId(tid) + "&" + endpointLoc.getResultInternalServiceAddr().hostname + "&"
-                                        + endpointLoc.getResultInternalServiceAddr().port + "&"
-                                        + Base64.getEncoder().encodeToString(query.getBytes(StandardCharsets.UTF_8)));
+                        String ticketBody = DebugUtil.printId(tid) + "&"
+                                + endpointLoc.getResultInternalServiceAddr().hostname + "&"
+                                + endpointLoc.getResultInternalServiceAddr().port;
+                        final ByteString handle = ByteString.copyFromUtf8(signer.sign(ticketBody));
                         TicketStatementQuery ticketStatement = TicketStatementQuery.newBuilder()
                                 .setStatementHandle(handle).build();
                         Ticket ticket = new Ticket(Any.pack(ticketStatement).toByteArray());
@@ -356,14 +367,14 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                             // If it is different from the Doris BE node randomly routed by nginx,
                             // data forwarding needs to be done inside the Doris BE node.
                             if (endpointLoc.getResultPublicAccessAddr().isSetPort()) {
-                                location = Location.forGrpcInsecure(endpointLoc.getResultPublicAccessAddr().hostname,
+                                location = createAdvertisedLocation(endpointLoc.getResultPublicAccessAddr().hostname,
                                         endpointLoc.getResultPublicAccessAddr().port);
                             } else {
-                                location = Location.forGrpcInsecure(endpointLoc.getResultPublicAccessAddr().hostname,
+                                location = createAdvertisedLocation(endpointLoc.getResultPublicAccessAddr().hostname,
                                         endpointLoc.getResultFlightServerAddr().port);
                             }
                         } else {
-                            location = Location.forGrpcInsecure(endpointLoc.getResultFlightServerAddr().hostname,
+                            location = createAdvertisedLocation(endpointLoc.getResultFlightServerAddr().hostname,
                                     endpointLoc.getResultFlightServerAddr().port);
                         }
                         // By default, the query results of all BE nodes will be aggregated to one BE node.

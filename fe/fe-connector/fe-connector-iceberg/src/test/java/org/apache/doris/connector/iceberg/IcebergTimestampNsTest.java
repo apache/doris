@@ -21,9 +21,15 @@ import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 
+import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
@@ -32,17 +38,136 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
 public class IcebergTimestampNsTest {
+    @Test
+    public void identitySetPredicatesPlanExactlyTheMatchingFiles() throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampNanoType.withoutZone()));
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db"));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("ts").build();
+        Table table = catalog.createTable(TableIdentifier.of("db", "ns_sets"), schema, spec,
+                Collections.singletonMap("format-version", "3"));
+        long modern = 1704164645123456789L;
+        List<Long> values = List.of(-1L, 0L, 1L, 2L, 1000L, modern, modern + 1, Long.MAX_VALUE);
+        AppendFiles append = table.newAppend();
+        for (long nanos : values) {
+            PartitionData partition = new PartitionData(spec.partitionType());
+            partition.set(0, nanos);
+            append.appendFile(DataFiles.builder(spec).withPath("memory://data/" + nanos + ".parquet")
+                    .withPartition(partition).withFileSizeInBytes(100).withRecordCount(1).build());
+        }
+        append.commit();
+        ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+        ConnectorColumnRef column = new ConnectorColumnRef("ts", type);
+        for (IcebergPredicateConverter.Mode mode : IcebergPredicateConverter.Mode.values()) {
+            IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
+                    table, table.schema(), ZoneId.of("Asia/Shanghai"), mode);
+            // Strict inequalities must distinguish adjacent nanoseconds on either side of the epoch.
+            ConnectorLiteral negative = new ConnectorLiteral(type, "1969-12-31 23:59:59.999999999");
+            ConnectorLiteral positive = new ConnectorLiteral(type, "1970-01-01 00:00:00.000000001");
+            Assertions.assertEquals(List.of(-1L, 0L), plannedNanos(table, converter.convert(
+                    new ConnectorComparison(ConnectorComparison.Operator.LT, column, positive))));
+            Assertions.assertEquals(values.subList(1, values.size()), plannedNanos(table, converter.convert(
+                    new ConnectorComparison(ConnectorComparison.Operator.GT, column, negative))));
+            for (List<Long> wanted : List.of(List.of(1L, 2L), List.of(-1L, modern, modern + 1, Long.MAX_VALUE))) {
+                List<ConnectorExpression> literals = new ArrayList<>();
+                for (long nanos : wanted) {
+                    LocalDateTime value = LocalDateTime.ofEpochSecond(Math.floorDiv(nanos, 1_000_000_000L),
+                            (int) Math.floorMod(nanos, 1_000_000_000L), ZoneOffset.UTC);
+                    literals.add(new ConnectorLiteral(type, value.toString()));
+                }
+                Assertions.assertEquals(wanted, plannedNanos(table,
+                        converter.convert(new ConnectorIn(column, literals, false))));
+                if (mode != IcebergPredicateConverter.Mode.CONFLICT) {
+                    List<Long> others = new ArrayList<>(values);
+                    others.removeAll(wanted);
+                    Assertions.assertEquals(others, plannedNanos(table,
+                            converter.convert(new ConnectorIn(column, literals, true))));
+                }
+            }
+        }
+
+        // Removing the identity transform does not rewrite the original data files.
+        table.updateSpec().removeField("ts").commit();
+        table.refresh();
+        IcebergPredicateConverter scan = IcebergPredicateConverter.forTable(
+                table, table.schema(), ZoneOffset.UTC, IcebergPredicateConverter.Mode.SCAN);
+        List<ConnectorExpression> options = new ArrayList<>();
+        for (int nanos = 0; nanos < 2048; nanos++) {
+            options.add(new ConnectorLiteral(type, LocalDateTime.ofEpochSecond(0, nanos, ZoneOffset.UTC)));
+        }
+        ConnectorIn in = new ConnectorIn(column, options, false);
+        Assertions.assertEquals(List.of(0L, 1L, 2L, 1000L), plannedNanos(table, scan.convert(in)));
+        Assertions.assertEquals(List.of(-1L, modern, modern + 1, Long.MAX_VALUE),
+                plannedNanos(table, scan.convert(new ConnectorNot(in))));
+
+        Table days = catalog.createTable(TableIdentifier.of("db", "days"), schema,
+                PartitionSpec.builderFor(schema).day("ts").build(), Collections.singletonMap("format-version", "3"));
+        IcebergPredicateConverter dayScan = IcebergPredicateConverter.forTable(
+                days, days.schema(), ZoneOffset.UTC, IcebergPredicateConverter.Mode.SCAN);
+        Assertions.assertEquals(Expression.Operation.IN, dayScan.convert(in).get(0).op());
+    }
+
+    @Test
+    public void writeFiltersSurviveIdentityAddedAfterPlanning() throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampNanoType.withoutZone()));
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db"));
+        Table table = catalog.createTable(TableIdentifier.of("db", "evolved"), schema, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "3"));
+        ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+        ConnectorIn in = new ConnectorIn(new ConnectorColumnRef("ts", type), List.of(
+                new ConnectorLiteral(type, "1970-01-01 00:00:00.000000001"),
+                new ConnectorLiteral(type, "1970-01-01 00:00:00.000000002")), false);
+        List<Expression> conflict = IcebergPredicateConverter.forTable(table, table.schema(), ZoneOffset.UTC,
+                IcebergPredicateConverter.Mode.CONFLICT).convert(in);
+        List<Expression> rewrite = IcebergPredicateConverter.forTable(table, table.schema(), ZoneOffset.UTC,
+                IcebergPredicateConverter.Mode.REWRITE).convert(in);
+
+        // A commit retry can see files that use a spec absent when the filter was built.
+        table.updateSpec().addField("ts").commit();
+        PartitionSpec spec = table.spec();
+        AppendFiles append = table.newAppend();
+        for (long nanos : List.of(1L, 1000L)) {
+            PartitionData partition = new PartitionData(spec.partitionType());
+            partition.set(0, nanos);
+            append.appendFile(DataFiles.builder(spec).withPath("memory://data/" + nanos + ".parquet")
+                    .withPartition(partition).withFileSizeInBytes(100).withRecordCount(1).build());
+        }
+        append.commit();
+        table.updateSpec().removeField("ts").commit();
+        Assertions.assertAll(
+                () -> Assertions.assertEquals(List.of(1L), plannedNanos(table, conflict)),
+                () -> Assertions.assertEquals(List.of(1L), plannedNanos(table, rewrite)));
+    }
+
+    private static List<Long> plannedNanos(Table table, List<Expression> filters) throws Exception {
+        Assertions.assertEquals(1, filters.size());
+        List<Long> result = new ArrayList<>();
+        try (CloseableIterable<FileScanTask> tasks = table.newScan().filter(filters.get(0)).planFiles()) {
+            for (FileScanTask task : tasks) {
+                result.add(task.file().partition().get(0, Long.class));
+            }
+        }
+        Collections.sort(result);
+        return result;
+    }
+
     @Test
     public void droppedHistoricalPartitionSourceDoesNotBreakMetadata() {
         InMemoryCatalog catalog = new InMemoryCatalog();

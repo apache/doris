@@ -219,16 +219,37 @@ public class PaimonPredicateConverterTest {
     }
 
     @Test
-    public void nanosecondTimestampComparisonsRemainResidual() {
-        RowType rowType = RowType.builder().field("ts", DataTypes.TIMESTAMP(9)).build();
-        LocalDateTime stored = LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123_456_789);
-        LocalDateTime visible = stored.withNano(123_456_000);
-        Assertions.assertNotEquals(Timestamp.fromLocalDateTime(stored), Timestamp.fromLocalDateTime(visible));
-        for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
-            ConnectorComparison comparison = new ConnectorComparison(operator,
-                    new ConnectorColumnRef("ts", ANY), new ConnectorLiteral(ANY, visible));
-            Assertions.assertTrue(new PaimonPredicateConverter(rowType).convert(comparison).isEmpty(),
-                    "sub-microsecond source values must be compared after Doris truncation: " + operator);
+    public void nanosecondTimestampComparisonsRetainEveryDigit() {
+        ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+        ConnectorColumnRef ts = new ConnectorColumnRef("ts", type);
+        ConnectorLiteral first = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456789");
+        ConnectorLiteral second = new ConnectorLiteral(type, "2024-01-01 00:00:00.123456788");
+        ConnectorComparison partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("part", ANY), ConnectorLiteral.ofInt(1));
+        for (int precision : new int[] {7, 8, 9}) {
+            RowType rowType = RowType.builder().field("part", DataTypes.INT())
+                    .field("ts", DataTypes.TIMESTAMP(precision)).build();
+            PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+            ConnectorLiteral typed = new ConnectorLiteral(type, LocalDateTime.of(2024, 1, 1, 0, 0, 0, 123456789));
+            for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
+                LeafPredicate leaf = (LeafPredicate) single(converter.convert(
+                        new ConnectorComparison(operator, ts, typed)));
+                Assertions.assertEquals(Timestamp.fromLocalDateTime((LocalDateTime) typed.getValue()),
+                        leaf.literals().get(0));
+            }
+            for (boolean negated : new boolean[] {false, true}) {
+                ConnectorIn in = new ConnectorIn(ts, Arrays.asList(first, second), negated);
+                Predicate exact = single(converter.convert(in));
+                Assertions.assertEquals(!negated, exact.test(GenericRow.of(1, Timestamp.fromLocalDateTime(
+                        (LocalDateTime) typed.getValue()))));
+                Assertions.assertEquals(negated, exact.test(GenericRow.of(1, Timestamp.fromEpochMillis(0, 1))));
+                PaimonPredicateConverter repair = new PaimonPredicateConverter(rowType, true);
+                Assertions.assertTrue(repair.convert(in).isEmpty());
+                Predicate pushed = single(repair.convert(new ConnectorAnd(Arrays.asList(partition, in))));
+                Assertions.assertTrue(pushed.test(GenericRow.of(1, null)));
+                Assertions.assertFalse(pushed.test(GenericRow.of(0, null)));
+                Assertions.assertTrue(repair.convert(new ConnectorOr(Arrays.asList(partition, in))).isEmpty());
+            }
         }
     }
 

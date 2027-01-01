@@ -33,7 +33,6 @@
 #include <vector>
 
 #include "cloud/cloud_cluster_info.h"
-#include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_ms_rpc_rate_limit_services.h"
 #include "cloud/cloud_ms_rpc_rate_limiters.h"
 #include "cloud/cloud_storage_engine.h"
@@ -454,7 +453,11 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     if (config::is_cloud_mode()) {
         std::cout << "start BE in cloud mode, cloud_unique_id: " << config::cloud_unique_id
                   << ", meta_service_endpoint: " << config::meta_service_endpoint << std::endl;
-        _storage_engine = std::make_unique<CloudStorageEngine>(options);
+        auto cloud_engine = std::make_unique<CloudStorageEngine>(options);
+        // Wire both RPC services before open() or any background worker can use the meta manager.
+        _ms_rpc_rate_limit_services = std::make_unique<MSRpcRateLimitServices>();
+        _ms_rpc_rate_limit_services->bind_and_sync_storage_vault(*cloud_engine);
+        _storage_engine = std::move(cloud_engine);
     } else {
         std::cout << "start BE in local mode" << std::endl;
         _storage_engine = std::make_unique<StorageEngine>(options);
@@ -488,16 +491,8 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
         // Start cluster info background worker for compaction read-write separation
         static_cast<CloudClusterInfo*>(_cluster_info)->start_bg_worker();
 
-        // Initialize MS RPC rate limiters and table-level backpressure handling.
-        _ms_rpc_rate_limit_services = std::make_unique<MSRpcRateLimitServices>();
-        static_cast<CloudStorageEngine*>(_storage_engine.get())
-                ->meta_mgr()
-                .set_host_level_ms_rpc_rate_limiters(
-                        _ms_rpc_rate_limit_services->host_level_ms_rpc_rate_limiters());
-        static_cast<CloudStorageEngine*>(_storage_engine.get())
-                ->meta_mgr()
-                .set_ms_backpressure_handler(
-                        _ms_rpc_rate_limit_services->ms_backpressure_handler());
+        // Publish before open(), but keep worker creation at its original startup phase.
+        _ms_rpc_rate_limit_services->start_background_threads();
     }
 
     _index_policy_mgr = new IndexPolicyMgr();

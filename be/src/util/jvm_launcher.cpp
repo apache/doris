@@ -251,6 +251,12 @@ std::vector<std::string> JvmLauncher::_build_options() {
         options.push_back(factory_prefix +
                           "org.apache.doris.jni.bootstrap.DorisForkJoinWorkerThreadFactory");
     }
+    constexpr std::string_view security_manager_key = "-Djava.security.manager";
+    if (std::ranges::none_of(options, [&](const std::string& option) {
+            return option == security_manager_key || option.starts_with("-Djava.security.manager=");
+        })) {
+        options.emplace_back("-Djava.security.manager=allow");
+    }
     for (const auto& package : {"java.lang", "java.net", "java.util.concurrent"}) {
         const auto open = fmt::format("--add-opens=java.base/{}=ALL-UNNAMED", package);
         // start_be.sh already adds these; avoid repeating its exact module-open options.

@@ -166,27 +166,45 @@ Status cast_typed_variant_to_string(RuntimeState* state, const ColumnVariantV2& 
     const auto& typed = assert_cast<const ColumnNullable&>(source.typed_column());
     const PrimitiveType source_primitive = source.typed_type()->get_primitive_type();
     const NullMap& inner_nulls = typed.get_null_map_data();
-    if (is_string_type(source_primitive) && !typed.has_null()) {
-        // The physical payload already has the requested representation. An inner null is a
-        // Variant null and must still stringify as literal "null".
-        return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
-    }
-
-    const DataTypePtr string_type = std::make_shared<DataTypeString>();
-    size_t concrete_rows = 0;
-    for (size_t row = 0; row < rows; ++row) {
-        if (inner_nulls[row] == 0 && (forced_nulls.empty() || forced_nulls[row] == 0)) {
-            ++concrete_rows;
-        }
-    }
-    if (concrete_rows == rows) {
-        return cast_variant_values_to_scalar(state, source, string_type, rows, {}, output);
-    }
-
     ColumnPtr concrete;
-    if (concrete_rows != 0) {
-        RETURN_IF_ERROR(cast_variant_values_to_scalar(state, source, string_type, rows,
-                                                      forced_nulls, &concrete));
+    if (is_string_type(source_primitive)) {
+        if (!typed.has_null()) {
+            return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
+        }
+        // Only visible Variant nulls need the literal "null". A matching SQL mask
+        // can reuse the bytes unless filtering left excess capacity or hidden data.
+        const auto& strings = assert_cast<const ColumnString&>(typed.get_nested_column());
+        const auto compact = [](const auto& buffer, size_t count) {
+            return buffer.allocated_bytes() <=
+                   std::max<size_t>(4096, buffer.allocated_bytes_for_elements(count));
+        };
+        bool reuse = std::ranges::equal(inner_nulls, forced_nulls) &&
+                     compact(strings.get_offsets(), rows) &&
+                     compact(strings.get_chars(), std::max(rows, strings.get_chars().size()));
+        for (size_t row = 0; reuse && row < rows; ++row) {
+            reuse = !inner_nulls[row] || strings.get_data_at(row).size == 0;
+        }
+        if (reuse) {
+            *output = typed.get_ptr();
+            return Status::OK();
+        }
+        concrete = typed.get_ptr();
+    } else {
+        const DataTypePtr string_type = std::make_shared<DataTypeString>();
+        size_t concrete_rows = 0;
+        for (size_t row = 0; row < rows; ++row) {
+            if (inner_nulls[row] == 0 && (forced_nulls.empty() || forced_nulls[row] == 0)) {
+                ++concrete_rows;
+            }
+        }
+        if (concrete_rows == rows) {
+            return cast_variant_values_to_scalar(state, source, string_type, rows, {}, output);
+        }
+
+        if (concrete_rows != 0) {
+            RETURN_IF_ERROR(cast_variant_values_to_scalar(state, source, string_type, rows,
+                                                          forced_nulls, &concrete));
+        }
     }
     const ColumnNullable* converted =
             concrete ? &assert_cast<const ColumnNullable&>(*concrete) : nullptr;

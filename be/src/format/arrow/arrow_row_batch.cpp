@@ -72,7 +72,8 @@ Status register_arrow_variant_extension() {
 // NOLINTNEXTLINE(readability-function-size)
 Status DorisArrowSchemaConvertor::convert_to_arrow_type(
         const DataTypePtr& origin_type, std::shared_ptr<arrow::DataType>* result) const {
-    auto type = get_serialized_type(origin_type);
+    // Arrow fields carry nullability separately. Resolve the serialized type on the bare AGG_STATE.
+    const auto type = get_serialized_type(remove_nullable(origin_type));
     switch (type->get_primitive_type()) {
     case TYPE_NULL:
         *result = arrow::null();

@@ -146,16 +146,16 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
         s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", "false");
         s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "s3.region", "false");
         s3_tvf("http://${bucket}.${authority}", "", "cos.access_key", "cos.secret_key", "region", "false");
-        s3_tvf("http://${bucket}.${authority}", "", "s3.access_key", "s3.secret_key", "region", "false");
         s3_tvf("http://${bucket}.${authority}", "cos.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
         s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
-        s3_tvf("http://${authority}/${bucket}", "", "s3.access_key", "s3.secret_key", "region", "true");
+        // New COS buckets use virtual-hosted requests. AWS covers path-style requests.
+        s3_tvf("https://${bucket}.${authority}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
         shouldFail {
             s3_tvf("http://${authority}/${bucket}", "", "s3.access_key", "s3.secret_key", "region", "false");
         }
 
         s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
-        s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "s3.region", "true");
+        s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "s3.region", "false");
         s3_tvf("s3://${bucket}", "AWS_ENDPOINT", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "region", "false");
         s3_tvf("s3://${bucket}", "AWS_ENDPOINT", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "s3.region", "false");
         s3_tvf("s3://${bucket}", "AWS_ENDPOINT", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_REGION", "false");
@@ -163,7 +163,6 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
         s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key", "AWS_SECRET_KEY", "region", "false");
         s3_tvf("s3://${bucket}", "cos.endpoint", "cos.access_key", "cos.secret_key", "cos.region", "false");
         s3_tvf("s3://${bucket}", "s3.endpoint", "cos.access_key", "cos.secret_key", "cos.region", "false");
-        s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
         s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key", "s3.secret_key", "region", "false");
 
     } finally {

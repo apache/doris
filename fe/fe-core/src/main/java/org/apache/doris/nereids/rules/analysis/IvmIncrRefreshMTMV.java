@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.common.Config;
 import org.apache.doris.mtmv.ivm.IvmDeltaRewriteHelper;
 import org.apache.doris.mtmv.ivm.IvmDeltaRewriter;
 import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
@@ -27,7 +28,10 @@ import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
@@ -41,7 +45,9 @@ import com.google.common.collect.ImmutableList;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 /**
  * Rewrites an internal IVM refresh INSERT query into the incremental delta query.
@@ -65,6 +71,9 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
         Plan rewritten = rewriteIncrementalPlan(plan, rewriteResult, context,
                 jobContext.getCascadesContext().getConnectContext());
         CloudTableStreamReadStateHook.installReadStates(rewritten);
+        if (Config.isCloudMode() && !context.isDryRun() && rewriteResult.canPruneApplyMvPartitions()) {
+            rewritten = IvmDeltaRewriter.pruneApplyMvPartitions(rewritten, context.getMtmv());
+        }
         rewriteResult.setIncrRefreshRewritten(true);
         return rewritten;
     }
@@ -72,8 +81,10 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
     private Plan rewriteIncrementalPlan(Plan plan, IvmRewriteResult rewriteResult,
             IvmRewriteContext rewriteContext, ConnectContext connectContext) {
         if (rewriteContext.isDryRun()) {
+            LogicalResultSink<?> resultSink = (LogicalResultSink<?>) plan;
             Plan rewritten = newDeltaRewriter().generateIncrRefreshPlan(
-                    plan.child(0), rewriteResult, rewriteContext, connectContext);
+                    resultSink.child(), rewriteResult, rewriteContext, connectContext,
+                    extractResultSinkColumnMapping(resultSink));
             Optional<IvmDryRunLimit> dryRunLimit = rewriteContext.getDryRunLimit();
             if (dryRunLimit.isPresent()) {
                 IvmDryRunLimit limit = dryRunLimit.get();
@@ -96,6 +107,20 @@ public class IvmIncrRefreshMTMV implements CustomRewriter {
                 sink.getOutputExprs(), rewrittenSinkChild.getOutput(), "sink");
         return sink.withOutputExprs(reboundOutputExprs)
                 .withChildren(Collections.singletonList(rewrittenSinkChild));
+    }
+
+    private Map<String, Expression> extractResultSinkColumnMapping(LogicalResultSink<?> resultSink) {
+        List<Slot> childOutputs = resultSink.child().getOutput();
+        Map<String, Expression> mapping = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (NamedExpression sinkOutput : resultSink.getOutputExprs()) {
+            Slot matched = IvmDeltaRewriteHelper.INSTANCE.findSlotByExprId(childOutputs, sinkOutput.toSlot());
+            if (matched != null) {
+                mapping.putIfAbsent(sinkOutput.getName(), matched);
+            } else if (sinkOutput instanceof Alias) {
+                mapping.putIfAbsent(sinkOutput.getName(), ((Alias) sinkOutput).child());
+            }
+        }
+        return mapping;
     }
 
     protected IvmDeltaRewriter newDeltaRewriter() {

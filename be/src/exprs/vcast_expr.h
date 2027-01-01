@@ -46,7 +46,11 @@ public:
 #endif
     VCastExpr(const TExprNode& node)
             : VExpr(node), _is_strict_cast(node.__isset.is_strict_cast && node.is_strict_cast) {}
+    VCastExpr(CloneNodeTag tag, const VCastExpr& source)
+            : VExpr(tag, source), _is_strict_cast(source._is_strict_cast) {}
     ~VCastExpr() override = default;
+
+    bool is_strict_cast() const { return _is_strict_cast; }
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override;
     Status prepare(RuntimeState* state, const RowDescriptor& desc, VExprContext* context) override;
@@ -61,7 +65,7 @@ public:
     virtual std::string cast_name() const { return "CAST"; }
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = VCastExpr::create_shared(clone_texpr_node());
+        *cloned_expr = VCastExpr::create_shared(CloneNodeTag {}, *this);
         return Status::OK();
     }
 
@@ -76,9 +80,8 @@ public:
     }
 
 protected:
-    using CastExecutor =
-            std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
-                                 ColumnWithTypeAndName&, size_t, const NullMap::value_type*)>;
+    using CastExecutor = std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
+                                              ColumnWithTypeAndName&, size_t)>;
     Status execute_cast(RuntimeState* state, const ColumnWithTypeAndName& source,
                         const DataTypePtr& result_type, size_t rows,
                         ColumnPtr& result_column) const;

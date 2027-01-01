@@ -59,7 +59,7 @@ suite("docs/data-operate/import/import-way/insert-into-manual.md") {
             CREATE TABLE IF NOT EXISTS tbl2 LIKE empty_tbl;
         """
         sql "INSERT INTO tbl1 SELECT * FROM empty_tbl;"
-        sql "CLEAN LABEL FROM ${curDbName}"
+        sql "CLEAN LABEL my_label1 FROM ${curDbName}"
         multi_sql """
             INSERT INTO tbl1 SELECT * FROM tbl2;
             INSERT INTO tbl1 WITH LABEL my_label1 SELECT * FROM tbl2;

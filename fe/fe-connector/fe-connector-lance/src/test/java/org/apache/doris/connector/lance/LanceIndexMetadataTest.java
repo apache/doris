@@ -40,7 +40,7 @@ class LanceIndexMetadataTest {
             throw new IllegalArgumentException("ArrowSchema conversion error");
         }, () -> {
             discoveries.incrementAndGet();
-            return Collections.emptyList();
+            return new LanceDatasetIndexDiscovery(Collections.emptyList(), false);
         }, 7, new LanceMetadataMetrics().start(Operation.METADATA_READ));
         Assertions.assertFalse(metadata.canPlanIndexSegments());
         Assertions.assertFalse(metadata.getLanceFieldId("id").isPresent());
@@ -50,7 +50,8 @@ class LanceIndexMetadataTest {
         Assertions.assertEquals("another failure", Assertions.assertThrows(IllegalArgumentException.class,
                 () -> LanceIndexMetadata.read(() -> {
                     throw new IllegalArgumentException("another failure");
-                }, Collections::emptyList, 7, new LanceMetadataMetrics().start(Operation.METADATA_READ)))
+                }, () -> new LanceDatasetIndexDiscovery(Collections.emptyList(), false), 7,
+                        new LanceMetadataMetrics().start(Operation.METADATA_READ)))
                 .getMessage());
     }
 
@@ -71,7 +72,7 @@ class LanceIndexMetadataTest {
         try (LanceMetadataMetrics.Timer timer = metrics.start(Operation.METADATA_READ)) {
             LanceIndexMetadata.read(() -> {
                 throw new IllegalArgumentException("ArrowSchema conversion error");
-            }, Collections::emptyList, 7, timer);
+            }, () -> new LanceDatasetIndexDiscovery(Collections.emptyList(), false), 7, timer);
             timer.succeeded();
         }
         Map<String, String> values = metrics.drain();

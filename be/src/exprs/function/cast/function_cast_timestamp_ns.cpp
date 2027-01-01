@@ -48,10 +48,9 @@ WrapperType create_timestamp_ns_wrapper(const CastOptions& options, const DataTy
     }
 
     return [cast_to_timestamp_ns](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                                  ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                  const NullMap::value_type* null_map = nullptr) {
+                                  ColumnWithTypeAndName& target_column, size_t input_rows_count) {
         return cast_to_timestamp_ns->execute_impl(state, source_column, target_column,
-                                                  input_rows_count, null_map);
+                                                  input_rows_count);
     };
 }
 

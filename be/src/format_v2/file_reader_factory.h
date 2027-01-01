@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 
+#include "format_v2/file_format.h"
 #include "format_v2/file_reader.h"
 namespace doris {
 class SlotDescriptor;
@@ -29,8 +30,6 @@ namespace doris::format {
 namespace parquet {
 class ParquetProfileCache;
 }
-// Schema dialect is mutually exclusive; representations remain independent choices.
-enum class SchemaInterpretation { STANDARD, HIVE, ICEBERG };
 // FROM_TABLE also decodes unannotated binary leaves when the table declares a UUID.
 // Text UUIDs still use the normal string cast.
 enum class UuidRepresentation { NATIVE, BINARY, FROM_TABLE };
@@ -39,6 +38,12 @@ struct FileReadSemantics {
     SchemaInterpretation schema = SchemaInterpretation::STANDARD;
     UuidRepresentation uuid = UuidRepresentation::NATIVE;
     SpatialRepresentation spatial = SpatialRepresentation::BINARY;
+    // A table can supply the instant/wall-clock distinction for a matched column.
+    static Status bind_table_timestamps(ColumnDefinition& column);
+    // Split history supplies type hints for a complete file, including unprojected fields.
+    Status bind_history_timestamps(FileFormat format, std::vector<ColumnDefinition>& columns) const;
+
+    static FileReadSemantics paimon() { return {.schema = SchemaInterpretation::PAIMON}; }
     static FileReadSemantics hive() { return {.schema = SchemaInterpretation::HIVE}; }
     static FileReadSemantics hudi() { return {.uuid = UuidRepresentation::FROM_TABLE}; }
     static FileReadSemantics iceberg() {

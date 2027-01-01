@@ -20,6 +20,7 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
 import com.google.common.hash.Hashing;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
@@ -30,6 +31,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.SnapshotManager;
 
+import java.io.FileNotFoundException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
@@ -265,9 +267,27 @@ final class PaimonSchemaPin {
         return pinned == null ? defaultId.getAsLong() : Long.parseLong(pinned);
     }
 
+    /**
+     * Whether capturing or checking a pin failed because the schema or snapshot file it names was replaced or removed,
+     * rather than could not be read.
+     */
+    static boolean isOutdated(RuntimeException failure) {
+        return failure instanceof GenerationChangedException
+                || ExceptionUtils.indexOfType(failure, FileNotFoundException.class) >= 0;
+    }
+
     private static DorisConnectorException changed() {
-        return new DorisConnectorException(
-                "Paimon table generation changed after the statement was pinned; retry the statement");
+        return changed(null);
+    }
+
+    static DorisConnectorException changed(Throwable cause) {
+        return new GenerationChangedException(cause);
+    }
+
+    private static final class GenerationChangedException extends DorisConnectorException {
+        private GenerationChangedException(Throwable cause) {
+            super("Paimon table generation changed after the statement was pinned; retry the statement", cause);
+        }
     }
 
     private static String digest(String value) {

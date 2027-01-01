@@ -45,6 +45,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -89,6 +90,9 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -293,7 +297,7 @@ class IvmNormalizeUniqKeysMTMVTest {
 
     @Test
     void testProjectReplacesRowIdPlaceholderAndKeepsExprId() {
-        Alias placeholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias placeholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
         ExprId placeholderExprId = placeholder.getExprId();
         Slot slot = scan.getOutput().get(0);
         LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(placeholder, slot), scan);
@@ -315,7 +319,7 @@ class IvmNormalizeUniqKeysMTMVTest {
         // Simulate what BindSink produces for an incremental MTMV full-refresh:
         // a project child with user columns + a NULL placeholder for the IVM row-id at the end.
         Slot k1Slot = scan.getOutput().get(0);
-        Alias rowIdPlaceholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
         ExprId placeholderExprId = rowIdPlaceholder.getExprId();
         LogicalProject<Plan> projectWithPlaceholder = new LogicalProject<>(
                 ImmutableList.of(k1Slot, rowIdPlaceholder), scan);
@@ -1843,5 +1847,83 @@ class IvmNormalizeUniqKeysMTMVTest {
                 baseMeta.getSchemaVersion(), baseMeta.getSchemaHash(),
                 baseMeta.getShortKeyColumnCount(), baseMeta.getStorageType(), baseMeta.getKeysType());
         table.rebuildFullSchema();
+    }
+
+    @Test
+    void testRewriteIvmHiddenOutputCoercesRowIdPlaceholderToTargetType() {
+        Alias placeholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        ExprId placeholderExprId = placeholder.getExprId();
+        Slot slot = scan.getOutput().get(0);
+        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(placeholder, slot), scan);
+
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(project, newJobContext(true));
+
+        Assertions.assertInstanceOf(LogicalProject.class, result);
+        LogicalProject<?> rewrittenProject = (LogicalProject<?>) result;
+        Alias rewrittenRowId = (Alias) rewrittenProject.getProjects().get(0);
+        Assertions.assertEquals(placeholderExprId, rewrittenRowId.getExprId());
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, rewrittenRowId.getName());
+        Assertions.assertInstanceOf(Cast.class, rewrittenRowId.child());
+        Cast cast = (Cast) rewrittenRowId.child();
+        Assertions.assertEquals(LargeIntType.INSTANCE, cast.getDataType());
+        Assertions.assertInstanceOf(Slot.class, cast.child());
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, ((Slot) cast.child()).getName());
+    }
+
+    @Test
+    void testCompleteRebuildCoercesHiddenArrayAggCarrierAndMatchesThroughCast() {
+        Database database = new Database(99L, "test_db");
+        List<Column> columns = ImmutableList.of(
+                new Column("k1", Type.INT, true, AggregateType.NONE, "0", ""),
+                new Column("d1", Type.DATE, false, AggregateType.NONE, null, ""));
+        OlapTable table = new OlapTable(9901L, "t_legacy_date", columns, KeysType.DUP_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0)))) {
+            @Override
+            public Database getDatabase() {
+                return database;
+            }
+        };
+        table.setIndexMeta(-1, "t_legacy_date", table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.setQualifiedDbName("test_db");
+        enableChangelog(table);
+        LogicalOlapScan dateScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot k1 = dateScan.getOutput().get(0);
+        Slot d1 = dateScan.getOutput().get(1);
+
+        Alias collectAlias = new Alias(new CollectList(d1), "arr");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(k1),
+                ImmutableList.of(k1, collectAlias),
+                true, Optional.empty(), dateScan);
+        Alias szAlias = new Alias(new Cardinality(collectAlias.toSlot()), "sz");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> userProject = new LogicalProject<>(
+                ImmutableList.of(k1, szAlias), agg);
+
+        String hiddenCarrierName = IvmUtil.ivmAggHiddenColumnName(0, IvmAggFunctionKind.COLLECT_LIST.name());
+        ArrayType storedCarrierType = ArrayType.of(DateV2Type.INSTANCE);
+        Alias hiddenCarrierPlaceholder = new Alias(new NullLiteral(storedCarrierType), hiddenCarrierName);
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        LogicalProject<Plan> sinkProject = new LogicalProject<>(
+                ImmutableList.of(k1, szAlias.toSlot(), hiddenCarrierPlaceholder, rowIdPlaceholder), userProject);
+
+        MTMV mv = Mockito.mock(MTMV.class);
+        Mockito.when(mv.getColumn(hiddenCarrierName)).thenReturn(new Column(
+                hiddenCarrierName, storedCarrierType.toCatalogDataType(), false, AggregateType.NONE, true, null, ""));
+        JobContext jobContext = newJobContextForRoot(sinkProject, true, Collections.emptySet(),
+                Optional.of(IvmRewriteContext.complete(mv)));
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(sinkProject, jobContext);
+
+        Assertions.assertInstanceOf(LogicalProject.class, result);
+        LogicalProject<?> rewrittenSinkProject = (LogicalProject<?>) result;
+        List<NamedExpression> carrierOutputs = rewrittenSinkProject.getProjects().stream()
+                .filter(e -> hiddenCarrierName.equalsIgnoreCase(e.getName()))
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, carrierOutputs.size(),
+                "cast-wrapped hidden carrier must be reused without duplicating carrier column");
+        Alias carrierAlias = (Alias) carrierOutputs.get(0);
+        Assertions.assertInstanceOf(Cast.class, carrierAlias.child());
+        Assertions.assertEquals(storedCarrierType, carrierAlias.child().getDataType());
     }
 }

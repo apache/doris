@@ -22,8 +22,14 @@ final class LanceFragmentInfo {
     private final long id;
     private final long rowCount;
     private final long physicalRows;
+    private final boolean hasDataOverlay;
 
     LanceFragmentInfo(long id, long rowCount, long physicalRows) {
+        this(id, rowCount, physicalRows, false);
+    }
+
+    LanceFragmentInfo(long id, long rowCount, long physicalRows, boolean hasDataOverlay) {
+        this.hasDataOverlay = hasDataOverlay;
         this.id = id;
         this.rowCount = rowCount;
         this.physicalRows = physicalRows;
@@ -52,6 +58,10 @@ final class LanceFragmentInfo {
      */
     public long getPhysicalRows() {
         return physicalRows;
+    }
+
+    boolean hasDataOverlay() {
+        return hasDataOverlay;
     }
 
     /** Positive scheduling weight, including empty fragments that still have scan overhead. */

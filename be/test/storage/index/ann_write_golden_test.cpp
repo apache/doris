@@ -16,10 +16,9 @@
 // under the License.
 
 // Frozen ANN index files. ANN is moving off the CLucene directory, and the files faiss writes must
-// stay what they are, in V2 and in SNII: every sub-file of an HNSW, IVF and IVF_ON_DISK index is
-// frozen in ann_write_golden.txt. faiss builds with OpenMP threads and an HNSW graph depends on
-// how they interleave, so the builds here run on one thread, and each index is written twice to
-// show the bytes repeat.
+// stay what they are, in V2 and in SNII. The Faiss files are frozen in ann_write_golden.txt.
+// The Doris row map must repeat byte-for-byte across writes and storage formats. The HNSW
+// graph depends on how OpenMP threads interleave, so these builds use one thread.
 
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
@@ -35,6 +34,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "io/fs/local_file_system.h"
+#include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/ann/ann_index_writer.h"
 #include "storage/index/index_compound_reader.h"
@@ -277,6 +277,7 @@ DORIS_TEST_SUITE_CONFIG(AnnWriteGolden) {
 
 TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {
     test::GoldenFile file(kGoldenFile);
+    std::map<std::string, SubFile> maps;
     for (const Format& format : kFormats) {
         for (const AnnCase& ann_case : ann_cases()) {
             const std::string name = golden_name(format, ann_case);
@@ -293,6 +294,15 @@ TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {
                     first = files;
                 } else {
                     EXPECT_EQ(files, first) << name << " is not written the same way twice";
+                }
+            }
+            if (ann_case.properties.at("index_type") != "hnsw") {
+                auto map = first.extract(ivf_map_file_name);
+                ASSERT_FALSE(map.empty()) << name;
+                if (format.format == InvertedIndexStorageFormatPB::V2) {
+                    maps.emplace(ann_case.name, map.mapped());
+                } else {
+                    EXPECT_EQ(map.mapped(), maps.at(ann_case.name)) << name;
                 }
             }
             for (const auto& [sub_file, digest] : first) {

@@ -29,6 +29,8 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/column/column_nullable.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "exec/operator/operator_helper.h"
@@ -40,6 +42,7 @@
 #include "testutil/mock/mock_slot_ref.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -406,33 +409,36 @@ TEST(VRowDistributionTest, GenerateRowsDistributionWhereClauseUInt8ColumnFilters
     auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition, tlocation,
                                               tablet_sink_tuple_id, txn_id);
 
-    auto where_ctx = VExprContext::create_shared(
-            std::make_shared<MockSlotRef>(1, std::make_shared<DataTypeUInt8>()));
-    auto st = where_ctx->prepare(&ctx.state, *h->output_row_desc);
-    ASSERT_TRUE(st.ok()) << st.to_string();
-    st = where_ctx->open(&ctx.state);
-    ASSERT_TRUE(st.ok()) << st.to_string();
-    h->schema->indexes()[0]->where_clause = where_ctx;
+    auto check = [&](const ColumnPtr& filter_col, const DataTypePtr& type) {
+        auto where_ctx = VExprContext::create_shared(std::make_shared<MockSlotRef>(1, type));
+        auto st = where_ctx->prepare(&ctx.state, *h->output_row_desc);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        st = where_ctx->open(&ctx.state);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        h->schema->indexes()[0]->where_clause = where_ctx;
 
-    auto input_block = ColumnHelper::create_block<DataTypeInt32>({1, 25, 2});
-    auto filter_col_mut = ColumnUInt8::create();
-    filter_col_mut->get_data().push_back(1);
-    filter_col_mut->get_data().push_back(0);
-    filter_col_mut->get_data().push_back(1);
-    ColumnPtr filter_col = std::move(filter_col_mut);
-    input_block.insert({filter_col, std::make_shared<DataTypeUInt8>(), "f"});
+        auto input_block = ColumnHelper::create_block<DataTypeInt32>({1, 25, 2});
+        input_block.insert({filter_col, type, "f"});
 
-    std::shared_ptr<Block> converted_block;
-    std::vector<RowPartTabletIds> row_part_tablet_ids;
-    int64_t rows_stat_val = input_block.rows();
-    st = h->row_distribution.generate_rows_distribution(input_block, converted_block,
-                                                        row_part_tablet_ids, rows_stat_val);
-    ASSERT_TRUE(st.ok()) << st.to_string();
+        std::shared_ptr<Block> converted_block;
+        std::vector<RowPartTabletIds> row_part_tablet_ids;
+        int64_t rows_stat_val = input_block.rows();
+        st = h->row_distribution.generate_rows_distribution(input_block, converted_block,
+                                                            row_part_tablet_ids, rows_stat_val);
+        ASSERT_TRUE(st.ok()) << st.to_string();
 
-    ASSERT_EQ(row_part_tablet_ids.size(), 1);
-    ASSERT_EQ(row_part_tablet_ids[0].row_ids.size(), 2);
-    EXPECT_EQ(row_part_tablet_ids[0].row_ids[0], 0);
-    EXPECT_EQ(row_part_tablet_ids[0].row_ids[1], 2);
+        ASSERT_EQ(row_part_tablet_ids.size(), 1);
+        const auto& ids = row_part_tablet_ids[0];
+        ASSERT_EQ(ids.row_ids.size(), 2);
+        EXPECT_EQ(ids.row_ids[0], 0);
+        EXPECT_EQ(ids.row_ids[1], 2);
+        EXPECT_EQ(ids.partition_ids.size(), 2);
+        EXPECT_EQ(ids.tablet_ids.size(), 2);
+    };
+    auto type = std::make_shared<DataTypeUInt8>();
+    check(ColumnHelper::create_column<DataTypeUInt8>({1, 0, 1}), type);
+    check(ColumnHelper::create_nullable_column<DataTypeUInt8>({1, 1, 1}, {0, 1, 0}),
+          make_nullable(type));
 }
 
 TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreatePartition) {
@@ -674,6 +680,249 @@ TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndRep
     }
 
     doris::DebugPoints::instance()->clear();
+}
+
+Block _vrow_dist_nullable_int32_block(std::initializer_list<int32_t> values,
+                                      std::initializer_list<UInt8> null_flags) {
+    auto nested = ColumnInt32::create();
+    for (int32_t v : values) {
+        nested->insert_value(v);
+    }
+    auto null_map = ColumnUInt8::create();
+    for (UInt8 flag : null_flags) {
+        null_map->insert_value(flag);
+    }
+    auto col = ColumnNullable::create(std::move(nested), std::move(null_map));
+    return Block({{std::move(col), make_nullable(std::make_shared<DataTypeInt32>()), "c1"}});
+}
+
+TEST(VRowDistributionTest, AutoPartitionSkipsFilteredRows) {
+    OperatorContext ctx;
+    constexpr int64_t txn_id = 1;
+
+    TOlapTableSchemaParam tschema;
+    TTupleId tablet_sink_tuple_id = 0;
+    int64_t schema_index_id = 0;
+    sink_test_utils::build_desc_tbl_and_schema(ctx, tschema, tablet_sink_tuple_id, schema_index_id,
+                                               false);
+
+    TSlotId partition_slot_id = tschema.slot_descs[0].id;
+    auto tpartition = sink_test_utils::build_auto_partition_param(
+            schema_index_id, tablet_sink_tuple_id, partition_slot_id);
+    auto tlocation = sink_test_utils::build_location_param();
+
+    auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition, tlocation,
+                                              tablet_sink_tuple_id, txn_id);
+
+    // Row 1 is NULL for NOT NULL column c1; its nested payload 15 does not match p1 [0, 10)
+    // or p2 [20, 1000). It must be filtered without requesting auto-partition creation or batching.
+    {
+        auto input_block = _vrow_dist_nullable_int32_block({1, 15, 25}, {0, 1, 0});
+        std::shared_ptr<Block> converted_block;
+        std::vector<RowPartTabletIds> row_part_tablet_ids;
+        int64_t rows_stat_val = input_block.rows();
+        auto st = h->row_distribution.generate_rows_distribution(
+                input_block, converted_block, row_part_tablet_ids, rows_stat_val);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        EXPECT_EQ(h->block_convertor->num_filtered_rows(), 1);
+        EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
+        ASSERT_TRUE(h->row_distribution._batching_block);
+        EXPECT_EQ(h->row_distribution._batching_block->rows(), 0);
+        EXPECT_EQ(rows_stat_val, 3);
+
+        ASSERT_EQ(row_part_tablet_ids.size(), 1);
+        ASSERT_EQ(row_part_tablet_ids[0].row_ids.size(), 2);
+        EXPECT_EQ(row_part_tablet_ids[0].row_ids[0], 0);
+        EXPECT_EQ(row_part_tablet_ids[0].row_ids[1], 2);
+        EXPECT_EQ(row_part_tablet_ids[0].partition_ids[0], 1);
+        EXPECT_EQ(row_part_tablet_ids[0].partition_ids[1], 2);
+
+        auto skipped = h->row_distribution.get_skipped();
+        ASSERT_EQ(skipped.size(), 3);
+        EXPECT_FALSE(skipped[0]);
+        EXPECT_TRUE(skipped[1]);
+        EXPECT_FALSE(skipped[2]);
+    }
+
+    // Mix a valid missing-partition row (12) with a filtered NULL row (15): only the valid row
+    // should be batched and request a new partition.
+    {
+        auto input_block = _vrow_dist_nullable_int32_block({12, 15}, {0, 1});
+        std::shared_ptr<Block> converted_block;
+        std::vector<RowPartTabletIds> row_part_tablet_ids;
+        int64_t rows_stat_val = input_block.rows();
+        auto st = h->row_distribution.generate_rows_distribution(
+                input_block, converted_block, row_part_tablet_ids, rows_stat_val);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        EXPECT_EQ(h->block_convertor->num_filtered_rows(), 2);
+        EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+        ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+        ASSERT_EQ(h->row_distribution._partitions_need_create[0].size(), 1);
+        EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value, "12");
+        ASSERT_TRUE(h->row_distribution._batching_block);
+        EXPECT_EQ(h->row_distribution._batching_block->rows(), 1);
+        EXPECT_EQ(rows_stat_val, 1);
+
+        ASSERT_EQ(row_part_tablet_ids.size(), 1);
+        EXPECT_TRUE(row_part_tablet_ids[0].row_ids.empty());
+    }
+}
+
+TEST(VRowDistributionTest, NonAutoPartitionSkipsFilteredRowsBeforeTabletLookup) {
+    OperatorContext ctx;
+    constexpr int64_t txn_id = 1;
+
+    TOlapTableSchemaParam tschema;
+    TTupleId tablet_sink_tuple_id = 0;
+    int64_t schema_index_id = 0;
+    sink_test_utils::build_desc_tbl_and_schema(ctx, tschema, tablet_sink_tuple_id, schema_index_id,
+                                               false);
+
+    auto tpartition = sink_test_utils::build_partition_param(schema_index_id);
+    auto tlocation = sink_test_utils::build_location_param();
+
+    auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition, tlocation,
+                                              tablet_sink_tuple_id, txn_id);
+
+    auto input_block = _vrow_dist_nullable_int32_block({1, 15, 25}, {0, 1, 0});
+    std::shared_ptr<Block> converted_block;
+    std::vector<RowPartTabletIds> row_part_tablet_ids;
+    int64_t rows_stat_val = input_block.rows();
+    auto st = h->row_distribution.generate_rows_distribution(input_block, converted_block,
+                                                             row_part_tablet_ids, rows_stat_val);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    EXPECT_EQ(h->block_convertor->num_filtered_rows(), 1);
+    EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+
+    ASSERT_EQ(row_part_tablet_ids.size(), 1);
+    ASSERT_EQ(row_part_tablet_ids[0].row_ids.size(), 2);
+    EXPECT_EQ(row_part_tablet_ids[0].row_ids[0], 0);
+    EXPECT_EQ(row_part_tablet_ids[0].row_ids[1], 2);
+    EXPECT_EQ(row_part_tablet_ids[0].partition_ids[0], 1);
+    EXPECT_EQ(row_part_tablet_ids[0].partition_ids[1], 2);
+
+    auto skipped = h->row_distribution.get_skipped();
+    ASSERT_EQ(skipped.size(), 3);
+    EXPECT_FALSE(skipped[0]);
+    EXPECT_TRUE(skipped[1]);
+    EXPECT_FALSE(skipped[2]);
+}
+
+TEST(VRowDistributionTest, AutoDetectOverwriteSkipsFilteredRows) {
+    for (bool allow_auto_create : {false, true}) {
+        SCOPED_TRACE(allow_auto_create);
+        OperatorContext ctx;
+        ctx.state._query_options.__set_enable_auto_create_when_overwrite(allow_auto_create);
+        constexpr int64_t txn_id = 1;
+
+        TOlapTableSchemaParam tschema;
+        TTupleId tablet_sink_tuple_id = 0;
+        int64_t schema_index_id = 0;
+        sink_test_utils::build_desc_tbl_and_schema(ctx, tschema, tablet_sink_tuple_id,
+                                                   schema_index_id, false);
+
+        TSlotId partition_slot_id = tschema.slot_descs[0].id;
+        auto tpartition =
+                allow_auto_create
+                        ? sink_test_utils::build_auto_partition_param(
+                                  schema_index_id, tablet_sink_tuple_id, partition_slot_id)
+                        : sink_test_utils::build_partition_param(schema_index_id);
+        tpartition.__set_enable_auto_detect_overwrite(true);
+        tpartition.__set_overwrite_group_id(123);
+        auto tlocation = sink_test_utils::build_location_param();
+
+        auto h = _build_vrow_distribution_harness(ctx, tschema, tpartition, tlocation,
+                                                  tablet_sink_tuple_id, txn_id);
+
+        const std::string dp_name = "VRowDistribution.replace_overwriting_partition.inject_result";
+        doris::test::set_config(doris::config::enable_debug_points, true);
+        auto prev_dp = doris::DebugPoints::instance()->get_debug_point(dp_name);
+        Defer restore_debug_point {[dp_name, prev_dp]() {
+            if (prev_dp) {
+                doris::DebugPoints::instance()->add(dp_name, prev_dp);
+            } else {
+                doris::DebugPoints::instance()->remove(dp_name);
+            }
+        }};
+
+        int injected_times = 0;
+        std::function<void(doris::TReplacePartitionRequest*, doris::TReplacePartitionResult*)>
+                handler = [&](doris::TReplacePartitionRequest* req,
+                              doris::TReplacePartitionResult* res) {
+                    injected_times++;
+                    doris::TStatus err_status;
+                    err_status.__set_status_code(doris::TStatusCode::INTERNAL_ERROR);
+                    err_status.__set_error_msgs({"unexpected replace partition request"});
+                    res->__set_status(err_status);
+
+                    // Only partition 1 (valid row 0) must be replaced; filtered row 2 (payload 25)
+                    // must not trigger replacing partition 2.
+                    ASSERT_TRUE(req->__isset.partition_ids);
+                    ASSERT_EQ(req->partition_ids.size(), 1);
+                    EXPECT_EQ(req->partition_ids[0], 1);
+
+                    doris::TOlapTablePartition new_p1;
+                    new_p1.id = 11;
+                    new_p1.num_buckets = 1;
+                    new_p1.__set_is_mutable(true);
+                    {
+                        doris::TOlapTableIndexTablets index_tablets;
+                        index_tablets.index_id = schema_index_id;
+                        index_tablets.tablets = {1100};
+                        new_p1.indexes = {index_tablets};
+                    }
+                    res->__set_partitions({new_p1});
+
+                    doris::TTabletLocation loc1;
+                    loc1.__set_tablet_id(1100);
+                    loc1.__set_node_ids({1});
+                    res->__set_tablets({loc1});
+
+                    doris::TStatus ok_status;
+                    ok_status.__set_status_code(doris::TStatusCode::OK);
+                    res->__set_status(ok_status);
+                };
+        doris::DebugPoints::instance()->add_with_callback(dp_name, handler);
+
+        // Row 0 valid (p1), row 1 filtered NULL (payload 15, no partition),
+        // row 2 filtered NULL (payload 25, matches p2).
+        auto input_block = _vrow_dist_nullable_int32_block({1, 15, 25}, {0, 1, 1});
+        std::shared_ptr<Block> converted_block;
+        std::vector<RowPartTabletIds> row_part_tablet_ids;
+        int64_t rows_stat_val = input_block.rows();
+        auto st = h->row_distribution.generate_rows_distribution(
+                input_block, converted_block, row_part_tablet_ids, rows_stat_val);
+        EXPECT_TRUE(st.ok()) << st.to_string();
+        EXPECT_EQ(injected_times, 1);
+        EXPECT_EQ(h->block_convertor->num_filtered_rows(), 2);
+        EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
+        ASSERT_TRUE(h->row_distribution._batching_block);
+        EXPECT_EQ(h->row_distribution._batching_block->rows(), 0);
+
+        ASSERT_EQ(row_part_tablet_ids.size(), 1);
+        ASSERT_EQ(row_part_tablet_ids[0].row_ids.size(), 1);
+        EXPECT_EQ(row_part_tablet_ids[0].row_ids[0], 0);
+        EXPECT_EQ(row_part_tablet_ids[0].partition_ids[0], 11);
+        EXPECT_EQ(row_part_tablet_ids[0].tablet_ids[0], 1100);
+
+        // A valid (non-filtered) row with no origin partition must still fail when auto-create
+        // on overwrite is disabled.
+        if (!allow_auto_create) {
+            auto missing_valid_block = _vrow_dist_nullable_int32_block({15}, {0});
+            std::shared_ptr<Block> missing_converted;
+            std::vector<RowPartTabletIds> missing_rows;
+            int64_t missing_count = missing_valid_block.rows();
+            auto missing_st = h->row_distribution.generate_rows_distribution(
+                    missing_valid_block, missing_converted, missing_rows, missing_count);
+            EXPECT_FALSE(missing_st.ok());
+            EXPECT_TRUE(missing_st.is<ErrorCode::INVALID_ARGUMENT>()) << missing_st.to_string();
+        }
+    }
 }
 
 } // namespace

@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
+#include "core/column/column_nullable.h"
 #include "exprs/aggregate/aggregate_function.h"
 
 namespace doris {
@@ -52,6 +54,11 @@ public:
         return nullptr;
     }
     DataTypePtr get_return_type() const override { return _function->get_return_type(); }
+    bool has_legacy_nullable_state_format() const override { return true; }
+    AggregateFunctionPtr create_legacy_nullable_codec(
+            AggregateFunctionPtr function) const override {
+        return function;
+    }
     void set_version(int version_) override {
         Base::set_version(version_);
         _function->set_version(version_);
@@ -110,6 +117,31 @@ public:
              Arena& arena) const override {
         _function->add(place, columns, row, arena);
     }
+    // COMBINE and UNION can return a nullable SQL column. Use the same validity
+    // as the native nullable aggregate, keeping the serialized String unchanged.
+    void serialize_without_key_to_column(ConstAggregateDataPtr place, IColumn& to) const override {
+        if (auto* nullable = check_and_get_column<ColumnNullable>(to)) {
+            Base::serialize_without_key_to_column(place, nullable->get_nested_column());
+            nullable->get_null_map_data().push_back(!Function::get_flag(place));
+        } else {
+            Base::serialize_without_key_to_column(place, to);
+        }
+    }
+    void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
+                             MutableColumnPtr& dst, size_t num_rows) const override {
+        if (auto* nullable = check_and_get_column<ColumnNullable>(*dst)) {
+            auto nested = nullable->get_nested_column().assert_mutable();
+            Base::serialize_to_column(places, offset, nested, num_rows);
+            auto& nulls = nullable->get_null_map_data();
+            const size_t start = nulls.size();
+            nulls.resize(start + num_rows);
+            for (size_t i = 0; i < num_rows; ++i) {
+                nulls[start + i] = !Function::get_flag(places[i] + offset);
+            }
+        } else {
+            Base::serialize_to_column(places, offset, dst, num_rows);
+        }
+    }
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
                                            size_t rows, Arena& arena) const override {
         _function->streaming_agg_serialize_to_column_legacy(columns, dst, rows, arena);
@@ -158,5 +190,34 @@ public:
 private:
     std::shared_ptr<Function> _function;
 };
+
+// The nullable codec fills its own SQL null map. Native serializers only write the
+// nested column, even when every input pair was skipped (e.g. REGR_AVGX(NULL, 1)).
+inline IColumn& get_agg_state_result_column(const IAggregateFunction& function, IColumn& result,
+                                            ConstAggregateDataPtr place) {
+    if (auto* nullable = check_and_get_column<ColumnNullable>(result);
+        nullable && !function.has_legacy_nullable_state_format()) {
+        nullable->get_null_map_data().push_back(function.is_empty_state(place));
+        return nullable->get_nested_column();
+    }
+    return result;
+}
+
+inline IColumn& get_agg_state_result_column(const IAggregateFunction& function, IColumn& result,
+                                            const std::vector<AggregateDataPtr>& places,
+                                            size_t offset, size_t rows) {
+    // One batch can contain both empty groups and groups with valid zero-valued samples.
+    if (auto* nullable = check_and_get_column<ColumnNullable>(result);
+        nullable && !function.has_legacy_nullable_state_format()) {
+        auto& nulls = nullable->get_null_map_data();
+        const size_t start = nulls.size();
+        nulls.resize(start + rows);
+        for (size_t i = 0; i < rows; ++i) {
+            nulls[start + i] = function.is_empty_state(places[i] + offset);
+        }
+        return nullable->get_nested_column();
+    }
+    return result;
+}
 
 } // namespace doris

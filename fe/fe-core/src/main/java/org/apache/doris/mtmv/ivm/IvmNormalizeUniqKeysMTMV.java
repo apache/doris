@@ -33,6 +33,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -78,6 +79,7 @@ import com.google.common.collect.ImmutableSet;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -85,6 +87,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -469,6 +472,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             for (Slot keySlot : childKeys) {
                 NamedExpression projected = findProjectedKey(baseOutputs, keySlot);
                 if (projected != null) {
+                    if (!projected.getExprId().equals(keySlot.getExprId())) {
+                        rewriteResult.recordIdentityKeyOrigin(projected.getExprId(), keySlot.getExprId());
+                    }
                     survivingKeys.add(projected.toSlot());
                 } else if (IvmUtil.isIvmHiddenColumn(keySlot.getName())) {
                     // Already materialized by a lower layer: keep the hidden key slot as is.
@@ -525,7 +531,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     private Alias materializeHiddenKey(Slot keySlot) {
         String hiddenName = Column.IVM_KEY_COL_PREFIX + (++sinkKeyCounter) + "_"
                 + IvmUtil.sanitizeIvmKeyName(keySlot.getName()) + "_COL__";
-        return new Alias(keySlot, hiddenName);
+        Alias alias = new Alias(keySlot, hiddenName);
+        rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), keySlot.getExprId());
+        return alias;
     }
 
     @Override
@@ -875,6 +883,13 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // skips them, which only stays aligned when they trail every other column.
         List<NamedExpression> internalAggOutputs = new ArrayList<>();
 
+        // Legacy v1/v2 element types (DATE/DATETIME/DECIMALV2) are rejected at CREATE and
+        // INCREMENTAL time, but allowed during COMPLETE/PARTITIONS/NORMALIZE rebuilds of an
+        // existing IVM so toggling enable_date_conversion / enable_decimal_conversion does not
+        // block full rebuilds where BindSink and rewriteIvmHiddenOutput coerce visible and hidden
+        // columns to the stored MV types.
+        boolean allowLegacyTypes = !ivmRewriteContext.isCreate() && !ivmRewriteContext.isIncrementalRefresh();
+
         // Pass 1: register every visible aggregate output into the unified column pool, so a later
         // target can reuse an existing visible column as its hidden state (e.g. AVG(x) reuses the
         // visible SUM(x) column) instead of creating a duplicate hidden column.
@@ -884,7 +899,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             Expression arg = (func instanceof Count && ((Count) func).isCountStar())
                     ? null : func.child(0);
             aggColumnPool.putIfAbsent(
-                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func), arg),
+                    IvmAggColumnKey.of(aggFunctionRegistry.kindOf(func, allowLegacyTypes), arg),
                     aggAliases.get(i).toSlot());
         }
 
@@ -899,7 +914,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // function, so adding a new aggregate function should only require a new processor registration.
             IvmAggTargetSpec aggTargetSpec = aggFunctionRegistry.buildTargetSpec(
                     i, aggFunc, origAlias, aggColumnPool, hiddenAggOutputs, internalAggOutputs,
-                    minMaxTopK);
+                    minMaxTopK, allowLegacyTypes);
             aggTargetSpecs.add(aggTargetSpec);
             aggTargets.add(aggTargetSpec.toPlaceholderTarget());
         }
@@ -1003,20 +1018,26 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
 
     /**
      * Resolves placeholder IvmAggTarget slots to actual slots from the rebuilt Aggregate output.
-     * Matching is done by column name.
+     * Matching prefers ExprId so distinct aggregates sharing the same raw SQL label stay separate,
+     * falling back to column name when an ExprId is not present.
      */
     private List<IvmAggTarget> resolveAggTargetSlots(List<IvmAggTarget> placeholderTargets,
             List<Slot> newAggSlots) {
-        // Build name→slot map from the new Aggregate output
+        Map<ExprId, Slot> slotByExprId = new HashMap<>();
         Map<String, Slot> slotByName = new LinkedHashMap<>();
         for (Slot slot : newAggSlots) {
+            slotByExprId.put(slot.getExprId(), slot);
             slotByName.put(slot.getName(), slot);
         }
 
         List<IvmAggTarget> resolved = new ArrayList<>();
         for (IvmAggTarget target : placeholderTargets) {
-            // Resolve visible slot
-            Slot resolvedVisible = slotByName.get(target.getVisibleSlot().getName());
+            // Resolve visible slot by ExprId first so two distinct aggregates with the same raw label
+            // (e.g. unnamed SUM(1) and explicit SUM(2) AS 'SUM(1)') do not collapse onto one slot.
+            Slot resolvedVisible = slotByExprId.get(target.getVisibleSlot().getExprId());
+            if (resolvedVisible == null) {
+                resolvedVisible = slotByName.get(target.getVisibleSlot().getName());
+            }
             if (resolvedVisible == null) {
                 throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                         "IVM: failed to resolve visible slot '"
@@ -1026,7 +1047,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // Resolve hidden state slots
             ImmutableMap.Builder<IvmAggStateKey, Slot> resolvedHidden = ImmutableMap.builder();
             for (Map.Entry<IvmAggStateKey, Slot> entry : target.getHiddenStateSlots().entrySet()) {
-                Slot resolvedSlot = slotByName.get(entry.getValue().getName());
+                Slot resolvedSlot = slotByExprId.get(entry.getValue().getExprId());
+                if (resolvedSlot == null) {
+                    resolvedSlot = slotByName.get(entry.getValue().getName());
+                }
                 if (resolvedSlot == null) {
                     throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                             "IVM: failed to resolve hidden state slot '"
@@ -1046,10 +1070,12 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     // whitelisted: result sink — recurse into child, then prepend row-id to output exprs
     @Override
     public Plan visitLogicalResultSink(LogicalResultSink<? extends Plan> sink, NormalizeContext context) {
-        IvmNormalizeCommonChecker.checkResultSinkOutputNames(sink);
+        List<NamedExpression> sinkOutputs = IvmNormalizeCommonChecker.alignResultSinkOutputsWithMtmv(
+                ivmRewriteContext.getMtmv(), sink.getOutputExprs());
+        IvmNormalizeCommonChecker.checkResultSinkOutputNames(sinkOutputs);
         Plan newChild = sink.child().accept(this, context);
         List<NamedExpression> baseOutputs = materializeDroppedAggState(
-                rewriteOutputsWithIvmHiddenColumns(newChild, sink.getOutputExprs(), context.isFirstNonSink));
+                rewriteOutputsWithIvmHiddenColumns(newChild, sinkOutputs, context.isFirstNonSink));
 
         List<Slot> childKeys = useFullKeys ? identityKeysByNode.get(newChild) : null;
         List<Slot> sinkKeys = new ArrayList<>();
@@ -1059,18 +1085,18 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 String keyName = keySlot.getName();
                 if (IvmUtil.isIvmHiddenColumn(keyName)) {
                     sinkKeys.add(keySlot);
-                } else if (findProjectedKey(finalOutputs, keySlot) != null) {
-                    // The key is already materialized by an output that directly emits the
-                    // key slot (bare slot or alias over it). Matching by slot identity -
-                    // as the project layer does - instead of by name is required: a
-                    // same-named key from another table (e.g. r.id next to an output l.id)
-                    // must still be materialized under its own hidden column, or the
-                    // full-keys identity set silently loses one dimension.
-                    sinkKeys.add(keySlot);
                 } else {
-                    Alias hiddenAlias = materializeHiddenKey(keySlot);
-                    finalOutputs.add(hiddenAlias);
-                    sinkKeys.add(hiddenAlias.toSlot());
+                    NamedExpression projected = findProjectedKey(finalOutputs, keySlot);
+                    if (projected != null) {
+                        if (!projected.getExprId().equals(keySlot.getExprId())) {
+                            rewriteResult.recordIdentityKeyOrigin(projected.getExprId(), keySlot.getExprId());
+                        }
+                        sinkKeys.add(projected.toSlot());
+                    } else {
+                        Alias hiddenAlias = materializeHiddenKey(keySlot);
+                        finalOutputs.add(hiddenAlias);
+                        sinkKeys.add(hiddenAlias.toSlot());
+                    }
                 }
             }
         }
@@ -1256,8 +1282,33 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // renames the state to a project-local name and rebuilds the MV column by coercion, in which case
         // the MV's visible column carries the state.
         NamedExpression projected = findProjectedKey(outputs, stateSlot);
-        return projected != null && mtmv.getColumn(projected.getName()) != null
-                ? projected.toSlot() : null;
+        if (projected == null) {
+            projected = findProjectedStateThroughCast(outputs, stateSlot);
+        }
+        if (projected != null) {
+            return projected.toSlot();
+        }
+        return target.getValueStateSlot();
+    }
+
+    private NamedExpression findProjectedStateThroughCast(List<NamedExpression> outputs, Slot stateSlot) {
+        for (NamedExpression output : outputs) {
+            if (output instanceof Alias) {
+                Expression unwrapped = unwrapCasts(((Alias) output).child());
+                if (unwrapped.equals(stateSlot)) {
+                    return output;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Expression unwrapCasts(Expression expr) {
+        Expression current = expr;
+        while (current instanceof Cast) {
+            current = ((Cast) current).child();
+        }
+        return current;
     }
 
     /**
@@ -1274,6 +1325,15 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // The projecting output's own slot is what carries the value: the column itself, a column it
             // projects through, or a carrier another target needed for this same state.
             return projected.toSlot();
+        }
+        // When rewriteIvmHiddenOutput wraps a hidden carrier in a Cast (e.g., legacy ARRAY<DATE> ->
+        // stored ARRAY<DATEV2> on COMPLETE rebuild), findProjectedKey misses the Cast alias; reuse
+        // findProjectedStateThroughCast before materializing another carrier.
+        if (IvmUtil.isIvmHiddenColumn(stateSlot.getName())) {
+            projected = findProjectedStateThroughCast(outputs, stateSlot);
+            if (projected != null) {
+                return projected.toSlot();
+            }
         }
         return materializeStateCarrier(outputs, stateSlot, aggMeta);
     }
@@ -1317,11 +1377,6 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * first incremental refresh of an otherwise accepted MV. Failing here instead keeps the failure
      * attached to the statement that produced the layout: CREATE MATERIALIZED VIEW, or a refresh
      * re-normalizing the same query SQL.
-     *
-     * <p>Targets whose visible column the analyzer stores under a generated name (an unnamed aggregate
-     * such as {@code SUM(v1)} is stored as {@code __sum_1}) are skipped: their state column name cannot
-     * be mapped from the plan at all, so their incremental refresh was never maintainable and the check
-     * has nothing to compare against. Their hidden state columns are still checked.
      */
     private void validateAggStateColumnsPersisted(Plan normalizedPlan) {
         IvmAggMeta aggMeta = rewriteResult.getAggMeta();
@@ -1339,16 +1394,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         Set<String> persistedColumns = normalizedPlan.getOutput().stream()
                 .map(Slot::getName)
-                .collect(Collectors.toSet());
+                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
-        // A visible column the analyzer stores under a generated name (an unnamed aggregate such as
-        // COUNT(v1), or a hidden state column the pool shared with it) cannot be checked by name: the MV
-        // renames it after normalize, so its incremental refresh was never maintainable.
-        Set<String> generatedColumnNames = aggMeta.getAggTargets().stream()
-                .filter(IvmAggTarget::visibleColumnNameIsGenerated)
-                .map(target -> target.getVisibleSlot().getName())
-                .collect(Collectors.toSet());
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             if (aggFunctionRegistry.visibleColumnHoldsValueState(target)) {
                 requiredStateSlots.add(target.getValueStateSlot() != null
@@ -1356,9 +1404,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             }
             requiredStateSlots.addAll(target.getHiddenStateSlots().values());
         }
+        MTMV mtmv = ivmRewriteContext.getMtmv();
         for (Slot stateSlot : requiredStateSlots) {
             if (!persistedColumns.contains(stateSlot.getName())
-                    && !generatedColumnNames.contains(stateSlot.getName())) {
+                    || (mtmv != null && mtmv.getColumn(stateSlot.getName()) == null)) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM normalization error: aggregate state column '" + stateSlot.getName()
                                 + "' is missing from the normalized MV output, so incremental refresh"
@@ -1379,8 +1428,10 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
-            return new Alias(alias.getExprId(), ImmutableList.of(ivmHiddenSlot), alias.getName(),
-                    alias.getQualifier(), alias.isNameFromChild());
+            rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), ivmHiddenSlot.getExprId());
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
+                alias.getQualifier(), alias.isNameFromChild());
         }
         throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                 "IVM normalization error: unsupported hidden output expression: "

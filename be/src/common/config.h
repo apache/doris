@@ -123,6 +123,9 @@ DECLARE_Int32(brpc_port);
 // Default -1, do not start arrow flight sql server.
 DECLARE_Int32(arrow_flight_sql_port);
 
+// Require signed Arrow Flight result tickets by default.
+DECLARE_Bool(enable_arrow_flight_ticket_signature_check);
+
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DECLARE_Bool(enable_arrow_input_validation);
 
@@ -746,6 +749,9 @@ DECLARE_String(tls_ca_certificate_path);
 DECLARE_Int32(tls_cert_refresh_interval_seconds);
 // Comma-separated excluded server protocols: brpc,thrift,http,arrowflight
 DECLARE_String(tls_excluded_protocols);
+// Comma-separated internal TLS client protocols that skip hostname verification.
+// Certificate-chain verification is still required.
+DECLARE_String(tls_client_skip_hostname_verification_protocols);
 // Required peer certificate DNS SAN allowlist for private protocols, syntax: brpc=a.com;thrift=b.com.
 // Empty means allow all peers. Once configured, the list acts as an allowlist and only peers whose
 // DNS SAN matches at least one configured entry for that protocol are allowed.

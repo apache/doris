@@ -23,6 +23,9 @@
 #include <parquet/api/reader.h>
 #include <parquet/arrow/writer.h>
 
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -48,7 +51,9 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type_serde/parquet_timestamp.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
 #include "exec/common/endian.h"
@@ -381,13 +386,18 @@ TTableFormatFileDesc make_paimon_schema_table_format_desc(int64_t schema_id) {
 
 TFileRangeDesc make_paimon_native_range(TFileFormatType::type format_type) {
     TFileRangeDesc range;
-    range.__set_path(format_type == TFileFormatType::FORMAT_ORC ? "s3://bucket/native.orc"
-                                                                : "s3://bucket/native.parquet");
+    std::string format = "parquet";
+    if (format_type == TFileFormatType::FORMAT_AVRO) {
+        format = "avro";
+    } else if (format_type == TFileFormatType::FORMAT_ORC) {
+        format = "orc";
+    }
+    range.__set_path("s3://bucket/native." + format);
     range.__set_format_type(format_type);
     TTableFormatFileDesc table_format_params;
     table_format_params.__set_table_format_type("paimon");
     TPaimonFileDesc paimon_params;
-    paimon_params.__set_file_format(format_type == TFileFormatType::FORMAT_ORC ? "orc" : "parquet");
+    paimon_params.__set_file_format(format);
     paimon_params.__set_reader_type(TPaimonReaderType::PAIMON_NATIVE);
     table_format_params.__set_paimon_params(paimon_params);
     range.__set_table_format_params(table_format_params);
@@ -520,6 +530,44 @@ TEST(PaimonReaderTest, AnnotatesArrayAndMapFileSchemaFromSplitHistorySchema) {
     EXPECT_EQ(file_schema[1].children[0].name_mapping, std::vector<std::string>({"key"}));
     EXPECT_EQ(file_schema[1].children[1].get_identifier_field_id(), 42);
     EXPECT_EQ(file_schema[1].children[1].name_mapping, std::vector<std::string>({"score"}));
+}
+
+TEST(PaimonReaderTest, SignedInt96RemainderIsCheckedBeforeConversion) {
+    int64_t ns = 0;
+    ASSERT_TRUE(parquet_int96_timestamp_nanos({-1, 2440588}, &ns).ok());
+    EXPECT_EQ(ns, -1);
+    EXPECT_FALSE(parquet_int96_timestamp_nanos({-1, 2440589}, &ns).ok());
+    EXPECT_FALSE(parquet_int96_timestamp_nanos({-86400000000000LL, 2440588}, &ns).ok());
+    EXPECT_FALSE(parquet_int96_timestamp_nanos({0, 2000000}, &ns).ok());
+}
+
+TEST(PaimonReaderTest, PreservesSplitNanosecondsInNestedTypes) {
+    auto item = external_schema_field("element", 11);
+    item.field_ptr->__set_timestamp_is_adjusted_to_utc(false);
+    TColumnType nanos;
+    nanos.__set_type(TPrimitiveType::TIMESTAMP_NS);
+    item.field_ptr->__set_type(nanos);
+    auto times = external_array_field("times", 10, item);
+    TFileScanRangeParams params;
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(100, {times})});
+    paimon::PaimonReader reader;
+    ASSERT_TRUE(init_metadata_reader(&reader, &params).ok());
+    SplitReadOptions split;
+    split.current_range.__set_table_format_params(make_paimon_schema_table_format_desc(100));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    for (auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        reader.TEST_set_format(format);
+        const auto micros = make_nullable(std::make_shared<DataTypeDateTimeV2>(6));
+        auto array = make_file_column(0, "times", std::make_shared<DataTypeArray>(micros));
+        array.children = {make_file_column(0, "item", micros)};
+        std::vector<ColumnDefinition> schema {array};
+        ASSERT_TRUE(reader.TEST_annotate_file_schema(&schema).ok());
+        auto nested = assert_cast<const DataTypeArray&>(*schema.front().type).get_nested_type();
+        EXPECT_TRUE(nested->is_nullable());
+        EXPECT_EQ(remove_nullable(nested)->get_primitive_type(), TYPE_TIMESTAMP_NS);
+        EXPECT_TRUE(nested->equals(*schema.front().children.front().type));
+    }
 }
 
 // Paimon writes precision 7..9 TIMESTAMP and TIMESTAMP_LTZ with the same unannotated INT96
@@ -874,13 +922,20 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
     ASSERT_TRUE(builder.AppendNull().ok());
     std::shared_ptr<arrow::Array> timestamps;
     ASSERT_TRUE(builder.Finish(&timestamps).ok());
+    const auto ns = arrow::timestamp(arrow::TimeUnit::NANO);
+    arrow::TimestampBuilder ns_builder(ns, arrow::default_memory_pool());
+    ASSERT_TRUE(ns_builder.Append(-1).ok());
+    ASSERT_TRUE(ns_builder.Append(123456789).ok());
+    ASSERT_TRUE(ns_builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> ns_values;
+    ASSERT_TRUE(ns_builder.Finish(&ns_values).ok());
     auto nested = arrow::StructArray::Make({timestamps}, {arrow::field("ltz", arrow_ts)});
     ASSERT_TRUE(nested.ok());
     auto table = arrow::Table::Make(
             arrow::schema({arrow::field("id", arrow::int32(), false),
                            arrow::field("wall", arrow_ts), arrow::field("instant", arrow_ts),
-                           arrow::field("nested", (*nested)->type())}),
-            {build_int32_array({1, 2, 3}), timestamps, timestamps, *nested});
+                           arrow::field("nested", (*nested)->type()), arrow::field("ns", ns)}),
+            {build_int32_array({1, 2, 3}), timestamps, timestamps, *nested, ns_values});
     auto out = arrow::io::FileOutputStream::Open(path);
     ASSERT_TRUE(out.ok());
     ::parquet::ArrowWriterProperties::Builder arrow_props;
@@ -897,6 +952,12 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
     }
     physical->Close();
 
+    auto nanos = external_schema_field("ns", 15);
+    TColumnType ns_type;
+    ns_type.__set_type(TPrimitiveType::TIMESTAMP_NS);
+    nanos.field_ptr->__set_type(ns_type);
+    nanos.field_ptr->__set_timestamp_is_adjusted_to_utc(false);
+    const auto ns_data_type = make_nullable(std::make_shared<DataTypeTimeStampNs>());
     auto wall = external_schema_field("wall", 11);
     wall.field_ptr->__set_timestamp_is_adjusted_to_utc(false);
     auto instant = external_schema_field("instant", 12);
@@ -927,6 +988,7 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
                 columns.push_back(make_table_column(11, "wall", datetime_type));
                 columns.push_back(make_table_column(12, "instant", instant_type));
                 columns.push_back(nested_col);
+                columns.push_back(make_table_column(15, "ns", ns_data_type));
             } else if (!mapping) {
                 // A TIMESTAMPTZ-to-DATETIME cast can leave a residual predicate for Scanner.
                 // Keep its input in the scan block, as FE does, even when SELECT omits it.
@@ -937,7 +999,7 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
             params.__set_enable_mapping_timestamp_tz(mapping);
             params.__set_current_schema_id(100);
             params.__set_history_schema_info({external_schema(
-                    100, {external_schema_field("id", 10), wall, instant, parent})});
+                    100, {external_schema_field("id", 10), wall, instant, parent, nanos})});
             RuntimeState state {TQueryOptions(), TQueryGlobals()};
             state.set_timezone("Asia/Shanghai");
             VExprContextSPtrs conjuncts;
@@ -1018,6 +1080,14 @@ TEST(PaimonReaderTest, ReadsInt96HistorySemanticsThroughTableMapper) {
                     if (filter_only) {
                         continue;
                     }
+                    const auto& ns_col = *block.get_by_position(4).column;
+                    if (id == 3) {
+                        EXPECT_TRUE(ns_col.is_null_at(row));
+                    } else {
+                        EXPECT_EQ(ns_data_type->to_string(ns_col, row),
+                                  id == 1 ? "1969-12-31 23:59:59.999999999"
+                                          : "1970-01-01 00:00:00.123456789");
+                    }
                     const auto& wall_col = *block.get_by_position(1).column;
                     const auto& instant_col = *block.get_by_position(2).column;
                     const auto& nested_col_data =
@@ -1067,6 +1137,84 @@ void check_paimon_split_ids(paimon::PaimonReader& reader, const SplitReadOptions
         }
     }
     EXPECT_EQ(ids, expected);
+}
+
+uint32_t write_paimon_avro_with_deletions(const std::string& path, const std::string& dv) {
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum row(schema);
+        for (int32_t id = 1; id <= 5; ++id) {
+            row.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = id;
+            writer.write(row);
+            writer.flush();
+        }
+        writer.close();
+    }
+    const auto bitmap = build_paimon_deletion_vector_buffer({1, 4});
+    const auto length = static_cast<uint32_t>(bitmap.size() - 4);
+    char crc[4];
+    BigEndian::Store32(crc, HashUtil::zlib_crc_hash(bitmap.data() + 4, length, 0));
+    {
+        std::ofstream output(dv, std::ios::binary);
+        output.put(1);
+        output.write(bitmap.data(), static_cast<std::streamsize>(bitmap.size()));
+        output.write(crc, sizeof(crc));
+        output.close();
+        EXPECT_TRUE(output.good());
+    }
+    return length;
+}
+
+TEST(PaimonReaderTest, AvroByteRangesUseAbsoluteDeletionPositions) {
+    const doris::test::ScopedTempDirectory dir("paimon_avro_dv");
+    const auto path = (dir.path() / "data.avro").string();
+    const auto dv = (dir.path() / "delete.index").string();
+    const auto length = write_paimon_avro_with_deletions(path, dv);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+    RuntimeProfile profile("avro");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    ShardedKVCache cache(1);
+    paimon::PaimonReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {},
+                             .format = FileFormat::AVRO,
+                             .scan_params = &params,
+                             .io_ctx = make_io_context(&stats, &cache_stats),
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    auto split = build_split_options(path);
+    split.current_split_format = FileFormat::AVRO;
+    split.cache = &cache;
+    auto desc = make_paimon_table_format_desc(dv, 1, length);
+    desc.paimon_params.__set_file_format("avro");
+    split.current_range.__set_table_format_params(desc);
+    split.current_range.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    const auto size = split.current_range.file_size;
+    // One-byte int, count and block size plus the 16-byte sync marker per block.
+    // Start inside the third sync marker. The second range must delete row 4, not row 1.
+    // Derive the first block from the header. close() may flush a final empty block.
+    ::avro::DataFileReaderBase header(path.c_str());
+    const auto cut = header.previousSync() + 3 * 19 - 1;
+    header.close();
+    ASSERT_GT(cut, 0);
+    split.current_range.__set_start_offset(0);
+    split.current_range.__set_size(cut);
+    ASSERT_NO_FATAL_FAILURE(check_paimon_split_ids(reader, split, columns, {1, 3}));
+    split.current_range.__set_start_offset(cut);
+    split.current_range.__set_size(size - cut);
+    ASSERT_NO_FATAL_FAILURE(check_paimon_split_ids(reader, split, columns, {4}));
+    split.current_range.__set_start_offset(0);
+    split.current_range.__set_size(size);
+    ASSERT_NO_FATAL_FAILURE(check_paimon_split_ids(reader, split, columns, {1, 3, 4}));
+    EXPECT_TRUE(reader.close().ok());
 }
 
 // Paimon can write both bitmap versions into the same index file. The last entry ends at EOF.
@@ -1279,6 +1427,10 @@ TEST(PaimonHybridReaderTest, ClassifiesRustSplitByReaderType) {
 TEST(PaimonHybridReaderTest, ConvertsNativeSplitFileFormat) {
     FileFormat file_format;
     ASSERT_TRUE(paimon::PaimonHybridReader::TEST_to_file_format(
+                        make_paimon_native_range(TFileFormatType::FORMAT_AVRO), &file_format)
+                        .ok());
+    EXPECT_EQ(file_format, FileFormat::AVRO);
+    ASSERT_TRUE(paimon::PaimonHybridReader::TEST_to_file_format(
                         make_paimon_native_range(TFileFormatType::FORMAT_PARQUET), &file_format)
                         .ok());
     EXPECT_EQ(file_format, FileFormat::PARQUET);
@@ -1335,6 +1487,9 @@ TEST(PaimonHybridReaderTest, NormalizesLegacyNativeSplitFormatBeforeChildPrepare
     ASSERT_TRUE(reader.prepare_split(options).ok());
     ASSERT_NE(tracking_reader, nullptr);
     EXPECT_EQ(tracking_reader->prepared_format, FileFormat::PARQUET);
+    options.current_range = make_legacy_paimon_native_range(TFileFormatType::FORMAT_AVRO);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    EXPECT_EQ(tracking_reader->prepared_format, FileFormat::AVRO);
 }
 
 TEST(PaimonHybridReaderTest, AdaptiveBatchSizeReachesAllChildReaders) {

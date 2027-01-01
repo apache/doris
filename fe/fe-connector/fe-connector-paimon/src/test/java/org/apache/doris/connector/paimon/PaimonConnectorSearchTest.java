@@ -158,7 +158,7 @@ public class PaimonConnectorSearchTest {
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Collections.emptyMap()),
                     new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(fixture.catalog));
-            TableScan.Plan plan = provider.resolveScanTable(handle).newReadBuilder().newScan().plan();
+            TableScan.Plan plan = provider.tables.resolveScanTable(handle).newReadBuilder().newScan().plan();
             Assertions.assertFalse(plan.splits().isEmpty(),
                     "the resolved search handle must still plan the tag's data");
             Assertions.assertEquals(retainedSnapshot, ((DataSplit) plan.splits().get(0)).snapshotId(),
@@ -216,7 +216,7 @@ public class PaimonConnectorSearchTest {
 
         @Override
         public Set<String> getBackendCapabilities() {
-            return backend ? Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY) : Collections.emptySet();
+            return backend ? Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY) : Collections.emptySet();
         }
 
         @Override

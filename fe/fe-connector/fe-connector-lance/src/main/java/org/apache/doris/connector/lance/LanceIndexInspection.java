@@ -76,7 +76,7 @@ final class LanceIndexInspection {
     /** The dataset's user indexes as SHOW INDEX shows them, sorted by name, with their columns of the same snapshot. */
     static List<ConnectorIndex> readIndexesForShow(Dataset dataset) {
         Map<Integer, String> fieldNames = buildFieldNamesById(dataset.getLanceSchema().fields());
-        return normalize(LanceDatasetIndexDiscovery.describeUserIndexes(dataset), fieldNames);
+        return normalize(LanceDatasetIndexDiscovery.discover(dataset).descriptions, fieldNames);
     }
 
     /**

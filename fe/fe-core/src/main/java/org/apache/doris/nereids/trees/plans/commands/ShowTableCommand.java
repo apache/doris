@@ -31,6 +31,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.PatternMatcherWrapper;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
@@ -116,7 +117,7 @@ public class ShowTableCommand extends ShowCommand {
     }
 
     private ShowResultSet executeWhere(ConnectContext ctx, StmtExecutor executor)
-            throws AnalysisException {
+            throws UserException {
         List<AliasInfo> selectList = new ArrayList<>();
         selectList.add(AliasInfo.of("TABLE_NAME",
                 NAME_COL_PREFIX + db));

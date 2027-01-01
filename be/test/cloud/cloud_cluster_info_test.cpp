@@ -20,6 +20,8 @@
 #include <gen_cpp/cloud.pb.h>
 #include <gtest/gtest.h>
 
+#include <thread>
+
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/config.h"
@@ -99,6 +101,18 @@ TEST_F(CloudClusterInfoTest, IsInStandby) {
     EXPECT_TRUE(_cluster_info->is_in_standby());
     _cluster_info->set_is_in_standby(false);
     EXPECT_FALSE(_cluster_info->is_in_standby());
+}
+
+TEST_F(CloudClusterInfoTest, ConcurrentStandbyUpdate) {
+    std::thread heartbeat([&] { _cluster_info->set_is_in_standby(true); });
+    // Read before joining so TSan sees the same unordered accesses as compaction and heartbeat.
+    const bool first = _cluster_info->is_in_standby();
+    const bool second = _cluster_info->is_in_standby();
+    heartbeat.join();
+
+    // A single transition to standby cannot be observed in reverse.
+    EXPECT_FALSE(first && !second);
+    EXPECT_TRUE(_cluster_info->is_in_standby());
 }
 
 // Case 1: Feature disabled, should never skip

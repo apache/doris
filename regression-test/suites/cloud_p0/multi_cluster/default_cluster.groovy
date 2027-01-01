@@ -44,7 +44,7 @@ suite("default_cluster") {
     logger.info("the be unique id is " + beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
@@ -88,6 +88,7 @@ suite("default_cluster") {
         DISTRIBUTED BY HASH(class) BUCKETS 16
     """
 
+    def checkWrites = captureMultiClusterWrites(['test_table'], ipList, httpPortList)
     sql """
         insert into test_table values (1, 2, 3);
     """
@@ -98,7 +99,7 @@ suite("default_cluster") {
     def after_cluster1_flush = get_be_metric(ipList[1], httpPortList[1], "memtable_flush_total");
     logger.info("after_cluster1_flush : ${after_cluster1_flush}".toString())
 
-    assertTrue(before_cluster0_flush == after_cluster0_flush)
+    checkWrites(1)
     assertTrue(before_cluster1_flush < after_cluster1_flush)
 
     result  = sql "show clusters"

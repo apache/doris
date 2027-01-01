@@ -1925,65 +1925,6 @@ public:
     }
 };
 
-class PeriodAddImpl {
-public:
-    static constexpr auto name = "period_add";
-    static size_t get_number_of_arguments() { return 2; }
-    static DataTypePtr get_return_type_impl(const DataTypes& arguments) {
-        return std::make_shared<DataTypeInt64>();
-    }
-
-    static void execute(const std::vector<ColumnWithConstAndNullMap>& cols_info,
-                        ColumnInt64::MutablePtr& res_col, PaddedPODArray<UInt8>& res_null_map_data,
-                        size_t input_rows_count) {
-        const auto& left_data =
-                assert_cast<const ColumnInt64*>(cols_info[0].nested_col)->get_data();
-        const auto& right_data =
-                assert_cast<const ColumnInt64*>(cols_info[1].nested_col)->get_data();
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            if (cols_info[0].is_null_at(i) || cols_info[1].is_null_at(i)) {
-                res_col->insert_default();
-                res_null_map_data[i] = 1;
-                continue;
-            }
-
-            int64_t period = left_data[index_check_const(i, cols_info[0].is_const)];
-            int64_t months = right_data[index_check_const(i, cols_info[1].is_const)];
-            res_col->insert_value(PeriodHelper::convert_month_to_period(
-                    PeriodHelper::check_and_convert_period_to_month(period) + months));
-        }
-    }
-};
-class PeriodDiffImpl {
-public:
-    static constexpr auto name = "period_diff";
-    static size_t get_number_of_arguments() { return 2; }
-    static DataTypePtr get_return_type_impl(const DataTypes& arguments) {
-        return std::make_shared<DataTypeInt64>();
-    }
-
-    static void execute(const std::vector<ColumnWithConstAndNullMap>& cols_info,
-                        ColumnInt64::MutablePtr& res_col, PaddedPODArray<UInt8>& res_null_map_data,
-                        size_t input_rows_count) {
-        const auto& left_data =
-                assert_cast<const ColumnInt64*>(cols_info[0].nested_col)->get_data();
-        const auto& right_data =
-                assert_cast<const ColumnInt64*>(cols_info[1].nested_col)->get_data();
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            if (cols_info[0].is_null_at(i) || cols_info[1].is_null_at(i)) {
-                res_col->insert_default();
-                res_null_map_data[i] = 1;
-                continue;
-            }
-
-            int64_t period1 = left_data[index_check_const(i, cols_info[0].is_const)];
-            int64_t period2 = right_data[index_check_const(i, cols_info[1].is_const)];
-            res_col->insert_value(PeriodHelper::check_and_convert_period_to_month(period1) -
-                                  PeriodHelper::check_and_convert_period_to_month(period2));
-        }
-    }
-};
-
 template <PrimitiveType PType, bool IsNegative>
 class AddTimeImplBase {
 public:

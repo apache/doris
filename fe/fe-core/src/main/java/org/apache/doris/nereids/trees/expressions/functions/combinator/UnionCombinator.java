@@ -23,13 +23,13 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
-import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
-import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctionParams;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregateFunctionParams;
 import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -44,24 +44,39 @@ import java.util.Objects;
 /**
  * AggState combinator union
  */
-public class UnionCombinator extends AggregateFunction
-        implements UnaryExpression, ExplicitlyCastableSignature, AlwaysNotNullable, Combinator, RollUpTrait {
+public class UnionCombinator extends NullableAggregateFunction
+        implements UnaryExpression, ExplicitlyCastableSignature, Combinator, RollUpTrait {
 
     private final AggregateFunction nested;
     private final AggStateType inputType;
 
     public UnionCombinator(List<Expression> arguments, AggregateFunction nested) {
-        super(nested.getName() + AggCombinerFunctionBuilder.UNION_SUFFIX, arguments);
+        super(nested.getName() + AggCombinerFunctionBuilder.UNION_SUFFIX, false, false, arguments);
 
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
         this.inputType = (AggStateType) arguments.get(0).getDataType();
     }
 
-    private UnionCombinator(AggregateFunctionParams functionParams, AggregateFunction nested) {
+    private UnionCombinator(NullableAggregateFunctionParams functionParams, AggregateFunction nested) {
         super(functionParams);
 
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
         this.inputType = (AggStateType) functionParams.arguments.get(0).getDataType();
+    }
+
+    @Override
+    public boolean nullable() {
+        // The nested arguments describe the state payload. The state column itself
+        // can also be NULL, for example after an outer join or an empty COMBINE.
+        return nested.nullable() || (nested instanceof NullableAggregateFunction && super.nullable());
+    }
+
+    @Override
+    public UnionCombinator withAlwaysNullable(boolean alwaysNullable) {
+        if (!(nested instanceof NullableAggregateFunction) || isAlwaysNullable() == alwaysNullable) {
+            return this;
+        }
+        return new UnionCombinator(getAlwaysNullableFunctionParams(alwaysNullable), nested);
     }
 
     @Override

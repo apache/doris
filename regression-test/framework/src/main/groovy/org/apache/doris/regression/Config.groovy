@@ -1087,7 +1087,7 @@ class Config {
         //  final URL with dbName
         jdbcUrl = buildUrl(dbName)
 
-        log.info("Reset jdbcUrl to ${jdbcUrl}")
+        log.info("Reset jdbcUrl to ${sanitizeJdbcUrlForLogging(jdbcUrl)}")
     }
 
     void tryCreateDbIfNotExist(String dbName) {
@@ -1101,7 +1101,8 @@ class Config {
                 }
             }
         } catch (Throwable t) {
-            throw new IllegalStateException("Create database failed, jdbcUrl: ${jdbcUrl}", t)
+            throw new IllegalStateException(
+                    "Create database failed, jdbcUrl: ${sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
         }
     }
 
@@ -1116,7 +1117,8 @@ class Config {
                 }
             }
         } catch (Throwable t) {
-            throw new IllegalStateException("Create database failed, ccrDownstreamUrl: ${ccrDownstreamUrl}", t)
+            throw new IllegalStateException(
+                    "Create database failed, ccrDownstreamUrl: ${sanitizeJdbcUrlForLogging(ccrDownstreamUrl)}", t)
         }
     }
 
@@ -1128,25 +1130,41 @@ class Config {
     void fetchCloudMode() {
         if (runMode == RunMode.UNKNOWN) {
             try {
-                def result = getRootConnection().withCloseable { conn ->
-                    JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                runMode = getConnection().withCloseable { conn ->
+                    if (jdbcUser == 'root') {
+                        def result = JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                        return result[0].Value.toString().isEmpty() ? RunMode.NOT_CLOUD : RunMode.CLOUD
+                    }
+
+                    // ShowClustersCommand selects the schema by deployment mode, even when
+                    // the current user cannot see any groups or read the admin-only FE config.
+                    def meta = JdbcUtils.executeToList(conn, "SHOW CLUSTERS").second
+                    String column = meta.getColumnName(2)
+                    if (column.equalsIgnoreCase("is_current")) {
+                        return RunMode.CLOUD
+                    }
+                    if (column.equalsIgnoreCase("backend_num")) {
+                        return RunMode.NOT_CLOUD
+                    }
+                    throw new IllegalStateException("Unexpected SHOW CLUSTERS column: ${column}")
                 }
-                runMode = result[0].Value.toString().isEmpty() ? RunMode.NOT_CLOUD : RunMode.CLOUD
             } catch (Throwable t) {
-                throw new IllegalStateException("Fetch server config 'cloud_unique_id' failed, jdbcUrl: ${jdbcUrl}", t)
+                throw new IllegalStateException(
+                        "Fetch server run mode failed, jdbcUrl: ${sanitizeJdbcUrlForLogging(jdbcUrl)}", t)
             }
         }
     }
 
     boolean isClusterKeyEnabled() {
         try {
-            def result = getRootConnection().withCloseable { conn ->
+            def result = getConnection().withCloseable { conn ->
                 JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'random_add_order_by_keys_for_mow'")
             }
             log.info("show random_add_order_by_keys_for_mow config: ${result}".toString())
             return result[0].Value.toString().equalsIgnoreCase("true")
         } catch (Throwable t) {
-            log.warn("Fetch server config 'random_add_order_by_keys_for_mow' failed, jdbcUrl: ${jdbcUrl}".toString(), t)
+            log.warn("Fetch server config 'random_add_order_by_keys_for_mow' failed, jdbcUrl: "
+                    + sanitizeJdbcUrlForLogging(jdbcUrl), t)
             return false
         }
     }
@@ -1198,7 +1216,7 @@ class Config {
     Connection getConnectionByDbName(String dbName) {
         String dbUrl = getConnectionUrlByDbName(dbName)
         tryCreateDbIfNotExist(dbName)
-        log.info("connect to ${dbUrl}".toString())
+        log.info("connect to ${sanitizeJdbcUrlForLogging(dbUrl)}".toString())
         return DriverManager.getConnection(dbUrl, jdbcUser, jdbcPassword)
     }
 
@@ -1245,11 +1263,11 @@ class Config {
     }
 
     Connection getDownstreamConnectionByDbName(String dbName) {
-        log.info("get downstream connection, url: ${ccrDownstreamUrl}, db: ${dbName}, " +
-                "user: ${ccrDownstreamUser}, passwd: ${ccrDownstreamPassword}")
+        log.info("get downstream connection, url: ${sanitizeJdbcUrlForLogging(ccrDownstreamUrl)}, "
+                + "db: ${dbName}, user: ${ccrDownstreamUser}, passwd: ***")
         String dbUrl = buildUrlWithDb(ccrDownstreamUrl, dbName)
         tryCreateDownstreamDbIfNotExist(dbName)
-        log.info("connect to ${dbUrl}".toString())
+        log.info("connect to ${sanitizeJdbcUrlForLogging(dbUrl)}".toString())
         return DriverManager.getConnection(dbUrl, ccrDownstreamUser, ccrDownstreamPassword)
     }
 
@@ -1368,6 +1386,21 @@ class Config {
                                          String trustStorePath, String trustStorePassword) {
         String tlsUrl = addTlsUrl(jdbcUrl, keyStorePath, keyStorePassword, trustStorePath, trustStorePassword)
         return addTimeoutUrl(tlsUrl)
+    }
+
+    public static String sanitizeJdbcUrlForLogging(String jdbcUrl) {
+        if (jdbcUrl == null) {
+            return null
+        }
+        // Connector/J accepts passwords inside parenthesized host properties. Omit the
+        // whole host list because quoted values can themselves contain parentheses.
+        def hostProperties = jdbcUrl =~ /(?i)^(jdbc:[a-z0-9:+.-]+:\/\/)[^\/?#]*\(/
+        if (hostProperties.find()) {
+            return hostProperties.group(1) + "***"
+        }
+        String sanitized = jdbcUrl.replaceFirst("(?i)^(jdbc:[^:]+://)[^/@?#]+@", '$1***@')
+        return sanitized.replaceAll(
+                "(?i)([?&][^=&]*(?:password|passwd|secret|token)[^=&]*=)[^&#]*", '$1***')
     }
 
     private static String addSslUrl(String url) {

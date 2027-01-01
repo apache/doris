@@ -34,6 +34,7 @@ final class LanceIndexSegmentInfo {
     private final List<Long> fragmentIds;
     private final IndexType indexType;
     private final String metric;
+    private final long zoneMapBytes;
 
     /** A segment whose index records no distance metric, such as a scalar or full-text index. */
     LanceIndexSegmentInfo(UUID uuid, String indexName, List<Integer> fieldIds, List<Long> fragmentIds,
@@ -47,6 +48,12 @@ final class LanceIndexSegmentInfo {
      */
     LanceIndexSegmentInfo(UUID uuid, String indexName, List<Integer> fieldIds, List<Long> fragmentIds,
             IndexType indexType, String metric) {
+        this(uuid, indexName, fieldIds, fragmentIds, indexType, metric, -1);
+    }
+
+    LanceIndexSegmentInfo(UUID uuid, String indexName, List<Integer> fieldIds, List<Long> fragmentIds,
+            IndexType indexType, String metric, long zoneMapBytes) {
+        this.zoneMapBytes = zoneMapBytes;
         this.uuid = uuid;
         this.indexName = indexName;
         this.fieldIds = Collections.unmodifiableList(new ArrayList<>(fieldIds));
@@ -54,6 +61,11 @@ final class LanceIndexSegmentInfo {
                 ? null : Collections.unmodifiableList(new ArrayList<>(fragmentIds));
         this.indexType = Objects.requireNonNull(indexType, "indexType must not be null");
         this.metric = metric;
+    }
+
+    /** Encoded size of zonemap.lance, or -1 if the segment has no usable file metadata. */
+    long getZoneMapBytes() {
+        return zoneMapBytes;
     }
 
     UUID getUuid() {

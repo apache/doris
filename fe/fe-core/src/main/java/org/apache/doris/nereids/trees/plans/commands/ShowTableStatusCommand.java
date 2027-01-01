@@ -27,6 +27,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeNameFormat;
+import org.apache.doris.common.UserException;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -165,7 +166,7 @@ public class ShowTableStatusCommand extends ShowCommand {
      * execute sql and return result
      */
     private ShowResultSet execute(ConnectContext ctx, StmtExecutor executor, String whereClause)
-            throws AnalysisException {
+            throws UserException {
         // only fetch temp table in current session
         String tempTableCondition = String.format("and if(instr(TABLE_NAME, '%s') > 0,"
                 + "substr(TABLE_NAME, 1, instr(TABLE_NAME, '%s') - 1) = '%s', true)",
