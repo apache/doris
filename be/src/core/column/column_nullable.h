@@ -422,5 +422,14 @@ ColumnPtr remove_nullable(const ColumnPtr& column);
 
 // Return the nested column if nullable, otherwise the column itself.
 // Set null_map to the flags at row_pos, or nullptr for a non-nullable column.
-const IColumn& peel_nullable(const IColumn& column, size_t row_pos, const uint8_t** null_map);
+inline const IColumn& peel_nullable(const IColumn& column, size_t row_pos,
+                                    const uint8_t** null_map) {
+    DORIS_CHECK(!is_column_const(column));
+    *null_map = nullptr;
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(&column)) {
+        *null_map = nullable->get_null_map_data().data() + row_pos;
+        return nullable->get_nested_column();
+    }
+    return column;
+}
 } // namespace doris

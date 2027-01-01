@@ -120,40 +120,30 @@ inline ColumnNullable::MutablePtr create_empty_nullable_column(const DataTypePtr
 
 namespace CastWrapper {
 
-using WrapperType =
-        std::function<Status(RuntimeState*, const ColumnWithTypeAndName&, ColumnWithTypeAndName&,
-                             size_t, const NullMap::value_type*)>;
-using FunctionContextWrapperType =
-        std::function<Status(FunctionContext*, const ColumnWithTypeAndName&, ColumnWithTypeAndName&,
-                             size_t, const NullMap::value_type*)>;
+using WrapperType = std::function<Status(RuntimeState*, const ColumnWithTypeAndName&,
+                                         ColumnWithTypeAndName&, size_t)>;
+using FunctionContextWrapperType = std::function<Status(
+        FunctionContext*, const ColumnWithTypeAndName&, ColumnWithTypeAndName&, size_t)>;
 
 using ElementWrappers = std::vector<WrapperType>;
 
 WrapperType create_unsupport_wrapper(const String error_msg);
 
 WrapperType create_unsupport_wrapper(const String from_type_name, const String to_type_name);
-//// Generic conversion of any type to String.
-
-Status cast_from_generic_to_jsonb(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                                  ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                  const NullMap::value_type* null_map = nullptr);
 
 // string to bitmap or hll object
 Status cast_from_string_to_generic(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                                   ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                   const NullMap::value_type* null_map = nullptr);
+                                   ColumnWithTypeAndName& target_column, size_t input_rows_count);
 
 Status cast_from_string_to_complex_type(RuntimeState* state,
                                         const ColumnWithTypeAndName& source_column,
                                         ColumnWithTypeAndName& target_column,
-                                        size_t input_rows_count,
-                                        const NullMap::value_type* null_map = nullptr);
+                                        size_t input_rows_count);
 
 Status cast_from_string_to_complex_type_strict_mode(RuntimeState* state,
                                                     const ColumnWithTypeAndName& source_column,
                                                     ColumnWithTypeAndName& target_column,
-                                                    size_t input_rows_count,
-                                                    const NullMap::value_type* null_map = nullptr);
+                                                    size_t input_rows_count);
 
 // bind_cast_executor -> prepare_remove_nullable -> prepare_impl
 
@@ -182,31 +172,13 @@ ElementWrappers get_element_wrappers(const CastOptions& options,
                                      const DataTypes& from_element_types,
                                      const DataTypes& to_element_types);
 
-/// A child of an ARRAY/MAP/STRUCT column inherits the NULL state of the row it belongs to: when a
-/// row is NULL, its children are hidden payloads without SQL semantics (IF/NULLIF keep an arbitrary
-/// value there) and a strict cast must not validate them.
-struct ChildNullMask {
-    /// Column to hand to the child cast. A nullable child column carries the merged NULL mask
-    /// itself, because a child cast reads the NULL state of a nullable source from its column.
-    ColumnPtr column;
-    /// Mask to hand to the child cast when the child column cannot carry it (not nullable child),
-    /// so the child cast skips the masked children itself.
-    const NullMap::value_type* null_map = nullptr;
-    /// Owns `null_map`, so it has to outlive the child cast.
-    ColumnPtr mask_holder;
-};
-
-/// Merge the NULL mask of the rows of a complex column into the mask of one of its children.
-/// `offsets` expands the row aligned `parent_null_map` to a flattened child (ARRAY, MAP), pass
-/// nullptr for a child that shares the rows of its parent (STRUCT).
-ChildNullMask build_child_null_mask(const NullMap::value_type* parent_null_map,
-                                    const IColumn::Offsets64* offsets, const ColumnPtr& child);
-
-/// Whether the mask of `rows` rows marks at least one of them as NULL. A nullable column keeps an
-/// all zero mask when it has no NULL row, and there is nothing to inherit from such a column. Callers
-/// that build masks for several children of the same parent can check this once and pass nullptr to
-/// build_child_null_mask when it is false.
-bool has_masked_row(const NullMap::value_type* null_map, size_t rows);
+/// Merge a non-empty outer NULL mask of a complex column into one of its children, returning a
+/// ColumnNullable child whenever at least one child row is masked (or the original child zero-copy
+/// otherwise). Callers check `ColumnNullable::has_null()` once and pass nullptr when unmasked.
+/// `offsets` expands a row-aligned mask to a flattened child (ARRAY, MAP); pass nullptr for a
+/// child that shares the rows of its parent (STRUCT).
+ColumnPtr merge_parent_null_map_to_child(const ColumnPtr& parent_null_map,
+                                         const IColumn::Offsets64* offsets, const ColumnPtr& child);
 
 WrapperType create_identity_wrapper(const DataTypePtr&);
 
@@ -234,16 +206,16 @@ class CastToBase {
 public:
     virtual ~CastToBase() = default;
     virtual Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                                ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                                const NullMap::value_type* parent_null_map = nullptr) const = 0;
+                                ColumnWithTypeAndName& target_column,
+                                size_t input_rows_count) const = 0;
 };
 
 template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                        const NullMap::value_type* /*parent_null_map*/ = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t /*input_rows_count*/) const override {
         return Status::RuntimeError(
                 "not support  {} ",
                 cast_mode_type_to_string(CastMode, source_column.type, target_column.type));

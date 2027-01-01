@@ -37,6 +37,7 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/scan/scan_node.h"
 #include "exec/scan/scanner_scheduler.h"
@@ -413,21 +414,47 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
         }
     }
 
-    if (_completed_tasks.empty() &&
-        (_num_finished_scanners == _all_scanners.size() ||
-         (_is_shared_scan_limit_exhausted() && _in_flight_tasks_num == 0))) {
+    // Use one LIMIT snapshot for both decisions. For example, two parallel tasks share
+    // one ScanOperatorX with LIMIT 10000 and 100 rows remaining.
+    //
+    //   PipelineTask A                                         PipelineTask B
+    //         |                                                      |
+    //   ScanLocalState A ---------> ScanOperatorX <--------- ScanLocalState B
+    //         |                     _limit = 10000                   |
+    //         |                 _shared_scan_limit                   |
+    //         |                    (atomic = 100)                    |
+    //         |                          ^                           |
+    //   ScannerContext A ----------------+------------------ ScannerContext B
+    //     limit = 10000                  |                     limit = 10000
+    //     _transfer_lock A               |                     _transfer_lock B
+    //     _dependency A                  |                     _dependency B
+    //   Scanner A -----------------------+------------------ Scanner B
+    //
+    // Each context copies the original limit. Both contexts and their scanners point
+    // to the same remaining count, so B can decrement it without taking A's lock.
+    //
+    // Suppose A just consumed its last non-EOS block, with no other completed result,
+    // in-flight task or queued runnable. Two separate loads allowed this interleaving:
+    //
+    //      Context A (consumer holding A's lock)      Context B (scanner)
+    // T1   Finish check reads 100, so A stays open.
+    // T2                                              fetch_sub(100) takes LIMIT to 0.
+    // T3   Retry check reads 0. A parks its only task.
+    // T4   A blocks its dependency.
+    // T5                                              Publishes to B and wakes only B.
+    //
+    // A pending task alone cannot wake A. In this example, observing LIMIT <= 0 at T1
+    // finishes A immediately. Observing 100 commits A to retry even if B exhausts the
+    // LIMIT at T2. The retry sees 0, publishes an empty block and wakes A to finish.
+    const bool limit_exhausted = _is_shared_scan_limit_exhausted();
+    TEST_SYNC_POINT("ScannerContext::get_block_from_queue:after_limit_snapshot");
+    if (_completed_tasks.empty() && (_num_finished_scanners == _all_scanners.size() ||
+                                     (limit_exhausted && _in_flight_tasks_num == 0))) {
         _set_scanner_done();
         _is_finished = true;
-    } else if (scan_task != nullptr && !scan_task->is_eos() && _is_shared_scan_limit_exhausted()) {
-        // Scanners of this operator have already produced the whole shared LIMIT, so this scanner
-        // would only return empty blocks until the outstanding work drains. Park it instead of
-        // resubmitting it. The finish check above did not fire, so a completed or in-flight task
-        // remains to wake the operator, and the context finishes once nothing is in flight.
-        push_pending_scan_task(std::move(scan_task), l);
-    } else if (scan_task != nullptr) {
-        // Check the terminal state before scheduling more work. In particular, after the shared
-        // LIMIT is exhausted, submitting another Context runnable can turn a completed query into
-        // a queue-capacity error even though there is no result left to drain.
+    } else if (scan_task != nullptr && !limit_exhausted) {
+        // Once exhausted, drain only the completed and in-flight tasks. Submitting more
+        // work could turn a successful LIMIT into a queue-capacity error.
         RETURN_IF_ERROR(_scanner_scheduler->schedule_scan_task(
                 shared_from_this(), scan_task->is_eos() ? nullptr : scan_task, l));
     }

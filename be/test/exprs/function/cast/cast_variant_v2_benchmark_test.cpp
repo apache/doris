@@ -57,7 +57,7 @@ ColumnPtr cast_from_variant(const ColumnPtr& source, const DataTypePtr& target_t
     RuntimeState state;
     state.set_timezone("UTC");
     Status status = create_cast_from_variant_v2_wrapper(target_type, CastOptions {})(
-            &state, block.get_by_position(0), block.get_by_position(1), source->size(), nullptr);
+            &state, block.get_by_position(0), block.get_by_position(1), source->size());
     if (!status.ok()) {
         throw Exception(status);
     }
@@ -70,7 +70,7 @@ ColumnPtr cast_to_variant(const ColumnPtr& source, const DataTypePtr& source_typ
                  {variant_type->create_column(), variant_type, "result"}};
     RuntimeState state;
     Status status = create_cast_to_variant_v2_wrapper(source_type)(
-            &state, block.get_by_position(0), block.get_by_position(1), source->size(), nullptr);
+            &state, block.get_by_position(0), block.get_by_position(1), source->size());
     if (!status.ok()) {
         throw Exception(status);
     }

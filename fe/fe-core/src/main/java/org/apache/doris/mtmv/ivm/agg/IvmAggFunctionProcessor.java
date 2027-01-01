@@ -68,6 +68,16 @@ public abstract class IvmAggFunctionProcessor {
     /** Returns true when this processor owns the original aggregate function from the MV definition. */
     abstract boolean supportsOriginalFunction(AggregateFunction function);
 
+    /**
+     * Variant of {@link #supportsOriginalFunction(AggregateFunction)} used during normalization of
+     * existing IVMs on COMPLETE/PARTITIONS/NORMALIZE rebuilds, where legacy v1/v2 element types
+     * rebound after a conversion config toggle can still be coerced by BindSink and
+     * rewriteIvmHiddenOutput.
+     */
+    boolean supportsOriginalFunction(AggregateFunction function, boolean allowLegacyTypes) {
+        return supportsOriginalFunction(function);
+    }
+
     /** Stable function kind stored in {@link IvmAggTarget} after normalize, used to find this processor later. */
     abstract IvmAggFunctionKind handledFunctionKind();
 

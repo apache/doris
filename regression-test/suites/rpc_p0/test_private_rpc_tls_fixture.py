@@ -27,6 +27,7 @@ from unittest.mock import patch
 from private_rpc_tls_fixture import Fixture, PORTS, engine_environment, package_root, reserve_ports
 
 
+@patch.dict(os.environ, {"DORIS_JDK_21": "/test/jdk21"})
 class PrivateRpcTlsFixtureTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -180,12 +181,27 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_engines_do_not_inherit_runner_credentials(self):
         with patch.dict(os.environ, {"GH_TOKEN": "test-only", "AWS_SECRET_ACCESS_KEY": "test-only",
-                                     "JAVA_HOME": "/test/jdk", "BASH_ENV": "/test/startup"}):
+                                     "JAVA_HOME": "/test/jdk17", "BASH_ENV": "/test/startup"}):
             environment = engine_environment()
-            self.assertEqual("/test/jdk", environment["JAVA_HOME"])
+            self.assertEqual("/test/jdk21", environment["JAVA_HOME"])
             self.assertNotIn("GH_TOKEN", environment)
             self.assertNotIn("AWS_SECRET_ACCESS_KEY", environment)
             self.assertNotIn("BASH_ENV", environment)
+
+    def test_engine_falls_back_only_to_jdk21_java_home(self):
+        java_bin = self.root / "bin"
+        java_bin.mkdir()
+        for tool in ("java", "javac"):
+            (java_bin / tool).touch(mode=0o755)
+        release = self.root / "release"
+        with patch.dict(os.environ, {"JAVA_HOME": str(self.root), "PATH": "/usr/bin"}, clear=True):
+            release.write_text('JAVA_VERSION="21.0.13.1"\n')
+            env = engine_environment()
+            self.assertEqual(str(self.root), env["JAVA_HOME"])
+            self.assertEqual(f"{java_bin}:/usr/bin", env["PATH"])
+            release.write_text('JAVA_VERSION="17.0.16"\n')
+            with self.assertRaisesRegex(RuntimeError, "requires JDK 21"):
+                engine_environment()
 
     def test_ports_reject_listeners_on_other_local_addresses(self):
         used = set()

@@ -16,6 +16,12 @@
 // under the License.
 
 suite('test_cast', "arrow_flight_sql") {
+    testFoldConst("""
+        SELECT CAST(CAST(67108872 AS FLOAT) AS DOUBLE),
+               CAST(CAST(67108872 AS FLOAT) AS DECIMAL(12, 0)),
+               TRY_CAST(CAST(20240229123456.125 AS FLOAT) AS DATETIMEV2(6))
+    """)
+
     def date = "date '2020-01-01'"
     def datev2 = "datev2 '2020-01-01'"
     def datetime = "timestamp '2020-01-01 12:34:45'"

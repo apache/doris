@@ -486,9 +486,6 @@ public class Config extends ConfigBase {
     @ConfField(description = "The maximum HTTP header size of Jetty, in bytes, the default value is 1MB.")
     public static int jetty_server_max_http_header_size = 1048576;
 
-    @ConfField(description = "Whether to disable mini load, disabled by default")
-    public static boolean disable_mini_load = true;
-
     @ConfField(description = "The backlog number of the MySQL NIO server. If you increase this value, you should also "
             + "increase the value in `/proc/sys/net/core/somaxconn` at the same time")
     public static int mysql_nio_backlog_num = 1024;
@@ -525,6 +522,10 @@ public class Config extends ConfigBase {
 
     @ConfField(description = "The port of FE Arrow-Flight-SQL server")
     public static int arrow_flight_sql_port = 8070;
+
+    @ConfField(mutable = true, minValue = "1", maxValue = "86400",
+            description = "Lifetime in seconds for opening a BE result stream with a signed Arrow Flight ticket")
+    public static volatile int arrow_flight_ticket_lifetime_seconds = 10800;
 
     @ConfField(description = "The number of IO threads in the MySQL service")
     public static int mysql_service_io_threads_num = 4;

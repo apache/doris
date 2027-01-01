@@ -22,6 +22,19 @@ suite("test_packed_delete_bitmap", "docker") {
         return
     }
 
+    def restartBackendAndWaitForHeartbeat = {
+        def before = sql_return_maparray("SHOW BACKENDS")[0]
+        cluster.restartBackends()
+
+        // A fast restart can leave Alive=true in FE until the new BE's first heartbeat.
+        awaitUntil(60) {
+            def backend = sql_return_maparray("SHOW BACKENDS").find { it.BackendId == before.BackendId }
+            return backend != null && backend.Alive.toBoolean()
+                    && backend.LastStartTime > before.LastStartTime
+                    && backend.LastHeartbeat >= backend.LastStartTime
+        }
+    }
+
     // Test 1: BE restart with packed delete bitmap
     def options1 = new ClusterOptions()
     options1.beConfigs += [
@@ -62,7 +75,7 @@ suite("test_packed_delete_bitmap", "docker") {
 
         // Restart BE
         logger.info("Restarting backends...")
-        cluster.restartBackends()
+        restartBackendAndWaitForHeartbeat()
 
         // Query after restart - should read delete bitmap from packed file
         order_qt_after_restart "SELECT * FROM ${tableName};"
@@ -117,7 +130,7 @@ suite("test_packed_delete_bitmap", "docker") {
         order_qt_multi_rowset "SELECT * FROM ${tableName} ORDER BY k;"
 
         // Restart and verify
-        cluster.restartBackends()
+        restartBackendAndWaitForHeartbeat()
         order_qt_multi_rowset_after_restart "SELECT * FROM ${tableName} ORDER BY k;"
     }
 
@@ -171,7 +184,7 @@ suite("test_packed_delete_bitmap", "docker") {
         order_qt_large_bitmap_sample "SELECT * FROM ${tableName} WHERE k < 5 ORDER BY k;"
 
         // Restart and verify
-        cluster.restartBackends()
+        restartBackendAndWaitForHeartbeat()
         order_qt_large_bitmap_after_restart "SELECT COUNT(*) FROM ${tableName};"
         order_qt_large_bitmap_sample_after_restart "SELECT * FROM ${tableName} WHERE k < 5 ORDER BY k;"
     }

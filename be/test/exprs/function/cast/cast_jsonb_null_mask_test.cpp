@@ -56,9 +56,9 @@ TEST_F(FunctionCastTest, jsonb_source_skips_null_rows) {
                                                      {1, 0, 1, 0}),
                           from_type, "from"},
                          {nullptr, to_type, "to"}};
-            ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
-                           block.rows(), nullptr)
-                                .ok());
+            ASSERT_TRUE(
+                    fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows())
+                            .ok());
             const auto& result =
                     assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
             ASSERT_EQ(result.size(), 4);
@@ -78,7 +78,7 @@ TEST_F(FunctionCastTest, jsonb_source_skips_null_rows) {
                             from_type, "from"},
                            {nullptr, to_type, "to"}};
             auto st = fn(ctx.get(), invalid.get_by_position(0), invalid.get_by_position(1),
-                         invalid.rows(), nullptr);
+                         invalid.rows());
             if (strict) {
                 EXPECT_FALSE(st.ok());
             } else {
@@ -104,8 +104,7 @@ TEST_F(FunctionCastTest, jsonb_source_string_skips_null_rows) {
         Block block {
                 {make_nullable_jsonb_column({R"("bad")", R"("ok")"}, {1, 0}), from_type, "from"},
                 {nullptr, to_type, "to"}};
-        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
-                       nullptr)
+        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows())
                             .ok());
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
         ASSERT_EQ(result.size(), 2);
@@ -131,8 +130,7 @@ TEST_F(FunctionCastTest, jsonb_destination_skips_null_struct_rows) {
                                           ColumnHelper::create_column<DataTypeUInt8>(null_map));
         };
         Block block {{build_source({1, 1}), from_type, "from"}, {nullptr, to_type, "to"}};
-        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
-                       nullptr)
+        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows())
                             .ok());
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
         ASSERT_EQ(result.size(), 2);
@@ -145,7 +143,7 @@ TEST_F(FunctionCastTest, jsonb_destination_skips_null_struct_rows) {
         for (const auto& mask : {std::vector<UInt8> {1, 0}, std::vector<UInt8> {0, 0}}) {
             Block invalid {{build_source(mask), from_type, "from"}, {nullptr, to_type, "to"}};
             auto st = fn(ctx.get(), invalid.get_by_position(0), invalid.get_by_position(1),
-                         invalid.rows(), nullptr);
+                         invalid.rows());
             EXPECT_FALSE(st.ok());
             EXPECT_NE(st.to_string().find("key size exceeds max limit"), std::string::npos);
         }
@@ -172,8 +170,7 @@ TEST_F(FunctionCastTest, jsonb_destination_skips_hidden_struct_and_keeps_visible
                                           ColumnHelper::create_column<DataTypeUInt8>(null_map));
         };
         Block block {{build_source({1, 0, 1, 0}), from_type, "from"}, {nullptr, to_type, "to"}};
-        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
-                       nullptr)
+        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows())
                             .ok());
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
         ASSERT_EQ(result.size(), 4);
@@ -187,7 +184,7 @@ TEST_F(FunctionCastTest, jsonb_destination_skips_hidden_struct_and_keeps_visible
 
         Block invalid {{build_source({1, 0, 0, 0}), from_type, "from"}, {nullptr, to_type, "to"}};
         auto st = fn(ctx.get(), invalid.get_by_position(0), invalid.get_by_position(1),
-                     invalid.rows(), nullptr);
+                     invalid.rows());
         EXPECT_FALSE(st.ok());
         EXPECT_NE(st.to_string().find("key size exceeds max limit"), std::string::npos);
     }
@@ -208,9 +205,9 @@ TEST_F(FunctionCastTest, jsonb_destination_numeric_skips_null_rows) {
             auto ctx = create_context(strict);
             auto fn = get_cast_wrapper(ctx.get(), from_type, to_type);
             Block block {{source, from_type, "from"}, {nullptr, to_type, "to"}};
-            ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1),
-                           block.rows(), nullptr)
-                                .ok());
+            ASSERT_TRUE(
+                    fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows())
+                            .ok());
             const auto& result =
                     assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
             ASSERT_EQ(result.size(), 2);
@@ -245,8 +242,7 @@ TEST_F(FunctionCastTest, jsonb_destination_reuses_parser_across_string_rows) {
         std::vector<UInt8> null_map(values.size(), 0);
         null_map[2] = 1;
         Block block {{build_source(null_map), from_type, "from"}, {nullptr, to_type, "to"}};
-        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows(),
-                       nullptr)
+        ASSERT_TRUE(fn(ctx.get(), block.get_by_position(0), block.get_by_position(1), block.rows())
                             .ok());
         const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
         ASSERT_EQ(result.size(), values.size());
@@ -266,7 +262,7 @@ TEST_F(FunctionCastTest, jsonb_destination_reuses_parser_across_string_rows) {
         null_map[2] = 0;
         Block invalid {{build_source(null_map), from_type, "from"}, {nullptr, to_type, "to"}};
         auto status = fn(ctx.get(), invalid.get_by_position(0), invalid.get_by_position(1),
-                         invalid.rows(), nullptr);
+                         invalid.rows());
         if (strict) {
             EXPECT_FALSE(status.ok());
         } else {

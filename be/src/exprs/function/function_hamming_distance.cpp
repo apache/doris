@@ -97,6 +97,7 @@ public:
         auto& null_map = null_col->get_data();
         if (left_const) {
             if (left_null_map && (*left_null_map)[0]) {
+                std::ranges::fill(res_data, 0);
                 std::fill(null_map.begin(), null_map.end(), 1);
                 block.replace_by_position(
                         result, ColumnNullable::create(std::move(res_col), std::move(null_col)));
@@ -108,6 +109,7 @@ public:
                                                    null_map));
         } else if (right_const) {
             if (right_null_map && (*right_null_map)[0]) {
+                std::ranges::fill(res_data, 0);
                 std::fill(null_map.begin(), null_map.end(), 1);
                 block.replace_by_position(
                         result, ColumnNullable::create(std::move(res_col), std::move(null_col)));

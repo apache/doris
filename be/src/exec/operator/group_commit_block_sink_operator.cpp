@@ -480,6 +480,9 @@ Status GroupCommitBlockSinkOperatorX::sink_impl(RuntimeState* state, Block* inpu
         local_state._filter_bitmap.Reset(rows);
 
         for (int row_index = 0; row_index < rows; row_index++) {
+            if (has_filtered_rows && local_state._block_convertor->filter_map()[row_index]) {
+                continue;
+            }
             local_state._vpartition->find_partition(block.get(), row_index,
                                                     local_state._partitions[row_index]);
             if (local_state._partitions[row_index] == nullptr) [[unlikely]] {

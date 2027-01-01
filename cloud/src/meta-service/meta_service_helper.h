@@ -21,6 +21,7 @@
 #include <fmt/core.h>
 #include <fmt/ranges.h>
 #include <gen_cpp/cloud.pb.h>
+#include <openssl/evp.h>
 #include <openssl/md5.h>
 
 #include <algorithm>
@@ -83,11 +84,8 @@ inline void set_response_code(MetaServiceResponseStatus* status, MetaServiceCode
 }
 
 inline std::string md5(const std::string& str) {
-    unsigned char digest[MD5_DIGEST_LENGTH];
-    MD5_CTX context;
-    MD5_Init(&context);
-    MD5_Update(&context, str.c_str(), str.length());
-    MD5_Final(digest, &context);
+    unsigned char digest[MD5_DIGEST_LENGTH] = {0};
+    EVP_Digest(str.data(), str.size(), digest, nullptr, EVP_md5(), nullptr);
 
     std::ostringstream ss;
     for (unsigned char i : digest) {

@@ -54,35 +54,6 @@ using std::string;
 
 namespace doris {
 
-// Writes the last config::web_log_bytes of the INFO logfile to a webpage
-// Note to get best performance, set GLOG_logbuflevel=-1 to prevent log buffering
-void logs_handler(const WebPageHandler::ArgumentMap& args, std::stringstream* output) {
-    /*std::string logfile;
-    get_full_log_filename(google::INFO, &logfile);
-    (*output) << "<h2>INFO logs</h2>" << std::endl;
-    (*output) << "Log path is: " << logfile << std::endl;
-
-    struct stat file_stat;
-
-    if (stat(logfile.c_str(), &file_stat) == 0) {
-        long size = file_stat.st_size;
-        long seekpos = size < config::web_log_bytes ? 0L : size - config::web_log_bytes;
-        std::ifstream log(logfile.c_str(), std::ios::in);
-        // Note if the file rolls between stat and seek, this could fail
-        // (and we could wind up reading the whole file). But because the
-        // file is likely to be small, this is unlikely to be an issue in
-        // practice.
-        log.seekg(seekpos);
-        (*output) << "<br/>Showing last " << config::web_log_bytes << " bytes of log" << std::endl;
-        (*output) << "<br/><pre>" << log.rdbuf() << "</pre>";
-
-    } else {
-        (*output) << "<br/>Couldn't open INFO log file: " << logfile;
-    }*/
-
-    (*output) << "<br/>Couldn't open INFO log file: ";
-}
-
 // Registered to handle "/varz", and prints out all command-line flags and their values
 void config_handler(const WebPageHandler::ArgumentMap& args, std::stringstream* output) {
     (*output) << "<h2>Configurations</h2>";
@@ -217,12 +188,6 @@ void display_tablets_callback(const WebPageHandler::ArgumentMap& args, EasyJson*
         tablet_num_to_return = "1000"; // default
     }
     (*ej) = TabletsInfoAction::get_tablets_info(tablet_num_to_return);
-}
-
-// Registered to handle "/mem_tracker", and prints out memory tracker information.
-void mem_tracker_handler(const WebPageHandler::ArgumentMap& args, std::stringstream* output) {
-    (*output) << "<h2>mem_tracker webpage has been offline, please click <a "
-                 "href=../profile>Process Profile</a>, see MemoryProfile and Memory Info</h2>\n";
 }
 
 void heap_handler(const WebPageHandler::ArgumentMap& args, std::stringstream* output) {
@@ -400,15 +365,11 @@ void cpu_handler(const WebPageHandler::ArgumentMap& args, std::stringstream* out
 }
 
 void add_default_path_handlers(WebPageHandler* web_page_handler) {
-    // TODO(yingchun): logs_handler is not implemented yet, so not show it on navigate bar
-    web_page_handler->register_page("/logs", "Logs", logs_handler, false /* is_on_nav_bar */);
     if (!config::hide_webserver_config_page) {
         web_page_handler->register_page("/varz", "Configs", config_handler,
                                         true /* is_on_nav_bar */);
     }
     web_page_handler->register_page("/profile", "Process Profile", process_profile_handler,
-                                    true /* is_on_nav_bar */);
-    web_page_handler->register_page("/mem_tracker", "MemTracker", mem_tracker_handler,
                                     true /* is_on_nav_bar */);
     web_page_handler->register_page("/heap", "Heap Profile", heap_handler,
                                     true /* is_on_nav_bar */);

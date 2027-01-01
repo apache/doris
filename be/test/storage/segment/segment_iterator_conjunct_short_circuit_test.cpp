@@ -363,7 +363,7 @@ TEST_F(SegmentIteratorConjunctShortCircuitTest,
     };
     TabletIndex meta;
     meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "1"}};
-    auto reader = std::make_shared<AnnIndexReader>(&meta, nullptr);
+    auto reader = std::make_shared<AnnIndexReader>(&meta, nullptr, "", 0, 100);
     auto iterator = std::make_unique<UnloadedAnnIterator>(reader);
     auto* unloaded_iterator = iterator.get();
     _iter->_index_iterators.resize(1);

@@ -355,7 +355,7 @@ public:
 
     // Override functions with _batch suffix only when performance is critical
     // Only used for basic data types, such as Ip, Date, Number, etc.
-    virtual Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+    virtual Status from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                      const FormatOptions& options) const {
         return Status::NotSupported("from_string is not supported");
     }
@@ -379,10 +379,10 @@ public:
         return from_olap_string(str, field, options);
     }
 
-    // For strict mode, we should not have nullable columns, as we will directly report errors when string conversion fails instead of handling them
-    virtual Status from_string_strict_mode_batch(
-            const ColumnString& str, IColumn& column, const FormatOptions& options,
-            const NullMap::value_type* null_map = nullptr) const {
+    // For strict mode, the target column is non-nullable and conversion errors are returned directly.
+    // The input ColumnPtr may be ColumnString, ColumnNullable(ColumnString), or ColumnConst wrapping either.
+    virtual Status from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                 const FormatOptions& options) const {
         return Status::NotSupported("from_string is not supported");
     }
 
