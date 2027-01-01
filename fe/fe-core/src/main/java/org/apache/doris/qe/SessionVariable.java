@@ -3825,6 +3825,8 @@ public class SessionVariable implements Serializable, Writable {
     // which throughs reducing rpc call from follower node to meta service to improve query performance
     // for getting version is memory operation in master node,
     // but it will slightly increase the pressure on the FE master.
+    // It also makes information_schema.routine_load_jobs read the master's live job state,
+    // which is not fully replayed on followers.
     @VarAttrDef.VarAttr(name = ENABLE_SCHEMA_SCAN_FROM_MASTER_FE, description = "Whether to allow scanning "
             + "information_schema.tables / routine_load_jobs from the master node")
     public boolean enableSchemaScanFromMasterFe = true;

@@ -5894,7 +5894,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             jobInfo.setProgress(job.getProgress().toJsonString());
             jobInfo.setLag(job.getLag());
             jobInfo.setReasonOfStateChanged(job.getStateReason());
-            jobInfo.setErrorLogUrls(Joiner.on(", ").join(job.getErrorLogUrls()));
+            jobInfo.setErrorLogUrls(Joiner.on(", ").join(job.getErrorLogUrlsSnapshot()));
             jobInfo.setFirstErrorMsg(job.getFirstErrorMsg());
             jobInfo.setUserName(job.getUserIdentity().getQualifiedUser());
             jobInfo.setCurrentAbortTaskNum(job.getJobStatistic().currentAbortedTaskNum);
