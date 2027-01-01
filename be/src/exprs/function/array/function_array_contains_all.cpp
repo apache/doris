@@ -168,6 +168,11 @@ private:
                 } else if (matched == 1) {
                     matched = 0;
                 } else {
+                    // The last possible start failed. Any shorter prefix needs more input.
+                    if (left_end - pos == right_size - matched) {
+                        break;
+                    }
+
                     // KMP fallback: after matching [a,b,a,b], keep [a,b] and retry the
                     // same input element. First-position hits never need a prefix table.
                     if (prefix.size() < matched) {
