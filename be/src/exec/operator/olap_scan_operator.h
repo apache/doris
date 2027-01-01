@@ -155,7 +155,6 @@ private:
     bool _prepared = false;
     std::future<Status> _cloud_tablet_future;
     std::atomic_bool _sync_tablet = false;
-    std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _output_column_ids;

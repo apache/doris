@@ -42,7 +42,6 @@
 #include "storage/olap_tuple.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/null_predicate.h"
-#include "storage/row_cursor.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
@@ -217,14 +216,13 @@ static std::shared_ptr<segment_v2::Segment> write_char_segment(
                                      writer_options, nullptr);
     EXPECT_TRUE(writer.init().ok());
 
-    RowCursor row;
-    std::vector<Field> fields((*tablet_schema)->num_columns(), Field(PrimitiveType::TYPE_NULL));
-    EXPECT_TRUE(row.init_scan_key(*tablet_schema, std::move(fields)).ok());
+    OlapTuple row(
+            std::vector<Field>((*tablet_schema)->num_columns(), Field(PrimitiveType::TYPE_NULL)));
     for (size_t i = 0; i < values.size(); ++i) {
-        row.mutable_field(0) = Field::create_field<TYPE_INT>(static_cast<int32_t>(i));
-        row.mutable_field(1) = values[i].has_value()
-                                       ? Field::create_field<TYPE_STRING>(String(*values[i]))
-                                       : Field(PrimitiveType::TYPE_NULL);
+        row.get_field(0) = Field::create_field<TYPE_INT>(static_cast<int32_t>(i));
+        row.get_field(1) = values[i].has_value()
+                                   ? Field::create_field<TYPE_STRING>(String(*values[i]))
+                                   : Field(PrimitiveType::TYPE_NULL);
         EXPECT_TRUE(writer.append_row(row).ok());
     }
     uint64_t file_size = 0;
@@ -368,15 +366,11 @@ protected:
                                          writer_options, nullptr);
         EXPECT_TRUE(writer.init().ok());
 
-        RowCursor row;
-        OlapTuple tuple;
-        for (size_t i = 0; i < tablet_schema->num_columns(); ++i) {
-            tuple.add_null();
-        }
-        EXPECT_EQ(Status::OK(), row.init(tablet_schema, tuple));
+        OlapTuple row(
+                std::vector<Field>(tablet_schema->num_columns(), Field(PrimitiveType::TYPE_NULL)));
         for (size_t i = 0; i < values.size(); ++i) {
-            row.mutable_field(0) = Field::create_field<TYPE_INT>(static_cast<int32_t>(i));
-            row.mutable_field(1) = Field::create_field<TYPE_STRING>(String(values[i]));
+            row.get_field(0) = Field::create_field<TYPE_INT>(static_cast<int32_t>(i));
+            row.get_field(1) = Field::create_field<TYPE_STRING>(String(values[i]));
             EXPECT_TRUE(writer.append_row(row).ok());
         }
         uint64_t file_size = 0;

@@ -43,10 +43,10 @@
 #include "storage/iterator/vgeneric_iterators.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "storage/olap_tuple.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/predicate/predicate_creator.h"
-#include "storage/row_cursor.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/row_ranges.h"
@@ -246,13 +246,11 @@ protected:
         st = writer.init();
         ASSERT_TRUE(st.ok()) << st;
 
-        RowCursor row;
-        std::vector<Field> fields(_tablet_schema->num_columns(), Field(PrimitiveType::TYPE_NULL));
-        st = row.init_scan_key(_tablet_schema, std::move(fields));
-        ASSERT_TRUE(st.ok()) << st;
+        OlapTuple row(
+                std::vector<Field>(_tablet_schema->num_columns(), Field(PrimitiveType::TYPE_NULL)));
         for (int rid = 0; rid < kNumRows; ++rid) {
-            row.mutable_field(0) = int_field(rid);
-            row.mutable_field(1) = int_field(rid < kNumRows / 2 ? 0 : 1000);
+            row.get_field(0) = int_field(rid);
+            row.get_field(1) = int_field(rid < kNumRows / 2 ? 0 : 1000);
             st = writer.append_row(row);
             ASSERT_TRUE(st.ok()) << st;
         }
@@ -292,16 +290,14 @@ protected:
         st = writer.init();
         ASSERT_TRUE(st.ok()) << st;
 
-        RowCursor row;
-        std::vector<Field> fields(writer_schema->num_columns(), Field(PrimitiveType::TYPE_NULL));
-        st = row.init_scan_key(writer_schema, std::move(fields));
-        ASSERT_TRUE(st.ok()) << st;
+        OlapTuple row(
+                std::vector<Field>(writer_schema->num_columns(), Field(PrimitiveType::TYPE_NULL)));
         for (int rid = 0; rid < kRuntimeColumnRows; ++rid) {
-            row.mutable_field(0) = int_field(rid);
+            row.get_field(0) = int_field(rid);
             if (write_runtime_columns) {
-                row.mutable_field(kVersionCid) = Field::create_field<TYPE_BIGINT>(0);
-                row.mutable_field(kChangelogTimestampCid) = Field();
-                row.mutable_field(kCommitTsoCid) = Field::create_field<TYPE_BIGINT>(0);
+                row.get_field(kVersionCid) = Field::create_field<TYPE_BIGINT>(0);
+                row.get_field(kChangelogTimestampCid) = Field();
+                row.get_field(kCommitTsoCid) = Field::create_field<TYPE_BIGINT>(0);
             }
             st = writer.append_row(row);
             ASSERT_TRUE(st.ok()) << st;

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <memory>
 #include <set>
+#include <span>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -28,10 +29,10 @@
 #include "io/io_common.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/ann/ann_topn_runtime.h"
+#include "storage/key_range.h"
 #include "storage/olap_common.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
-#include "storage/row_cursor.h"
 #include "storage/segment/row_ranges.h"
 #include "storage/segment/variant/variant_compaction_paths.h"
 #include "storage/tablet/tablet_schema.h"
@@ -56,49 +57,9 @@ public:
 
     explicit StorageReadOptions(OlapReaderStatistics& stats_) noexcept : stats(&stats_) {}
 
-    struct KeyRange {
-        KeyRange()
-                : lower_key(nullptr),
-                  include_lower(false),
-                  upper_key(nullptr),
-                  include_upper(false) {}
-
-        KeyRange(const RowCursor* lower_key_, bool include_lower_, const RowCursor* upper_key_,
-                 bool include_upper_)
-                : lower_key(lower_key_),
-                  include_lower(include_lower_),
-                  upper_key(upper_key_),
-                  include_upper(include_upper_) {}
-
-        // the lower bound of the range, nullptr if not existed
-        const RowCursor* lower_key = nullptr;
-        // whether `lower_key` is included in the range
-        bool include_lower;
-        // the upper bound of the range, nullptr if not existed
-        const RowCursor* upper_key = nullptr;
-        // whether `upper_key` is included in the range
-        bool include_upper;
-
-        uint64_t get_digest(uint64_t seed) const {
-            if (lower_key != nullptr) {
-                auto key_str = lower_key->to_string();
-                seed = HashUtil::hash64(key_str.c_str(), key_str.size(), seed);
-                seed = HashUtil::hash64(&include_lower, sizeof(include_lower), seed);
-            }
-
-            if (upper_key != nullptr) {
-                auto key_str = upper_key->to_string();
-                seed = HashUtil::hash64(key_str.c_str(), key_str.size(), seed);
-                seed = HashUtil::hash64(&include_upper, sizeof(include_upper), seed);
-            }
-
-            return seed;
-        }
-    };
-
     // reader's key ranges, empty if not existed.
     // used by short key index to filter row blocks
-    std::vector<KeyRange> key_ranges;
+    std::span<const KeyRange> key_ranges;
 
     // For unique-key merge-on-write, the effect is similar to delete_conditions
     // that filters out rows that are deleted in realtime.

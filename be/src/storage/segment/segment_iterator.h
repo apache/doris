@@ -50,7 +50,6 @@
 #include "storage/olap_common.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
-#include "storage/row_cursor.h"
 #include "storage/schema.h"
 #include "storage/segment/common.h"
 #include "storage/segment/segment.h"
@@ -128,15 +127,15 @@ private:
 
     // calculate row ranges that fall into requested key ranges using short key index
     [[nodiscard]] Status _get_row_ranges_by_keys();
-    [[nodiscard]] Status _prepare_seek(const StorageReadOptions::KeyRange& key_range);
-    [[nodiscard]] Status _lookup_ordinal(const RowCursor& key, bool is_include, rowid_t upper_bound,
+    [[nodiscard]] Status _prepare_seek(const KeyRange& key_range);
+    [[nodiscard]] Status _lookup_ordinal(const OlapTuple& key, bool is_include, rowid_t upper_bound,
                                          rowid_t* rowid);
     // lookup the ordinal of given key from short key index
     // the returned rowid is rowid in primary index, not the rowid encoded in primary key
-    [[nodiscard]] Status _lookup_ordinal_from_sk_index(const RowCursor& key, bool is_include,
+    [[nodiscard]] Status _lookup_ordinal_from_sk_index(const OlapTuple& key, bool is_include,
                                                        rowid_t upper_bound, rowid_t* rowid);
     // lookup the ordinal of given key from primary key index
-    [[nodiscard]] Status _lookup_ordinal_from_pk_index(const RowCursor& key, bool is_include,
+    [[nodiscard]] Status _lookup_ordinal_from_pk_index(const OlapTuple& key, bool is_include,
                                                        rowid_t* rowid);
     [[nodiscard]] Status _seek_and_peek(rowid_t rowid);
 
@@ -282,9 +281,9 @@ private:
 
     // Both the key cursor and _seek_block lay out the leading tablet key
     // columns densely, so position i addresses the same column in both.
-    int _compare_short_key_with_seek_block(const RowCursor& key, size_t num_key_cols) {
+    int _compare_short_key_with_seek_block(const OlapTuple& key, size_t num_key_cols) {
         for (uint32_t i = 0; i < num_key_cols; ++i) {
-            auto ord = key.field(i) <=> (*_seek_block[i])[0];
+            auto ord = key.get_field(i) <=> (*_seek_block[i])[0];
             if (ord != std::strong_ordering::equal) {
                 return ord == std::strong_ordering::less ? -1 : 1;
             }

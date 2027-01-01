@@ -36,7 +36,7 @@
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
-#include "storage/row_cursor.h"
+#include "storage/olap_tuple.h"
 #include "storage/rowset/rowset_id_generator.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/test_segment_writer.h"
@@ -233,18 +233,12 @@ public:
         EXPECT_TRUE(st.ok());
 
         // Write rows
-        RowCursor row;
-        OlapTuple tuple;
-        for (size_t i = 0; i < schema->num_columns(); ++i) {
-            tuple.add_null();
-        }
-        auto olap_st = row.init(schema, tuple);
-        EXPECT_EQ(Status::OK(), olap_st);
+        OlapTuple row(std::vector<Field>(schema->num_columns(), Field(PrimitiveType::TYPE_NULL)));
 
         // Write one row: (1, "hello")
         {
-            row.mutable_field(0) = Field::create_field<TYPE_INT>(int32_t(1));
-            row.mutable_field(1) = Field::create_field<TYPE_STRING>(String("hello"));
+            row.get_field(0) = Field::create_field<TYPE_INT>(int32_t(1));
+            row.get_field(1) = Field::create_field<TYPE_STRING>(String("hello"));
 
             st = writer.append_row(row);
             EXPECT_TRUE(st.ok());

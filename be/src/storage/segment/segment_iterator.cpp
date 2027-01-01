@@ -807,16 +807,16 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
         RETURN_IF_ERROR(_prepare_seek(key_range));
-        if (key_range.upper_key != nullptr) {
+        if (key_range.upper.has_value()) {
             // If client want to read upper_bound, the include_upper is true. So we
             // should get the first ordinal at which key is larger than upper_bound.
             // So we call _lookup_ordinal with include_upper's negate
-            RETURN_IF_ERROR(_lookup_ordinal(*key_range.upper_key, !key_range.include_upper,
-                                            num_rows(), &upper_rowid));
+            RETURN_IF_ERROR(_lookup_ordinal(*key_range.upper, !key_range.include_upper, num_rows(),
+                                            &upper_rowid));
         }
-        if (upper_rowid > 0 && key_range.lower_key != nullptr) {
-            RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
-                                            upper_rowid, &lower_rowid));
+        if (upper_rowid > 0 && key_range.lower.has_value()) {
+            RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower, key_range.include_lower, upper_rowid,
+                                            &lower_rowid));
         }
         DCHECK_LE(lower_rowid, upper_rowid);
         // A seek that lands between existing keys contributes no rows.
@@ -855,32 +855,21 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
 }
 
 // Set up environment for the following seek.
-Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_range) {
-    // TabletReader builds every bound from the same TabletSchema and scan-key width. The seek
-    // block and iterators are initialized once and reused by all ranges, so their schemas must be
-    // identical.
-    auto check_same_key_schema = [](const ReadSchema& lhs, const ReadSchema& rhs) {
-        DORIS_CHECK_EQ(lhs.num_read_columns(), rhs.num_read_columns());
-        for (size_t ordinal = 0; ordinal < lhs.num_read_columns(); ++ordinal) {
-            DORIS_CHECK(*lhs.column(ordinal) == *rhs.column(ordinal));
-        }
-    };
-
-    const auto* lower_schema =
-            key_range.lower_key != nullptr ? key_range.lower_key->schema() : nullptr;
-    const auto* upper_schema =
-            key_range.upper_key != nullptr ? key_range.upper_key->schema() : nullptr;
-    if (lower_schema != nullptr && upper_schema != nullptr) {
-        check_same_key_schema(*lower_schema, *upper_schema);
-    }
-    const auto* key_schema = lower_schema != nullptr ? lower_schema : upper_schema;
-    if (key_schema == nullptr) {
+Status SegmentIterator::_prepare_seek(const KeyRange& key_range) {
+    const size_t lower_cols = key_range.lower.has_value() ? key_range.lower->size() : 0;
+    const size_t upper_cols = key_range.upper.has_value() ? key_range.upper->size() : 0;
+    const size_t num_seek_cols = std::max(lower_cols, upper_cols);
+    if (num_seek_cols == 0) {
         return Status::OK();
     }
+    DORIS_CHECK_LE(num_seek_cols, _segment->_tablet_schema->num_columns());
     if (!_seek_schema) {
-        _seek_schema = std::make_unique<ReadSchema>(*key_schema);
+        std::vector<TabletColumnPtr> cols(
+                _segment->_tablet_schema->columns().begin(),
+                _segment->_tablet_schema->columns().begin() + num_seek_cols);
+        _seek_schema = std::make_unique<ReadSchema>(std::move(cols));
     } else {
-        check_same_key_schema(*_seek_schema, *key_schema);
+        DORIS_CHECK_EQ(_seek_schema->num_read_columns(), num_seek_cols);
     }
     // todo(wb) need refactor here, when using pk to search, _seek_block is useless
     if (_seek_block.empty()) {
@@ -2326,7 +2315,7 @@ Status SegmentIterator::_init_index_iterators() {
     return Status::OK();
 }
 
-Status SegmentIterator::_lookup_ordinal(const RowCursor& key, bool is_include, rowid_t upper_bound,
+Status SegmentIterator::_lookup_ordinal(const OlapTuple& key, bool is_include, rowid_t upper_bound,
                                         rowid_t* rowid) {
     if (_segment->_tablet_schema->keys_type() == UNIQUE_KEYS &&
         _segment->get_primary_key_index() != nullptr) {
@@ -2344,16 +2333,16 @@ Status SegmentIterator::_lookup_ordinal(const RowCursor& key, bool is_include, r
 // 1. get [start, end) ordinal through short key index
 // 2. binary search to find exact ordinal that match the input condition
 // Make is_include template to reduce branch
-Status SegmentIterator::_lookup_ordinal_from_sk_index(const RowCursor& key, bool is_include,
+Status SegmentIterator::_lookup_ordinal_from_sk_index(const OlapTuple& key, bool is_include,
                                                       rowid_t upper_bound, rowid_t* rowid) {
     const ShortKeyIndexDecoder* sk_index_decoder = _segment->get_short_key_index();
     DCHECK(sk_index_decoder != nullptr);
 
     std::string index_key;
-    key.encode_key_with_padding(&index_key, _segment->_tablet_schema->num_short_key_columns(),
-                                is_include);
+    key.encode_key_with_padding(*_segment->_tablet_schema, &index_key,
+                                _segment->_tablet_schema->num_short_key_columns(), is_include);
 
-    const size_t num_key_cols = key.schema()->num_read_columns();
+    const size_t num_key_cols = key.size();
 
     ssize_t start_block_id = 0;
     auto start_iter = sk_index_decoder->lower_bound(index_key);
@@ -2402,15 +2391,15 @@ Status SegmentIterator::_lookup_ordinal_from_sk_index(const RowCursor& key, bool
     return Status::OK();
 }
 
-Status SegmentIterator::_lookup_ordinal_from_pk_index(const RowCursor& key, bool is_include,
+Status SegmentIterator::_lookup_ordinal_from_pk_index(const OlapTuple& key, bool is_include,
                                                       rowid_t* rowid) {
     DCHECK(_segment->_tablet_schema->keys_type() == UNIQUE_KEYS);
     const PrimaryKeyIndexReader* pk_index_reader = _segment->get_primary_key_index();
     DCHECK(pk_index_reader != nullptr);
 
     std::string index_key;
-    key.encode_key_with_padding<true>(&index_key, _segment->_tablet_schema->num_key_columns(),
-                                      is_include);
+    key.encode_key_with_padding<true>(*_segment->_tablet_schema, &index_key,
+                                      _segment->_tablet_schema->num_key_columns(), is_include);
     if (index_key < _segment->min_key()) {
         *rowid = 0;
         return Status::OK();

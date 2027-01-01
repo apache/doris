@@ -793,7 +793,7 @@ std::strong_ordering Field::operator<=>(const Field& rhs) const {
     }
     if (type != rhs.type) {
         // String-family types (STRING, CHAR, VARCHAR) all store String internally
-        // and are inter-comparable.  This arises when comparing RowCursor fields
+        // and are inter-comparable.  This arises when comparing OlapTuple fields
         // (which carry the declared column type) against Column::operator[] results
         // (which always return TYPE_STRING for ColumnString).
         if (is_string_type(type) && is_string_type(rhs.type)) {

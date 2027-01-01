@@ -53,7 +53,7 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
-#include "storage/row_cursor.h"
+#include "storage/olap_tuple.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_fwd.h"
 #include "storage/schema.h"
@@ -522,7 +522,6 @@ Status PointQueryExecutor::_init_keys(const PTabletKeyLookupRequest* request) {
                     schema->num_key_columns(), key_tuple.key_column_literals_size(),
                     _tablet->tablet_id());
         }
-        RowCursor cursor;
         std::vector<Field> key_fields;
         key_fields.reserve(key_tuple.key_column_literals_size());
         for (int j = 0; j < key_tuple.key_column_literals_size(); ++j) {
@@ -537,9 +536,9 @@ Status PointQueryExecutor::_init_keys(const PTabletKeyLookupRequest* request) {
                     col.type(), col.precision(), col.frac(), col.length());
             key_fields.push_back(data_type->get_field(expr_node));
         }
-        RETURN_IF_ERROR(cursor.init_scan_key(_tablet->tablet_schema(), std::move(key_fields)));
-        cursor.encode_key_with_padding<true>(&_row_read_ctxs[i]._primary_key,
-                                             _tablet->tablet_schema()->num_key_columns(), true);
+        OlapTuple tuple(std::move(key_fields));
+        tuple.encode_key_with_padding<true>(*schema, &_row_read_ctxs[i]._primary_key,
+                                            schema->num_key_columns(), true);
     }
     return Status::OK();
 }

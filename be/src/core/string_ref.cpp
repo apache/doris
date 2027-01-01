@@ -76,11 +76,11 @@ size_t StringRef::find_first_of(char c) const {
 }
 
 StringRef StringRef::min_string_val() {
-    return StringRef((char*)(&StringRef::MIN_CHAR), 0);
+    return StringRef(&StringRef::MIN_CHAR, 0);
 }
 
 StringRef StringRef::max_string_val() {
-    return StringRef((char*)(&StringRef::MAX_CHAR), 1);
+    return StringRef(StringRef::MAX_STRING_VAL, StringRef::MAX_STRING_VAL_LENGTH);
 }
 
 bool StringRef::start_with(const StringRef& search_string) const {

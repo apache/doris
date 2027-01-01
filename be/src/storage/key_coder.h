@@ -473,7 +473,7 @@ class KeyCoderTraits<FieldType::OLAP_FIELD_TYPE_DOUBLE>
 
 // True for exactly the FieldTypes listed in
 // DORIS_APPLY_FOR_KEY_ENCODABLE_NON_STRING_TYPES. Strings (CHAR/VARCHAR/STRING/
-// VARBINARY) have their own short-key code path in row_cursor.cpp that calls
+// VARBINARY) have their own short-key code path in olap_tuple.cpp that calls
 // storage_field->full_encode_ascending directly, and nested/aggregate types
 // (ARRAY/MAP/STRUCT/VARIANT/HLL/BITMAP/JSONB/QUANTILE_STATE/AGG_STATE) are not
 // key-encodable at all -- both groups must never reach the helpers below.
@@ -495,7 +495,7 @@ template <FieldType FT>
 inline void full_encode_field_as_key(const Field& f, const KeyCoder* coder, std::string* buf) {
     static_assert(is_key_encodable_non_string_type(FT),
                   "full_encode_field_as_key is for non-string scalar keys only; "
-                  "strings have their own path in RowCursor that calls "
+                  "strings have their own path in OlapTuple that calls "
                   "storage_field->full_encode_ascending directly, and nested / "
                   "aggregate types are not key-encodable");
     const auto v = StorageLayout<FT>::to_storage(f.get<storage_field_type_to_primitive_type(FT)>());

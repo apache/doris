@@ -592,16 +592,14 @@ protected:
         ASSERT_TRUE(fs->create_file(path, &file).ok());
         TestVerticalSegmentWriter writer(file.get(), 7, _tablet, nullptr, nullptr, {}, nullptr);
         ASSERT_TRUE(writer.init().ok());
-        RowCursor row;
-        ASSERT_TRUE(row.init_scan_key(_tablet, {Field::create_field<TYPE_INT>(0),
-                                                Field::create_field<TYPE_STRING>(std::string()),
-                                                Field::create_field<TYPE_STRING>(std::string()),
-                                                Field::create_field<TYPE_STRING>(std::string())})
-                            .ok());
+        OlapTuple row({Field::create_field<TYPE_INT>(0),
+                       Field::create_field<TYPE_STRING>(std::string()),
+                       Field::create_field<TYPE_STRING>(std::string()),
+                       Field::create_field<TYPE_STRING>(std::string())});
         for (uint32_t rid = 0; rid < kRows; ++rid) {
-            row.mutable_field(0) = Field::create_field<TYPE_INT>(rid);
+            row.get_field(0) = Field::create_field<TYPE_INT>(rid);
             for (int cid = 1; cid <= 3; ++cid) {
-                row.mutable_field(cid) = Field::create_field<TYPE_STRING>(payload(rid, cid));
+                row.get_field(cid) = Field::create_field<TYPE_STRING>(payload(rid, cid));
             }
             ASSERT_TRUE(writer.append_row(row).ok());
         }

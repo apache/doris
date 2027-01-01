@@ -247,7 +247,7 @@ TEST_F(ScannerContextTest, test_init) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -382,7 +382,7 @@ TEST_F(ScannerContextTest, test_serial_run) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -440,7 +440,7 @@ TEST_F(ScannerContextTest, test_max_column_reader_num) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -490,7 +490,7 @@ TEST_F(ScannerContextTest, test_push_completed_scan_task) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -527,7 +527,7 @@ TEST_F(ScannerContextTest, get_margin) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -623,7 +623,7 @@ TEST_F(ScannerContextTest, pull_next_scan_task) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -697,7 +697,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_state) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
     std::list<std::shared_ptr<ScannerDelegate>> scanners {
@@ -763,7 +763,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_ignores_shared_limit) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
     std::list<std::shared_ptr<ScannerDelegate>> scanners {
@@ -985,7 +985,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_refreshes_adaptive_limit) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1044,7 +1044,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_keeps_zero_adaptive_allocation)
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1102,7 +1102,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_follows_memory_ceiling) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1171,7 +1171,7 @@ TEST_F(ScannerContextTest, adaptive_margin_takes_memory_ceiling) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1226,7 +1226,7 @@ TEST_F(ScannerContextTest, task_executor_keeps_zero_adaptive_allocation) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1302,7 +1302,7 @@ TEST_F(ScannerContextTest, thread_pool_admission_holds_minimum_when_pool_saturat
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1382,7 +1382,7 @@ TEST_F(ScannerContextTest, debug_string_reports_distinguishable_fields) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
     std::list<std::shared_ptr<ScannerDelegate>> scanners {
@@ -1464,7 +1464,7 @@ TEST_F(ScannerContextTest, thread_pool_submit_failure_policy) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1530,7 +1530,7 @@ TEST_F(ScannerContextTest, run_context_publishes_admission_failure) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1834,7 +1834,7 @@ TEST_F(ScannerContextTest, thread_pool_context_runnable_is_deduplicated) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -1923,7 +1923,7 @@ TEST_F(ScannerContextTest, thread_pool_stopped_scheduler_fails_context) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = -1;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -2001,7 +2001,7 @@ TEST_F(ScannerContextTest, schedule_scan_task) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2123,7 +2123,7 @@ TEST_F(ScannerContextTest, scan_queue_mem_limit) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2163,7 +2163,7 @@ TEST_F(ScannerContextTest, get_free_block) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2216,7 +2216,7 @@ TEST_F(ScannerContextTest, return_free_block) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2260,7 +2260,7 @@ TEST_F(ScannerContextTest, get_block_from_queue) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>(); // empty
+    scanner_params.key_ranges = std::vector<const KeyRange*>(); // empty
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2355,7 +2355,7 @@ TEST_F(ScannerContextTest, terminal_eos_skips_context_submission) {
         scanner_params.state = state.get();
         scanner_params.profile = profile.get();
         scanner_params.limit = 100;
-        scanner_params.key_ranges = std::vector<OlapScanRange*>();
+        scanner_params.key_ranges = std::vector<const KeyRange*>();
         std::shared_ptr<Scanner> scanner =
                 OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
 
@@ -2683,7 +2683,7 @@ TEST_F(ScannerContextTest, scanner_context_with_adaptive_memory) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2723,7 +2723,7 @@ TEST_F(ScannerContextTest, scanner_context_adjust_scan_mem_limit) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2765,7 +2765,7 @@ TEST_F(ScannerContextTest, scanner_context_reestimated_block_mem_bytes) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));
@@ -2805,7 +2805,7 @@ TEST_F(ScannerContextTest, scanner_context_update_peak_running_scanner) {
     scanner_params.state = state.get();
     scanner_params.profile = profile.get();
     scanner_params.limit = limit;
-    scanner_params.key_ranges = std::vector<OlapScanRange*>();
+    scanner_params.key_ranges = std::vector<const KeyRange*>();
 
     std::shared_ptr<Scanner> scanner =
             OlapScanner::create_shared(olap_scan_local_state.get(), std::move(scanner_params));

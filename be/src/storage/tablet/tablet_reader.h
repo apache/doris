@@ -36,10 +36,9 @@
 #include "io/io_common.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterators.h"
+#include "storage/key_range.h"
 #include "storage/olap_common.h"
-#include "storage/olap_tuple.h"
 #include "storage/predicate/filter_olap_param.h"
-#include "storage/row_cursor.h"
 #include "storage/rowid_conversion.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta.h"
@@ -63,38 +62,7 @@ class Block;
 class VExpr;
 class VExprContext;
 
-// Used to compare row with input scan key. Scan key only contains key columns,
-// row contains all key columns, which is superset of key columns.
-// So we should compare the common prefix columns of lhs and rhs.
-//
-// NOTE: if you are not sure if you can use it, please don't use this function.
-inline int compare_row_key(const RowCursor& lhs, const RowCursor& rhs) {
-    auto cmp_cids = std::min(lhs.field_count(), rhs.field_count());
-    for (uint32_t cid = 0; cid < cmp_cids; ++cid) {
-        const auto& lf = lhs.field(cid);
-        const auto& rf = rhs.field(cid);
-        // Handle nulls: null < non-null
-        if (lf.is_null() != rf.is_null()) {
-            return lf.is_null() ? -1 : 1;
-        }
-        if (lf.is_null()) {
-            continue; // both null
-        }
-        auto cmp = lf <=> rf;
-        if (cmp < 0) return -1;
-        if (cmp > 0) return 1;
-    }
-    return 0;
-}
-
 class TabletReader {
-    struct KeysParam {
-        std::vector<std::optional<RowCursor>> start_keys;
-        std::vector<std::optional<RowCursor>> end_keys;
-        bool start_key_include = false;
-        bool end_key_include = false;
-    };
-
 public:
     // Params for Reader,
     // mainly include tablet, data version and fetch range.
@@ -140,11 +108,9 @@ public:
         bool use_page_cache = false;
         Version version = Version(-1, 0);
 
-        // The vectors are range-aligned; nullopt represents an unbounded endpoint.
-        std::vector<std::optional<OlapTuple>> start_key;
-        std::vector<std::optional<OlapTuple>> end_key;
-        bool start_key_include = false;
-        bool end_key_include = false;
+        // Non-owning pointers to caller-owned KeyRange objects, which must remain alive
+        // through TabletReader::init() (copied into _key_ranges).
+        std::vector<const KeyRange*> key_ranges;
 
         std::vector<std::shared_ptr<ColumnPredicate>> predicates;
         std::vector<RowsetMetaSharedPtr> delete_predicates;
@@ -308,9 +274,7 @@ protected:
     BaseTabletSPtr _tablet;
     RowsetReaderContext _reader_context;
     TabletSchemaSPtr _tablet_schema;
-    KeysParam _keys_param;
-    std::vector<bool> _is_lower_keys_included;
-    std::vector<bool> _is_upper_keys_included;
+    std::vector<KeyRange> _key_ranges;
     std::vector<std::shared_ptr<ColumnPredicate>> _col_predicates;
     std::vector<std::shared_ptr<ColumnPredicate>> _value_col_predicates;
     DeleteHandler _delete_handler;

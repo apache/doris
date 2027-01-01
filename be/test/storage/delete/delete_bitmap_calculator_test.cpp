@@ -35,7 +35,7 @@
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "storage/index/primary_key_index.h"
-#include "storage/row_cursor.h"
+#include "storage/olap_tuple.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/test_segment_writer.h"
 #include "storage/segment/vertical_segment_writer.h"
@@ -82,14 +82,11 @@ void build_segment(VerticalSegmentWriterOptions opts, TabletSchemaSPtr build_sch
     st = writer.init();
     EXPECT_TRUE(st.ok());
 
-    RowCursor row;
-    std::vector<Field> fields(build_schema->num_columns(), Field(PrimitiveType::TYPE_NULL));
-    auto olap_st = row.init_scan_key(build_schema, std::move(fields));
-    EXPECT_EQ(Status::OK(), olap_st);
+    OlapTuple row(std::vector<Field>(build_schema->num_columns(), Field(PrimitiveType::TYPE_NULL)));
 
     for (size_t rid = 0; rid < nrows; ++rid) {
         for (int cid = 0; cid < build_schema->num_columns(); ++cid) {
-            generator(rid, cid, row.mutable_field(cid));
+            generator(rid, cid, row.get_field(cid));
         }
         EXPECT_TRUE(writer.append_row(row).ok());
     }

@@ -59,33 +59,34 @@ void set_all_fields_to_default(Message* message) {
     const Reflection* reflection = message->GetReflection();
 
     // set scalar value to the field
-    auto set_scalar_type = [](Message* m, const FieldDescriptor* f, const Reflection* r) {
+    auto set_scalar_type = [](Message* m, const google::protobuf::FieldDescriptor* f,
+                              const Reflection* r) {
         switch (f->cpp_type()) {
-        case FieldDescriptor::CPPTYPE_INT32:
+        case google::protobuf::FieldDescriptor::CPPTYPE_INT32:
             r->SetInt32(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_INT64:
+        case google::protobuf::FieldDescriptor::CPPTYPE_INT64:
             r->SetInt64(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_UINT32:
+        case google::protobuf::FieldDescriptor::CPPTYPE_UINT32:
             r->SetUInt32(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_UINT64:
+        case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
             r->SetUInt64(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_DOUBLE:
+        case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE:
             r->SetDouble(m, f, 0.0);
             break;
-        case FieldDescriptor::CPPTYPE_FLOAT:
+        case google::protobuf::FieldDescriptor::CPPTYPE_FLOAT:
             r->SetFloat(m, f, 0.0f);
             break;
-        case FieldDescriptor::CPPTYPE_BOOL:
+        case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
             r->SetBool(m, f, false);
             break;
-        case FieldDescriptor::CPPTYPE_ENUM:
+        case google::protobuf::FieldDescriptor::CPPTYPE_ENUM:
             r->SetEnum(m, f, f->enum_type()->value(0));
             break;
-        case FieldDescriptor::CPPTYPE_STRING: {
+        case google::protobuf::FieldDescriptor::CPPTYPE_STRING: {
             const std::string empty_str;
             r->SetString(m, f, empty_str);
             break;
@@ -97,33 +98,34 @@ void set_all_fields_to_default(Message* message) {
     };
 
     // add a scalar value to the repeated field
-    auto add_scalar_type = [](Message* m, const FieldDescriptor* f, const Reflection* r) {
+    auto add_scalar_type = [](Message* m, const google::protobuf::FieldDescriptor* f,
+                              const Reflection* r) {
         switch (f->cpp_type()) {
-        case FieldDescriptor::CPPTYPE_INT32:
+        case google::protobuf::FieldDescriptor::CPPTYPE_INT32:
             r->AddInt32(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_INT64:
+        case google::protobuf::FieldDescriptor::CPPTYPE_INT64:
             r->AddInt64(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_UINT32:
+        case google::protobuf::FieldDescriptor::CPPTYPE_UINT32:
             r->AddUInt32(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_UINT64:
+        case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
             r->AddUInt64(m, f, 0);
             break;
-        case FieldDescriptor::CPPTYPE_DOUBLE:
+        case google::protobuf::FieldDescriptor::CPPTYPE_DOUBLE:
             r->AddDouble(m, f, 0.0);
             break;
-        case FieldDescriptor::CPPTYPE_FLOAT:
+        case google::protobuf::FieldDescriptor::CPPTYPE_FLOAT:
             r->AddFloat(m, f, 0.0f);
             break;
-        case FieldDescriptor::CPPTYPE_BOOL:
+        case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
             r->AddBool(m, f, false);
             break;
-        case FieldDescriptor::CPPTYPE_ENUM:
+        case google::protobuf::FieldDescriptor::CPPTYPE_ENUM:
             r->AddEnum(m, f, f->enum_type()->value(0));
             break;
-        case FieldDescriptor::CPPTYPE_STRING: {
+        case google::protobuf::FieldDescriptor::CPPTYPE_STRING: {
             const std::string empty_str;
             r->AddString(m, f, empty_str);
             break;
@@ -135,17 +137,17 @@ void set_all_fields_to_default(Message* message) {
     };
 
     for (int i = 0; i < descriptor->field_count(); ++i) {
-        const FieldDescriptor* field = descriptor->field(i);
+        const google::protobuf::FieldDescriptor* field = descriptor->field(i);
         if (field->is_repeated()) { // add an element
             reflection->ClearField(message, field);
-            if (field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE) {
+            if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
                 [[maybe_unused]] Message* sub_message = reflection->AddMessage(message, field);
                 // the following has memory issue, however it is no need to set vaule
                 // set_all_fields_to_default(sub_message);
             } else {
                 add_scalar_type(message, field, reflection);
             }
-        } else if (field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE) {
+        } else if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
             Message* sub_message = reflection->MutableMessage(message, field);
             set_all_fields_to_default(sub_message);
         } else {
