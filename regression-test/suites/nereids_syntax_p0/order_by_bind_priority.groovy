@@ -71,4 +71,16 @@ suite("order_by_bind_priority") {
         col_int_undef_signed2 ;
     """
 
+    // `ς` is equal to `Σ` ignoring case but is another name. An output alias still goes before a relation's column
+    // for an ORDER BY name, so `Σ` binds the alias `ς` and sorts by -t.`Σ`, whether t.`Σ` is selected or not;
+    // between the output columns `Σ` and `ς` of one relation, a name binds the one it names, not the first.
+    qt_test_bind_order_by_alias_equal_ignoring_case """
+        select -t.`Σ` as `ς`, t.`Σ` from (select 1 as `Σ` union all select 2 as `Σ`) t order by `Σ` limit 1
+    """
+    qt_test_bind_order_by_alone_alias_equal_ignoring_case """
+        select -t.`Σ` as `ς` from (select 1 as `Σ` union all select 2 as `Σ`) t order by `Σ` limit 1
+    """
+    qt_test_bind_order_by_column_of_the_same_name """
+        select * from (select 1 as `Σ`, 20 as `ς` union all select 2, 10) t order by `ς` limit 1
+    """
 }

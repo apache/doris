@@ -18,6 +18,7 @@
 package org.apache.doris.datasource;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnNames;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PartitionItem;
@@ -231,13 +232,7 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
 
     @Override
     public Column getColumn(String name) {
-        List<Column> schema = getFullSchema();
-        for (Column column : schema) {
-            if (name.equalsIgnoreCase(column.getName())) {
-                return column;
-            }
-        }
-        return null;
+        return ColumnNames.find(getFullSchema(), name);
     }
 
     @Override
