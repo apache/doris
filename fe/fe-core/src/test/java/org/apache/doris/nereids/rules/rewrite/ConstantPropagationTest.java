@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -55,6 +56,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -69,6 +74,7 @@ import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -187,6 +193,21 @@ class ConstantPropagationTest {
         Expression expr3 = ExpressionUtils.and(new EqualTo(b, new StringLiteral("hello")), new MatchAny(b, new StringLiteral("%ll%")));
         Expression rewrittenExpr3 = rewriteExpression(expr3, true);
         Assertions.assertEquals(expr3, rewrittenExpr3);
+    }
+
+    @Test
+    void testDecimalCastChildIsNotReplacedByConstant() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
+        SlotReference value = new SlotReference("v", type, true);
+        SlotReference other = new SlotReference("other", type, true);
+        Expression knownValue = new EqualTo(value, new DecimalV3Literal(type,
+                new BigDecimal("3.0000000000000004").setScale(37)));
+        for (DataType target :
+                ImmutableList.of(DoubleType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT)) {
+            Expression castComparison = new EqualTo(new Cast(value, target), new Cast(other, target));
+            Expression rewritten = rewriteExpression(ExpressionUtils.and(knownValue, castComparison), true);
+            Assertions.assertTrue(ExpressionUtils.extractConjunction(rewritten).contains(castComparison));
+        }
     }
 
     @Test

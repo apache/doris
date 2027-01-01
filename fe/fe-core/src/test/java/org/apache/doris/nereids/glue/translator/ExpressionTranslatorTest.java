@@ -45,6 +45,9 @@ import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.BitNot;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
@@ -55,12 +58,15 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VariantType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TVariantSerializeType;
 
@@ -70,11 +76,28 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 public class ExpressionTranslatorTest {
+
+    @Test
+    public void testRepresentableIntegerComparisonCastTranslatesAsDecimalLiteral() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 19);
+        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of());
+        BigDecimal value = new BigDecimal("9223372036854775808");
+        ComparisonPredicate comparison = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(column, new LargeIntLiteral(value.toBigIntegerExact())));
+        Cast cast = Assertions.assertInstanceOf(Cast.class, comparison.right());
+        Assertions.assertTrue(cast.isComparisonCoercion());
+        org.apache.doris.analysis.DecimalLiteral translated = Assertions.assertInstanceOf(
+                org.apache.doris.analysis.DecimalLiteral.class, ExpressionTranslator.translate(cast, null));
+        Assertions.assertEquals(type.toCatalogDataType(), translated.getType());
+        Assertions.assertEquals(value.setScale(19), translated.getRealValue());
+    }
 
     @Test
     public void testUnaryArithmetic() throws Exception {

@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.expressions;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.functions.Monotonic;
 import org.apache.doris.nereids.trees.expressions.functions.MonotonicityUtils;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -158,6 +159,15 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     @Override
     public boolean nullable() {
+        if (isComparisonCoercion && child() instanceof IntegerLikeLiteral && targetType instanceof DecimalV3Type) {
+            IntegerLikeLiteral literal = (IntegerLikeLiteral) child();
+            int integerDigits = literal.getBigDecimalValue().precision();
+            if (literal.getBigDecimalValue().signum() == 0
+                    || integerDigits <= ((DecimalV3Type) targetType).getRange()) {
+                // A representable comparison constant cannot become NULL just because its source type is wide.
+                return false;
+            }
+        }
         return castNullable(child().nullable(), child().getDataType(), targetType);
     }
 

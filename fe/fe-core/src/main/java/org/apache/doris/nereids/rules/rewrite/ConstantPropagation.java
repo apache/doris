@@ -28,6 +28,7 @@ import org.apache.doris.nereids.rules.expression.rules.FoldConstantRule;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -578,6 +579,13 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
     private boolean canReplaceExpression(Expression expression) {
         // 'a is not null', EliminateOuterJoin will call TypeUtils.isNotNull
         if (ExpressionUtils.isGeneratedNotNull(expression)) {
+            return false;
+        }
+
+        if (expression instanceof Cast && expression.child(0).getDataType().isDecimalV3Type()
+                && (expression.getDataType().isFloatLikeType()
+                || expression.getDataType().isDecimalV2Type())) {
+            // Replacing the child can change decimal rounding or hide a runtime cross-generation cast failure.
             return false;
         }
 

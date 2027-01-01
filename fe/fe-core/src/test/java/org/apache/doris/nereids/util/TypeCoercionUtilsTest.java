@@ -77,6 +77,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
@@ -1332,7 +1333,61 @@ public class TypeCoercionUtilsTest {
                 new LessThan(column, new DecimalV3Literal(new BigDecimal("1.00"))));
         // GROUPING SETS must distinguish the integer coercion from an explicit decimal literal.
         Assertions.assertNotEquals(integer, decimal);
-        Assertions.assertEquals(new Cast(new IntegerLiteral(1), type).asComparisonCoercion(), integer.right());
+        Assertions.assertFalse(integer.right() instanceof Cast
+                && ((Cast) integer.right()).isComparisonCoercion());
+    }
+
+    @Test
+    public void testExplicitFloatingComparisonKeepsCastIdentity() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(9, 2);
+        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of());
+        DoubleLiteral floating = new DoubleLiteral(1.0);
+        ComparisonPredicate comparison = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new LessThan(column, floating));
+        Assertions.assertEquals(new Cast(column, DoubleType.INSTANCE), comparison.left());
+        Assertions.assertFalse(((Cast) comparison.left()).isComparisonCoercion());
+    }
+
+    @Test
+    public void testInteriorDecimalLiteralKeepsGroupingCastIdentity() {
+        DecimalV3Type source = DecimalV3Type.createDecimalV3Type(38, 37);
+        DecimalV3Type target = DecimalV3Type.createDecimalV3Type(38, 35);
+        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", source.toCatalogDataType()), ImmutableList.of());
+        Expression zero = new Cast(new IntegerLiteral(0), target);
+        ComparisonPredicate comparison = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new LessThan(column, zero));
+        Assertions.assertEquals(new Cast(column, target), comparison.left());
+        Assertions.assertFalse(((Cast) comparison.left()).isComparisonCoercion());
+        InPredicate in = (InPredicate) TypeCoercionUtils.processInPredicate(
+                new InPredicate(column, ImmutableList.of(zero, new NullLiteral(target))));
+        Assertions.assertEquals(new Cast(column, target), in.getCompareExpr());
+        Assertions.assertFalse(((Cast) in.getCompareExpr()).isComparisonCoercion());
+    }
+
+    @Test
+    public void testRepresentableIntegerComparisonCastIsNonNullable() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 38);
+        SlotReference column = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of()).withNullable(false);
+        ComparisonPredicate comparison = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(column, new IntegerLiteral(0)));
+        Cast zero = (Cast) comparison.right();
+        Assertions.assertTrue(zero.isComparisonCoercion());
+        Assertions.assertFalse(zero.nullable());
+        Assertions.assertFalse(comparison.nullable());
+        Assertions.assertFalse(zero.withChildren(ImmutableList.of(new IntegerLiteral(0))).nullable());
+
+        DecimalV3Type smallType = DecimalV3Type.createDecimalV3Type(3, 2);
+        SlotReference smallColumn = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                new OlapTable(), new Column("small_v", smallType.toCatalogDataType()), ImmutableList.of())
+                .withNullable(false);
+        ComparisonPredicate smallComparison = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(smallColumn, new TinyIntLiteral((byte) 1)));
+        Assertions.assertFalse(smallComparison.nullable());
+        Assertions.assertFalse(smallComparison.right() instanceof Cast
+                && ((Cast) smallComparison.right()).isComparisonCoercion());
     }
 
     @Test

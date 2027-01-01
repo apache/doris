@@ -62,6 +62,13 @@ public class GroupingSetsTest extends TestWithFeService {
         Assertions.assertFalse(plan.getOutput().get(4).nullable());
     }
 
+    @Test
+    public void testInteriorDecimalComparisonMatchesExplicitGroup() {
+        Assertions.assertDoesNotThrow(() -> PlanChecker.from(connectContext).analyze(
+                "SELECT v < CAST(0 AS DECIMAL(38,35)), COUNT(*) FROM t_decimal "
+                        + "GROUP BY CAST(v AS DECIMAL(38,35)) < CAST(0 AS DECIMAL(38,35))").getPlan());
+    }
+
     // grouping sets
     // grouping
     @Test

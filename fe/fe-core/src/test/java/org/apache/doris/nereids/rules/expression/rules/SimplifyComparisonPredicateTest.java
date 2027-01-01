@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.expression.rules;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleExecutor;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -29,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -81,6 +83,27 @@ import java.math.BigInteger;
 import java.util.List;
 
 class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
+    @Test
+    void testExplicitDecimalToFloatingCastKeepsResultRange() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(
+                bottomUp(SimplifyComparisonPredicate.INSTANCE)));
+        SlotReference decimal = new SlotReference("v", DecimalV3Type.createDecimalV3Type(38, 38));
+        Expression cast = new Cast(decimal, DoubleType.INSTANCE);
+        Expression comparison = new LessThan(cast, new DoubleLiteral(1.0));
+        Assertions.assertEquals(comparison, executor.rewrite(comparison, context));
+    }
+
+    @Test
+    void testSingletonInKeepsDecimalSourceRange() {
+        SlotReference decimal = new SlotReference("v", DecimalV3Type.createDecimalV3Type(38, 37), false);
+        InPredicate in = (InPredicate) TypeCoercionUtils.processInPredicate(
+                new InPredicate(decimal, ImmutableList.of(new IntegerLiteral(10))));
+        Assertions.assertTrue(((Cast) in.getCompareExpr()).isComparisonCoercion());
+        ExpressionNormalizationAndOptimization rules = ExpressionNormalizationAndOptimization.NO_MIN_MAX_RANGE_INSTANCE;
+        Assertions.assertEquals(BooleanLiteral.FALSE, rules.rewrite(in, context));
+        Assertions.assertEquals(new Not(BooleanLiteral.FALSE), rules.rewrite(new Not(in), context));
+    }
+
     @Test
     void testSimplifyComparisonPredicateRule() {
         executor = new ExpressionRuleExecutor(ImmutableList.of(

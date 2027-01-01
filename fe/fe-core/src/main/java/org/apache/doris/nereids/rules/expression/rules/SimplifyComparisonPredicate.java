@@ -561,6 +561,11 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
         if (left instanceof Cast) {
             Cast cast = (Cast) left;
             left = cast.child();
+            if (!cast.isComparisonCoercion() && left.getDataType().isDecimalV3Type()
+                    && (cast.getDataType().isFloatLikeType() || cast.getDataType().isDecimalV2Type())) {
+                // An explicit cast can round or fail, so the source decimal bounds do not describe its result.
+                return cp;
+            }
             if (!Cast.castNullable(false, left.getDataType(), cast.getDataType())) {
                 nullabilityExpression = left;
             }
