@@ -270,9 +270,17 @@ class IvmUtilTest {
                 encodedTime.getDataType());
 
         SlotReference arrTimeKey = new SlotReference("arr_t", ArrayType.of(TimeV2Type.SYSTEM_DEFAULT), true);
-        Expression encodedArrTime = IvmUtil.encodePersistableHiddenKey(arrTimeKey);
-        Assertions.assertInstanceOf(Cast.class, encodedArrTime);
-        Assertions.assertEquals(StringType.INSTANCE, encodedArrTime.getDataType());
+        IvmException arrEx = Assertions.assertThrows(IvmException.class,
+                () -> IvmUtil.encodePersistableHiddenKey(arrTimeKey));
+        Assertions.assertEquals(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, arrEx.getFailureReason());
+
+        SlotReference structTimeKey = new SlotReference("st", new StructType(ImmutableList.of(
+                new StructField("t", TimeV2Type.SYSTEM_DEFAULT, true, ""),
+                new StructField("a", StringType.INSTANCE, true, ""),
+                new StructField("b", StringType.INSTANCE, true, ""))), true);
+        IvmException structEx = Assertions.assertThrows(IvmException.class,
+                () -> IvmUtil.encodePersistableHiddenKey(structTimeKey));
+        Assertions.assertEquals(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, structEx.getFailureReason());
     }
 
     @Test

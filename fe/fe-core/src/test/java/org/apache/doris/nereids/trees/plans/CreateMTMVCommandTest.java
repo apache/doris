@@ -481,7 +481,7 @@ public class CreateMTMVCommandTest extends TestWithFeService {
     @Test
     public void testIvmTimeGroupKeyAndExtremalAggregates() throws Exception {
         createTable("create table test.mtmv_time_base (\n"
-                + " id int, k int, dt1 datetime, dt2 datetime)\n"
+                + " id int, k int, dt1 datetime, dt2 datetime, s1 varchar(16), s2 varchar(16))\n"
                 + "unique key(id)\n"
                 + "distributed by hash(id) buckets 1\n"
                 + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true',"
@@ -544,18 +544,34 @@ public class CreateMTMVCommandTest extends TestWithFeService {
         Assertions.assertNotNull(hiddenTimeKey, "expected hidden identity key column under ivm_use_full_keys");
         Assertions.assertTrue(hiddenTimeKey.isKey());
         Assertions.assertEquals(PrimitiveType.VARCHAR, hiddenTimeKey.getDataType());
-        boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
-        Config.enable_feature_changelog = true;
-        try {
-            String fullKeysIncrExplain = getSQLPlanOrErrorMsg(
-                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_group_by_timediff_full_keys INCREMENTAL WITH ALL STREAMS",
-                    true);
-            Assertions.assertTrue(fullKeysIncrExplain.contains("PLAN FRAGMENT"),
-                    "expected incremental refresh plan for ivm_use_full_keys TIMEV2 group key, got: "
-                            + fullKeysIncrExplain);
-        } finally {
-            Config.enable_feature_changelog = originalEnableFeatureChangelog;
-        }
+        String fullKeysCompleteExplain = getSQLPlanOrErrorMsg(
+                "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_group_by_timediff_full_keys COMPLETE",
+                true);
+        Assertions.assertTrue(fullKeysCompleteExplain.contains("PLAN FRAGMENT"),
+                "expected complete refresh plan for ivm_use_full_keys TIMEV2 group key, got: "
+                        + fullKeysCompleteExplain);
+
+        // Composite TIME group keys (e.g. STRUCT<TIMEV2, VARCHAR, VARCHAR>) must be rejected under
+        // ivm_use_full_keys on REFRESH INCREMENTAL and fall back cleanly on REFRESH AUTO.
+        String mvStructTimeFullKeys = "CREATE MATERIALIZED VIEW mtmv_group_by_struct_time_full_keys\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1', 'ivm_use_full_keys' = 'true')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base\n"
+                + " GROUP BY named_struct('t', timediff(dt1, dt2), 'a', s1, 'b', s2);";
+        assertCreateMtmvFails(mvStructTimeFullKeys,
+                "containing TIME is not supported under ivm_use_full_keys");
+
+        String mvStructTimeFullKeysAuto = "CREATE MATERIALIZED VIEW mtmv_group_by_struct_time_full_keys_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1', 'ivm_use_full_keys' = 'true')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base\n"
+                + " GROUP BY named_struct('t', timediff(dt1, dt2), 'a', s1, 'b', s2);";
+        createMtmv(mvStructTimeFullKeysAuto);
+        MTMV structTimeAutoMv = getMtmv("mtmv_group_by_struct_time_full_keys_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, structTimeAutoMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(structTimeAutoMv.isIvm());
 
         // Composite MIN/MAX arguments containing TIMEV2 (e.g. ARRAY<TIMEV2>) must also be rejected
         // on REFRESH INCREMENTAL and fall back cleanly on REFRESH AUTO.

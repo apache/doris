@@ -45,7 +45,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.MapType;
-import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -118,9 +117,10 @@ public class IvmUtil {
 
     /**
      * Encodes an unprojected identity key expression into an OLAP-persistable representation when
-     * its type is or contains TIME/TIMEV2 (which OLAP tables cannot store). Scalar TIME/TIMEV2 maps
-     * losslessly to VARCHAR(32) via BE's exact scale-preserving time formatter (and remains an eligible
-     * UNIQUE KEY column); composite types containing TIME/TIMEV2 map to STRING.
+     * its type is scalar TIME/TIMEV2 (which OLAP tables cannot store). Scalar TIME/TIMEV2 maps
+     * losslessly to VARCHAR(32) via BE's exact scale-preserving time formatter and remains an eligible
+     * UNIQUE KEY column. Composite keys containing TIME/TIMEV2 are rejected because CAST(... AS STRING)
+     * is neither injective (nested strings are unescaped) nor an eligible OLAP key type.
      */
     public static Expression encodePersistableHiddenKey(Expression keyExpr) {
         DataType type = keyExpr.getDataType();
@@ -128,7 +128,9 @@ public class IvmUtil {
             return new Cast(keyExpr, VarcharType.createVarcharType(IVM_HIDDEN_TIME_KEY_VARCHAR_LENGTH));
         }
         if (containsTimeType(type)) {
-            return new Cast(keyExpr, StringType.INSTANCE);
+            throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                    "IVM: composite identity key type " + type.toSql()
+                            + " containing TIME is not supported under ivm_use_full_keys");
         }
         return keyExpr;
     }
