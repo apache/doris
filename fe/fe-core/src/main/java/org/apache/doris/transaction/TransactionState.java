@@ -17,6 +17,7 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.stream.TableStreamUpdateInfo;
@@ -203,6 +204,12 @@ public class TransactionState implements Writable, GsonPostProcessable {
     @Setter
     @Getter
     private List<Long> tableIdList;
+    // Null for transactions created before transaction user tracking or by internal load jobs.
+    @Getter
+    @Setter
+    @SerializedName(value = "txnUser")
+    private UserIdentity txnUser;
+
     @SerializedName(value = "txnId")
     private long transactionId;
     @SerializedName(value = "label")
@@ -792,6 +799,9 @@ public class TransactionState implements Writable, GsonPostProcessable {
         }
         if (commitTSO > 0) {
             sb.append(", commit tso: ").append(commitTSO);
+        }
+        if (txnUser != null) {
+            sb.append(", txn user: ").append(txnUser);
         }
         return sb.toString();
     }

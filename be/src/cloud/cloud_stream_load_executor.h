@@ -30,7 +30,9 @@ public:
 
     Status pre_commit_txn(StreamLoadContext* ctx) override;
 
-    Status operate_txn_2pc(StreamLoadContext* ctx) override;
+    // External 2PC requests intentionally inherit StreamLoadExecutor::operate_txn_2pc so FE
+    // authenticates the caller and checks transaction ownership and table privileges instead of
+    // letting BE call Meta Service directly with the cluster identity.
 
     Status commit_txn(StreamLoadContext* ctx) override;
 

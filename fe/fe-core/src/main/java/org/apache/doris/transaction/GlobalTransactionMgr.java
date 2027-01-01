@@ -17,6 +17,7 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -167,12 +168,22 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
             QuotaExceedException, MetaNotFoundException {
         return beginTransaction(dbId, tableIdList, label, requestId, coordinator, sourceType,
-                listenerId, timeoutSecond, null);
+                listenerId, timeoutSecond, null, null);
+    }
+
+    @Override
+    public long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
+            TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond,
+            UserIdentity txnUser)
+            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
+            QuotaExceedException, MetaNotFoundException {
+        return beginTransaction(dbId, tableIdList, label, requestId, coordinator, sourceType,
+                listenerId, timeoutSecond, null, txnUser);
     }
 
     private long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond,
-            TxnWriteSchemaSnapshot preparedWriteSchema)
+            TxnWriteSchemaSnapshot preparedWriteSchema, UserIdentity txnUser)
             throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
             QuotaExceedException, MetaNotFoundException {
         try {
@@ -192,7 +203,7 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
 
             DatabaseTransactionMgr dbTransactionMgr = getDatabaseTransactionMgr(dbId);
             return dbTransactionMgr.beginTransaction(tableIdList, label, requestId,
-                    coordinator, sourceType, listenerId, timeoutSecond, preparedWriteSchema);
+                    coordinator, sourceType, listenerId, timeoutSecond, preparedWriteSchema, txnUser);
         } catch (DuplicatedRequestException e) {
             throw e;
         } catch (Exception e) {
@@ -206,7 +217,7 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
     @Override
     public long beginTransactionForValues(long dbId, long tableId, String label, TUniqueId requestId,
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long timeoutSecond,
-            Map<Long, Integer> schemaVersions) throws UserException {
+            Map<Long, Integer> schemaVersions, UserIdentity txnUser) throws UserException {
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException(dbId);
         OlapTable table = (OlapTable) db.getTableOrMetaException(tableId, Table.TableType.OLAP);
         table.readLock();
@@ -216,7 +227,7 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             }
             TxnWriteSchemaSnapshot snapshot = TxnWriteSchemaSnapshot.capture(table, false);
             return beginTransaction(dbId, Collections.singletonList(tableId), label, requestId,
-                    coordinator, sourceType, -1, timeoutSecond, snapshot);
+                    coordinator, sourceType, -1, timeoutSecond, snapshot, txnUser);
         } finally {
             table.readUnlock();
         }
@@ -759,6 +770,7 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
         }
     }
 
+    @Override
     public TransactionState getTransactionState(long dbId, long transactionId) {
         try {
             DatabaseTransactionMgr dbTransactionMgr = getDatabaseTransactionMgr(dbId);
@@ -767,6 +779,11 @@ public class GlobalTransactionMgr implements GlobalTransactionMgrIface {
             LOG.warn("Get transaction {} in db {} failed. msg: {}", transactionId, dbId, e.getMessage());
             return null;
         }
+    }
+
+    @Override
+    public TransactionState getTransactionStateByLabel(long dbId, String label) throws AnalysisException {
+        return getDatabaseTransactionMgr(dbId).getTransactionStateByLabel(label);
     }
 
     @Override

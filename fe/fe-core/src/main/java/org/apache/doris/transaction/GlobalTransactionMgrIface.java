@@ -17,6 +17,7 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Table;
@@ -82,6 +83,12 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond)
+            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
+            QuotaExceedException, MetaNotFoundException;
+
+    public long beginTransaction(long dbId, List<Long> tableIdList, String label, TUniqueId requestId,
+            TxnCoordinator coordinator, LoadJobSourceType sourceType, long listenerId, long timeoutSecond,
+            UserIdentity txnUser)
             throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
             QuotaExceedException, MetaNotFoundException;
 
@@ -187,6 +194,8 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public TransactionState getTransactionState(long dbId, long transactionId);
 
+    public TransactionState getTransactionStateByLabel(long dbId, String label) throws AnalysisException;
+
     default void registerWriteSchema(long dbId, long writeTxnId, TxnWriteSchemaSnapshot snapshot)
             throws UserException {
         TransactionState state = getTransactionState(dbId, writeTxnId);
@@ -207,6 +216,13 @@ public interface GlobalTransactionMgrIface extends Writable {
     default long beginTransactionForValues(long dbId, long tableId, String label, TUniqueId requestId,
             TxnCoordinator coordinator, LoadJobSourceType sourceType, long timeoutSecond,
             Map<Long, Integer> schemaVersions) throws UserException {
+        return beginTransactionForValues(dbId, tableId, label, requestId, coordinator, sourceType,
+                timeoutSecond, schemaVersions, null);
+    }
+
+    default long beginTransactionForValues(long dbId, long tableId, String label, TUniqueId requestId,
+            TxnCoordinator coordinator, LoadJobSourceType sourceType, long timeoutSecond,
+            Map<Long, Integer> schemaVersions, UserIdentity txnUser) throws UserException {
         throw new UserException("Master-owned VALUES preparation requires shared-nothing transactions");
     }
 
