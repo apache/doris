@@ -641,6 +641,27 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     }
 
     @Test
+    public void testStreamPartitionProofKeepsBoundOutput() {
+        Plan analyzed = PlanChecker.from(connectContext)
+                .analyze("select __DORIS_STREAM_CHANGE_TYPE_COL__ from test_stream.s2 where k1 < 100")
+                .getCascadesContext().getRewritePlan();
+        LogicalOlapTableStreamScan scan = findFirstLogicalStreamScan(analyzed);
+        Slot key = scan.getOutput().get(0);
+        Expression predicate = new LessThan(key, new BigIntLiteral(100));
+        long p1 = scan.getTable().getPartition("p1").getId();
+        PartitionPrunablePredicate proof = new PartitionPrunablePredicate(
+                Set.of(p1), List.of(key), Set.of(predicate));
+        LogicalOlapTableStreamScan pruned = scan.withSelectedPartitionIds(List.of(p1), true)
+                .withPartitionPrunablePredicates(Optional.of(proof));
+        Assertions.assertEquals(scan.getOutput(), pruned.getOutput());
+        Assertions.assertEquals(Set.of(predicate), pruned.getLogicalProperties().getTrait().getProvenConjuncts());
+
+        LogicalOlapTableStreamScan expanded = pruned.withSelectedPartitionIds(scan.getSelectedPartitionIds(), false);
+        Assertions.assertEquals(scan.getOutput(), expanded.getOutput());
+        Assertions.assertTrue(expanded.getLogicalProperties().getTrait().getProvenConjuncts().isEmpty());
+    }
+
+    @Test
     public void testIncrementalStreamScanForcesValueColumnsNullable() throws Exception {
         // s2 is an incremental (INCREMENTAL read mode) stream over a unique-key table
         // (k1 key, k2 value). computeOutput must force non-key value columns to nullable so the

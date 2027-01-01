@@ -33,6 +33,7 @@ public class StatisticsBuilder {
 
     private boolean isFromHbo = false;
     private boolean unknownSnapshotRowCount;
+    private boolean partitionPredicatesApplied;
 
     public StatisticsBuilder() {
         this.expressionToColumnStats = new HashMap<>();
@@ -47,6 +48,7 @@ public class StatisticsBuilder {
         this.isFromHbo = statistics.isFromHbo();
         // LIMIT and TopN cap the estimate but cannot turn a one-row placeholder into a measured count.
         this.unknownSnapshotRowCount = statistics.hasUnknownSnapshotRowCount();
+        this.partitionPredicatesApplied = statistics.arePartitionPredicatesApplied();
     }
 
     public StatisticsBuilder setRowCount(double rowCount) {
@@ -80,7 +82,9 @@ public class StatisticsBuilder {
     }
 
     public Statistics build() {
-        return new Statistics(rowCount, widthInJoinCluster, expressionToColumnStats,
+        Statistics result = new Statistics(rowCount, widthInJoinCluster, expressionToColumnStats,
                 deltaRowCount, isFromHbo, unknownSnapshotRowCount);
+        result.setPartitionPredicatesApplied(partitionPredicatesApplied);
+        return result;
     }
 }

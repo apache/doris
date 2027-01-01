@@ -18,15 +18,23 @@
 package org.apache.doris.nereids.trees.plans.algebra;
 
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.util.ExpressionUtils;
+
+import com.google.common.collect.Sets;
 
 import java.util.Set;
 
 /**
  * Common interface for logical/physical filter.
  */
-public interface Filter {
+public interface Filter extends Plan {
     Set<Expression> getConjuncts();
+
+    /** The filter itself cannot prove its own selectivity. */
+    default Set<Expression> getResidualConjuncts() {
+        return Sets.difference(getConjuncts(), child(0).getLogicalProperties().getTrait().getProvenConjuncts());
+    }
 
     default Expression getPredicate() {
         return ExpressionUtils.and(getConjuncts());
