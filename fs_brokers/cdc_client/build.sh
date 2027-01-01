@@ -25,7 +25,11 @@ export DORIS_HOME="${ROOT}/../.."
 
 export CDC_CLIENT_HOME="${ROOT}"
 
-bash "${DORIS_HOME}"/generated-source.sh noclean
+if [[ ! -x "${DORIS_THIRDPARTY}/build_host/bin/protoc" || ! -x "${DORIS_THIRDPARTY}/build_host/bin/thrift" ]]; then
+    DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure-host-tools
+    bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" >/dev/null
+fi
+DORIS_GEN_JAVA_ONLY=1 bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
 cd "${DORIS_HOME}/fe"
 "${MVN_CMD}" -Pflatten install -pl fe-common -am -Dskip.doc=true -DskipTests -Dmaven.build.cache.enabled=false
 

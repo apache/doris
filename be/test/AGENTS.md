@@ -77,8 +77,8 @@ validators: use values that production accepts.
 - Listen on port 0 and read the bound port; never use a fixed port.
 - Assume nothing about the machine: simulate disk usage with `io::ScopedSimulatedDiskUsage`
   (`doris_be_test` simulates 50%), and do not depend on free inodes or memory, the core count, the
-  time zone, `/proc`, exact libm results, the C++ library (libstdc++ on Linux, libc++ on macOS) or
-  external services (use a local mock).
+  time zone, `/proc`, exact libm results, the C++ library (libc++ with Clang, libstdc++ with
+  GCC) or external services (use a local mock).
 
 ## Waiting
 

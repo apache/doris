@@ -78,7 +78,7 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -Ec '^raw_min_max_short_spans/(BindPerSpan|BindOnce)/' # 10
 ```
 
-When running the binary directly from `be/build_RELEASE/bin`, make sure the JVM and third-party
+When running the binary directly from `build_RELEASE/bin`, make sure the JVM and third-party
 libraries are discoverable. Prefer the installed `be/output/lib/benchmark_test` produced by
 `build.sh` because the normal Doris environment already configures its dependencies.
 

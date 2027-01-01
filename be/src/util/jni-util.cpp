@@ -34,6 +34,7 @@
 
 #include "absl/strings/substitute.h"
 #include "common/config.h"
+#include "common/memory_sanitizer.h"
 #include "util/jni_native_method.h"
 #include "util/jvm_launcher.h"
 
@@ -102,6 +103,9 @@ Status get_string_utf8(JNIEnv* env, jstring value, std::string* result) {
         std::vector<char16_t> utf16(std::max<size_t>(length, 1));
         env->GetStringRegion(value, 0, length, reinterpret_cast<jchar*>(utf16.data()));
         RETURN_ERROR_IF_EXC(env);
+        if (length > 0) {
+            __msan_unpoison(utf16.data(), static_cast<size_t>(length) * sizeof(char16_t));
+        }
         // A UTF-16 unit needs at most three UTF-8 bytes; a surrogate pair needs four in total.
         std::vector<char> utf8(std::max<size_t>(static_cast<size_t>(length) * 3, 1));
         const auto converted =
@@ -276,8 +280,11 @@ Status Env::GetJniExceptionMsg(JNIEnv* env, bool log_stack, const string& prefix
 
     std::string return_msg;
     auto* msg_str = env->GetStringUTFChars(msg, nullptr);
-    return_msg += msg_str;
-    env->ReleaseStringUTFChars(msg, msg_str);
+    if (msg_str != nullptr) {
+        __msan_unpoison_string(msg_str);
+        return_msg += msg_str;
+        env->ReleaseStringUTFChars(msg, msg_str);
+    }
 
     if (log_stack) {
         jstring stack = static_cast<jstring>(
@@ -290,8 +297,11 @@ Status Env::GetJniExceptionMsg(JNIEnv* env, bool log_stack, const string& prefix
         }
 
         auto* stask_str = env->GetStringUTFChars(stack, nullptr);
-        LOG(WARNING) << stask_str;
-        env->ReleaseStringUTFChars(stack, stask_str);
+        if (stask_str != nullptr) {
+            __msan_unpoison_string(stask_str);
+            LOG(WARNING) << stask_str;
+            env->ReleaseStringUTFChars(stack, stask_str);
+        }
     }
 
     return Status::JniError("{}{}", prefix, return_msg);

@@ -134,6 +134,13 @@ function report_coverage() {
 }
 
 export LSAN_OPTIONS=suppressions=./lsan_suppr.conf
+TSAN_SUPPR_OPT=""
+if [[ -f "./tsan_suppr.conf" ]]; then
+    TSAN_SUPPR_OPT=":suppressions=$(pwd)/tsan_suppr.conf"
+fi
+export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
+TSAN_REPORT_ACCUM="./tsan_all_reports.log"
+rm -f "${TSAN_REPORT_ACCUM}"
 
 function is_fdb_asan_failure() {
     local test_log=$1
@@ -172,6 +179,13 @@ for i in *_test; do
             echo "========== ${i} failed in libfdb_c.so under ASAN, treating as pass =========="
             last_ret=0
         fi
+        if grep -Fq "WARNING: ThreadSanitizer:" "${test_log}"; then
+            {
+                echo "===== TSan findings in ${i} ====="
+                grep -n -A 28 "WARNING: ThreadSanitizer:" "${test_log}" || true
+                grep "SUMMARY: ThreadSanitizer:" "${test_log}" || true
+            } >>"${TSAN_REPORT_ACCUM}"
+        fi
         rm -f "${test_log}"
         if [[ ${ret} -eq 0 ]]; then
             ret=${last_ret}
@@ -183,6 +197,13 @@ done
 
 if [[ "_${ENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
     report_coverage "${unittest_files[*]}"
+fi
+
+if [[ -s "${TSAN_REPORT_ACCUM}" ]]; then
+    echo "========== Cloud UT ThreadSanitizer Summary =========="
+    sort -u <(grep "SUMMARY: ThreadSanitizer:" "${TSAN_REPORT_ACCUM}" || true)
+    echo "---------- Sample Cloud UT TSan Stacks (tail) ----------"
+    tail -n 120 "${TSAN_REPORT_ACCUM}"
 fi
 
 exit ${ret}

@@ -277,6 +277,10 @@ void StackTrace::symbolize(const StackTrace::FramePointers& frame_pointers,
 #endif
 }
 
+StackTrace::StackTrace() {
+    tryCapture();
+}
+
 StackTrace::StackTrace(const ucontext_t& signal_context) {
     tryCapture();
 

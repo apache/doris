@@ -161,8 +161,11 @@ public:
 
         explicit Less(const IColumn& column_) : column(column_) {}
 
+        // Elements with equal keys keep their order. std::sort alone would leave it to the C++
+        // standard library, and libstdc++ and libc++ differ.
         bool operator()(size_t lhs, size_t rhs) const {
-            return column.compare_at(lhs, rhs, column, -1) < 0;
+            const int res = column.compare_at(lhs, rhs, column, -1);
+            return res != 0 ? res < 0 : lhs < rhs;
         }
     };
 };

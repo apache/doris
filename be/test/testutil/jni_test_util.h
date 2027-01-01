@@ -35,7 +35,16 @@ namespace doris {
 // and the child exits without running LeakSanitizer against the JVM's allocations.
 class JniJvmTest : public testing::Test {
 protected:
-    void SetUp() override { GTEST_FLAG_SET(death_test_style, "threadsafe"); }
+    void SetUp() override {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+        GTEST_SKIP() << "Uninstrumented HotSpot libjvm.so is isolated under MSan/TSan";
+#elif defined(__has_feature)
+#if __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+        GTEST_SKIP() << "Uninstrumented HotSpot libjvm.so is isolated under MSan/TSan";
+#endif
+#endif
+        GTEST_FLAG_SET(death_test_style, "threadsafe");
+    }
 
     static void run(void (*check)(JNIEnv*)) {
         JNIEnv* env = nullptr;

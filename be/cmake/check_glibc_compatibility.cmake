@@ -62,7 +62,7 @@ if (NOT "${incompatible_symbols}" STREQUAL "")
     message(FATAL_ERROR
         "${ARTIFACT} requires glibc symbols newer than GLIBC_${BASELINE}:\n"
         "  ${formatted_symbols}\n"
-        "The production BE must remain runnable on CentOS 7 (glibc ${BASELINE}).")
+        "Production binaries must remain runnable on CentOS 7 (glibc ${BASELINE}).")
 endif()
 
 message(STATUS

@@ -231,6 +231,15 @@ if [[ "_${ENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
 fi
 
 . "${DORIS_HOME}/env.sh"
+if [[ "_${ENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
+    unset CCACHE_NOHASHDIR
+    export CCACHE_HASHDIR=true
+fi
+
+if [[ -f "${DORIS_HOME}/thirdparty/download-thirdparty.sh" ]]; then
+    DORIS_TP_SOURCE_DIR="${DORIS_THIRDPARTY}/src" bash "${DORIS_HOME}/thirdparty/download-thirdparty.sh" --ensure
+    bash "${DORIS_HOME}/thirdparty/build-host-tools.sh" -j "${PARALLEL}" >/dev/null
+fi
 
 CMAKE_BUILD_DIR="${DORIS_HOME}/cloud/ut_build_${CMAKE_BUILD_TYPE}"
 if [[ "${CLEAN}" -eq 1 ]]; then
@@ -243,11 +252,15 @@ if [[ ! -d "${CMAKE_BUILD_DIR}" ]]; then
 fi
 
 if [[ -z "${GLIBC_COMPATIBILITY}" ]]; then
-    GLIBC_COMPATIBILITY=ON
+    if [[ "$(uname -s)" != 'Darwin' ]]; then
+        GLIBC_COMPATIBILITY=ON
+    else
+        GLIBC_COMPATIBILITY=OFF
+    fi
 fi
 
 if [[ -z "${USE_LIBCPP}" ]]; then
-    if [[ "$(uname -s)" != 'Darwin' ]]; then
+    if [[ "${DORIS_TOOLCHAIN:-clang}" == 'gcc' ]]; then
         USE_LIBCPP='OFF'
     else
         USE_LIBCPP='ON'
@@ -276,12 +289,39 @@ find . -name "*.gcda" -exec rm {} \;
     -DUSE_JEMALLOC=OFF \
     -DSTRICT_MEMORY_USE=OFF \
     -DENABLE_CLANG_COVERAGE="${ENABLE_CLANG_COVERAGE}" \
-    "${CMAKE_USE_CCACHE}" \
+    ${CMAKE_USE_CCACHE_CXX:+"${CMAKE_USE_CCACHE_CXX}"} \
+    ${CMAKE_USE_CCACHE_C:+"${CMAKE_USE_CCACHE_C}"} \
+    ${ENABLE_SPLIT_DWARF:+"-DENABLE_SPLIT_DWARF=${ENABLE_SPLIT_DWARF}"} \
+    ${DORIS_LINKER:+"-DDORIS_LINKER=${DORIS_LINKER}"} \
     -DBUILD_AZURE="${BUILD_AZURE}" \
     "${CLOUD_EXTRA_CMAKE_ARGS[@]}" \
     "${DORIS_HOME}/cloud/"
 "${BUILD_SYSTEM}" -j "${PARALLEL}"
 "${BUILD_SYSTEM}" install
+
+# Ensure no symlink inside cloud/ut_build_* escapes DORIS_HOME/cloud (e.g. to
+# container-local /root/doris/thirdparty/src/...), which would fail host-side
+# pathlib.Path.relative_to() diagnostics scanning after the container exits.
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "${CMAKE_BUILD_DIR}" "${DORIS_HOME}/cloud" <<'PY'
+import os, shutil, sys
+build_dir = os.path.realpath(sys.argv[1])
+boundary = os.path.realpath(sys.argv[2])
+for root, dirs, files in os.walk(build_dir):
+    for name in list(dirs) + list(files):
+        p = os.path.join(root, name)
+        if not os.path.islink(p):
+            continue
+        target = os.path.realpath(p)
+        if os.path.commonpath([boundary, target]) == boundary and os.path.exists(p):
+            continue
+        os.unlink(p)
+        if os.path.isdir(target):
+            shutil.copytree(target, p)
+        elif os.path.isfile(target):
+            shutil.copy2(target, p)
+PY
+fi
 
 mkdir -p "${CMAKE_BUILD_DIR}/test/log"
 
@@ -291,6 +331,17 @@ rm -rf "${LIB_DIR}"
 mkdir "${LIB_DIR}"
 if [[ -d "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" ]]; then
     cp -r "${DORIS_THIRDPARTY}/installed/lib/hadoop_hdfs_3_4/" "${LIB_DIR}/hadoop_hdfs"
+else
+    # The source build has only the native client. build.sh --cloud builds the jars; the HDFS tests,
+    # which run only with test_hdfs_fs_name set, need them.
+    hadoop_deps_dir="${DORIS_HOME}/fe/be-java-extensions/hadoop-deps/target"
+    if [[ -d "${hadoop_deps_dir}/lib" ]]; then
+        mkdir -p "${LIB_DIR}/hadoop_hdfs"
+        cp -r "${hadoop_deps_dir}/lib/"* "${LIB_DIR}/hadoop_hdfs/"
+        cp "${hadoop_deps_dir}/hadoop-deps.jar" "${LIB_DIR}/hadoop_hdfs/"
+    else
+        echo "No Hadoop jars for the HDFS tests; run './build.sh --cloud' first if you need them"
+    fi
 fi
 
 if [[ "${RUN}" -ne 1 ]]; then

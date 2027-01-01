@@ -31,7 +31,6 @@
 #include <fmt/format.h>
 #include <gen_cpp/Metrics_types.h>
 #include <gen_cpp/segment_v2.pb.h>
-#include <jemalloc/jemalloc.h>
 
 #include <algorithm>
 #include <boost/algorithm/string/trim.hpp>

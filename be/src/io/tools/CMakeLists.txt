@@ -28,7 +28,7 @@ execute_process(
 )
 
 execute_process(
-    COMMAND make -C ${CMAKE_CURRENT_SOURCE_DIR}/proto
+    COMMAND make -C ${CMAKE_CURRENT_SOURCE_DIR}/proto PROTOC=${TP_PROTOC_EXECUTABLE}
     RESULT_VARIABLE MAKE_RESULT
 )
 

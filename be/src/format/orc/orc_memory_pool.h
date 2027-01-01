@@ -23,7 +23,8 @@
 
 namespace doris {
 
-#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER)
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER) || \
+        defined(MEMORY_SANITIZER)
 using ORC_MEMORY_ALLOCATOR = RecordSizeMemoryAllocator;
 #else
 using ORC_MEMORY_ALLOCATOR = ORCMemoryAllocator;

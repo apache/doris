@@ -32,7 +32,6 @@
 
 using std::string;
 namespace doris {
-using namespace ErrorCode;
 
 class ThreadTest : public ::testing::Test {
 public:
@@ -55,13 +54,13 @@ TEST_F(ThreadTest, TestFailedJoin) {
     Status status = Thread::create("test", "sleeper thread", SleepForMs, 1000, &holder);
     EXPECT_TRUE(status.ok());
     status = ThreadJoiner(holder.get()).give_up_after_ms(50).join();
-    EXPECT_TRUE(status.is<ABORTED>());
+    EXPECT_TRUE(status.is<ErrorCode::ABORTED>());
 }
 
 static void TryJoinOnSelf() {
     Status s = ThreadJoiner(Thread::current_thread()).join();
     // Use CHECK instead of ASSERT because gtest isn't thread-safe.
-    CHECK(s.is<INVALID_ARGUMENT>());
+    CHECK(s.is<ErrorCode::INVALID_ARGUMENT>());
 }
 
 // Try to join on the thread that is currently running.

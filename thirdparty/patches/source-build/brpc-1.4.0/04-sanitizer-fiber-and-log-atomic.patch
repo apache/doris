@@ -1,0 +1,589 @@
+--- a/src/bthread/butex.cpp
++++ b/src/bthread/butex.cpp
+@@ -280,6 +280,14 @@ inline void run_in_local_task_group(TaskGroup* g, bthread_t tid, bool nosignal)
+     }
+ }
+ 
++static inline void tsan_release_waiter(ButexBthreadWaiter* bw) {
++#ifdef BUTIL_USE_TSAN
++    __tsan_release(bw);
++#else
++    (void)bw;
++#endif
++}
++
+ int butex_wake(void* arg, bool nosignal) {
+     Butex* b = container_of(static_cast<butil::atomic<int>*>(arg), Butex, value);
+     ButexWaiter* front = NULL;
+@@ -298,6 +306,7 @@ int butex_wake(void* arg, bool nosignal) {
+     }
+     ButexBthreadWaiter* bbw = static_cast<ButexBthreadWaiter*>(front);
+     unsleep_if_necessary(bbw, get_global_timer_thread());
++    tsan_release_waiter(bbw);
+     TaskGroup* g = get_task_group(bbw->control, nosignal);
+     if (g == tls_task_group) {
+         run_in_local_task_group(g, bbw->tid, nosignal);
+@@ -342,6 +351,7 @@ int butex_wake_all(void* arg, bool nosignal) {
+         bthread_waiters.head()->value());
+     next->RemoveFromList();
+     unsleep_if_necessary(next, get_global_timer_thread());
++    tsan_release_waiter(next);
+     ++nwakeup;
+     TaskGroup* g = get_task_group(next->control, nosignal);
+     const int saved_nwakeup = nwakeup;
+@@ -351,6 +361,7 @@ int butex_wake_all(void* arg, bool nosignal) {
+             bthread_waiters.tail()->value());
+         w->RemoveFromList();
+         unsleep_if_necessary(w, get_global_timer_thread());
++        tsan_release_waiter(w);
+         g->ready_to_run_general(w->tid, true);
+         ++nwakeup;
+     }
+@@ -418,6 +429,7 @@ int butex_wake_except(void* arg, bthread_t excluded_bthread) {
+             bthread_waiters.tail()->value());
+         w->RemoveFromList();
+         unsleep_if_necessary(w, get_global_timer_thread());
++        tsan_release_waiter(w);
+         g->ready_to_run_general(w->tid, true);
+         ++nwakeup;
+     } while (!bthread_waiters.empty());
+@@ -458,6 +470,7 @@ int butex_requeue(void* arg, void* arg2) {
+     }
+     ButexBthreadWaiter* bbw = static_cast<ButexBthreadWaiter*>(front);
+     unsleep_if_necessary(bbw, get_global_timer_thread());
++    tsan_release_waiter(bbw);
+     TaskGroup* g = tls_task_group;
+     if (g) {
+         TaskGroup::exchange(&g, front->tid);
+@@ -500,6 +513,7 @@ inline bool erase_from_butex(ButexWaiter* bw, bool wakeup, WaiterState state) {
+     if (erased && wakeup) {
+         if (bw->tid) {
+             ButexBthreadWaiter* bbw = static_cast<ButexBthreadWaiter*>(bw);
++            tsan_release_waiter(bbw);
+             get_task_group(bbw->control)->ready_to_run_general(bw->tid);
+         } else {
+             ButexPthreadWaiter* pw = static_cast<ButexPthreadWaiter*>(bw);
+@@ -552,6 +566,7 @@ static void wait_for_butex(void* arg) {
+     // the two functions. The on-stack ButexBthreadWaiter is safe to use and
+     // bw->waiter_state will not change again.
+     // unsleep_if_necessary(bw, get_global_timer_thread());
++    tsan_release_waiter(bw);
+     tls_task_group->ready_to_run(bw->tid);
+     // FIXME: jump back to original thread is buggy.
+     
+@@ -676,6 +691,9 @@ int butex_wait(void* arg, int expected_value, const timespec* abstime) {
+     bbw.task_meta->current_waiter.store(&bbw, butil::memory_order_release);
+     g->set_remained(wait_for_butex, &bbw);
+     TaskGroup::sched(&g);
++#ifdef BUTIL_USE_TSAN
++    __tsan_acquire(&bbw);
++#endif
+ 
+     // erase_from_butex_and_wakeup (called by TimerThread) is possibly still
+     // running and using bbw. The chance is small, just spin until it's done.
+--- a/src/bthread/stack.h
++++ b/src/bthread/stack.h
+@@ -65,9 +65,6 @@ struct ContextualStack {
+     bthread_fcontext_t context;
+     StackType stacktype;
+     StackStorage storage;
+-#ifdef BUTIL_USE_TSAN
+-    void* tsan_fiber;
+-#endif
+ };
+ 
+ // Get a stack in the `type' and run `entry' at the first time that the
+--- a/src/bthread/stack_inl.h
++++ b/src/bthread/stack_inl.h
+@@ -28,7 +28,14 @@
+ #endif
+ #ifdef BUTIL_USE_TSAN
+ #include <sanitizer/tsan_interface.h>
++#if defined(__has_attribute) && __has_attribute(disable_sanitizer_instrumentation)
++#define BTHREAD_NO_TSAN __attribute__((disable_sanitizer_instrumentation))
++#else
++#define BTHREAD_NO_TSAN __attribute__((no_sanitize("thread")))
++#endif
++#else
++#define BTHREAD_NO_TSAN
+ #endif
+ 
+ DECLARE_int32(guard_page_size);
+ DECLARE_int32(tc_stack_small);
+@@ -55,18 +62,41 @@ BUTIL_FORCE_INLINE void ASanUnpoisonMemoryRegion(const StackStorage& storage) {
+         (char*)storage.bottom - storage.stacksize, storage.stacksize);
+ }
+ 
++}  // namespace internal
++
++#define BTHREAD_ASAN_POISON_MEMORY_REGION(storage) \
++    ::bthread::internal::ASanPoisonMemoryRegion(storage)
++#define BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage) \
++    ::bthread::internal::ASanUnpoisonMemoryRegion(storage)
++#else
++#define BTHREAD_ASAN_POISON_MEMORY_REGION(storage) ((void)(storage))
++#define BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage) ((void)(storage))
++#endif  // BUTIL_USE_ASAN
++
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
++namespace internal {
++
+ BUTIL_FORCE_INLINE void StartSwitchFiber(void** fake_stack_save,
+                                          const StackStorage& storage) {
+     if (NULL == storage.bottom) {
+         return;
+     }
+-    void* asan_stack_bottom = (char*)storage.bottom - storage.stacksize;
+-    __sanitizer_start_switch_fiber(fake_stack_save, asan_stack_bottom,
+-                                   storage.stacksize);
++    void* stack_bottom = (char*)storage.bottom - storage.stacksize;
++#ifdef BUTIL_USE_ASAN
++    __sanitizer_start_switch_fiber(fake_stack_save, stack_bottom, storage.stacksize);
++#else
++    (void)fake_stack_save;
++    __msan_start_switch_fiber(stack_bottom, storage.stacksize);
++#endif
+ }
+ 
+ BUTIL_FORCE_INLINE void FinishSwitchFiber(void* fake_stack_save) {
++#ifdef BUTIL_USE_ASAN
+     __sanitizer_finish_switch_fiber(fake_stack_save, NULL, NULL);
++#else
++    (void)fake_stack_save;
++    __msan_finish_switch_fiber(NULL, NULL);
++#endif
+ }
+ 
+ class ScopedASanFiberSwitcher {
+@@ -85,17 +115,11 @@ private:
+ 
+ }  // namespace internal
+ 
+-#define BTHREAD_ASAN_POISON_MEMORY_REGION(storage) \
+-    ::bthread::internal::ASanPoisonMemoryRegion(storage)
+-#define BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage) \
+-    ::bthread::internal::ASanUnpoisonMemoryRegion(storage)
+ #define BTHREAD_SCOPED_ASAN_FIBER_SWITCHER(storage) \
+     ::bthread::internal::ScopedASanFiberSwitcher _asan_fiber_switcher(storage)
+ #else
+-#define BTHREAD_ASAN_POISON_MEMORY_REGION(storage) ((void)(storage))
+-#define BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage) ((void)(storage))
+ #define BTHREAD_SCOPED_ASAN_FIBER_SWITCHER(storage) ((void)(storage))
+-#endif  // BUTIL_USE_ASAN
++#endif  // BUTIL_USE_ASAN || BUTIL_USE_MSAN
+ 
+ struct MainStackClass {};
+ 
+@@ -122,9 +146,6 @@ template <typename StackClass> struct StackFactory {
+                                        FLAGS_guard_page_size) != 0) {
+                 storage.zeroize();
+                 context = NULL;
+-#ifdef BUTIL_USE_TSAN
+-                tsan_fiber = NULL;
+-#endif
+                 return;
+             }
+ #ifdef BUTIL_USE_MSAN
+@@ -133,21 +154,12 @@ template <typename StackClass> struct StackFactory {
+ #endif
+             context = bthread_make_fcontext(storage.bottom, storage.stacksize, entry);
+             stacktype = (StackType)StackClass::stacktype;
+-#ifdef BUTIL_USE_TSAN
+-            tsan_fiber = __tsan_create_fiber(0);
+-#endif
+             BTHREAD_ASAN_POISON_MEMORY_REGION(storage);
+         }
+         ~Wrapper() {
+             if (context) {
+                 context = NULL;
+                 BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
+-#ifdef BUTIL_USE_TSAN
+-                if (tsan_fiber) {
+-                    __tsan_destroy_fiber(tsan_fiber);
+-                    tsan_fiber = NULL;
+-                }
+-#endif
+                 deallocate_stack_storage(&storage);
+                 storage.zeroize();
+             }
+@@ -160,6 +172,12 @@ template <typename StackClass> struct StackFactory {
+             return NULL;
+         }
+         BTHREAD_ASAN_UNPOISON_MEMORY_REGION(cs->storage);
++#ifdef BUTIL_USE_MSAN
++        if (cs->storage.bottom != NULL) {
++            MSAN_UNPOISON((char*)cs->storage.bottom - cs->storage.stacksize,
++                          cs->storage.stacksize);
++        }
++#endif
+         return cs;
+     }
+     
+@@ -178,9 +196,6 @@ template <> struct StackFactory<MainStackClass> {
+         s->context = NULL;
+         s->stacktype = STACK_TYPE_MAIN;
+         s->storage.zeroize();
+-#ifdef BUTIL_USE_TSAN
+-        s->tsan_fiber = __tsan_get_current_fiber();
+-#endif
+         return s;
+     }
+     
+@@ -225,9 +240,7 @@ inline void return_stack(ContextualStack* s) {
+ }
+ 
++BTHREAD_NO_TSAN
+ inline void jump_stack(ContextualStack* from, ContextualStack* to) {
+-#ifdef BUTIL_USE_TSAN
+-    __tsan_switch_to_fiber(to->tsan_fiber, 0);
+-#endif
+     bthread_jump_fcontext(&from->context, to->context, 0/*not skip remained*/);
+ }
+ 
+--- a/src/bthread/task_group.cpp
++++ b/src/bthread/task_group.cpp
+@@ -193,6 +193,9 @@ TaskGroup::TaskGroup(TaskControl* c)
+     , _main_tid(0)
+     , _remote_num_nosignal(0)
+     , _remote_nsignaled(0)
++#ifdef BUTIL_USE_TSAN
++    , _sched_tsan_fiber(NULL)
++#endif
+ #ifndef NDEBUG
+     , _sched_recursive_guard(0)
+ #endif
+@@ -207,17 +210,28 @@ TaskGroup::~TaskGroup() {
+     if (_main_tid) {
+         TaskMeta* m = address_meta(_main_tid);
+         CHECK(_main_stack == m->stack);
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+         _main_stack->storage.bottom = NULL;
+         _main_stack->storage.stacksize = 0;
+ #endif
++#ifdef BUTIL_USE_TSAN
++        m->tsan_fiber = NULL;
++        m->owns_tsan_fiber = false;
++        m->tsan_started = false;
++#endif
+         return_stack(m->release_stack());
+         return_resource(get_slot(_main_tid));
+         _main_tid = 0;
+     }
++#ifdef BUTIL_USE_TSAN
++    if (_sched_tsan_fiber) {
++        __tsan_destroy_fiber(_sched_tsan_fiber);
++        _sched_tsan_fiber = NULL;
++    }
++#endif
+ }
+ 
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+ static int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
+ #if defined(OS_MACOSX)
+     stack_addr = pthread_get_stackaddr_np(pthread_self());
+@@ -243,7 +257,7 @@ static int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
+     return rc;
+ #endif
+ }
+-#endif  // BUTIL_USE_ASAN
++#endif  // BUTIL_USE_ASAN || BUTIL_USE_MSAN
+ 
+ int TaskGroup::init(size_t runqueue_capacity) {
+     if (_rq.init(runqueue_capacity) != 0) {
+@@ -254,7 +268,7 @@ int TaskGroup::init(size_t runqueue_capacity) {
+         LOG(FATAL) << "Fail to init _remote_rq";
+         return -1;
+     }
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+     void* stack_addr = NULL;
+     size_t stack_size = 0;
+     if (0 != PthreadAttrGetStack(stack_addr, stack_size)) {
+@@ -284,10 +298,16 @@ int TaskGroup::init(size_t runqueue_capacity) {
+     m->tid = make_tid(
+         version_butex_atomic(m)->load(butil::memory_order_relaxed), slot);
+     m->set_stack(stk);
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+     stk->storage.bottom = stack_addr;
+     stk->storage.stacksize = static_cast<int>(stack_size);
+ #endif
++#ifdef BUTIL_USE_TSAN
++    _sched_tsan_fiber = __tsan_create_fiber(0);
++    m->tsan_fiber = __tsan_get_current_fiber();
++    m->owns_tsan_fiber = false;
++    m->tsan_started = true;
++#endif
+ 
+     _cur_meta = m;
+     _main_tid = m->tid;
+@@ -296,16 +316,17 @@ int TaskGroup::init(size_t runqueue_capacity) {
+     return 0;
+ }
+ 
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+ void TaskGroup::asan_task_runner(intptr_t) {
+     internal::FinishSwitchFiber(NULL);
+     task_runner(0);
+ }
+ #endif
+ 
+ #if defined(__clang__)
+     __attribute__((optnone))
+ #endif
++BTHREAD_NO_TSAN
+ void TaskGroup::task_runner(intptr_t skip_remained) {
+     // NOTE: tls_task_group is volatile since tasks are moved around
+     //       different groups.
+@@ -335,6 +356,13 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
+ 
+         // Meta and identifier of the task is persistent in this run.
+         TaskMeta* const m = g->_cur_meta;
++#ifdef BUTIL_USE_TSAN
++        if (!m->tsan_started) {
++            m->tsan_started = true;
++            __tsan_switch_to_fiber(m->tsan_fiber, 0);
++            __tsan_acquire(m);
++        }
++#endif
+ 
+         if (FLAGS_show_bthread_creation_in_vars) {
+             // NOTE: the thread triggering exposure of pending time may spend
+@@ -397,6 +425,9 @@ void TaskGroup::task_runner(intptr_t skip_remained) {
+ 
+         g->_control->_nbthreads << -1;
+         g->set_remained(TaskGroup::_release_last_context, m);
++#ifdef BUTIL_USE_TSAN
++        __tsan_switch_to_fiber(g->_sched_tsan_fiber, 0);
++#endif
+         ending_sched(&g);
+ 
+     } while (g->_cur_meta->tid != g->_main_tid);
+@@ -413,6 +444,14 @@ void TaskGroup::_release_last_context(void* arg) {
+         // it's _main_stack, don't return.
+         m->set_stack(NULL);
+     }
++#ifdef BUTIL_USE_TSAN
++    if (m->owns_tsan_fiber && m->tsan_fiber) {
++        __tsan_destroy_fiber(m->tsan_fiber);
++        m->tsan_fiber = NULL;
++        m->owns_tsan_fiber = false;
++    }
++    m->tsan_started = false;
++#endif
+     return_resource(get_slot(m->tid));
+ }
+ 
+@@ -451,6 +490,12 @@ int TaskGroup::start_foreground(TaskGroup** pg,
+     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
+         LOG(INFO) << "Started bthread " << m->tid;
+     }
++#ifdef BUTIL_USE_TSAN
++    m->tsan_fiber = __tsan_create_fiber(0);
++    m->owns_tsan_fiber = true;
++    m->tsan_started = false;
++    __tsan_release(m);
++#endif
+ 
+     TaskGroup* g = *pg;
+     g->_control->_nbthreads << 1;
+@@ -510,6 +555,12 @@ int TaskGroup::start_background(bthread_t* __restrict th,
+     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
+         LOG(INFO) << "Started bthread " << m->tid;
+     }
++#ifdef BUTIL_USE_TSAN
++    m->tsan_fiber = __tsan_create_fiber(0);
++    m->owns_tsan_fiber = true;
++    m->tsan_started = false;
++    __tsan_release(m);
++#endif
+     _control->_nbthreads << 1;
+     if (REMOTE) {
+         ready_to_run_remote(m->tid, (using_attr.flags & BTHREAD_NOSIGNAL));
+@@ -575,6 +626,7 @@ TaskStatistics TaskGroup::main_stat() const {
+     return m ? m->stat : EMPTY_STAT;
+ }
+ 
++BTHREAD_NO_TSAN
+ void TaskGroup::ending_sched(TaskGroup** pg) {
+     TaskGroup* g = *pg;
+     bthread_t next_tid = 0;
+@@ -600,7 +652,7 @@ void TaskGroup::ending_sched(TaskGroup** pg) {
+             // transfered stack is just _main_stack.
+             next_meta->set_stack(cur_meta->release_stack());
+         } else {
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+             ContextualStack* stk = get_stack(next_meta->stack_type(), asan_task_runner);
+ #else
+             ContextualStack* stk = get_stack(next_meta->stack_type(), task_runner);
+@@ -639,6 +691,7 @@ void TaskGroup::sched(TaskGroup** pg) {
+ #if defined(__clang__)
+     __attribute__((optnone))
+ #endif
++BTHREAD_NO_TSAN
+ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
+     TaskGroup* g = *pg;
+ #ifndef NDEBUG
+@@ -681,6 +734,11 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
+                       << next_meta->tid;
+         }
+ 
++#ifdef BUTIL_USE_TSAN
++        if (__tsan_get_current_fiber() != g->_sched_tsan_fiber) {
++            __tsan_switch_to_fiber(g->_sched_tsan_fiber, 0);
++        }
++#endif
+         if (cur_meta->stack != NULL) {
+             if (next_meta->stack != cur_meta->stack) {
+                 {
+@@ -709,6 +767,11 @@ void TaskGroup::sched_to(TaskGroup** pg, TaskMeta* next_meta) {
+         fn(g->_last_context_remained_arg);
+         g = tls_task_group;
+     }
++#ifdef BUTIL_USE_TSAN
++    if (g->_cur_meta->tsan_started) {
++        __tsan_switch_to_fiber(g->_cur_meta->tsan_fiber, 0);
++    }
++#endif
+ 
+     // Restore errno
+     errno = saved_errno;
+@@ -826,8 +889,11 @@ struct SleepArgs {
+ 
+ static void ready_to_run_from_timer_thread(void* arg) {
+     CHECK(tls_task_group == NULL);
+-    const SleepArgs* e = static_cast<const SleepArgs*>(arg);
+-    e->group->control()->choose_one_group()->ready_to_run_remote(e->tid);
++    const SleepArgs e = *static_cast<const SleepArgs*>(arg);
++#ifdef BUTIL_USE_TSAN
++    __tsan_release(arg);
++#endif
++    e.group->control()->choose_one_group()->ready_to_run_remote(e.tid);
+ }
+ 
+ void TaskGroup::_add_sleep_event(void* void_args) {
+@@ -844,6 +910,9 @@ void TaskGroup::_add_sleep_event(void* void_args) {
+ 
+     if (!sleep_id) {
+         // fail to schedule timer, go back to previous thread.
++#ifdef BUTIL_USE_TSAN
++        __tsan_release(void_args);
++#endif
+         g->ready_to_run(e.tid);
+         return;
+     }
+@@ -869,6 +938,9 @@ void TaskGroup::_add_sleep_event(void* void_args) {
+         // schedule previous thread as well. If sleep_id does not exist,
+         // previous thread is scheduled by timer thread before and we don't
+         // have to do it again.
++#ifdef BUTIL_USE_TSAN
++        __tsan_release(void_args);
++#endif
+         g->ready_to_run(e.tid);
+     }
+ }
+@@ -885,6 +957,9 @@ int TaskGroup::usleep(TaskGroup** pg, uint64_t timeout_us) {
+     SleepArgs e = { timeout_us, g->current_tid(), g->current_task(), g };
+     g->set_remained(_add_sleep_event, &e);
+     sched(pg);
++#ifdef BUTIL_USE_TSAN
++    __tsan_acquire(&e);
++#endif
+     g = *pg;
+     bool interrupted = false;
+     bool stop = false;
+--- a/src/bthread/task_group.h
++++ b/src/bthread/task_group.h
+@@ -197,7 +197,7 @@ friend class TaskControl;
+     ~TaskGroup();
+ 
+     static void task_runner(intptr_t skip_remained);
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+     static void asan_task_runner(intptr_t);
+ #endif
+ 
+@@ -253,10 +253,13 @@ friend class TaskControl;
+     int _remote_num_nosignal;
+     int _remote_nsignaled;
+ 
++#ifdef BUTIL_USE_TSAN
++    void* _sched_tsan_fiber;
++#endif
+     int _sched_recursive_guard;
+ };
+ 
+ }  // namespace bthread
+ 
+ #include "task_group_inl.h"
+ 
+--- a/src/bthread/task_group_inl.h
++++ b/src/bthread/task_group_inl.h
+@@ -59,10 +59,11 @@ inline void TaskGroup::exchange(TaskGroup** pg, bthread_t next_tid) {
+     TaskGroup::sched_to(pg, next_tid);
+ }
+ 
++BTHREAD_NO_TSAN
+ inline void TaskGroup::sched_to(TaskGroup** pg, bthread_t next_tid) {
+     TaskMeta* next_meta = address_meta(next_tid);
+     if (next_meta->stack == NULL) {
+-#ifdef BUTIL_USE_ASAN
++#if defined(BUTIL_USE_ASAN) || defined(BUTIL_USE_MSAN)
+         ContextualStack* stk = get_stack(next_meta->stack_type(), asan_task_runner);
+ #else
+         ContextualStack* stk = get_stack(next_meta->stack_type(), task_runner);
+--- a/src/bthread/task_meta.h
++++ b/src/bthread/task_meta.h
+@@ -90,14 +90,26 @@
+     // when the bthread is created or destroyed.
+     // DO NOT use this field directly, use tls_bls instead.
+     LocalStorage local_storage;
++#ifdef BUTIL_USE_TSAN
++    void* tsan_fiber;
++    bool owns_tsan_fiber;
++    bool tsan_started;
++#endif
++
+ 
+ public:
+     // Only initialize [Not Reset] fields, other fields will be reset in
+     // bthread_start* functions
+     TaskMeta()
+         : current_waiter(NULL)
+         , current_sleep(0)
+-        , stack(NULL) {
++        , stack(NULL)
++#ifdef BUTIL_USE_TSAN
++        , tsan_fiber(NULL)
++        , owns_tsan_fiber(false)
++        , tsan_started(false)
++#endif
++    {
+         pthread_spin_init(&version_lock, 0);
+         version_butex = butex_create_checked<uint32_t>();
+         *version_butex = 1;
+--- a/src/butil/logging.h
++++ b/src/butil/logging.h
+@@ -1162,14 +1162,16 @@ std::ostream& operator<<(std::ostream& os, const VLogSite& site);
+ // Helper macro included by all *_FIRST_N macros.
+ #define BAIDU_LOG_IF_FIRST_N_IMPL(logifmacro, severity, condition, N)   \
+     static ::butil::subtle::Atomic32 BAIDU_CONCAT(logfstn_, __LINE__) = 0; \
+-    logifmacro(severity, (condition) && BAIDU_CONCAT(logfstn_, __LINE__) < N && \
++    logifmacro(severity, (condition) && \
++               ::butil::subtle::NoBarrier_Load(&BAIDU_CONCAT(logfstn_, __LINE__)) < N && \
+                ::butil::subtle::NoBarrier_AtomicIncrement(&BAIDU_CONCAT(logfstn_, __LINE__), 1) <= N)
+ 
+ // Helper macro included by all *_EVERY_SECOND macros.
+ #define BAIDU_LOG_IF_EVERY_SECOND_IMPL(logifmacro, severity, condition) \
+     static ::butil::subtle::Atomic64 BAIDU_CONCAT(logeverys_, __LINE__) = 0; \
+     const int64_t BAIDU_CONCAT(logeverys_ts_, __LINE__) = ::butil::gettimeofday_us(); \
+-    const int64_t BAIDU_CONCAT(logeverys_seen_, __LINE__) = BAIDU_CONCAT(logeverys_, __LINE__); \
++    const int64_t BAIDU_CONCAT(logeverys_seen_, __LINE__) = \
++        ::butil::subtle::NoBarrier_Load(&BAIDU_CONCAT(logeverys_, __LINE__)); \
+     logifmacro(severity, (condition) && BAIDU_CONCAT(logeverys_ts_, __LINE__) >= \
+                (BAIDU_CONCAT(logeverys_seen_, __LINE__) + 1000000L) &&  \
+                ::butil::subtle::NoBarrier_CompareAndSwap(                \

@@ -37,6 +37,15 @@ LANCE_ARROW_SOURCE_ASSET="arrow-java-${LANCE_ARROW_VERSION}.tar.gz"
 LANCE_ARROW_SOURCE_URL="https://codeload.github.com/apache/arrow-java/legacy.tar.gz/refs/tags/v${LANCE_ARROW_VERSION}"
 LANCE_ARROW_SOURCE_SHA256="2f1d3e82a1f71128ad36a254a9ca14e6e2347439cf8fd74bc05c1ffc2b962390"
 
+lance_native_cache_dir() {
+    local thirdparty_dir="$1"
+    if [[ -d "${thirdparty_dir}/installed/lance-jni" ]]; then
+        printf '%s\n' "${thirdparty_dir}/installed/lance-jni"
+    else
+        printf '%s\n' "${thirdparty_dir}/cache/lance-jni"
+    fi
+}
+
 lance_native_download() (
     set -eo pipefail
     local cache_dir="$1"
@@ -124,7 +133,7 @@ lance_jni_replace() (
         exit 1
     fi
 
-    archive=$(lance_native_download "${thirdparty_dir}/installed/lance-jni" "${LANCE_JNI_ASSET}" \
+    archive=$(lance_native_download "$(lance_native_cache_dir "${thirdparty_dir}")" "${LANCE_JNI_ASSET}" \
         "${LANCE_JNI_URL}" "${LANCE_JNI_ARCHIVE_SHA256}")
     work_dir=$(mktemp -d "${plugin_lib_dir}/.lance-jni.XXXXXX")
     trap 'rm -rf -- "${work_dir}"' EXIT
@@ -193,7 +202,7 @@ lance_arrow_cdata_jni_replace() (
         echo "ERROR: missing JNI entry ${entry} in ${target_jar}" >&2
         exit 1
     fi
-    archive=$(lance_native_download "${thirdparty_dir}/installed/lance-jni" "${LANCE_ARROW_SOURCE_ASSET}" \
+    archive=$(lance_native_download "$(lance_native_cache_dir "${thirdparty_dir}")" "${LANCE_ARROW_SOURCE_ASSET}" \
         "${LANCE_ARROW_SOURCE_URL}" "${LANCE_ARROW_SOURCE_SHA256}") || exit 1
     work_dir=$(mktemp -d "${plugin_lib_dir}/.arrow-cdata-jni.XXXXXX")
     trap 'rm -rf -- "${work_dir}"' EXIT

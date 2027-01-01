@@ -1,0 +1,139 @@
+--- a/src/logging.cc
++++ b/src/logging.cc
+@@ -79,6 +79,14 @@
+ #include <android/log.h>
+ #endif
+ 
++#ifdef GLOG_USE_CCTZ
++#include <chrono>
++#include <cstring>
++
++#include <cctz/civil_time.h>
++#include <cctz/time_zone.h>
++#endif
++
+ using std::string;
+ using std::vector;
+ using std::setw;
+@@ -107,6 +115,35 @@ using std::fdopen;
+ // There is no thread annotation support.
+ #define EXCLUSIVE_LOCKS_REQUIRED(mu)
+ 
++#ifdef GLOG_USE_CCTZ
++static void GlogBreakTime(std::time_t timestamp, bool utc,
++                          struct ::tm* tm_out) {
++  const cctz::time_zone tz =
++      utc ? cctz::utc_time_zone() : cctz::local_time_zone();
++  const cctz::time_zone::absolute_lookup al =
++      tz.lookup(std::chrono::system_clock::from_time_t(timestamp));
++  std::memset(tm_out, 0, sizeof(*tm_out));
++  tm_out->tm_sec = al.cs.second();
++  tm_out->tm_min = al.cs.minute();
++  tm_out->tm_hour = al.cs.hour();
++  tm_out->tm_mday = al.cs.day();
++  tm_out->tm_mon = al.cs.month() - 1;
++  tm_out->tm_year = static_cast<int>(al.cs.year() - 1900);
++  const cctz::civil_day cd(al.cs);
++  tm_out->tm_wday = (static_cast<int>(cctz::get_weekday(cd)) + 1) % 7;
++  tm_out->tm_yday = cctz::get_yearday(cd) - 1;
++  tm_out->tm_isdst = al.is_dst ? 1 : 0;
++}
++
++static std::time_t GlogMakeLocalTime(const std::tm& t) {
++  const cctz::time_zone tz = cctz::local_time_zone();
++  const cctz::civil_second cs(static_cast<cctz::year_t>(t.tm_year) + 1900,
++                              t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min,
++                              t.tm_sec);
++  return std::chrono::system_clock::to_time_t(cctz::convert(cs, tz));
++}
++#endif
++
+ static bool BoolFromEnv(const char *varname, bool defval) {
+   const char* const valstr = getenv(varname);
+   if (!valstr) {
+@@ -1242,14 +1279,22 @@ void LogFileObject::Write(bool force_flush,
+ 
+   bool is_split = false;
+   if ("day" == FLAGS_log_split_method) {
++#ifdef GLOG_USE_CCTZ
++      GlogBreakTime(timestamp, false, &tm_time);
++#else
+       localtime_r(&timestamp, &tm_time);
++#endif
+       if (tm_time.tm_year != tm_time_.tm_year
+               || tm_time.tm_mon != tm_time_.tm_mon
+               || tm_time.tm_mday != tm_time_.tm_mday) {
+           is_split = true;
+       }
+   } else if ("hour" == FLAGS_log_split_method) {
++#ifdef GLOG_USE_CCTZ
++      GlogBreakTime(timestamp, false, &tm_time);
++#else
+       localtime_r(&timestamp, &tm_time);
++#endif
+       if (tm_time.tm_year != tm_time_.tm_year
+               || tm_time.tm_mon != tm_time_.tm_mon
+               || tm_time.tm_mday != tm_time_.tm_mday
+@@ -1311,11 +1356,15 @@ void LogFileObject::Write(bool force_flush,
+             file_list_.pop_front();
+         }
+     }
++#ifdef GLOG_USE_CCTZ
++    GlogBreakTime(timestamp, FLAGS_log_utc_time, &tm_time);
++#else
+     if (FLAGS_log_utc_time) {
+       gmtime_r(&timestamp, &tm_time);
+     } else {
+       localtime_r(&timestamp, &tm_time);
+     }
++#endif
+ 
+     // The logfile's filename will have the date/time & pid in it
+     ostringstream time_pid_stream;
+@@ -2768,16 +2817,25 @@ LogMessageTime::LogMessageTime()
+     : time_struct_(), timestamp_(0), usecs_(0), gmtoffset_(0) {}
+ 
+ LogMessageTime::LogMessageTime(std::tm t) {
++#ifdef GLOG_USE_CCTZ
++  std::time_t timestamp = GlogMakeLocalTime(t);
++  GlogBreakTime(timestamp, false, &t);
++#else
+   std::time_t timestamp = std::mktime(&t);
++#endif
+   init(t, timestamp, 0);
+ }
+ 
+ LogMessageTime::LogMessageTime(std::time_t timestamp, WallTime now) {
+   std::tm t;
++#ifdef GLOG_USE_CCTZ
++  GlogBreakTime(timestamp, FLAGS_log_utc_time, &t);
++#else
+   if (FLAGS_log_utc_time)
+     gmtime_r(&timestamp, &t);
+   else
+     localtime_r(&timestamp, &t);
++#endif
+   init(t, timestamp, now);
+ }
+ 
+@@ -2791,6 +2849,12 @@ void LogMessageTime::init(const std::tm& t, std::time_t timestamp,
+ }
+ 
+ void LogMessageTime::CalcGmtOffset() {
++#ifdef GLOG_USE_CCTZ
++  const cctz::time_zone::absolute_lookup al =
++      cctz::local_time_zone().lookup(
++          std::chrono::system_clock::from_time_t(timestamp_));
++  gmtoffset_ = static_cast<long int>(al.offset);
++#else
+   std::tm gmt_struct;
+   int isDst = 0;
+   if ( FLAGS_log_utc_time ) {
+@@ -2806,6 +2870,7 @@ void LogMessageTime::CalcGmtOffset() {
+   const long hour_secs = 3600;
+   // If the Daylight Saving Time(isDst) is active subtract an hour from the current timestamp.
+   gmtoffset_ = static_cast<long int>(timestamp_ - gmt_sec + (isDst ? hour_secs : 0) ) ;
++#endif
+ }
+ 
+ _END_GOOGLE_NAMESPACE_

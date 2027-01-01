@@ -1,0 +1,43 @@
+--- a/absl/random/internal/seed_material.cc
++++ b/absl/random/internal/seed_material.cc
+@@ -57,12 +57,6 @@
+ 
+ #endif
+ 
+-#if defined(__GLIBC__) && \
+-    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25))
+-// glibc >= 2.25 has getentropy()
+-#define ABSL_RANDOM_USE_GET_ENTROPY 1
+-#endif
+-
+ #if defined(__EMSCRIPTEN__)
+ #include <sys/random.h>
+ // Emscripten has getentropy, but it resides in a different header.
+--- a/absl/synchronization/internal/pthread_waiter.cc
++++ b/absl/synchronization/internal/pthread_waiter.cc
+@@ -74,10 +74,7 @@
+ #define ABSL_INTERNAL_HAS_PTHREAD_COND_TIMEDWAIT_RELATIVE_NP 1
+ #endif
+ 
+-#if defined(__GLIBC__) && \
+-    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+-#define ABSL_INTERNAL_HAVE_PTHREAD_COND_CLOCKWAIT 1
+-#elif defined(__ANDROID_API__) && __ANDROID_API__ >= 30
++#if defined(__ANDROID_API__) && __ANDROID_API__ >= 30
+ #define ABSL_INTERNAL_HAVE_PTHREAD_COND_CLOCKWAIT 1
+ #endif
+ 
+--- a/absl/synchronization/internal/sem_waiter.cc
++++ b/absl/synchronization/internal/sem_waiter.cc
+@@ -39,10 +39,7 @@
+   }
+ }
+ 
+-#if defined(__GLIBC__) && \
+-    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 30))
+-#define ABSL_INTERNAL_HAVE_SEM_CLOCKWAIT 1
+-#elif defined(__ANDROID_API__) && __ANDROID_API__ >= 30
++#if defined(__ANDROID_API__) && __ANDROID_API__ >= 30
+ #define ABSL_INTERNAL_HAVE_SEM_CLOCKWAIT 1
+ #endif
+ 

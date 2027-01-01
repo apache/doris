@@ -1,0 +1,17 @@
+--- a/src/bthread/butex.cpp
++++ b/src/bthread/butex.cpp
+@@ -123,7 +123,14 @@
+ };
+ 
+ BAIDU_CASSERT(offsetof(Butex, value) == 0, offsetof_value_must_0);
++#ifdef BTHREAD_USE_FAST_PTHREAD_MUTEX
+ BAIDU_CASSERT(sizeof(Butex) == BAIDU_CACHELINE_SIZE, butex_fits_in_one_cacheline);
++#else
++// When FastPthreadMutex delegates to pthread_mutex_t (e.g. under TSan),
++// glibc aarch64's 48-byte pthread_mutex_t rounds sizeof(Butex) up to two
++// 64-byte cachelines (128 bytes) versus 64 bytes on x86_64 (40-byte mutex).
++BAIDU_CASSERT(sizeof(Butex) <= 2 * BAIDU_CACHELINE_SIZE, butex_fits_in_two_cachelines);
++#endif
+ 
+ static void wakeup_pthread(ButexPthreadWaiter* pw) {
+     // release fence makes wait_pthread see changes before wakeup.

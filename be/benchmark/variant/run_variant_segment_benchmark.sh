@@ -80,7 +80,7 @@ mkdir -p "${result_dir}"
     # (build.sh's internal default casing); probe both so the documented bare invocation is still
     # covered.
     cmake_cache_found=0
-    for cmake_build_dir in "${repo_root}/be/build_RELEASE" "${repo_root}/be/build_Release"; do
+    for cmake_build_dir in "${repo_root}/build_RELEASE" "${repo_root}/build_Release"; do
         if [[ -f "${cmake_build_dir}/CMakeCache.txt" ]]; then
             sha256sum "${cmake_build_dir}/CMakeCache.txt"
             grep -n '^CMAKE_BUILD_TYPE:' "${cmake_build_dir}/CMakeCache.txt"
@@ -89,7 +89,7 @@ mkdir -p "${result_dir}"
         fi
     done
     if [[ "${cmake_cache_found}" -eq 0 ]]; then
-        echo "cmake_cache=not found under be/build_RELEASE or be/build_Release"
+        echo "cmake_cache=not found under build_RELEASE or build_Release"
     fi
     echo "benchmark_root=${benchmark_root}"
     df -h "${benchmark_root}"

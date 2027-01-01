@@ -1,0 +1,20 @@
+--- a/src/logging.cc
++++ b/src/logging.cc
+@@ -442,7 +442,7 @@ namespace {
+ 
+ typedef struct filetime {
+     std::string name;
+-    time_t time;
++    time_t time = 0;
+ 
+     bool operator < (const struct filetime& o) const {
+         return o.time > time;
+@@ -499,7 +499,7 @@ class LogFileObject : public base::Logger {
+   WallTime start_time_;
+   std::list<Filetime> file_list_;
+   bool inited_;
+-  struct ::tm tm_time_;
++  struct ::tm tm_time_{};
+ 
+   // Actually create a logfile using the value of base_filename_ and the
+   // optional argument time_pid_string
