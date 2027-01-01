@@ -21,6 +21,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.load.routineload.kafka.KafkaConfiguration;
+import org.apache.doris.load.routineload.kinesis.KinesisConfiguration;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParserBaseVisitor;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
@@ -183,11 +184,11 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     }
 
     static boolean isAdditionalCredentialProperty(String key) {
-        // The short names are used by stage and KMS commands. Routine Load uses a pass-through namespace.
+        // The short names are used by stage and KMS commands. Routine Load uses pass-through property.* and aws.* keys.
         String lowerKey = key.toLowerCase(Locale.ROOT);
         return "ak".equals(lowerKey) || "sk".equals(lowerKey)
-                || (lowerKey.startsWith("property.") && KafkaConfiguration.isSensitiveProperty(
-                        key.substring("property.".length())));
+                || (lowerKey.startsWith("property.") && KafkaConfiguration.isSensitiveProperty(key))
+                || KinesisConfiguration.isSensitiveProperty(key);
     }
 
     @Override
