@@ -2446,7 +2446,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      *
      * <p>Anything that cannot be proven returns empty and the engine runs the ordinary row-level delete; a
      * {@link ValidationException} raised at commit (the table moved between the check and the commit, so a
-     * candidate file is no longer fully matched) does the same, because nothing was committed.</p>
+     * candidate file is no longer fully matched) does the same for v2 and later. V1 reports a retryable snapshot
+     * conflict because it has no row-level fallback.</p>
      *
      * <p>The returned row count is iceberg's {@code deleted-records} summary minus the rows that the delete
      * files removed with those data files had already hidden (mirroring Trino's {@code executeDelete}), i.e. the
@@ -2467,6 +2468,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     iceHandle.getDbName(), iceHandle.getTableName(),
                     table -> deleteUsingMetadata(table, session, predicate,
                             boundWriteMetadataIdentity, isCancelled)));
+        } catch (IcebergConnectorTransaction.MetadataDeleteSnapshotChangedException e) {
+            throw new DorisConnectorException(e.getMessage(), e);
         } catch (ValidationException e) {
             // A racing writer turned a candidate file into a partial match (or another writer already removed
             // it): nothing was committed, so the row-level path still produces the right result.
@@ -2540,7 +2543,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // worker-pool manifest work, and its table view keeps the metadata it committed, so currentSnapshot()
         // below is this delete's own snapshot even if another writer committed meanwhile. The bound identity
         // and required snapshot fence the final CAS and every retry replay: a concurrent commit aborts the
-        // metadata delete (the row-level fallback then reports an exact affected-row count).
+        // metadata delete (v1 reports a retryable conflict; later versions can use row-level fallback).
         Transaction transaction = IcebergConnectorTransaction.openTransaction(
                 table, context, null, false, boundWriteMetadataIdentity, refreshedSnapshotId);
         IcebergSchemaUtils.validateNoUnknownForWrite(transaction.table().schema());

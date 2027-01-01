@@ -290,6 +290,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         ? null : tracked.retainLease();
                 this.table = loaded;
                 try {
+                    validateRestWriteUuid(loaded, catalogFlavor);
                     IcebergEncryptionRead.checkWrite(loaded);
                     IcebergEncryptionRead.checkRestWrite(loaded, catalogFlavor, context);
                     validateBoundWriteGeneration(ctx, loaded);
@@ -300,6 +301,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                     }
                     applyBeginGuards(ctx, tableName);
                     Transaction opened = openTransaction(loaded, ctx.isOverwrite());
+                    validateRestWriteUuid(opened.table(), catalogFlavor);
                     IcebergEncryptionRead.checkWrite(opened.table());
                     IcebergEncryptionRead.checkRestWrite(opened.table(), catalogFlavor, context);
                     // BaseTable.newTransaction refreshes metadata. Fence that second load too, closing the
@@ -355,12 +357,22 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
     }
 
+    static void validateRestWriteUuid(Table candidate, String catalogFlavor) {
+        if (IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor) && candidate instanceof HasTableOperations) {
+            TableMetadata metadata = ((HasTableOperations) candidate).operations().current();
+            // REST commits require a UUID; refuse before native files or SDK manifests can be staged.
+            if (metadata.formatVersion() == 1 && metadata.uuid() == null) {
+                throw new DorisConnectorException("Iceberg REST format v1 writes require a table UUID");
+            }
+        }
+    }
+
     private static void validateBoundWriteGeneration(IcebergWriteContext ctx, Table loaded) {
         String boundIdentity = ctx.getBoundWriteMetadataIdentity();
         // Reject a same-name replacement before opening its SDK transaction; the replacement must never
         // become the conflict baseline for a plan whose rows and defaults were bound against the old UUID.
         if (boundIdentity != null
-                && !boundIdentity.equals(IcebergWritePlanProvider.writeMetadataIdentity(loaded))) {
+                && !IcebergWritePlanProvider.matchesWriteMetadataIdentity(loaded, boundIdentity)) {
             throw new IllegalArgumentException(
                     "Iceberg write metadata changed after the write was bound; retry the statement");
         }
@@ -429,6 +441,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
         table.refresh();
         writeSchemaContext.validateCurrentSchema(table, writeOperation == WriteOperation.OVERWRITE);
+    }
+
+    static final class MetadataDeleteSnapshotChangedException extends ValidationException {
+        MetadataDeleteSnapshotChangedException(String tableName) {
+            super("Table %s changed since the metadata delete preflight; retry the statement", tableName);
+        }
     }
 
     /**
@@ -510,8 +528,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                             currentTable, requireCurrentPartitionSpec);
                 }
                 if (boundWriteMetadataIdentity != null
-                        && !boundWriteMetadataIdentity.equals(
-                                IcebergWritePlanProvider.writeMetadataIdentity(currentTable))) {
+                        && !IcebergWritePlanProvider.matchesWriteMetadataIdentity(currentTable,
+                                boundWriteMetadataIdentity)) {
                     throw new DorisConnectorException(
                             "Iceberg write metadata changed after the write was bound; retry the statement");
                 }
@@ -535,6 +553,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             }
             Snapshot current = metadata.currentSnapshot();
             if (current == null || current.snapshotId() != requiredSnapshotId) {
+                // V1 has no row-level fallback; report a retryable conflict instead of a predicate error.
+                if (admittedFormat == 1) {
+                    throw new MetadataDeleteSnapshotChangedException(tableName);
+                }
                 throw new ValidationException(
                         "Table %s changed since the metadata delete preflight; retry the statement", tableName);
             }

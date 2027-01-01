@@ -239,6 +239,38 @@ public class IcebergMetadataDeleteTest {
     }
 
     @Test
+    public void v1ConcurrentSnapshotAfterDeletePreflightReportsRetry() {
+        for (String version : List.of("1", "2")) {
+            InMemoryCatalog catalog = freshCatalog();
+            PartitionSpec spec = PartitionSpec.unpartitioned();
+            Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", version));
+            table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+            AtomicInteger checks = new AtomicInteger();
+            // The fourth poll is after the delete snapshot is staged, immediately before the remote commit.
+            java.util.function.BooleanSupplier concurrentAppend = () -> {
+                if (checks.incrementAndGet() == 4) {
+                    reload(catalog).newAppend()
+                            .appendFile(dataFile(spec, "s3://b/db1/t1/b.parquet", 5L)).commit();
+                }
+                return false;
+            };
+            if ("1".equals(version)) {
+                org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                        org.apache.doris.connector.spi.DorisConnectorException.class,
+                        () -> metadata(catalog).deleteUsingMetadata(
+                                SESSION, HANDLE, Optional.empty(), null, concurrentAppend));
+                Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+            } else {
+                Assertions.assertFalse(metadata(catalog).deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), null, concurrentAppend).isPresent());
+            }
+            Assertions.assertEquals(4, checks.get());
+            Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet", "s3://b/db1/t1/b.parquet"),
+                    dataFilePaths(reload(catalog)));
+        }
+    }
+
+    @Test
     public void v1PartialFileDeleteReportsUnsupportedPredicateWithoutCommit() {
         InMemoryCatalog catalog = freshCatalog();
         PartitionSpec spec = PartitionSpec.unpartitioned();

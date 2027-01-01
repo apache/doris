@@ -1066,10 +1066,21 @@ public class IcebergWritePlanProviderTest {
         operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 1234L,
                 pinnedFile, 1234L);
         Assertions.assertNotEquals(originalIdentity, IcebergWritePlanProvider.writeMetadataIdentity(table));
+        Assertions.assertTrue(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
         Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
+
+        operations.metadata = operations.metadata.withUUID();
+        Assertions.assertNotNull(operations.metadata.uuid());
+        Assertions.assertTrue(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
+        Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
+
+        operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 1234L,
+                pinnedFile, 3456L);
+        Assertions.assertFalse(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
 
         operations.metadata = v1Metadata(pinnedFile, 3456L, null, 0L);
         Assertions.assertNotEquals(originalIdentity, IcebergWritePlanProvider.writeMetadataIdentity(table));
+        Assertions.assertFalse(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
                 () -> writeContext.validateCurrentSchema(table, false));
         Assertions.assertTrue(ex.getMessage().contains("identity changed"), ex.getMessage());
@@ -1087,6 +1098,26 @@ public class IcebergWritePlanProviderTest {
                 () -> metadata.validateRowLevelDmlMode(null,
                         new IcebergTableHandle("db1", "v1_table"), WriteOperation.DELETE));
         Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
+    }
+
+    @Test
+    public void uuidlessV1RestWriteFailsBeforeOpeningTransaction() {
+        Table table = new BaseTable(new MutableMetadataOperations(
+                v1Metadata("file:///tmp/v1_table/metadata/v1.metadata.json", 1234L, null, 0L)), "db1.v1_table");
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        RecordingConnectorContext context = contextWithStorage();
+        IcebergConnectorTransaction transaction = new IcebergConnectorTransaction(42L, ops, context,
+                null, IcebergCatalogProperties.TYPE_REST);
+        WriteSession session = new WriteSession(transaction);
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> transaction.beginWrite(session, "db1", "v1_table",
+                        new IcebergWriteContext(WriteOperation.INSERT, false, Collections.emptyMap(),
+                                Optional.empty())));
+        Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
+        Assertions.assertNull(transaction.getTransaction());
+        Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateRestWriteUuid(
+                table, IcebergCatalogProperties.TYPE_HMS));
     }
 
     /** V1 metadata without a table UUID, as written before Iceberg assigned one to every table. */

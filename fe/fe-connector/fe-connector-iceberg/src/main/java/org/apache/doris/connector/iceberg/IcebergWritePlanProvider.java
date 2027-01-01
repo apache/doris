@@ -54,6 +54,7 @@ import org.apache.doris.thrift.TSortField;
 
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -394,7 +395,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         }
         // The FE sort/distribution and Iceberg file metadata must come from one generation; otherwise
         // beginWrite's refresh can silently stamp files with a sort order or partition spec they did not use.
-        if (!boundIdentity.equals(writeMetadataIdentity(table))) {
+        if (!matchesWriteMetadataIdentity(table, boundIdentity)) {
             throw new DorisConnectorException(
                     "Iceberg write metadata changed after the write was bound; retry the statement");
         }
@@ -600,24 +601,48 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         // Either side may be v1 after a replacement; a metadata DELETE must target the table read by the plan.
         if (readTable != null && (IcebergWriterHelper.getFormatVersion(readTable) == 1
                 || IcebergWriterHelper.getFormatVersion(writeTable) == 1)
-                && !writeMetadataIdentity(readTable).equals(writeIdentity)) {
+                && !matchesWriteMetadataIdentity(writeTable, writeMetadataIdentity(readTable))) {
             throw new DorisConnectorException("Iceberg table changed after read planning");
         }
         return writeIdentity;
     }
 
     static String writeMetadataIdentity(Table table) {
+        TableMetadata metadata = table instanceof BaseTable
+                ? ((BaseTable) table).operations().current() : null;
+        boolean legacy = metadata != null && metadata.uuid() == null;
+        return writeMetadataIdentity(table, legacy,
+                legacy ? metadata.metadataFileLocation() : null,
+                legacy ? metadata.lastUpdatedMillis() : null);
+    }
+
+    static boolean matchesWriteMetadataIdentity(Table table, String boundIdentity) {
+        if (boundIdentity.equals(writeMetadataIdentity(table))) {
+            return true;
+        }
+        if (!(table instanceof HasTableOperations)) {
+            return false;
+        }
+        TableMetadata metadata = ((HasTableOperations) table).operations().current();
+        if (metadata.formatVersion() != 1) {
+            return false;
+        }
+        // A retained metadata ancestor proves continuity across snapshot-only commits, even if UUID was assigned.
+        return metadata.previousFiles().stream().anyMatch(entry -> boundIdentity.equals(
+                writeMetadataIdentity(table, true, entry.file(), entry.timestampMillis())));
+    }
+
+    private static String writeMetadataIdentity(Table table, boolean legacy, String legacyFile, Long legacyTime) {
         StringBuilder identity = new StringBuilder();
         // UUID and schema id make this a table-generation fence, not just a physical-layout signature. They
         // reject same-name recreation and every schema commit before a stale bound output can reach the sink.
         appendMetadataToken(identity, "uuid");
-        appendMetadataToken(identity, tableUuid(table));
-        if (table instanceof BaseTable && ((BaseTable) table).operations().current().uuid() == null) {
-            TableMetadata metadata = ((BaseTable) table).operations().current();
+        appendMetadataToken(identity, legacy ? null : tableUuid(table));
+        if (legacy) {
             // UUID-less v1 tables can share a schema; metadata location and time fence same-name replacement.
             appendMetadataToken(identity, "legacy-metadata");
-            appendMetadataToken(identity, metadata.metadataFileLocation());
-            appendMetadataToken(identity, metadata.lastUpdatedMillis());
+            appendMetadataToken(identity, legacyFile);
+            appendMetadataToken(identity, legacyTime);
         }
         appendMetadataToken(identity, "schema");
         appendMetadataToken(identity, table.schema().schemaId());
