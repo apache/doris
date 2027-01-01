@@ -19,7 +19,6 @@ package org.apache.doris.scheduler.disruptor;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.scheduler.exception.JobException;
-import org.apache.doris.scheduler.executor.TransientTaskExecutor;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 
 import com.lmax.disruptor.WorkHandler;
@@ -58,18 +57,10 @@ public class TaskHandler implements WorkHandler<TaskEvent> {
     public void onTransientTaskHandle(TaskEvent taskEvent) {
         Long taskId = taskEvent.getId();
         TransientTaskManager transientTaskManager = Env.getCurrentEnv().getTransientTaskManager();
-        TransientTaskExecutor taskExecutor = transientTaskManager.getMemoryTaskExecutor(taskId);
-        if (taskExecutor == null) {
-            LOG.info("Memory task executor is null, task id: {}", taskId);
-            return;
-        }
-
         try {
-            taskExecutor.execute();
+            transientTaskManager.executeMemoryTask(taskId);
         } catch (JobException e) {
             LOG.warn("Memory task execute failed, taskId: {}, msg : {}", taskId, e.getMessage());
-        } finally {
-            transientTaskManager.removeMemoryTask(taskId);
         }
     }
 
