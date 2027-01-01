@@ -27,8 +27,8 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullIgnoringAggr
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Filter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.nereids.util.PlanUtils;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -46,10 +46,18 @@ public class InferAggNotNull extends OneRewriteRuleFactory {
                     LogicalAggregate<Plan> agg = ctx.root;
                     Set<AggregateFunction> aggregateFunctions = agg.getAggregateFunctions();
                     Set<Expression> isNotNulls = inferCommonNotNulls(aggregateFunctions, ctx.cascadesContext);
-                    Set<Expression> predicates = Collections.emptySet();
-                    if ((agg.child() instanceof Filter)) {
-                        predicates = ((Filter) agg.child()).getConjuncts();
+                    // Read every filter in the chain right under the aggregate, not only the first one. This
+                    // rule puts what it generates into a filter of its own on top, and that filter hides the
+                    // ones below it: reading only the first, the rule would generate again, on every pass, a
+                    // not-null that a lower filter holds. This rule leaves the filters below unchanged, so none
+                    // of them holds a not-null generated here, and InferFilterNotNull, which skips a filter that
+                    // holds a generated not-null, still infers from the written filter under this rule's one
+                    // (EliminateAggCaseWhen puts the conditions of all levels of a nested CASE into one filter).
+                    ImmutableSet.Builder<Expression> predicatesBuilder = ImmutableSet.builder();
+                    for (Plan child = agg.child(); child instanceof Filter; child = child.child(0)) {
+                        predicatesBuilder.addAll(((Filter) child).getConjuncts());
                     }
+                    Set<Expression> predicates = predicatesBuilder.build();
                     ImmutableSet.Builder<Expression> needGenerateNotNullsBuilder = ImmutableSet.builder();
                     for (Expression isNotNull : isNotNulls) {
                         if (!predicates.contains(isNotNull)) {
@@ -63,7 +71,10 @@ public class InferAggNotNull extends OneRewriteRuleFactory {
                     if (needGenerateNotNulls.isEmpty()) {
                         return null;
                     }
-                    return agg.withChildren(PlanUtils.filter(needGenerateNotNulls, agg.child()).get());
+                    // A new filter, not PlanUtils.filter: that helper merges the predicates into a filter directly
+                    // below, and InferFilterNotNull, which runs next in the same batch, skips a filter that holds a
+                    // generated not-null, so the conjuncts of that filter would no longer be inferred from.
+                    return agg.withChildren(new LogicalFilter<>(needGenerateNotNulls, agg.child()));
                 }).toRule(RuleType.INFER_AGG_NOT_NULL);
     }
 

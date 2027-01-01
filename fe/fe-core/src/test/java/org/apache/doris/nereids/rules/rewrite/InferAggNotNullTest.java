@@ -27,6 +27,7 @@ import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.jobs.rewrite.TopDownVisitorRewriteJob;
 import org.apache.doris.nereids.rules.FilteredRules;
 import org.apache.doris.nereids.rules.Rule;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -51,6 +52,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Sum0;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -77,7 +79,7 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
     private final LogicalOlapScan scan1 = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
 
     @Test
-    void testMergeInferredNotNullWithExistingFilter() {
+    void testInferredNotNullGoesIntoItsOwnFilterAboveExistingFilter() {
         LogicalOlapScan scan = newWideNullableScan(2);
         Expression a = scan.getOutput().get(0);
         Expression b = scan.getOutput().get(1);
@@ -92,9 +94,8 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
 
             LogicalAggregate<?> rewritten = (LogicalAggregate<?>) rule.transform(aggregate, context).get(0);
             LogicalFilter<?> filter = (LogicalFilter<?>) rewritten.child();
-            Assertions.assertSame(scan, filter.child());
-            Assertions.assertEquals(ImmutableSet.of(bNotNull, existingPredicate,
-                    new Not(new IsNull(a), true)), filter.getConjuncts());
+            Assertions.assertSame(aggregate.child(), filter.child());
+            Assertions.assertEquals(ImmutableSet.of(new Not(new IsNull(a), true)), filter.getConjuncts());
             Assertions.assertSame(rewritten, rule.transform(rewritten, context).get(0));
         }
     }
@@ -131,7 +132,7 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
     }
 
     @Test
-    void testInferAfterEliminateAggCaseWhen() {
+    void testInferAfterEliminateAggCaseWhenIntoItsOwnFilter() {
         LogicalOlapScan scan = newWideNullableScan(2);
         Expression a = scan.getOutput().get(0);
         Expression b = scan.getOutput().get(1);
@@ -147,8 +148,11 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
         LogicalAggregate<?> withoutCase = (LogicalAggregate<?>) eliminateCase.transform(aggregate, context).get(0);
         LogicalAggregate<?> rewritten = (LogicalAggregate<?>) inferNotNull.transform(withoutCase, context).get(0);
         LogicalFilter<?> filter = (LogicalFilter<?>) rewritten.child();
-        Assertions.assertSame(scan, filter.child());
-        Assertions.assertEquals(ImmutableSet.of(bNotNull, new Not(new IsNull(a), true)), filter.getConjuncts());
+        Assertions.assertSame(withoutCase.child(), filter.child());
+        Assertions.assertEquals(ImmutableSet.of(new Not(new IsNull(a), true)), filter.getConjuncts());
+        LogicalFilter<?> caseFilter = (LogicalFilter<?>) filter.child();
+        Assertions.assertSame(scan, caseFilter.child());
+        Assertions.assertEquals(ImmutableSet.of(bNotNull), caseFilter.getConjuncts());
         Assertions.assertSame(rewritten, inferNotNull.transform(rewritten, context).get(0));
 
         new TopDownVisitorRewriteJob(new FilteredRules(ImmutableList.of(eliminateCase, inferNotNull)), plan -> true)
@@ -210,6 +214,115 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
                                 logicalOlapScan()
                         )
                 );
+    }
+
+    @Test
+    void testInferPutsItsNotNullAboveTheFilterThatHoldsTheOther() {
+        // The filter under the aggregate already holds the not-null of c0. The not-null of c1 goes into a
+        // filter of its own on top, and the filter below stays as it was written.
+        LogicalOlapScan scan = newWideNullableScan(2);
+        Expression c0 = scan.getOutput().get(0);
+        Expression c1 = scan.getOutput().get(1);
+        Expression written = new Not(new IsNull(c0));
+        Expression generated = new Not(new IsNull(c1), true);
+        LogicalPlan plan = new LogicalPlanBuilder(scan)
+                .filter(written)
+                .aggGroupUsingIndex(ImmutableList.of(),
+                        ImmutableList.of(new Alias(new Sum(new Add(c0, c1)), "s")))
+                .build();
+        CascadesContext cascadesContext = MemoTestUtils.createCascadesContext(
+                MemoTestUtils.createConnectContext(), plan);
+        Rule rule = new InferAggNotNull().build();
+        Assertions.assertTrue(rule.getPattern().matchPlanTree(plan));
+
+        // One application at a time: run to a fixpoint, a rule that does not converge would not fail this
+        // test, it would hang it.
+        Plan once = rule.transform(plan, cascadesContext).get(0);
+        Assertions.assertTrue(once.child(0) instanceof LogicalFilter, once.treeString());
+        LogicalFilter<?> onTop = (LogicalFilter<?>) once.child(0);
+        Assertions.assertEquals(ImmutableSet.of(generated), onTop.getConjuncts());
+        Assertions.assertTrue(onTop.child() instanceof LogicalFilter, once.treeString());
+        Assertions.assertEquals(ImmutableSet.of(written), ((LogicalFilter<?>) onTop.child()).getConjuncts());
+
+        // The second application reads both filters and has nothing to add. Reading only the filter on top,
+        // it generated the not-null of c0 again, then that of c1, and so on without end.
+        Assertions.assertSame(once, rule.transform(once, cascadesContext).get(0));
+    }
+
+    @Test
+    void testFilterUnderTheAggregateStillInfersItsOwnNotNulls() {
+        // sum(c2) over filter(c0 + c1 > 0). The not-null of c2 that this rule generates must stay out of the
+        // filter below: InferFilterNotNull skips a filter that holds a generated not-null, and the not-nulls
+        // of c0 and c1 that it infers from the condition are what lets an outer join below become an inner one.
+        LogicalOlapScan scan = newWideNullableScan(3);
+        Expression c0 = scan.getOutput().get(0);
+        Expression c1 = scan.getOutput().get(1);
+        Expression c2 = scan.getOutput().get(2);
+        Expression condition = new GreaterThan(new Add(c0, c1), new IntegerLiteral(0));
+        LogicalPlan plan = new LogicalPlanBuilder(scan)
+                .filter(condition)
+                .aggGroupUsingIndex(ImmutableList.of(), ImmutableList.of(new Alias(new Sum(c2), "s")))
+                .build();
+
+        PlanChecker.from(MemoTestUtils.createConnectContext(), plan)
+                .applyTopDown(new InferAggNotNull(), new InferFilterNotNull())
+                .matches(
+                        logicalAggregate(
+                                logicalFilter(
+                                        logicalFilter(logicalOlapScan()).when(below ->
+                                                below.getConjuncts().equals(ImmutableSet.of(condition,
+                                                        new Not(new IsNull(c0), true),
+                                                        new Not(new IsNull(c1), true))))
+                                ).when(onTop ->
+                                        onTop.getConjuncts().equals(ImmutableSet.of(new Not(new IsNull(c2), true))))
+                        )
+                );
+    }
+
+    @Test
+    void testNestedCaseConditionsUnderTheAggregateStillInferTheirNotNulls() {
+        // sum(case when c0 + c1 > 0 then case when c2 > 0 then c3 end end). EliminateAggCaseWhen takes one level of
+        // the CASE per application. The not-nulls of the outer condition must be inferred too: nothing else reads
+        // c0 and c1, and their not-nulls are what lets an outer join below become an inner one.
+        LogicalOlapScan scan = newWideNullableScan(4);
+        Expression c0 = scan.getOutput().get(0);
+        Expression c1 = scan.getOutput().get(1);
+        Expression c2 = scan.getOutput().get(2);
+        Expression c3 = scan.getOutput().get(3);
+        Expression outerCondition = new GreaterThan(new Add(c0, c1), new IntegerLiteral(0));
+        Expression innerCondition = new GreaterThan(c2, new IntegerLiteral(0));
+        If innerCase = new If(innerCondition, c3, new NullLiteral(IntegerType.INSTANCE));
+        If outerCase = new If(outerCondition, innerCase, new NullLiteral(IntegerType.INSTANCE));
+        LogicalAggregate<?> aggregate = new LogicalAggregate<>(ImmutableList.of(),
+                ImmutableList.of(new Alias(new Sum(outerCase), "total")), scan);
+        CascadesContext context = MemoTestUtils.createCascadesContext(aggregate);
+        Rule eliminateCase = new EliminateAggCaseWhen().build();
+
+        // One application at a time, two levels and then nothing, so a rule that does not converge fails this test
+        // instead of hanging it.
+        Plan withoutCase = aggregate;
+        for (int level = 0; level < 2; level++) {
+            Plan next = eliminateCase.transform(withoutCase, context).get(0);
+            Assertions.assertNotSame(withoutCase, next, withoutCase.treeString());
+            withoutCase = next;
+        }
+        Assertions.assertSame(withoutCase, eliminateCase.transform(withoutCase, context).get(0),
+                withoutCase.treeString());
+
+        // InferAggNotNull and InferFilterNotNull in the order of their batch.
+        CascadesContext inferContext = MemoTestUtils.createCascadesContext(withoutCase);
+        new TopDownVisitorRewriteJob(new FilteredRules(ImmutableList.of(
+                new InferAggNotNull().build(), new InferFilterNotNull().build())), node -> true)
+                .execute(inferContext.getCurrentJobContext());
+        Plan inferred = inferContext.getRewritePlan();
+
+        Set<Expression> notNulls = ImmutableSet.of(new Not(new IsNull(c0), true), new Not(new IsNull(c1), true),
+                new Not(new IsNull(c2), true));
+        boolean found = false;
+        for (Plan child = inferred.child(0); child instanceof LogicalFilter; child = child.child(0)) {
+            found |= ((LogicalFilter<?>) child).getConjuncts().containsAll(notNulls);
+        }
+        Assertions.assertTrue(found, inferred.treeString());
     }
 
     @Test
