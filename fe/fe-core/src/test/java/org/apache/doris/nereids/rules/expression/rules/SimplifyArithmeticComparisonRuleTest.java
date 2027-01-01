@@ -120,6 +120,17 @@ class SimplifyArithmeticComparisonRuleTest extends ExpressionRewriteTestHelper {
         connectContext.getSessionVariable().enableDecimal256 = true;
         connectContext.setThreadLocalInfo();
         try {
+            DecimalV3Type intermediateType = DecimalV3Type.createDecimalV3Type(50, 49);
+            SlotReference intermediateValue = new SlotReference("intermediate", intermediateType);
+            DecimalV3Literal intermediateConstant = new DecimalV3Literal(intermediateType,
+                    BigDecimal.valueOf(2).setScale(49));
+            for (Expression arithmetic : ImmutableList.of(
+                    new Add(intermediateValue, intermediateConstant),
+                    new Subtract(intermediateValue, intermediateConstant))) {
+                ComparisonPredicate predicate = new GreaterThan(arithmetic, intermediateConstant);
+                Assertions.assertNotEquals(predicate, SimplifyArithmeticComparisonRule.simplify(predicate, context));
+            }
+
             DecimalV3Type wideType = DecimalV3Type.createDecimalV3Type(76, 75);
             SlotReference wideValue = new SlotReference("wide", wideType);
             DecimalV3Literal wideConstant = new DecimalV3Literal(wideType,

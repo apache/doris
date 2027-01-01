@@ -1101,6 +1101,14 @@ class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
         Assertions.assertNotEquals(projection, coerced);
         Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
                 SimplifyComparisonPredicate.simplify(new EqualTo(coerced, one)));
+
+        DecimalV3Literal minusOne = new DecimalV3Literal(targetType, BigDecimal.ONE.negate().setScale(37));
+        ComparisonPredicate negativeExplicit = new EqualTo(rounded, minusOne);
+        Assertions.assertEquals(negativeExplicit, SimplifyComparisonPredicate.simplify(negativeExplicit));
+        ComparisonPredicate negativeProjection = new EqualTo(projection, minusOne);
+        Assertions.assertEquals(negativeProjection, SimplifyComparisonPredicate.simplify(negativeProjection));
+        Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
+                SimplifyComparisonPredicate.simplify(new EqualTo(coerced, minusOne)));
     }
 
     @Test
