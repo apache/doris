@@ -62,7 +62,7 @@ jobs:
           # Possible values: Any SPDX-compliant license identifiers or expressions from https://spdx.org/licenses/
           # Project-approved licenses, including permissive Category A licenses from the ASF policy.
           allow-licenses: >-
-            BSD-2-Clause, BSD-3-Clause, BSD-2-Clause-Views, MIT, MIT-0, ISC,
+            0BSD, BSD-2-Clause, BSD-3-Clause, BSD-2-Clause-Views, MIT, MIT-0, ISC,
             Apache-2.0, EPL-2.0, MPL-2.0, CC0-1.0, Python-2.0, BlueOak-1.0.0
           # ([String]). Packages excluded from the license check, in purl format (optional).
           # The action matches a purl on type and name only - it ignores the version - so an entry
@@ -81,6 +81,12 @@ jobs:
           # engine - but it still arrives transitively via guava-testlib (fe-core, test) and
           # hive-exec -> zookeeper -> jline (hive-udf, provided), and the standalone samples/
           # projects declare it directly, so the exception stays.
+          #
+          # com.azure:azure-sdk-bom (MIT) and org.glassfish.hk2:hk2-bom (EPL-2.0 OR GPL-2.0 WITH
+          # Classpath-exception-2.0) are version lists that fe/pom.xml imports, with no code in
+          # them. The dependency graph reports LicenseRef-bad-non-standard for these two as well, so
+          # every version bump would fail on a license that allow-licenses above already carries.
+          # The libraries whose versions they set are still checked wherever a pom declares them.
           #
           # com.sun.jersey:jersey-client (CDDL-1.1 OR GPL-2.0 WITH Classpath-exception-2.0):
           # CDDL-1.1 is ASF Category B, usable in binary form as long as the distribution records
@@ -105,6 +111,8 @@ jobs:
             pkg:npm/caniuse-lite@1.0.30001809,
             pkg:maven/org.junit.jupiter/junit-jupiter,
             pkg:maven/junit/junit,
+            pkg:maven/com.azure/azure-sdk-bom,
+            pkg:maven/org.glassfish.hk2/hk2-bom,
             pkg:maven/com.sun.jersey/jersey-client,
             pkg:maven/javax.ws.rs/jsr311-api,
             pkg:maven/org.apache.paimon/paimon-common,
