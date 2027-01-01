@@ -185,6 +185,29 @@ class DeltaLakeWriteSchemaTest {
     }
 
     @Test
+    void omitsCollatedBoundsOnTheWireInReportsAndInStructuredCheckpoints() throws Exception {
+        var lower = new StringType("SPARK.UTF8_LCASE");
+        StructType logical = new StructType().add("normal", StringType.STRING).add("label", lower)
+                .add("s", new StructType().add("nested", new StringType("ICU.DE_DE")));
+        var schema = new DeltaLakeWriteSchema(logical, TDeltaLakeColumnMappingMode.NONE, List.of(), false, Map.of());
+        var sink = configure(schema);
+        Assertions.assertEquals(List.of("normal", "label", "s.nested"), sink.getStatsNullCountPaths());
+        Assertions.assertEquals(List.of("normal"), sink.getStatsMinMaxPaths());
+        var report = report(3, Map.of("normal", "a", "label", "z", "s.nested", "ß"),
+                Map.of("normal", "b", "label", "A", "s.nested", "a"), Map.of("label", 1L, "s.nested", 2L));
+        JsonNode stats = JSON.readTree(schema.statistics(report).serializeAsJson(logical));
+        Assertions.assertEquals("a", stats.at("/minValues/normal").textValue());
+        Assertions.assertEquals(1, stats.at("/nullCount/label").intValue());
+        Assertions.assertEquals(2, stats.at("/nullCount/s/nested").intValue());
+        Assertions.assertTrue(stats.at("/minValues/label").isMissingNode());
+        Assertions.assertTrue(stats.at("/maxValues/s/nested").isMissingNode());
+        StructType checkpoint = DeltaKernelCompat.checkpointStatsSchema(logical);
+        for (String bound : List.of("minValues", "maxValues")) {
+            Assertions.assertEquals(List.of("normal"), ((StructType) checkpoint.get(bound).getDataType()).fieldNames());
+        }
+    }
+
+    @Test
     void parsesQuotedStatsIdentifiersAndMapsLogicalSelectionsToPhysicalLeaves() throws Exception {
         StructType nested = new StructType().add(mapped("d.ot", "leaf.with.dot", 3, IntegerType.INTEGER))
                 .add(mapped("v`k", "col-v", 4, VariantType.VARIANT));

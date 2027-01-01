@@ -28,6 +28,7 @@ import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.MapType;
+import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 
@@ -201,8 +202,8 @@ final class DeltaLakeAlterTable {
         }
         DataType current = old.getDataType();
         DataType type = requested.getDataType();
-        if (current.isNested() && sameShape(current, type)) {
-            // Keep child identities, comments and type history when moving a complex column.
+        if ((current.isNested() || DeltaLakeCollations.nonBinary(current)) && sameShape(current, type)) {
+            // Doris STRING does not carry a collation. Retain it, including in collection paths.
             type = current;
         } else if (!current.equals(type)) {
             DeltaLakeColumnDependencies.checkChange(snapshot, path);
@@ -243,7 +244,7 @@ final class DeltaLakeAlterTable {
             return a.isValueContainsNull() == b.isValueContainsNull()
                     && sameShape(a.getKeyType(), b.getKeyType()) && sameShape(a.getValueType(), b.getValueType());
         }
-        return left.equals(right);
+        return left instanceof StringType && right instanceof StringType || left.equals(right);
     }
 
     static void modifyColumnComment(Engine engine, String path, String tableId, ConnectorColumnPath column,

@@ -176,6 +176,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             if (!table.getTableId().equals(DeltaKernelCompat.tableId(pinned))) {
                 throw new DorisConnectorException("Delta Lake OPTIMIZE target was replaced; retry the statement");
             }
+            DeltaLakeCollations.checkAccess(pinned, runtime.properties);
             return pinned;
         }
         try {
@@ -190,6 +191,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             if (snapshot.getVersion() != table.getVersion()) {
                 cache.invalidateTable(table.getDatabase(), table.getTable());
             }
+            DeltaLakeCollations.checkAccess(snapshot, runtime.properties);
             return snapshot;
         } catch (RuntimeException failure) {
             cache.invalidateTable(table.getDatabase(), table.getTable());
@@ -372,6 +374,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot base = transaction.pinnedSnapshot();
+        DeltaLakeCollations.checkAccess(base, runtime.properties);
         verifyOptimizeBinding(table, base, handle.getBoundWriteMetadataIdentity());
         DeltaKernelCompat.validateAppend(base, runtime.properties.getCatalogType());
 

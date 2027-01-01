@@ -49,7 +49,7 @@ class DeltaLakeWriterFeatureCheckTest {
                 "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
                 "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns",
                 "checkpointProtection", "icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-                "icebergWriterCompatV3");
+                "icebergWriterCompatV3", "collations", "collations-preview");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DeltaKernelCompat.checkWriterFeatures(protocol(writerFeatures), metadata, DeltaLakeCatalogType.FILESYSTEM);
         // Older protocols implicitly support features such as generated columns without actually using them.
@@ -70,12 +70,35 @@ class DeltaLakeWriterFeatureCheckTest {
 
     @Test
     void rejectsAllUnsupportedAndUnknownWriterFeaturesByName() {
-        Set<String> unsupported = Set.of("collations", "collations-preview", "geospatial", "futureWriterFeature");
+        Set<String> unsupported = Set.of("geospatial", "futureWriterFeature");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> DeltaKernelCompat.checkWriterFeatures(protocol(unsupported), metadata, DeltaLakeCatalogType.UC));
         Assertions.assertTrue(error.getMessage().contains(metadata.getId()));
         Assertions.assertTrue(error.getMessage().contains(new TreeSet<>(unsupported).toString()));
+    }
+
+    @Test
+    void requiresWriterSupportForCollatedLeavesAndRejectsUnenforceableExpressions() {
+        StructType schema = NOT_NULL.add("labels", new ArrayType(new MapType(StringType.STRING,
+                new StringType("ICU.DE_DE"), true), true));
+        var metadata = metadata(schema, Map.of());
+        for (String feature : List.of("collations", "collations-preview")) {
+            DeltaKernelCompat.checkWriterFeatures(protocol(Set.of(feature)), metadata, DeltaLakeCatalogType.FILESYSTEM);
+            for (String key : List.of("delta.constraints.c", "Delta.Constraints.c")) {
+                var checks = metadata(schema, Map.of(key, "id > 0"));
+                var error = Assertions.assertThrows(DorisConnectorException.class, () ->
+                        DeltaKernelCompat.checkWriterFeatures(protocol(Set.of(feature, "checkConstraints")),
+                                checks, DeltaLakeCatalogType.GLUE));
+                Assertions.assertTrue(error.getMessage().contains("non-binary collations"), error::getMessage);
+            }
+            Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeCollations.checkWrite(
+                    7, Set.of(feature), NOT_NULL.add("p", new StringType("SPARK.UTF8_LCASE")), Set.of("p"), false));
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                new Protocol(1, 2), metadata, DeltaLakeCatalogType.FILESYSTEM));
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                protocol(Set.of("domainMetadata")), metadata, DeltaLakeCatalogType.FILESYSTEM));
     }
 
     @Test

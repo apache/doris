@@ -75,6 +75,28 @@ class DeltaLakePredicateConverterTest {
             new StructType().add("MiXeD", LongType.LONG), ZoneId.of("Asia/Shanghai"), List.of(), List.of());
 
     @Test
+    void leavesNonBinaryComparisonsResidualEvenInsideOrNotAndIn() {
+        var schema = new StructType().add("mixed", LongType.LONG).add("label", new StringType("SPARK.UTF8_LCASE"));
+        var collated = new DeltaLakePredicateConverter(schema, ZoneOffset.UTC, List.of(), List.of());
+        var label = new ConnectorColumnRef("label", ConnectorType.of("STRING"));
+        var literal = ConnectorLiteral.ofString("B");
+        var numeric = new ConnectorComparison(ConnectorComparison.Operator.EQ, column, ConnectorLiteral.ofLong(7));
+        for (var op : ConnectorComparison.Operator.values()) {
+            var cmp = new ConnectorComparison(op, label, literal);
+            Assertions.assertTrue(collated.convert(cmp).isEmpty());
+            Assertions.assertTrue(collated.convert(new ConnectorComparison(op, literal, label)).isEmpty());
+            Assertions.assertTrue(collated.convert(new ConnectorOr(List.of(numeric, cmp))).isEmpty());
+            Assertions.assertTrue(collated.convert(new ConnectorNot(cmp)).isEmpty());
+            Assertions.assertEquals(collated.convert(numeric).orElseThrow().toString(),
+                    collated.convert(new ConnectorAnd(List.of(cmp, numeric))).orElseThrow().toString());
+        }
+        for (boolean negated : List.of(false, true)) {
+            Assertions.assertTrue(collated.convert(new ConnectorIn(label, List.of(literal), negated)).isEmpty());
+            Assertions.assertTrue(collated.convert(new ConnectorIsNull(label, negated)).isPresent());
+        }
+    }
+
+    @Test
     void preservesLogicalColumnNamesAndEveryComparisonIncludingReversedOperands() {
         for (ConnectorComparison.Operator operator : ConnectorComparison.Operator.values()) {
             Predicate result = converter.convert(new ConnectorComparison(operator, column,

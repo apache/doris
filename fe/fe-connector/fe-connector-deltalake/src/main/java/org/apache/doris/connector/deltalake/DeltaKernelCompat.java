@@ -844,6 +844,35 @@ final class DeltaKernelCompat {
         }
     }
 
+    static StructType withCollations(StructType schema, Map<String, StringType> requested) {
+        SchemaIterable columns = new SchemaIterable(schema);
+        var iterator = columns.newMutableIterator();
+        while (iterator.hasNext()) {
+            var element = iterator.next();
+            StringType collated = requested.remove(element.getNamePath());
+            if (collated != null) {
+                StructField field = element.getField();
+                if (!(field.getDataType() instanceof StringType)) {
+                    throw new DorisConnectorException("Expected a Delta string field at " + element.getNamePath());
+                }
+                element.updateField(field.withDataType(collated));
+            }
+        }
+        if (!requested.isEmpty()) {
+            throw new DorisConnectorException("Unknown Delta collation columns " + requested.keySet());
+        }
+        return columns.getSchema();
+    }
+
+    static void visitCollations(StructType schema, java.util.function.BiConsumer<String, StringType> visit) {
+        for (var element : new SchemaIterable(schema)) {
+            DataType type = element.getField().getDataType();
+            if (DeltaLakeCollations.nonBinary(type)) {
+                visit.accept(element.getNamePath(), (StringType) type);
+            }
+        }
+    }
+
     static void validateGlobalRowIdNames(StructType schema) {
         // PluginDrivenScanNode recognizes the logical prefix, and TableColumnMapper checks physical
         // names before field IDs. A collision can change a predicate or replace data during a rewrite.
@@ -2314,7 +2343,7 @@ final class DeltaKernelCompat {
             } else if (nullCounts) {
                 type = LongType.LONG;
             } else if (type instanceof ArrayType || type instanceof MapType || type instanceof BinaryType
-                    || type instanceof VariantType) {
+                    || type instanceof VariantType || DeltaLakeCollations.nonBinary(type)) {
                 continue;
             }
             fields = fields.add(ColumnMapping.getPhysicalName(field), type);
@@ -3149,6 +3178,10 @@ final class DeltaKernelCompat {
         if (!DeltaLakeIcebergCompat.active(options)) {
             return;
         }
+        visitCollations(metadata.getSchema(), (name, type) -> {
+            throw new DorisConnectorException("Iceberg cannot preserve Delta collation "
+                    + type.getCollationIdentifier() + " on " + name);
+        });
         // Validate the final metadata even on connector-prepared transactions (defaults, CHECK and RESTORE).
         // A validator proposing to repair missing IDs on an existing snapshot is not permission to use them.
         try {
@@ -3199,10 +3232,13 @@ final class DeltaKernelCompat {
             }
         }
         // Read raw feature names so future features reach the connector's fail-closed diagnostic.
+        boolean hasChecks = !DeltaLakeWriteRules.checks(metadata.getConfiguration()).isEmpty();
         DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
-                protocol.getWriterFeatures(), !DeltaLakeWriteRules.checks(metadata.getConfiguration()).isEmpty(),
+                protocol.getWriterFeatures(), hasChecks,
                 new SchemaIterable(metadata.getSchema()).stream().map(SchemaIterable.SchemaElement::getField));
         validateIcebergCompat(protocol, metadata);
+        DeltaLakeCollations.checkWrite(protocol.getMinWriterVersion(), protocol.getWriterFeatures(),
+                metadata.getSchema(), metadata.getPartitionColNames(), hasChecks);
         for (var element : new SchemaIterable(metadata.getSchema())) {
             StructField field = element.getField();
             FieldMetadata attributes = field.getMetadata();

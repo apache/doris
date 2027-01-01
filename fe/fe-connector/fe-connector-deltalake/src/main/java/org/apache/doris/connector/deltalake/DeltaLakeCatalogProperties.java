@@ -29,6 +29,7 @@ import java.util.Map;
 /** Catalog-owned choices; metastore and storage properties stay with their respective binders. */
 final class DeltaLakeCatalogProperties {
     static final String CATALOG_TYPE = "deltalake.catalog.type";
+    static final String COLLATION_MODE = "deltalake.collation_mode";
 
     @ConnectorProperty(names = {CATALOG_TYPE}, required = false,
             description = "Delta catalog backend (defaults to filesystem).")
@@ -37,6 +38,10 @@ final class DeltaLakeCatalogProperties {
     @ConnectorProperty(names = {"enable.mapping.varbinary"}, required = false,
             description = "Map Delta binary columns to VARBINARY instead of STRING.")
     private boolean mapVarbinary;
+
+    @ConnectorProperty(names = {COLLATION_MODE}, required = false,
+            description = "Non-binary Delta strings: reject (default) or utf8_binary for Doris byte comparisons.")
+    private String collationMode = "reject";
 
     static final String MANAGED_MAINTENANCE = "deltalake.enable_catalog_managed_maintenance";
 
@@ -54,6 +59,10 @@ final class DeltaLakeCatalogProperties {
     static DeltaLakeCatalogProperties of(Map<String, String> properties) {
         DeltaLakeCatalogProperties result = new DeltaLakeCatalogProperties(properties);
         ConnectorPropertiesUtils.bindConnectorProperties(result, properties);
+        if (!"reject".equalsIgnoreCase(result.collationMode)
+                && !"utf8_binary".equalsIgnoreCase(result.collationMode)) {
+            throw new IllegalArgumentException(COLLATION_MODE + " must be reject or utf8_binary");
+        }
         String maintenance = properties.get(MANAGED_MAINTENANCE);
         if (maintenance != null && !"true".equalsIgnoreCase(maintenance) && !"false".equalsIgnoreCase(maintenance)) {
             throw new IllegalArgumentException(MANAGED_MAINTENANCE + " must be true or false");
@@ -86,6 +95,10 @@ final class DeltaLakeCatalogProperties {
 
     boolean isMapVarbinary() {
         return mapVarbinary;
+    }
+
+    boolean useBinaryCollation() {
+        return "utf8_binary".equalsIgnoreCase(collationMode);
     }
 
     Map<String, String> getRaw() {

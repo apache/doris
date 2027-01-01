@@ -89,9 +89,11 @@ final class DeltaLakeSchemaBuilder {
 
     static ConnectorTableSchema build(String table, Snapshot snapshot, DeltaLakeCatalogProperties properties,
             String writeMetadataIdentity) {
+        DeltaLakeCollations.checkAccess(snapshot, properties);
         DeltaLakePartitionValues.fields(snapshot);
         List<ConnectorColumn> columns = columns(snapshot, properties.isMapTimestampTz(), properties.isMapVarbinary());
         Map<String, String> tableProperties = new TreeMap<>();
+        DeltaLakeCollations.show(snapshot.getSchema(), tableProperties);
         snapshot.getTableProperties().forEach((key, value) -> {
             if (SHOW_TABLE_PROPERTIES.contains(key)) {
                 tableProperties.put(key, value);

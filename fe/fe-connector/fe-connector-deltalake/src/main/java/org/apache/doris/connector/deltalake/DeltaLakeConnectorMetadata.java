@@ -204,6 +204,11 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
         createdByStatement = null;
+        if (!properties.useBinaryCollation()
+                && request.getProperties().keySet().stream().anyMatch(DeltaLakeCollations::isProperty)) {
+            throw new DorisConnectorException("Creating collated Delta strings requires "
+                    + DeltaLakeCatalogProperties.COLLATION_MODE + "=utf8_binary");
+        }
         ddl("CREATE TABLE", () -> createdByStatement = runtime.resolver.createTable(runtime.engine, request)
                 .orElse(null));
         metaCache.invalidateTable(request.getDbName(), request.getTableName());
@@ -357,8 +362,10 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
                 var storage = runtime.writeStorage(table.reference());
                 update.accept(new DeltaKernelCompat.AlterTarget(storage.engine(), path, table.getTableId(), () -> {
                     runtime.resolver.writableTablePath(table);
-                    return table.reference().load(storage.engine(), runtime.resolver, table.getDatabase(),
+                    Snapshot pinned = table.reference().load(storage.engine(), runtime.resolver, table.getDatabase(),
                             table.getTable(), Optional.empty());
+                    DeltaLakeCollations.checkAccess(pinned, properties);
+                    return pinned;
                 }, properties.getCatalogType(), table.reference().managed,
                         runtime.resolver.commitSource(table.getDatabase(), table.getTable(), table.reference())));
                 runtime.resolver.afterAlter(storage.engine(), table);
