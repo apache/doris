@@ -39,12 +39,14 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/string_view.h"
 #include "format/parquet/vparquet_reader.h"
+#include "format/table/paimon_reader.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/file_system.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "storage/olap_scan_common.h"
 #include "util/timezone_utils.h"
@@ -301,6 +303,67 @@ static void create_table_desc(TDescriptorTable& t_desc_table, TTableDescriptor& 
         t_desc_table.tupleDescriptors.push_back(t_tuple_desc);
     }
 };
+
+TEST_F(ParquetReaderTest, mapped_column_absent_from_footer) {
+    io::FileReaderSPtr file;
+    auto st = io::global_local_filesystem()->open_file(
+            "./be/test/exec/test_data/parquet_scanner/type-decoder.parquet", &file);
+    ASSERT_TRUE(st.ok()) << st;
+    cctz::time_zone ctz;
+    TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, ctz);
+    // Versioned native Parquet queries use V2. Exercise V1 directly with the FE's
+    // projected schema (-1) and split schema (0), both declaring the absent payload.
+    auto field = [](int id, const std::string& name, TPrimitiveType::type type) {
+        auto column = std::make_shared<schema::external::TField>();
+        column->__set_id(id);
+        column->__set_name(name);
+        TColumnType column_type;
+        column_type.__set_type(type);
+        column->__set_type(column_type);
+        schema::external::TFieldPtr ptr;
+        ptr.__set_field_ptr(std::move(column));
+        return ptr;
+    };
+    schema::external::TStructField root;
+    root.__set_fields({field(0, "int_col", TPrimitiveType::INT),
+                       field(1, "payload", TPrimitiveType::STRING)});
+    schema::external::TSchema projected;
+    projected.__set_schema_id(-1);
+    projected.__set_root_field(root);
+    auto split = projected;
+    split.__set_schema_id(0);
+    TFileScanRangeParams params;
+    params.__set_current_schema_id(projected.schema_id);
+    params.__set_history_schema_info({projected, split});
+    TFileRangeDesc range;
+    range.table_format_params.paimon_params.__set_schema_id(split.schema_id);
+    range.path = "type-decoder.parquet";
+    range.start_offset = 0;
+    range.size = file->size();
+    RuntimeState state;
+    RuntimeProfile profile("legacy_paimon");
+    auto parquet = std::make_unique<ParquetReader>(nullptr, params, range, 4064, &ctz, nullptr,
+                                                   &state, &cache);
+    parquet->set_file_reader(file);
+    PaimonParquetReader reader(std::move(parquet), &profile, &state, params, range, nullptr,
+                               nullptr, &cache);
+    std::vector<std::string> columns = {"int_col", "payload"};
+    std::unordered_map<std::string, uint32_t> positions = {{"int_col", 0}, {"payload", 1}};
+    phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>> predicates;
+    st = reader.init_reader(columns, &positions, {}, predicates, nullptr, nullptr, nullptr, nullptr,
+                            nullptr);
+    ASSERT_TRUE(st.ok()) << st;
+    st = reader.set_fill_columns({}, {});
+    ASSERT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+    EXPECT_NE(st.to_string().find("Parquet column 'payload' mapped to 'payload' has no data "
+                                  "source in file 'type-decoder.parquet'"),
+              std::string::npos)
+            << st;
+
+    // An explicit NULL default can supply a column outside the physical file.
+    st = reader.set_fill_columns({}, {{"payload", nullptr}});
+    EXPECT_TRUE(st.ok()) << st;
+}
 
 TEST_F(ParquetReaderTest, normal) {
     TDescriptorTable t_desc_table;
