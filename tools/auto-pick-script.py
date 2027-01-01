@@ -103,6 +103,9 @@ try:
             base=TARGET_BRANCH
         )
         print(f"Created a new PR #{new_pr.number} for cherry-picked changes.")
+        if "GITHUB_OUTPUT" in os.environ:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"pr_number={new_pr.number}", file=output)
     else:
         print(f"Commit {merge_commit_sha} was not found in {new_branch_name} after cherry-picking.")
 

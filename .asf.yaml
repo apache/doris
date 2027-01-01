@@ -66,6 +66,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              - context: be-exec-version
               - context: Code Style
               - context: TeamCity/p0
               - context: TeamCity/nonconcurrent
@@ -101,6 +102,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              - context: be-exec-version
               - context: License Check
               - context: Clang Formatter
               - context: Build Broker
@@ -135,6 +137,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              - context: be-exec-version
               - context: License Check
               - context: Clang Formatter
               - context: CheckStyle
@@ -171,6 +174,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              - context: be-exec-version
               - context: License Check
               - context: Clang Formatter
               - context: CheckStyle
@@ -207,6 +211,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              - context: be-exec-version
               - context: License Check
               - context: CheckStyle
               - context: Build Broker
@@ -238,6 +243,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              - context: be-exec-version
               - context: License Check
               - context: CheckStyle
               - context: P0 Regression (Doris Regression)
