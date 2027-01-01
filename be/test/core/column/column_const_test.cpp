@@ -320,7 +320,8 @@ TEST(ColumnConstTest, update_xxHash_with_value) {
         uint64_t hash = 0;
         column_const->update_xxHash_with_value(0, 1, hash, nullptr);
         std::cout << "hash: " << hash << std::endl;
-        EXPECT_EQ(hash, 5238470482016868669ULL);
+        // The first NULL adds one to the initial seed.
+        EXPECT_EQ(hash, 2097022629497656368ULL);
     }
 
     {

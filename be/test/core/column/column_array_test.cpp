@@ -26,8 +26,12 @@
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/common_column_test.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_number.h"
+#include "core/field.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
+#include "util/hash_util.hpp"
 
 // this test is gonna to make a template ColumnTest
 // for example column_ip should test these functions
@@ -966,6 +970,31 @@ TEST_F(ColumnArrayTest, IntArrayPermuteTest) {
         auto element = data_col->get_data_at(i);
         ASSERT_EQ(*((int32_t*)element.data), data2[i]);
     }
+}
+
+TEST(ColumnArrayXxHashTest, HashesLengthAndSkipsMaskedRows) {
+    DataTypeArray type(std::make_shared<DataTypeInt32>());
+    auto column = type.create_column();
+    auto one = Field::create_field<TYPE_INT>(1);
+    auto two = Field::create_field<TYPE_INT>(2);
+    column->insert(Field::create_field<TYPE_ARRAY>(Array {one}));
+    column->insert(Field::create_field<TYPE_ARRAY>(Array {two}));
+    column->insert(Field::create_field<TYPE_ARRAY>(Array {one, two}));
+    column->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+
+    auto hash_range = [&](size_t start, size_t end, const uint8_t* null_map = nullptr) {
+        uint64_t hash = 42;
+        column->update_xxHash_with_value(start, end, hash, null_map);
+        return hash;
+    };
+
+    EXPECT_NE(hash_range(0, 2), hash_range(2, 3));
+    const uint8_t mask[] = {1, 1, 0, 1};
+    EXPECT_EQ(hash_range(0, 4, mask), hash_range(2, 3));
+    const size_t empty_size = 0;
+    EXPECT_EQ(hash_range(3, 4),
+              HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&empty_size),
+                                         sizeof(empty_size), 42));
 }
 
 } // namespace doris
