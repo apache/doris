@@ -20,11 +20,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
@@ -36,6 +38,7 @@ struct LanceScanner;
 namespace arrow {
 class Array;
 class DataType;
+class Decimal256Array;
 class Field;
 class MemoryPool;
 class Schema;
@@ -303,12 +306,29 @@ public:
                                std::shared_ptr<arrow::Array>* normalized) const;
 
 private:
+    struct RowRange {
+        int64_t begin;
+        int64_t end;
+    };
+
+    Status _normalize(const std::shared_ptr<arrow::Array>& array,
+                      std::span<const RowRange> visible_rows, arrow::MemoryPool* memory_pool,
+                      std::shared_ptr<arrow::Array>* normalized) const;
+    Status _narrow_decimal256_array(const arrow::Decimal256Array& array,
+                                    std::span<const RowRange> visible_rows,
+                                    arrow::MemoryPool* memory_pool,
+                                    std::shared_ptr<arrow::Array>* normalized) const;
+    static Status _get_visible_child_rows(const arrow::Array& parent, int64_t child_length,
+                                          std::span<const RowRange> visible_rows,
+                                          DorisVector<RowRange>* child_rows);
+
     std::string _field_name;
     std::shared_ptr<arrow::DataType> _storage_type;
     std::vector<LanceArrowArrayNormalizer> _child_normalizers;
     bool _unwrap_registered_extension = false;
     bool _convert_bfloat16 = false;
     bool _requires_special_handling = false;
+    bool _contains_narrow_decimal = false;
 };
 
 #ifdef BE_TEST
