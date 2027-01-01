@@ -734,7 +734,7 @@ public class StringArithmetic {
     @ExecFunction(name = "repeat")
     public static Expression repeat(StringLikeLiteral first, IntegerLiteral second) {
         // when it is too large for fe to make result string, do not folding on fe, limit 1 MB
-        if ((first.getValue().length() * second.getValue()) > 1000000) {
+        if (((long) first.getValue().length() * second.getValue()) > 1000000) {
             throw new AnalysisException("repeat too large to fold const by fe");
         }
         StringBuilder sb = new StringBuilder();

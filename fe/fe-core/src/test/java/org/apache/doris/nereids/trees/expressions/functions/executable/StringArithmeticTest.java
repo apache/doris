@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.executable;
 
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.ExpressionEvaluator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Decode;
@@ -45,6 +46,24 @@ class StringArithmeticTest {
         IntegerLiteral minimum = new IntegerLiteral(Integer.MIN_VALUE);
         Assertions.assertEquals(new StringLiteral("a"),
                 StringArithmetic.substringIndex(new StringLiteral("a"), new StringLiteral(","), minimum));
+    }
+
+    @Test
+    void testRepeatDoesNotFoldWhenSizeOverflowsInt() {
+        Assertions.assertThrows(AnalysisException.class,
+                () -> StringArithmetic.repeat(new StringLiteral("ab"), new IntegerLiteral(1073741824)));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> StringArithmetic.repeat(new StringLiteral("%l"), new IntegerLiteral(Integer.MAX_VALUE)));
+    }
+
+    @Test
+    void testRepeatFoldsUpToTheLimit() {
+        StringLiteral result = (StringLiteral) StringArithmetic.repeat(new StringLiteral("ab"),
+                new IntegerLiteral(500000));
+
+        Assertions.assertEquals(1000000, result.getValue().length());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> StringArithmetic.repeat(new StringLiteral("ab"), new IntegerLiteral(500001)));
     }
 
     @Test
