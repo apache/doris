@@ -18,9 +18,11 @@
 #include "runtime/split_source.h"
 
 #include <chrono>
+#include <exception>
 #include <utility>
 
 #include "common/check.h"
+#include "common/exception.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -79,24 +81,33 @@ Status SplitSource::get_next_split(ScanSplitSPtr* split, bool* has_next,
             _generating = false;
             _split_ready.notify_all();
         });
-        lock.unlock();
-        std::vector<ScanSplitSPtr> batch;
-        bool eos = false;
-        const auto status = _generate_splits(&batch, &eos, scanner_stop ? scanner_stop : &_stopped);
-        lock.lock();
+        auto generate_and_publish = [&]() -> Status {
+            lock.unlock();
+            std::vector<ScanSplitSPtr> batch;
+            bool eos = false;
+            RETURN_IF_ERROR(
+                    _generate_splits(&batch, &eos, scanner_stop ? scanner_stop : &_stopped));
+            lock.lock();
+            if (!is_stopped()) {
+                for (auto& item : batch) {
+                    DORIS_CHECK(item != nullptr);
+                    _generated_splits.emplace_back(std::move(item));
+                }
+                _source_exhausted = eos;
+            }
+            return Status::OK();
+        };
+        // Match ScannerScheduler's exception mapping before releasing the generation slot.
+        // For example, merging a batch can throw after the FE has dequeued its ranges.
+        Status status;
+        try {
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = generate_and_publish(), status);
+        } catch (const std::exception& e) {
+            status = Status::InternalError("Catch std::exception: {}", e.what());
+        }
         if (!status.ok()) {
-            // A failed remote fetch may already have consumed the FE batch.
-            // Other scanners must see the same error instead of fetching again.
             _generation_status.update(status);
             return status;
-        }
-        if (is_stopped()) {
-            return Status::OK();
-        }
-        _source_exhausted = eos;
-        for (auto& item : batch) {
-            DORIS_CHECK(item != nullptr);
-            _generated_splits.emplace_back(std::move(item));
         }
         // Even when generation returned EOS, a scanner may have published
         // children while the lock was released. Check the queue first.

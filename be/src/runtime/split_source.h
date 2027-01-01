@@ -192,9 +192,11 @@ protected:
     ///     the caller's flag when supplied, otherwise to the source's stop flag.
     ///     Check both *scanner_stop and is_stopped() in retry loops. If only this
     ///     scanner stops early, leave *eos=false so another can resume fetching.
-    /// @return OK for any valid batch below. On error the queue discards this
-    ///     batch and remembers the failure for other scanners. Handle retryable
-    ///     responses such as a frontend INCOMPLETE inside this hook.
+    /// @return OK for any valid batch below. The queue converts Doris and standard
+    ///     exceptions to Status and remembers the first failure for all scanners.
+    ///     For example, an allocation failure after a successful fetch must not
+    ///     let a waiter request the next batch. Handle retryable responses such
+    ///     as a frontend INCOMPLETE inside this hook.
     ///
     /// The following examples show all four successful outcomes.
     /// @verbatim

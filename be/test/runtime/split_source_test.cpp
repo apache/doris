@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/exception.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -186,7 +187,7 @@ TEST(SplitSourceTest, FailedGenerationIsNotReplayed) {
 // Later calls can run immediately, so overlapping generators are observable.
 class GatedSplitSource final : public SplitSource {
 public:
-    enum class FirstBatch { SUCCESS, ERROR, EXCEPTION };
+    enum class FirstBatch { SUCCESS, ERROR, EXCEPTION, MEMORY_EXCEPTION };
 
     explicit GatedSplitSource(FirstBatch mode, int batches = 1, int batch_size = 1)
             : _mode(mode), _batches(batches), _batch_size(batch_size) {}
@@ -232,6 +233,9 @@ private:
             }
             if (_mode == FirstBatch::EXCEPTION) {
                 throw std::runtime_error("generation interrupted");
+            }
+            if (_mode == FirstBatch::MEMORY_EXCEPTION) {
+                throw Exception(ErrorCode::MEM_ALLOC_FAILED, "generation interrupted");
             }
         }
         return Status::OK();
@@ -490,26 +494,44 @@ TEST(SplitSourceTest, FailedGenerationWakesAllWaitersWithoutPublishingPartialBat
     EXPECT_TRUE(source.first_split.expired());
 }
 
-TEST(SplitSourceTest, GenerationExceptionReleasesWaitingConsumer) {
-    GatedSplitSource source(GatedSplitSource::FirstBatch::EXCEPTION, 2);
-    auto generator = claim_async(source);
-    std::future<SplitClaim> waiter;
-    Defer cleanup([&] {
+TEST(SplitSourceTest, GenerationExceptionFailsWaitersAndPreventsAnotherFetch) {
+    using FirstBatch = GatedSplitSource::FirstBatch;
+    for (auto mode : {FirstBatch::EXCEPTION, FirstBatch::MEMORY_EXCEPTION}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        // Leave a second batch available so an accidental retry would return a real split.
+        GatedSplitSource source(mode, 2);
+        auto generator = claim_async(source);
+        std::future<SplitClaim> waiter;
+        Defer cleanup([&] {
+            source.release();
+            source.stop();
+        });
+        ASSERT_TRUE(source.wait_for_generation());
+        waiter = claim_async(source);
+        ASSERT_TRUE(source.TEST_wait_for_waiters(1));
         source.release();
-        source.stop();
-    });
-    ASSERT_TRUE(source.wait_for_generation());
-    waiter = claim_async(source);
-    ASSERT_TRUE(source.TEST_wait_for_waiters(1));
-    source.release();
-    ASSERT_EQ(generator.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    EXPECT_THROW(generator.get(), std::runtime_error);
-    ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    auto result = waiter.get();
-    ASSERT_TRUE(result.status.ok()) << result.status;
-    ASSERT_TRUE(result.has_next);
-    EXPECT_EQ(std::static_pointer_cast<TestScanSplit>(result.split)->index, 1);
-    EXPECT_TRUE(source.first_split.expired());
+        ASSERT_EQ(generator.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        auto first = generator.get();
+        EXPECT_EQ(first.status.code(), mode == FirstBatch::MEMORY_EXCEPTION
+                                               ? ErrorCode::MEM_LIMIT_EXCEEDED
+                                               : ErrorCode::INTERNAL_ERROR);
+        EXPECT_NE(first.status.msg().find("generation interrupted"), std::string::npos);
+        EXPECT_FALSE(first.has_next);
+        EXPECT_EQ(first.split, nullptr);
+
+        ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        auto waiting = waiter.get();
+        SplitClaim later;
+        later.status = source.get_next_split(&later.split, &later.has_next);
+        for (const auto* result : {&waiting, &later}) {
+            EXPECT_EQ(result->status.code(), first.status.code());
+            EXPECT_EQ(result->status.msg(), first.status.msg());
+            EXPECT_FALSE(result->has_next);
+            EXPECT_EQ(result->split, nullptr);
+        }
+        EXPECT_EQ(source.calls.load(), 1);
+        EXPECT_TRUE(source.first_split.expired());
+    }
 }
 
 TEST(SplitSourceTest, LocalStopLeavesFetchedBatchForAnotherScanner) {
