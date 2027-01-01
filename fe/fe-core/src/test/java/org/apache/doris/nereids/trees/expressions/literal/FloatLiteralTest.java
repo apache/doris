@@ -92,6 +92,16 @@ public class FloatLiteralTest {
     }
 
     @Test
+    void testFloatingCastsUseStoredValue() {
+        FloatLiteral value = new FloatLiteral(67108872f);
+        Assertions.assertEquals(67108872.0, ((DoubleLiteral) value.uncheckedCastTo(DoubleType.INSTANCE)).getValue());
+        DecimalLiteral decimal = (DecimalLiteral) value.uncheckedCastTo(DecimalV2Type.createDecimalV2Type(12, 0));
+        Assertions.assertEquals(new BigDecimal("67108872"), decimal.getValue());
+        Assertions.assertThrows(CastException.class,
+                () -> new FloatLiteral(20240229123456.125f).checkedCastTo(DateTimeV2Type.MAX));
+    }
+
+    @Test
     void testUncheckedCastTo() {
         // To boolean
         FloatLiteral f1 = new FloatLiteral((float) -0.0);
@@ -176,7 +186,7 @@ public class FloatLiteralTest {
         f1 = new FloatLiteral((float) 234.567);
         expression = f1.uncheckedCastTo(DoubleType.INSTANCE);
         Assertions.assertInstanceOf(DoubleLiteral.class, expression);
-        Assertions.assertEquals(234.567, ((DoubleLiteral) expression).getValue());
+        Assertions.assertEquals((double) 234.567f, ((DoubleLiteral) expression).getValue());
 
         f1 = new FloatLiteral(Float.NaN);
         expression = f1.uncheckedCastTo(DoubleType.INSTANCE);

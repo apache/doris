@@ -20,7 +20,6 @@ package org.apache.doris.nereids.trees.expressions.literal;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.exceptions.AnalysisException;
-import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.CharType;
@@ -68,7 +67,11 @@ public class FloatLiteral extends FractionalLiteral {
             return this;
         }
         if (targetType.isDoubleType()) {
-            return new DoubleLiteral(Double.parseDouble(String.valueOf(value)));
+            if (Float.isNaN(value)) {
+                // widening on BE keeps the sign of a NaN, which signbit() can observe
+                return new DoubleLiteral(Math.copySign(Double.NaN, Float.floatToRawIntBits(value) < 0 ? -1.0 : 1.0));
+            }
+            return new DoubleLiteral((double) value);
         } else if (targetType.isStringType()) {
             return new StringLiteral(castToString());
         } else if (targetType.isCharType()) {
@@ -80,11 +83,7 @@ public class FloatLiteral extends FractionalLiteral {
             String desc = castToString();
             return new VarcharLiteral(desc, ((VarcharType) targetType).getLen());
         } else if (targetType.isDecimalV2Type() || targetType.isDecimalV3Type()) {
-            if (Float.isInfinite(value) || Float.isNaN(value)) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
-            }
-            BigDecimal bigDecimal = new BigDecimal(Float.toString(value));
-            return getDecimalLiteral(bigDecimal, targetType);
+            return castFloatingPointToDecimal(value, targetType);
         }
         return super.uncheckedCastTo(targetType);
     }

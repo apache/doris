@@ -22,6 +22,8 @@ import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.format.FractionalFormat;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -40,22 +42,60 @@ public abstract class FractionalLiteral extends NumericLiteral {
     }
 
     @Override
+    protected void checkNumericOverflow(DataType targetType) {
+        if (!targetType.isIntegralType() || getValue() instanceof BigDecimal) {
+            super.checkNumericOverflow(targetType);
+            return;
+        }
+        double floating = ((Number) getValue()).doubleValue();
+        if (!Double.isFinite(floating)) {
+            throw integralCastException(targetType);
+        }
+        if (numericOverflow(new BigDecimal(floating), targetType)) {
+            throw integralCastException(targetType);
+        }
+    }
+
+    protected Expression castFloatingPointToDecimal(double floating, DataType targetType) {
+        if (!Double.isFinite(floating)) {
+            throw integralCastException(targetType);
+        }
+        BigDecimal stored = new BigDecimal(floating);
+        int scale = targetType.isDecimalV2Type()
+                ? ((DecimalV2Type) targetType).getScale() : ((DecimalV3Type) targetType).getScale();
+        int precision = targetType.isDecimalV2Type()
+                ? ((DecimalV2Type) targetType).getPrecision() : ((DecimalV3Type) targetType).getPrecision();
+        if (stored.abs().compareTo(BigDecimal.ONE.scaleByPowerOfTen(precision - scale)) >= 0) {
+            throw integralCastException(targetType);
+        }
+        // BE multiplies by the target scale in binary64, then rounds ties away from zero.
+        double scaled = floating * BigDecimal.TEN.pow(scale).doubleValue();
+        BigDecimal rounded = new BigDecimal(scaled).setScale(0, RoundingMode.HALF_UP).movePointLeft(scale);
+        return getDecimalLiteral(rounded, targetType);
+    }
+
+    private CastException integralCastException(DataType targetType) {
+        return new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+    }
+
+    @Override
     protected Expression uncheckedCastTo(DataType targetType) throws AnalysisException {
         if (this.dataType.equals(targetType)) {
             return this;
         }
         if (targetType.isIntegralType()) {
             Object value = getValue();
-            // finite == true means the value is neither NaN nor infinite.
-            boolean isFinite = value instanceof Float && Float.isFinite((Float) value)
-                    || value instanceof Double && Double.isFinite((Double) value)
-                    || value instanceof BigDecimal;
-            if (!isFinite) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+            if (!(value instanceof BigDecimal)) {
+                double floating = ((Number) value).doubleValue();
+                if (!Double.isFinite(floating)) {
+                    throw integralCastException(targetType);
+                }
             }
-            BigDecimal decimal = new BigDecimal(value.toString());
+            // Use the stored value rather than a nearby decimal that prints the same float.
+            BigDecimal decimal = value instanceof BigDecimal
+                    ? (BigDecimal) value : new BigDecimal(((Number) value).doubleValue());
             if (numericOverflow(decimal, targetType)) {
-                throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
+                throw integralCastException(targetType);
             }
             BigDecimal intValue = decimal.setScale(0, RoundingMode.DOWN);
             if (targetType.isTinyIntType()) {
@@ -70,12 +110,24 @@ public abstract class FractionalLiteral extends NumericLiteral {
                 return new LargeIntLiteral(intValue.toBigInteger());
             }
         } else if (targetType.isDateLikeType()) {
-            BigDecimal decimal = new BigDecimal(getValue().toString());
+            Object value = getValue();
+            boolean floatingToDatetimeV2 = targetType.isDateTimeV2Type() && dataType.isFloatLikeType();
+            if (floatingToDatetimeV2 && !Double.isFinite(((Number) value).doubleValue())) {
+                throw new CastException(String.format("%s can't cast to %s in strict mode.", value, targetType));
+            }
+            BigDecimal decimal = floatingToDatetimeV2
+                    ? new BigDecimal(((Number) value).doubleValue())
+                    : new BigDecimal(value.toString());
             long longValue = integralValueToLong(decimal.toBigInteger());
             if (!validCastToDate(longValue)) {
                 throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
             }
             String s = getDateTimeString(longValue);
+            if (floatingToDatetimeV2) {
+                // BE truncates the binary fractional second to seven digits before datetime rounding.
+                double fraction = ((Number) value).doubleValue() - longValue;
+                decimal = BigDecimal.valueOf(longValue).add(BigDecimal.valueOf((int) (fraction * 10_000_000), 7));
+            }
             if (decimal.stripTrailingZeros().scale() > 0) {
                 s = String.format("%s.%s", s, decimal.toString().split("\\.")[1]);
             }

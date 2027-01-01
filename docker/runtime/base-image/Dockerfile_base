@@ -20,6 +20,8 @@
 ARG RUNTIME_DISTRO=ubuntu
 ARG UBUNTU_IMAGE=ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 ARG UBI9_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal@sha256:d8162789d7913ef8941481687b92ab4bbec311870948f66cf52b9cc7e0c57c06
+ARG JDK21_IMAGE=eclipse-temurin:21-jdk-noble@sha256:94b1944cddd1829ecf6adec6f7b0dd9eb8727320d91309cf053ee9429baf5630
+ARG JDK21_UBI9_IMAGE=eclipse-temurin:21-jdk-ubi9-minimal@sha256:498bd6be170ca7ac8e10254f0acedfff27d0097187cca989e50af0436bf85390
 ARG JDK17_IMAGE=eclipse-temurin:17.0.21.1_2-jdk-resolute@sha256:7737c8b6d29a94aaf7ae446eb5cb778a6ed324b6214415571c7e61d5b9b3e785
 ARG JDK8_IMAGE=eclipse-temurin:8u514-b01-jdk-resolute@sha256:1d8430bcbe219fe6b0aa17c38db642d4a3a72fff69b5c65953f21af581d3e882
 ARG JDK17_UBI9_IMAGE=eclipse-temurin:17.0.21.1_2-jdk-ubi9-minimal@sha256:2f6be948093e57431e8d42a6181b757bfb0bc1d4e5b019fbdc38b89676e35aed
@@ -27,6 +29,8 @@ ARG JDK8_UBI9_IMAGE=eclipse-temurin:8u514-b01-jdk-ubi9-minimal@sha256:53a5d057f8
 ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
 ARG JAVA_VERSION=17
 
+FROM ${JDK21_IMAGE} AS jdk-ubuntu-21
+FROM ${JDK21_UBI9_IMAGE} AS jdk-ubi9-21
 FROM ${JDK17_IMAGE} AS jdk-ubuntu-17
 FROM ${JDK8_IMAGE} AS jdk-ubuntu-8
 FROM ${JDK17_UBI9_IMAGE} AS jdk-ubi9-17

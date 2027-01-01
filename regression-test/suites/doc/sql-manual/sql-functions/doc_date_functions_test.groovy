@@ -1373,6 +1373,7 @@ suite("doc_date_functions_test") {
     
     sql """SET lc_time_names='eu_ES'"""
     qt_monthname_eu_es """SELECT MONTHNAME('2023-07-13')"""
+    testFoldConst("SELECT MONTHNAME(CAST('2023-07-13' AS DATE))")
     
     sql """SET lc_time_names='gl_ES'"""
     qt_monthname_gl_es """SELECT MONTHNAME('2023-07-13')"""

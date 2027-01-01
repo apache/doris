@@ -21,6 +21,7 @@ import getpass
 import hashlib
 import jsonpickle
 import os
+import tempfile
 import os.path
 import string
 import uuid
@@ -600,6 +601,27 @@ class Node(object):
 
 class FE(Node):
 
+    def validate_image_config(self, image):
+        if self.meta.get("is_remote", False):
+            return
+        with tempfile.TemporaryDirectory() as conf_dir:
+            utils.copy_image_directory(image, f"{self.docker_home_dir()}/conf", conf_dir)
+            key = "JAVA_OPTS_FOR_JDK_21"
+            image_config = os.path.join(conf_dir, self.conf_file_name())
+            local_config = os.path.join(self.get_path(), "conf", self.conf_file_name())
+
+            def has_options(path):
+                with open(path) as config:
+                    value = ""
+                    for line in config:
+                        name, sep, option = line.partition("=")
+                        if sep and name.strip() == key:
+                            value = option.strip()
+                    return bool(value.strip("'\""))
+            if has_options(image_config) and not has_options(local_config):
+                raise ValueError(f"Set {key} in {local_config} before upgrading this FE")
+
+
     def init(self):
         # for cloud mode, fe is follower or observer, default is observer
         self.meta[
@@ -647,7 +669,7 @@ class FE(Node):
             parser = configparser.ConfigParser()
             parser.read_string('[dummy_section]\n' + f.read())
             section = parser['dummy_section']
-            for key in ("JAVA_OPTS", "JAVA_OPTS_FOR_JDK_17"):
+            for key in ("JAVA_OPTS", "JAVA_OPTS_FOR_JDK_17", "JAVA_OPTS_FOR_JDK_21"):
                 value = section.get(key)
                 if value:
                     value = value.strip().strip('"')
@@ -657,7 +679,6 @@ class FE(Node):
                             f"{key} = \"{value} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address={java_debug_port}\""
                         )
                     else:
-                        # JAVA_OPTS_FOR_JDK_17
                         # >= java 9
                         cfg.append(
                             f"{key} = \"{value} -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:{java_debug_port}\""
@@ -1156,9 +1177,9 @@ class Cluster(object):
             num += group.get_node_num()
         return num
 
-    def add(self, node_type, id=None):
+    def add(self, node_type, id=None, image=None):
         node_meta = {}
-        node_meta["image"] = self.image
+        node_meta["image"] = image or self.image
         id = self.get_group(node_type).add(id, node_meta)
         node = self.get_node(node_type, id)
         if not os.path.exists(node.get_path()):

@@ -680,6 +680,13 @@ for ((i = 0; i < ${#CLOUD_EXTRA_FEATURE_KEYS[@]}; i++)); do
     CLOUD_EXTRA_CMAKE_ARGS+=("-D${feature_name}_MODULE_DIR=${CLOUD_EXTRA_MODULE_PATHS[i]}")
 done
 
+if [[ "${BUILD_FE}" -eq 1 || "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 || "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
+    if [[ "$(jdk_version "${JAVA}")" != 21 ]]; then
+        echo "ERROR: Building the FE or Java extensions requires JDK 21. Set JAVA_HOME to a JDK 21 installation." >&2
+        exit 1
+    fi
+fi
+
 echo "Get params:
     BUILD_FE                            -- ${BUILD_FE}
     BUILD_BE                            -- ${BUILD_BE}

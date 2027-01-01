@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+FROM amazoncorretto:21-al2-jdk@sha256:f90180d37ee84e303aae2dab7a5227a29a7a8dabc6c0f6e023c05e1a35985c92 AS jdk21
 FROM centos:7 AS builder
 
 # Switch repos to point to to vault.centos.org because CentOS 7 is EOL
@@ -40,6 +41,8 @@ RUN wget https://doris-thirdparty-1308700295.cos.ap-beijing.myqcloud.com/tools/o
     && cd /tmp && tar -xzf openjdk-17.0.2_linux-x64_bin.tar.gz \
     && cp -r jdk-17.0.2/ /usr/lib/jvm/ \
     && rm /tmp/openjdk-17.0.2_linux-x64_bin.tar.gz && rm -rf /tmp/jdk-17.0.2/
+
+COPY --from=jdk21 /usr/lib/jvm/java-21-amazon-corretto /usr/lib/jvm/jdk-21
 
 # install maven 3.6.3
 RUN mkdir -p /usr/share/maven /usr/share/maven/ref \
@@ -113,11 +116,11 @@ RUN cd ${DEFAULT_DIR}/doris && /bin/bash thirdparty/build-thirdparty.sh \
 # squash all layers to reduce the image size
 FROM scratch
 COPY --from=builder / /
-ENV JAVA_HOME="/usr/lib/jvm/jdk-17.0.2/" \
+ENV JAVA_HOME="/usr/lib/jvm/jdk-21/" \
     MAVEN_HOME="/usr/share/maven" \
     REPOSITORY_URL="https://doris-thirdparty-repo.bj.bcebos.com/thirdparty" \
     DEFAULT_DIR="/var/local" \
-    PATH="/usr/local/bin:/var/local/ldb-toolchain/bin/:/var/local/thirdparty/installed/bin/:/usr/lib/jvm/jdk-17.0.2/bin/:$PATH" \
+    PATH="/usr/local/bin:/var/local/ldb-toolchain/bin/:/var/local/thirdparty/installed/bin/:/usr/lib/jvm/jdk-21/bin/:$PATH" \
     DORIS_THIRDPARTY="/var/local/thirdparty"
 WORKDIR /root
 

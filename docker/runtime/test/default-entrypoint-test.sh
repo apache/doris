@@ -96,7 +96,7 @@ reset_fake() {
     : >"${FAKE}/backends"
     : >"${FAKE}/sql.log"
     printf '%s\n' '# shipped fe.conf' \
-        'JAVA_OPTS_FOR_JDK_17="-Dfile.encoding=UTF-8 -Xmx8192m -Xms8192m -XX:+UseG1GC"' \
+        'JAVA_OPTS_FOR_JDK_21="-Dfile.encoding=UTF-8 -Xmx8192m -Xms8192m -XX:+UseG1GC"' \
         'http_port = 8030' >"${FE_CONFIG_FILE}"
     printf '%s\n' '# shipped be.conf' 'be_port = 9060' >"${BE_CONFIG_FILE}"
     local script
@@ -261,19 +261,19 @@ echo 'FE identity checks passed'
     [[ "$(last_value "${FE_CONFIG_FILE}" enable_fqdn_mode)" == true ]] || fail "FQDN mode wins over FE_CONFIG_EXTRA"
     [[ "$(last_value "${FE_CONFIG_FILE}" qe_max_connection)" == 2048 ]] || fail "FE_CONFIG_EXTRA is applied"
     [[ "$(last_value "${FE_CONFIG_FILE}" user_setting)" == 1 ]] || fail "lines outside the block are kept"
-    heap=$(last_value "${FE_CONFIG_FILE}" JAVA_OPTS_FOR_JDK_17)
+    heap=$(last_value "${FE_CONFIG_FILE}" JAVA_OPTS_FOR_JDK_21)
     [[ "${heap}" == '"-Dfile.encoding=UTF-8 -Xmx1g -Xms1g -XX:+UseG1GC"' ]] || fail "FE_HEAP sets -Xmx and -Xms: ${heap}"
     grep -qF -- '-Xmx8192m -Xms8192m' "${FE_CONFIG_FILE}" || fail "the shipped JAVA_OPTS line is kept"
     [[ "$(inode "${FE_CONFIG_FILE}")" == "${before}" ]] || fail "the conf file is rewritten in place"
 
     # FE_HEAP applies to the JAVA_OPTS that FE_CONFIG_EXTRA sets
-    FE_CONFIG_EXTRA='JAVA_OPTS_FOR_JDK_17="-Xmx4g -Xms4g -Duser.timezone=UTC"'
+    FE_CONFIG_EXTRA='JAVA_OPTS_FOR_JDK_21="-Xmx4g -Xms4g -Duser.timezone=UTC"'
     write_fe_conf
-    [[ "$(last_value "${FE_CONFIG_FILE}" JAVA_OPTS_FOR_JDK_17)" == '"-Xmx1g -Xms1g -Duser.timezone=UTC"' ]] ||
+    [[ "$(last_value "${FE_CONFIG_FILE}" JAVA_OPTS_FOR_JDK_21)" == '"-Xmx1g -Xms1g -Duser.timezone=UTC"' ]] ||
         fail "FE_HEAP applies to the JAVA_OPTS of FE_CONFIG_EXTRA"
 
     FE_HEAP=lots expect_failure 'Invalid FE_HEAP' write_fe_conf
-    FE_CONFIG_EXTRA='JAVA_OPTS_FOR_JDK_17="-Duser.timezone=UTC"' expect_failure 'has an -Xmx to set' write_fe_conf
+    FE_CONFIG_EXTRA='JAVA_OPTS_FOR_JDK_21="-Duser.timezone=UTC"' expect_failure 'has an -Xmx to set' write_fe_conf
 
     # Without host names and settings there is no block: the file is as shipped, plus user lines
     address_mode=ip
