@@ -51,6 +51,11 @@ public abstract class AggFunctionRollUpHandler {
         if (!(viewExpression instanceof RollUpTrait) || !((RollUpTrait) viewExpression).canRollUp()) {
             return false;
         }
+        Expression mvScanExpression = mvExprToMvScanExprQueryBasedPair.value();
+        if (mvScanExpression != null
+                && !RollUpTrait.isMaterializedSlotTypeSupported(viewExpression, mvScanExpression.getDataType())) {
+            return false;
+        }
         AggregateFunction aggregateFunction = (AggregateFunction) viewExpression;
         return !aggregateFunction.isDistinct();
     }
