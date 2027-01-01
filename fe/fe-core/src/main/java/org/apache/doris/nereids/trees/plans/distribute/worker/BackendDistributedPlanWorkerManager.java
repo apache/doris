@@ -170,7 +170,7 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
             if (selectedBackend != null) {
                 return new BackendWorker(catalogId, selectedBackend);
             }
-            SimpleScheduler.getHost(backends, selectedBackendId);
+            SimpleScheduler.getHost(preferNonDrainingBackends(backends), selectedBackendId);
             Backend selctedBackend = backends.get(selectedBackendId.getRef());
             return new BackendWorker(catalogId, selctedBackend);
         } catch (Exception t) {
@@ -201,6 +201,22 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
         }
         TNetworkAddress backend = SimpleScheduler.getHostByCurrentBackend(addressToBackendID);
         return addressToBackendID.get(backend);
+    }
+
+    // Keep a draining compute group usable when none of its other backends can serve queries.
+    private static ImmutableMap<Long, Backend> preferNonDrainingBackends(ImmutableMap<Long, Backend> backends) {
+        if (!Config.isCloudMode() || backends.values().stream().noneMatch(
+                BackendDistributedPlanWorkerManager::isDraining)) {
+            return backends;
+        }
+        ImmutableMap<Long, Backend> preferred = backends.entrySet().stream()
+                .filter(entry -> !isDraining(entry.getValue()) && SimpleScheduler.isAvailable(entry.getValue()))
+                .collect(ImmutableMap.toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+        return preferred.isEmpty() ? backends : preferred;
+    }
+
+    private static boolean isDraining(Backend backend) {
+        return backend.isDecommissioning() || backend.isDecommissioned();
     }
 
     private Backend chooseLoadBackend(Iterable<Backend> candidates) {
