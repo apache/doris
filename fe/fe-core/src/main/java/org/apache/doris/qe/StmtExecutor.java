@@ -2411,14 +2411,14 @@ public class StmtExecutor {
             while (true) {
                 batch = coord.getNext();
                 Preconditions.checkNotNull(batch, "Batch is Null.");
+                // Take the rows first: the last batch has some when the query ends by reaching its limit.
+                if (batch.getBatch() != null) {
+                    context.updateReturnRows(batch.getBatch().getRows().size());
+                    resultRows.addAll(convertResultBatchToResultRows(batch.getBatch()));
+                }
                 if (batch.isEos()) {
                     break;
                 }
-                if (batch.getBatch() == null) {
-                    continue;
-                }
-                context.updateReturnRows(batch.getBatch().getRows().size());
-                resultRows.addAll(convertResultBatchToResultRows(batch.getBatch()));
             }
             LOG.info("Result rows for query {} is {}", DebugUtil.printId(queryId), resultRows.size());
             return resultRows;

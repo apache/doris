@@ -66,6 +66,23 @@ suite("test_drop_expired_stats") {
     result = sql """select * from __internal_schema.column_statistics where tbl_id = ${id2}"""
     assertEquals(3, result.size())
 
+    // The cleaner reads the statistics in pages of 10000 rows, the oldest first. Fill the first page with copies of a
+    // row of table2, except for the last row, which is for table1. Only that one must go, as table1 is dropped.
+    sql """
+        insert into __internal_schema.column_statistics
+        select * except(number) replace(
+            concat(id, '-', number) as id,
+            if(number < 9999, tbl_id, '${id1}') as tbl_id,
+            date_add('2000-01-01', interval number second) as update_time)
+        from __internal_schema.column_statistics, numbers("number" = "10000")
+        where tbl_id = '${id2}' and col_id = 'key1'
+    """
+    sql """drop expired stats"""
+    order_qt_full_page """
+        select if(tbl_id = '${id1}', 'table1', 'table2'), count(*) from __internal_schema.column_statistics
+        where tbl_id in ('${id1}', '${id2}') group by 1
+    """
+
     sql """drop database if exists test_drop_expired_stats"""
     sql """drop expired stats"""
     result = sql """select * from __internal_schema.column_statistics where tbl_id = ${id1}"""
