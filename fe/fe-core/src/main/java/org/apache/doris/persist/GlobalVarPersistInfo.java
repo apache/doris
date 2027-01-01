@@ -33,6 +33,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.Map;
 
 // for persist global variables
 public class GlobalVarPersistInfo implements Writable {
@@ -52,6 +53,11 @@ public class GlobalVarPersistInfo implements Writable {
     public GlobalVarPersistInfo(SessionVariable defaultSessionVariable, List<String> varNames) {
         this.defaultSessionVariable = defaultSessionVariable;
         this.varNames = varNames;
+    }
+
+    // For values that are not in the fields of SessionVariable and GlobalVariable, such as those of a checkpoint.
+    public GlobalVarPersistInfo(Map<String, Object> values) {
+        this.persistJsonString = JSONObject.toJSONString(values);
     }
 
     public String getPersistJsonString() {

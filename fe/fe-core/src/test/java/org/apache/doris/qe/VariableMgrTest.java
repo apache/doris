@@ -28,8 +28,12 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.journal.JournalCursor;
+import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.master.Checkpoint;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -39,11 +43,14 @@ import org.apache.doris.nereids.trees.plans.commands.info.SetVarOp;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.GlobalVarPersistInfo;
+import org.apache.doris.persist.OperationType;
+import org.apache.doris.persist.Storage;
 import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.utframe.TestWithFeService;
 import org.apache.doris.utframe.UtFrameUtils;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONValue;
@@ -59,8 +66,11 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Optional;
+import java.util.Queue;
 
 public class VariableMgrTest extends TestWithFeService {
 
@@ -70,37 +80,174 @@ public class VariableMgrTest extends TestWithFeService {
     }
 
     @Test
-    public void testGlobalVariablePersist() throws Exception {
-        Config.edit_log_roll_num = 1;
+    public void testGlobalVariablePersist() throws Throwable {
         SetOptionsCommand stmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
-                "set global exec_mem_limit=5678", connectContext);
+                "set global exec_mem_limit=7890", connectContext);
         stmt.run(connectContext, null);
-        Assertions.assertEquals(5678, VariableMgr.newSessionVariable().getMaxExecMemByte());
+        Assertions.assertEquals(7890, VariableMgr.newSessionVariable().getMaxExecMemByte());
         // the session var is also changed.
-        Assertions.assertEquals(5678, connectContext.getSessionVariable().getMaxExecMemByte());
+        Assertions.assertEquals(7890, connectContext.getSessionVariable().getMaxExecMemByte());
 
-        Config.edit_log_roll_num = 100;
-        stmt = (SetOptionsCommand) UtFrameUtils.parseStmt("set global exec_mem_limit=7890", connectContext);
-        stmt.run(connectContext, null);
+        doCheckpoint("{\"exec_mem_limit\":5678}");
         Assertions.assertEquals(7890, VariableMgr.newSessionVariable().getMaxExecMemByte());
+    }
 
-        // Get currentCatalog first
-        Env currentEnv = Env.getCurrentEnv();
-        // Save real ckptThreadId
-        long ckptThreadId = currentEnv.getCheckpointer().getId();
+    // The variables of GlobalVariable are static fields, so the FE has only one copy of them. A checkpoint reads older
+    // values from the last image and the finished part of the edit log, and must not write them to that copy.
+    @Test
+    public void testCheckpointKeepsGlobalVariables() throws Throwable {
+        withAuditVariablesRestored(false, () -> {
+            runSet("set global enable_audit_plugin = true");
+            runSet("set global audit_plugin_max_sql_length = 2000");
+
+            doCheckpoint("{\"enable_audit_plugin\":false}", "{\"audit_plugin_max_sql_length\":1000}");
+            Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+            Assertions.assertEquals(2000, GlobalVariable.auditPluginMaxSqlLength);
+        });
+    }
+
+    // The new image has the values of the last image and the replayed edit log, or the built-in value of a variable that
+    // is in neither, but no value that the FE was given later.
+    @Test
+    public void testCheckpointWritesReplayedGlobalVariables() throws Throwable {
+        withAuditVariablesRestored(false, () -> {
+            String version = GlobalVariable.version;
+            String initConnect = GlobalVariable.initConnect;
+            long passwordPolicy = GlobalVariable.validatePasswordPolicy;
+            try {
+                GlobalVariable.enableAuditLoader = true;
+                GlobalVariable.auditPluginMaxSqlLength = 2000;
+                GlobalVariable.initConnect = "set enable_profile = true";
+
+                JSONObject newImage = checkpointGlobalVariables(
+                        "{\"variable_version\":300,\"enable_audit_plugin\":false,\"audit_plugin_max_sql_length\":500,"
+                                + "\"validate_password_policy\":2}",
+                        "{\"audit_plugin_max_sql_length\":1000}",
+                        // Replay ignores a value that is not allowed.
+                        "{\"validate_password_policy\":1}",
+                        // SET GLOBAL logs this variable, but it is not part of an image.
+                        "{\"version\":\"5.7.1\"}");
+
+                Assertions.assertEquals(ImmutableSet.copyOf(GlobalVariable.getPersistentGlobalVarNames()),
+                        newImage.keySet());
+                Assertions.assertEquals(300L, newImage.get(GlobalVariable.VARIABLE_VERSION));
+                Assertions.assertEquals(false, newImage.get(GlobalVariable.ENABLE_AUDIT_PLUGIN));
+                Assertions.assertEquals(1000L, newImage.get(GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH));
+                Assertions.assertEquals(2L, newImage.get(GlobalVariable.VALIDATE_PASSWORD_POLICY));
+                Assertions.assertEquals("", newImage.get(GlobalVariable.INIT_CONNECT));
+
+                Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+                Assertions.assertEquals(2000, GlobalVariable.auditPluginMaxSqlLength);
+                Assertions.assertEquals(passwordPolicy, GlobalVariable.validatePasswordPolicy);
+                Assertions.assertEquals("set enable_profile = true", GlobalVariable.initConnect);
+                Assertions.assertEquals(version, GlobalVariable.version);
+                Assertions.assertEquals(GlobalVariable.CURRENT_VARIABLE_VERSION, GlobalVariable.variableVersion);
+            } finally {
+                GlobalVariable.version = version;
+                GlobalVariable.initConnect = initConnect;
+                GlobalVariable.validatePasswordPolicy = passwordPolicy;
+                GlobalVariable.variableVersion = GlobalVariable.CURRENT_VARIABLE_VERSION;
+            }
+        });
+    }
+
+    // Images from before variable_version count as version 0, which makes the next master run the variable updates of an
+    // upgrade. Only an FE that starts from such an image takes the 0, not one that makes a checkpoint of it.
+    @Test
+    public void testImageWithoutVariableVersion() throws Throwable {
         try {
-            // set checkpointThreadId to current thread id, so that when do checkpoint manually here,
-            // the Catalog.isCheckpointThread() will return true.
-            Deencapsulation.setField(Env.class, "checkpointThreadId", Thread.currentThread().getId());
-            currentEnv.getCheckpointer().doCheckpoint();
-        } catch (Throwable e) {
-            e.printStackTrace();
-            Assertions.fail(e.getMessage());
+            Assertions.assertEquals(0L, checkpointGlobalVariables("{}").get(GlobalVariable.VARIABLE_VERSION));
+            Assertions.assertEquals(GlobalVariable.CURRENT_VARIABLE_VERSION, GlobalVariable.variableVersion);
+
+            VariableMgr.read(imageOf("{}"));
+            Assertions.assertEquals(GlobalVariable.VARIABLE_VERSION_0, GlobalVariable.variableVersion);
         } finally {
-            // Restore the ckptThreadId
-            Deencapsulation.setField(Env.class, "checkpointThreadId", ckptThreadId);
+            GlobalVariable.variableVersion = GlobalVariable.CURRENT_VARIABLE_VERSION;
         }
-        Assertions.assertEquals(7890, VariableMgr.newSessionVariable().getMaxExecMemByte());
+    }
+
+    // Runs a checkpoint of the FE that finds these values of SET GLOBAL in the finished part of the edit log.
+    private static void doCheckpoint(String... loggedValues) throws Throwable {
+        Env env = Env.getServingEnv();
+        long lastImage = new Storage(env.getImageDir()).getLatestImageSeq();
+        Queue<Pair<Long, JournalEntity>> journals = new ArrayDeque<>();
+        for (String values : loggedValues) {
+            JournalEntity journal = new JournalEntity();
+            journal.setOpCode(OperationType.OP_GLOBAL_VARIABLE_V2);
+            journal.setData(logged(values));
+            journals.add(Pair.of(lastImage + 1 + journals.size(), journal));
+        }
+        long lastJournal = lastImage + journals.size();
+        EditLog editLog = Mockito.mock(EditLog.class);
+        JournalCursor cursor = Mockito.mock(JournalCursor.class);
+        Mockito.when(editLog.getFinalizedJournalId()).thenReturn(lastJournal);
+        Mockito.when(editLog.read(lastImage + 1, lastJournal)).thenReturn(cursor);
+        Mockito.when(cursor.next()).thenAnswer(invocation -> journals.poll());
+
+        boolean httpReady = env.isHttpReady();
+        boolean ignoreMemory = Config.force_do_metadata_checkpoint;
+        runAsCheckpointThread(() -> {
+            try {
+                // Without these two doCheckpoint() may return at once: the FE of a unit test has no HTTP server.
+                env.setHttpReady(true);
+                Config.force_do_metadata_checkpoint = true;
+                new Checkpoint(editLog).doCheckpoint();
+            } finally {
+                env.setHttpReady(httpReady);
+                Config.force_do_metadata_checkpoint = ignoreMemory;
+            }
+        });
+        Assertions.assertEquals(lastJournal, new Storage(env.getImageDir()).getLatestImageSeq());
+    }
+
+    // Makes this thread the one for which Env.isCheckpointThread() is true.
+    private static void runAsCheckpointThread(Executable body) throws Throwable {
+        Checkpoint checkpointer = Env.getServingEnv().getCheckpointer();
+        // The thread of the checkpointer needs this lock for a checkpoint, so it stays out until it has its id back.
+        synchronized (checkpointer) {
+            try {
+                Deencapsulation.setField(Env.class, "checkpointThreadId", Thread.currentThread().getId());
+                body.execute();
+            } finally {
+                Deencapsulation.setField(Env.class, "checkpointThreadId", checkpointer.getId());
+            }
+        }
+    }
+
+    // Does with the global variables what a checkpoint does: loads the last image, replays the edit log, and writes a
+    // new image. Returns what the new image has. Everything is in the JSON that images and the edit log store.
+    private static JSONObject checkpointGlobalVariables(String lastImage, String... loggedValues) throws Throwable {
+        ByteArrayOutputStream newImage = new ByteArrayOutputStream();
+        runAsCheckpointThread(() -> {
+            VariableMgr.createDefaultSessionVariableForCkpt();
+            try {
+                VariableMgr.read(imageOf(lastImage));
+                for (String values : loggedValues) {
+                    VariableMgr.replayGlobalVariableV2(logged(values), false);
+                }
+                VariableMgr.write(new DataOutputStream(newImage));
+            } finally {
+                VariableMgr.destroyDefaultSessionVariableForCkpt();
+            }
+        });
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(newImage.toByteArray()));
+        Text.readString(in); // the session variables
+        return (JSONObject) JSONValue.parse(Text.readString(in));
+    }
+
+    private static GlobalVarPersistInfo logged(String globalVariables) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        Text.writeString(new DataOutputStream(bytes), globalVariables);
+        return GlobalVarPersistInfo.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+    }
+
+    // The part of an image that VariableMgr reads, with these global variables and no session variables.
+    private static DataInputStream imageOf(String globalVariables) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        Text.writeString(out, "{}");
+        Text.writeString(out, globalVariables);
+        return new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
     }
 
     // query_audit_always_on: SET rejects every value that weakens query auditing, globally or for the session,
