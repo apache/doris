@@ -6832,6 +6832,81 @@ TEST_F(NewOrcReaderTest, RowFilterFailureRetainsNextBatchContext) {
     EXPECT_NE(status.to_string().find("synthetic row filter failure"), std::string::npos) << status;
 }
 
+TEST_F(NewOrcReaderTest, OrcLazyPreservesPreEpochSecondsAfterFiltering) {
+    const auto path = (_test_dir / "filtered_timestamps.orc").string();
+    {
+        // A dotted root name and a nested path can resolve to the same SDK name.
+        auto type = ::orc::createStructType();
+        type->addStructField("id", ::orc::createPrimitiveType(::orc::INT));
+        type->addStructField("a.b", ::orc::createPrimitiveType(::orc::TIMESTAMP));
+        type->addStructField("instant", ::orc::createPrimitiveType(::orc::TIMESTAMP_INSTANT));
+        type->addStructField("a", ::orc::Type::buildTypeFromString("struct<b:int>"));
+        auto stream = ::orc::writeLocalFile(path);
+        ::orc::WriterOptions options;
+        options.setTimezoneName("GMT");
+        auto writer = ::orc::createWriter(*type, stream.get(), options);
+        // Select physical rows 1, 2 and 4. The first two have opposite fractional-second
+        // corrections from the rows at selection positions 0 and 1.
+        constexpr std::array<int64_t, 5> ids {0, 1, 2, 0, 4};
+        constexpr std::array<int64_t, 5> seconds {-5, -3, -5, -3, 3};
+        constexpr std::array<int64_t, 5> nanos {0, 123456000, 0, 123456000, 123456000};
+        auto batch = writer->createRowBatch(ids.size());
+        auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+        root.numElements = ids.size();
+        auto& id = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[0]);
+        id.numElements = ids.size();
+        std::copy(ids.begin(), ids.end(), id.data.data());
+        for (size_t i : {1, 2}) {
+            auto& ts = dynamic_cast<::orc::TimestampVectorBatch&>(*root.fields[i]);
+            ts.numElements = ids.size();
+            std::copy(seconds.begin(), seconds.end(), ts.data.data());
+            std::copy(nanos.begin(), nanos.end(), ts.nanoseconds.data());
+        }
+        auto& nested = dynamic_cast<::orc::StructVectorBatch&>(*root.fields[3]);
+        nested.numElements = ids.size();
+        auto& child = dynamic_cast<::orc::LongVectorBatch&>(*nested.fields[0]);
+        child.numElements = ids.size();
+        std::copy(ids.begin(), ids.end(), child.data.data());
+        writer->add(*batch);
+        writer->close();
+    }
+
+    for (bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        TQueryOptions options;
+        options.__set_enable_orc_lazy_mat(lazy);
+        RuntimeState state {options, TQueryGlobals()};
+        state.set_timezone("+00:00");
+        auto reader = create_reader_for_path(path);
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->predicate_columns = {field_projection(0)};
+        request->non_predicate_columns = {field_projection(1), field_projection(2),
+                                          field_projection(3)};
+        request->conjuncts.push_back(
+                VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 0)));
+        ASSERT_TRUE(reader->open(request).ok());
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        constexpr std::array<std::string_view, 3> expected {"1969-12-31 23:59:57.123456",
+                                                            "1969-12-31 23:59:55.000000",
+                                                            "1970-01-01 00:00:03.123456"};
+        ASSERT_EQ(rows, expected.size());
+        EXPECT_EQ(reader->reader_statistics().lazy_read_filtered_rows, lazy ? 2 : 0);
+        for (size_t column : {1, 2}) {
+            for (size_t row = 0; row < rows; ++row) {
+                EXPECT_EQ(
+                        schema[column].type->to_string(*block.get_by_position(column).column, row),
+                        expected[row]);
+            }
+        }
+    }
+}
+
 TEST_F(NewOrcReaderTest, OrcLazyDecodesOnlySelectedNonPredicateRows) {
     auto reader = create_reader();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
