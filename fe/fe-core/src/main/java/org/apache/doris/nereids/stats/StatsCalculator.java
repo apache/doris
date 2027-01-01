@@ -1688,72 +1688,13 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
      * computeRecursiveCte
      */
     public Statistics computeRecursiveCte(RecursiveCte recursiveCte, List<Statistics> childStats) {
-        // similar as computeUnion
-        List<SlotReference> head;
-        Statistics headStats;
-        List<List<SlotReference>> childOutputs = Lists.newArrayList(recursiveCte.getRegularChildrenOutputs());
-
-        head = childOutputs.get(0);
-        headStats = new StatisticsBuilder(childStats.get(0)).build();
-
-        StatisticsBuilder statisticsBuilder = new StatisticsBuilder();
-        List<NamedExpression> unionOutput = recursiveCte.getOutputs();
-        double unionRowCount = childStats.stream().mapToDouble(Statistics::getRowCount).sum();
-        statisticsBuilder.setRowCount(unionRowCount);
-
-        for (int i = 0; i < head.size(); i++) {
-            Slot headSlot = head.get(i);
-            ColumnStatisticBuilder colStatsBuilder = new ColumnStatisticBuilder(
-                    headStats.findColumnStatistics(headSlot));
-            for (int j = 1; j < childOutputs.size(); j++) {
-                Slot slot = childOutputs.get(j).get(i);
-                ColumnStatistic rightStatistic = childStats.get(j).findColumnStatistics(slot);
-                double rightRowCount = childStats.get(j).getRowCount();
-                colStatsBuilder = unionColumn(colStatsBuilder,
-                        headStats.getRowCount(), rightStatistic, rightRowCount, headSlot.getDataType());
-            }
-
-            //update hot values
-            Map<Literal, Float> unionHotValues = new HashMap<>();
-            for (int j = 0; j < childOutputs.size(); j++) {
-                Slot slot = childOutputs.get(j).get(i);
-                ColumnStatistic slotStats = childStats.get(j).findColumnStatistics(slot);
-                if (slotStats.getHotValues() != null) {
-                    for (Map.Entry<Literal, Float> entry : slotStats.getHotValues().entrySet()) {
-                        Float value = unionHotValues.get(entry.getKey());
-                        if (value == null) {
-                            unionHotValues.put(entry.getKey(),
-                                    (float) (entry.getValue() * childStats.get(j).getRowCount()));
-                        } else {
-                            unionHotValues.put(entry.getKey(),
-                                    (float) (value + entry.getValue() * childStats.get(j).getRowCount()));
-                        }
-                    }
-                }
-            }
-
-            int maxHotValueCount = SessionVariable.getHotValueCollectCount();
-            Map<Literal, Float> resultHotValues = new LinkedHashMap<>();
-            unionHotValues.entrySet().stream()
-                    .sorted((a, b) -> Float.compare(b.getValue(), a.getValue()))
-                    .limit(maxHotValueCount)
-                    .forEach(e -> resultHotValues.put(e.getKey(), (float) (e.getValue() / unionRowCount)));
-            if (!resultHotValues.isEmpty()) {
-                colStatsBuilder.setHotValues(resultHotValues);
-            }
-            statisticsBuilder.putColumnStatistics(unionOutput.get(i), colStatsBuilder.build());
-        }
-
-        return statisticsBuilder.setWidthInJoinCluster(1).build();
+        return computeUnionStats(recursiveCte.getOutputs(), recursiveCte.getRegularChildrenOutputs(), childStats);
     }
 
     /**
      * computeUnion
      */
     public Statistics computeUnion(Union union, List<Statistics> childStats) {
-        // TODO: refactor this for one row relation
-        List<SlotReference> head;
-        Statistics headStats;
         List<List<SlotReference>> childOutputs = Lists.newArrayList(union.getRegularChildrenOutputs());
 
         if (!union.getConstantExprsList().isEmpty()) {
@@ -1767,14 +1708,15 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                     .collect(Collectors.toList()));
         }
 
-        head = childOutputs.get(0);
-        headStats = new StatisticsBuilder(childStats.get(0)).build();
+        return computeUnionStats(union.getOutputs(), childOutputs, childStats);
+    }
 
-        StatisticsBuilder statisticsBuilder = new StatisticsBuilder();
-        List<NamedExpression> unionOutput = union.getOutputs();
-        double unionRowCount = childStats.stream().mapToDouble(Statistics::getRowCount).sum();
-        statisticsBuilder.setRowCount(unionRowCount);
-
+    private Statistics computeUnionStats(List<NamedExpression> unionOutput,
+            List<List<SlotReference>> childOutputs, List<Statistics> childStats) {
+        List<SlotReference> head = childOutputs.get(0);
+        Statistics headStats = childStats.get(0);
+        StatisticsBuilder statisticsBuilder = new StatisticsBuilder()
+                .setRowCount(childStats.stream().mapToDouble(Statistics::getRowCount).sum());
         for (int i = 0; i < head.size(); i++) {
             Slot headSlot = head.get(i);
             ColumnStatisticBuilder colStatsBuilder = new ColumnStatisticBuilder(
@@ -1787,56 +1729,79 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                         headStats.getRowCount(), rightStatistic, rightRowCount, headSlot.getDataType());
             }
 
-            //update hot values
-            Map<Literal, Float> unionHotValues = new HashMap<>();
-            for (int j = 0; j < childOutputs.size(); j++) {
-                Slot slot = childOutputs.get(j).get(i);
-                ColumnStatistic slotStats = childStats.get(j).findColumnStatistics(slot);
-                if (slotStats.getHotValues() != null) {
-                    for (Map.Entry<Literal, Float> entry : slotStats.getHotValues().entrySet()) {
-                        Float value = unionHotValues.get(entry.getKey());
-                        if (value == null) {
-                            unionHotValues.put(entry.getKey(),
-                                    (float) (entry.getValue() * childStats.get(j).getRowCount()));
-                        } else {
-                            unionHotValues.put(entry.getKey(),
-                                    (float) (value + entry.getValue() * childStats.get(j).getRowCount()));
-                        }
-                    }
-                }
-            }
-
-            int maxHotValueCount = SessionVariable.getHotValueCollectCount();
-            if (maxHotValueCount <= 0) {
-                maxHotValueCount = 10;
-            }
-            Map<Literal, Float> resultHotValues = new LinkedHashMap<>();
-            unionHotValues.entrySet().stream()
-                    .sorted((a, b) -> Float.compare(b.getValue(), a.getValue()))
-                    .limit(maxHotValueCount)
-                    .forEach(e -> resultHotValues.put(e.getKey(), (float) (e.getValue() / unionRowCount)));
-            if (!resultHotValues.isEmpty()) {
-                colStatsBuilder.setHotValues(resultHotValues);
-            }
+            updateUnionHotValues(childOutputs, childStats, i, colStatsBuilder);
             statisticsBuilder.putColumnStatistics(unionOutput.get(i), colStatsBuilder.build());
         }
 
         return statisticsBuilder.setWidthInJoinCluster(1).build();
     }
 
+    private void updateUnionHotValues(List<List<SlotReference>> childOutputs,
+            List<Statistics> childStats, int columnIndex, ColumnStatisticBuilder output) {
+        // Frequencies are conditional on this column being non-NULL in each branch.
+        Map<Literal, Double> counts = new HashMap<>();
+        List<ColumnStatistic> untracked = new ArrayList<>();
+        double total = 0;
+        for (int i = 0; i < childOutputs.size(); i++) {
+            Statistics child = childStats.get(i);
+            ColumnStatistic column = child.findColumnStatistics(childOutputs.get(i).get(columnIndex));
+            double nonNullRows = child.getRowCount() - column.numNulls;
+            if (nonNullRows <= 0) {
+                continue;
+            }
+            total += nonNullRows;
+            if (column.getHotValues() == null || column.getHotValues().isEmpty()) {
+                untracked.add(column);
+            } else {
+                column.getHotValues().forEach((key, ratio) -> counts.merge(key, ratio * nonNullRows, Double::sum));
+            }
+        }
+        output.setHotValues(null);
+        if (counts.isEmpty()) {
+            return;
+        }
+        // Overlapping ranges can underestimate NDV. Even the keys below the top-N cutoff exist.
+        output.setNdv(Math.max(output.getNdv(), counts.size()));
+        int limit = SessionVariable.getHotValueCollectCount();
+        double nonNullTotal = total;
+        Map<Literal, Float> hotValues = new LinkedHashMap<>();
+        counts.entrySet().stream()
+                .sorted(Map.Entry.<Literal, Double>comparingByValue().reversed())
+                .limit(limit > 0 ? limit : 10)
+                .forEach(e -> hotValues.put(e.getKey(), (float) (e.getValue() / nonNullTotal)));
+        // An arm without frequencies may contain more copies of a retained key. Its rows
+        // can only be assigned to the residual distribution when the bounds exclude that key.
+        for (ColumnStatistic column : untracked) {
+            for (Literal key : hotValues.keySet()) {
+                double value = key.getDouble();
+                if (!(value < column.minValue || value > column.maxValue)) {
+                    return;
+                }
+            }
+        }
+        output.setHotValues(hotValues);
+    }
+
     /**
      * computeExcept
      */
     public Statistics computeExcept(SetOperation setOperation, Statistics leftStats) {
+        return setOperationOutput(setOperation, leftStats, leftStats.getRowCount());
+    }
+
+    // Neither EXCEPT nor INTERSECT preserves the first input's relative key frequencies.
+    private Statistics setOperationOutput(SetOperation setOperation, Statistics leftStats, double rowCount) {
         List<NamedExpression> operatorOutput = setOperation.getOutputs();
         List<SlotReference> childSlots = setOperation.getRegularChildOutput(0);
         StatisticsBuilder statisticsBuilder = new StatisticsBuilder();
         for (int i = 0; i < operatorOutput.size(); i++) {
             ColumnStatistic columnStatistic = leftStats.findColumnStatistics(childSlots.get(i));
-            statisticsBuilder.putColumnStatistics(operatorOutput.get(i), columnStatistic);
+            statisticsBuilder.putColumnStatistics(operatorOutput.get(i), columnStatistic.getHotValues() == null
+                    ? columnStatistic : new ColumnStatisticBuilder(columnStatistic).setHotValues(null).build());
         }
-        statisticsBuilder.setRowCount(leftStats.getRowCount());
-        return statisticsBuilder.setWidthInJoinCluster(1).build();
+        Statistics result = statisticsBuilder.setRowCount(rowCount).setWidthInJoinCluster(1).build();
+        result.enforceValid();
+        return result;
     }
 
     /**
@@ -1861,14 +1826,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             }
         }
         rowCount = Math.min(rowCount, minProd);
-        List<NamedExpression> outputs = setOperation.getOutputs();
-        List<SlotReference> leftChildOutputs = setOperation.getRegularChildOutput(0);
-        for (int i = 0; i < outputs.size(); i++) {
-            leftChildStats.addColumnStats(outputs.get(i),
-                    leftChildStats.findColumnStatistics(leftChildOutputs.get(i)));
-        }
-        return new StatisticsBuilder(leftChildStats.withRowCountAndEnforceValid(rowCount))
-                .setWidthInJoinCluster(1).build();
+        return setOperationOutput(setOperation, leftChildStats, rowCount);
     }
 
     /**
@@ -1877,11 +1835,8 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
     public Statistics computeGenerate(Generate generate, Statistics inputStats) {
         int statsFactor = ConnectContext.get().getSessionVariable().generateStatsFactor;
         double count = inputStats.getRowCount() * generate.getGeneratorOutput().size() * statsFactor;
-        Map<Expression, ColumnStatistic> columnStatsMap = Maps.newHashMap();
-        for (Map.Entry<Expression, ColumnStatistic> entry : inputStats.columnStatistics().entrySet()) {
-            ColumnStatistic columnStatistic = new ColumnStatisticBuilder(entry.getValue()).build();
-            columnStatsMap.put(entry.getKey(), columnStatistic);
-        }
+        // A generator can discard rows or emit a different number of rows for each key.
+        StatisticsBuilder builder = inputStats.cleanHotValues().setRowCount(count).setWidthInJoinCluster(1);
         for (Slot output : generate.getGeneratorOutput()) {
             ColumnStatistic columnStatistic = new ColumnStatisticBuilder()
                     .setMinValue(Double.NEGATIVE_INFINITY)
@@ -1890,9 +1845,9 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                     .setNumNulls(0)
                     .setAvgSizeByte(output.getDataType().width())
                     .build();
-            columnStatsMap.put(output, columnStatistic);
+            builder.putColumnStatistics(output, columnStatistic);
         }
-        return new Statistics(count, 1, columnStatsMap);
+        return builder.build();
     }
 
     /**
