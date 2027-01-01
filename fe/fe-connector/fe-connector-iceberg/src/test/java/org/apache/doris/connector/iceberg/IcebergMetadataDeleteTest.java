@@ -24,7 +24,9 @@ import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 
 import com.google.common.collect.Iterables;
 import org.apache.iceberg.BaseTable;
@@ -54,6 +56,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.transforms.Transforms;
 import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -64,6 +67,7 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -486,6 +490,57 @@ public class IcebergMetadataDeleteTest {
                 null, () -> false);
         Assertions.assertFalse(deleted.isPresent());
         Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DATEV2", "DATETIMEV2", "TIMESTAMPTZ"})
+    public void v1TemporalBoundsCannotProveRowsOutsideDorisRange(String typeName) {
+        boolean date = "DATEV2".equals(typeName);
+        Type type = date ? Types.DateType.get() : "TIMESTAMPTZ".equals(typeName)
+                ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone();
+        Schema schema = new Schema(Types.NestedField.optional(1, "d", type));
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+        // Physical values 2020-01-01 and 10000-01-01 have zero nulls, but Doris reads the latter as NULL.
+        ByteBuffer lower = date ? Conversions.toByteBuffer(type, 18262)
+                : Conversions.toByteBuffer(type, 1577836800000000L);
+        ByteBuffer upper = date ? Conversions.toByteBuffer(type, 2932897)
+                : Conversions.toByteBuffer(type, 253402300800000000L);
+        DataFile file = DataFiles.builder(spec).withPath("s3://b/db1/t1/dates.parquet")
+                .withFileSizeInBytes(1024).withRecordCount(2).withFormat(FileFormat.PARQUET)
+                .withMetrics(new Metrics(2L, null, Map.of(1, 2L), Map.of(1, 0L), null,
+                        Map.of(1, lower), Map.of(1, upper))).build();
+        table.newAppend().appendFile(file).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        ConnectorType columnType = date ? ConnectorType.of(typeName) : ConnectorType.of(typeName, 0, 6);
+        ConnectorLiteral cutoff = date ? ConnectorLiteral.ofDate(LocalDate.of(2000, 1, 1))
+                : new ConnectorLiteral(columnType, LocalDateTime.of(2000, 1, 1, 0, 0));
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                new ConnectorComparison(ConnectorComparison.Operator.GE,
+                        new ConnectorColumnRef("d", columnType), cutoff)), null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void v1RequiredDateIsNotNullCannotBeFoldedBeforeCheckingTheColumn() {
+        Schema schema = new Schema(Types.NestedField.required(1, "d", Types.DateType.get()));
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DATEV2"));
+        ConnectorNot predicate = new ConnectorNot(new ConnectorIsNull(d, false));
+        Assertions.assertEquals(OptionalLong.of(0L), metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.of(predicate), null, () -> false));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/required.parquet", 2L)).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE,
+                Optional.of(predicate), null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+        Assertions.assertEquals(OptionalLong.of(2L), metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.empty(), null, () -> false));
     }
 
     @Test

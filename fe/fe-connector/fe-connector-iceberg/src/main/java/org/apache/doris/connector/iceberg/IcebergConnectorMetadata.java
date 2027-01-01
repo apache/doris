@@ -57,6 +57,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
@@ -2520,6 +2521,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // Validation may have taken time; cancellation must still win over an empty-table success.
             return formatV1 && !isCancelled.getAsBoolean() ? OptionalLong.of(0L) : OptionalLong.empty();
         }
+        // Doris can decode out-of-range dates and timestamps as NULL despite zero physical nulls.
+        // Inspect the original predicate because Iceberg can fold IS NOT NULL on a required field to true.
+        if (formatV1 && predicate.isPresent() && referencesTemporalColumn(table.schema(), predicate.get())) {
+            return OptionalLong.empty();
+        }
         // Candidate planning and delete-manifest reads fan out onto Iceberg's shared worker pool, which needs the
         // plugin Kerberos FileIO; the caller-thread executeAuthenticated scope does not cover those workers.
         Table scanTable = wrapTableForScan(table);
@@ -2529,7 +2535,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             LOG.info("Skipping metadata delete of {}: the table already carries delete files.", table.name());
             return OptionalLong.empty();
         }
-        if (!matchesWholeFilesOnly(scanTable, deleteExpr, formatV1, session) || isCancelled.getAsBoolean()) {
+        if (!matchesWholeFilesOnly(scanTable, deleteExpr, formatV1) || isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
         }
         // The load above is a metadata snapshot; re-read it immediately before committing so a drop/recreate or
@@ -2640,6 +2646,16 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         return combined;
     }
 
+    private static boolean referencesTemporalColumn(Schema schema, ConnectorExpression expression) {
+        if (expression instanceof ConnectorColumnRef) {
+            String name = ((ConnectorColumnRef) expression).getColumnName();
+            Types.NestedField field = schema.caseInsensitiveFindField(name);
+            return field != null && (field.type().typeId() == Type.TypeID.DATE
+                    || field.type().typeId() == Type.TypeID.TIMESTAMP);
+        }
+        return expression.getChildren().stream().anyMatch(child -> referencesTemporalColumn(schema, child));
+    }
+
     /** Null-safe lowering guard for the destructive path; see {@link #wholeFileDeleteExpression}. */
     private static boolean isExactDeletePredicate(ConnectorExpression expression) {
         if (expression instanceof ConnectorNot) {
@@ -2674,8 +2690,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * run — must satisfy its own spec's strict partition projection or the strict metrics evaluator.
      *
      */
-    private static boolean matchesWholeFilesOnly(Table table, Expression deleteExpr, boolean formatV1,
-            ConnectorSession session) {
+    private static boolean matchesWholeFilesOnly(Table table, Expression deleteExpr, boolean formatV1) {
         boolean caseSensitive = false;
         Set<Integer> referenced = formatV1
                 ? Binder.boundReferences(table.schema().asStruct(), deleteExpr, caseSensitive)
@@ -2684,12 +2699,6 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // Iceberg strict projections can overstate whole-file coverage for transformed values at boundaries.
             if (table.specs().values().stream().flatMap(spec -> spec.fields().stream())
                     .anyMatch(field -> referenced.contains(field.sourceId()) && !field.transform().isIdentity())) {
-                return false;
-            }
-            // ORC local timestamp decoding can skip a DST hour even when stored file bounds select it entirely.
-            if (!IcebergTimeUtils.resolveSessionZone(session).getRules().isFixedOffset()
-                    && referenced.stream().anyMatch(id -> Types.TimestampType.withoutZone()
-                            .equals(table.schema().findType(id)))) {
                 return false;
             }
         }
