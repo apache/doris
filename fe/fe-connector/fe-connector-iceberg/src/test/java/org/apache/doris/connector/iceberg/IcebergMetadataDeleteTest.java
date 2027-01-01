@@ -24,9 +24,11 @@ import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import com.google.common.collect.Iterables;
 import org.apache.iceberg.BaseTable;
@@ -414,6 +416,34 @@ public class IcebergMetadataDeleteTest {
 
         Assertions.assertFalse(deleted.isPresent());
         Assertions.assertEquals(snapshotBefore, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"LT,false", "LE,false", "LT,true"})
+    public void v1RangeDeleteRespectsNullIdentityPartition(ConnectorComparison.Operator op, boolean includeNull)
+            throws IOException {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            Schema schema = new Schema(Types.NestedField.optional(1, "p", Types.IntegerType.get()));
+            PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+            Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+            String nullPath = "memory:///data/null.parquet";
+            DataFile nullFile = DataFiles.builder(spec).withPath(nullPath).withFileSizeInBytes(1024)
+                    .withPartition(new PartitionData(spec.partitionType())).withRecordCount(2)
+                    .withFormat(FileFormat.PARQUET).build();
+            // A shared manifest forces Iceberg to evaluate the predicate against the NULL partition too.
+            table.newAppend().appendFile(nullFile)
+                    .appendFile(partitionedDataFile(spec, "memory:///data/one.parquet", 1L, "p=1")).commit();
+            Assertions.assertEquals(1, table.currentSnapshot().dataManifests(table.io()).size());
+            ConnectorColumnRef column = new ConnectorColumnRef("p", ConnectorType.of("INT"));
+            ConnectorExpression predicate = new ConnectorComparison(op, column, ConnectorLiteral.ofInt(2));
+            if (includeNull) {
+                predicate = new ConnectorOr(List.of(predicate, new ConnectorIsNull(column, false)));
+            }
+            OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(predicate),
+                    null, () -> false);
+            Assertions.assertEquals(OptionalLong.of(includeNull ? 3L : 1L), deleted);
+            Assertions.assertEquals(includeNull ? List.of() : List.of(nullPath), dataFilePaths(reload(catalog)));
+        }
     }
 
     @Test

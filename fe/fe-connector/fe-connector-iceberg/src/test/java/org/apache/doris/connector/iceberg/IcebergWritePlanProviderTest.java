@@ -111,7 +111,7 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -1155,10 +1155,16 @@ public class IcebergWritePlanProviderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {IcebergCatalogProperties.TYPE_REST, IcebergCatalogProperties.TYPE_HADOOP})
-    public void uuidlessV1WriteFailsBeforeOpeningTransaction(String flavor) {
-        MutableMetadataOperations operations = new MutableMetadataOperations(
-                v1Metadata("memory:///v1_table/metadata/v1.metadata.json", 1234L, null, 0L));
+    @CsvSource({"rest,false", "hadoop,false", "rest,true", "hadoop,true"})
+    public void uuidlessV1WriteFailsBeforeStaging(String flavor, boolean loseUuidOnRefresh) {
+        TableMetadata legacy = v1Metadata("memory:///v1_table/metadata/v1.metadata.json", 1234L, null, 0L);
+        MutableMetadataOperations operations = new MutableMetadataOperations(legacy);
+        if (loseUuidOnRefresh) {
+            // Opening the SDK transaction refreshes the table after the initial UUID check.
+            operations.metadata = legacy.withUUID();
+            operations.onRefresh = legacy;
+            Assertions.assertNotNull(operations.current().uuid());
+        }
         Table table = new BaseTable(operations, "db1.v1_table");
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = table;
@@ -1172,6 +1178,7 @@ public class IcebergWritePlanProviderTest {
                                 Optional.empty())));
         Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
         Assertions.assertNull(transaction.getTransaction());
+        Assertions.assertSame(legacy, operations.current());
         Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(
                 table, IcebergCatalogProperties.TYPE_HMS));
         operations.metadata = operations.metadata.withUUID();
@@ -3606,6 +3613,7 @@ public class IcebergWritePlanProviderTest {
     /** Table operations over replaceable metadata, so a test can advance or replace a table without a catalog. */
     private static final class MutableMetadataOperations implements TableOperations {
         private TableMetadata metadata;
+        private TableMetadata onRefresh;
 
         MutableMetadataOperations(TableMetadata metadata) {
             this.metadata = metadata;
@@ -3618,6 +3626,9 @@ public class IcebergWritePlanProviderTest {
 
         @Override
         public TableMetadata refresh() {
+            if (onRefresh != null) {
+                metadata = onRefresh;
+            }
             return metadata;
         }
 

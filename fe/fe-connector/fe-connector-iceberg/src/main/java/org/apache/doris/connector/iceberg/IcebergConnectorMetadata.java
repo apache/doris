@@ -100,13 +100,16 @@ import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.StrictMetricsEvaluator;
+import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Type;
@@ -2543,6 +2546,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             LOG.info("Skipping metadata delete of {}: the table already carries delete files.", table.name());
             return OptionalLong.empty();
         }
+        if (formatV1) {
+            deleteExpr = guardV1RangeNulls(deleteExpr);
+        }
         if (!matchesWholeFilesOnly(scanTable, deleteExpr, formatV1) || isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
         }
@@ -2652,6 +2658,28 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             combined = combined == null ? converted : Expressions.and(combined, converted);
         }
         return combined;
+    }
+
+    private static Expression guardV1RangeNulls(Expression expression) {
+        // Iceberg orders NULL identity partitions before a range bound. Guard the comparison itself
+        // so it cannot match NULL, while a separate OR ... IS NULL branch can still select that file.
+        if (expression instanceof And) {
+            And and = (And) expression;
+            return Expressions.and(guardV1RangeNulls(and.left()), guardV1RangeNulls(and.right()));
+        }
+        if (expression instanceof Or) {
+            Or or = (Or) expression;
+            return Expressions.or(guardV1RangeNulls(or.left()), guardV1RangeNulls(or.right()));
+        }
+        switch (expression.op()) {
+            case LT:
+            case LT_EQ:
+            case GT:
+            case GT_EQ:
+                return Expressions.and(Expressions.notNull(((UnboundPredicate<?>) expression).ref()), expression);
+            default:
+                return expression;
+        }
     }
 
     private static boolean referencesTemporalColumn(Schema schema, ConnectorExpression expression) {
