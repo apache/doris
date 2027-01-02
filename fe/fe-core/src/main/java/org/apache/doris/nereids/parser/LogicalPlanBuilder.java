@@ -3244,21 +3244,15 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             if (ctx.identifierOrText() == null) {
                 if (expression instanceof NamedExpression) {
                     return (NamedExpression) expression;
-                } else {
-                    int start = ctx.expression().start.getStartIndex();
-                    int stop = ctx.expression().stop.getStopIndex();
-                    String alias = ctx.start.getInputStream()
-                            .getText(new org.antlr.v4.runtime.misc.Interval(start, stop));
-                    if (expression instanceof Literal) {
-                        if (expression instanceof StringLikeLiteral) {
-                            alias = LogicalPlanBuilderAssistant.getStringLiteralAlias((
-                                    (StringLikeLiteral) expression).getStringValue());
-                        }
-                        return new Alias(expression, alias, true);
-                    } else {
-                        return new UnboundAlias(expression, alias, true);
-                    }
                 }
+                String alias = expression instanceof StringLikeLiteral
+                        ? LogicalPlanBuilderAssistant.getStringLiteralAlias(
+                                ((StringLikeLiteral) expression).getStringValue())
+                        : getOriginSql(ctx.expression());
+                if (expression instanceof Literal) {
+                    return new Alias(expression, alias, true);
+                }
+                return new UnboundAlias(expression, alias, true);
             }
             String alias = visitIdentifierOrText(ctx.identifierOrText());
             if (expression instanceof Literal) {
