@@ -20,8 +20,8 @@ package org.apache.doris.statistics.repository;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -35,13 +35,11 @@ import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.Maps;
-import org.apache.commons.collections4.CollectionUtils;
+import com.google.common.collect.Lists;
 import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -58,14 +56,15 @@ public class StatisticsCleaner extends MasterDaemon {
 
     private static final Logger LOG = LogManager.getLogger(StatisticsCleaner.class);
 
+    // A DELETE with more values than expr_children_limit is rejected, so stay far below it. Don't use
+    // max_allowed_in_element_num_of_delete here: a user can set it higher than that.
+    private static final int DELETE_BATCH_SIZE = 1024;
+
     private OlapTable colStatsTbl;
     private OlapTable partitionColStatsTbl;
 
     private Map<Long, CatalogIf<? extends DatabaseIf<? extends TableIf>>> idToCatalog;
-    private Map<Long, DatabaseIf<? extends TableIf>> idToDb;
-    private Map<Long, TableIf> idToTbl;
-
-    private Map<Long, MaterializedIndexMeta> idToMVIdx;
+    private InternalCatalog internalCatalog;
 
     public StatisticsCleaner() {
         super("Statistics Table Cleaner",
@@ -91,19 +90,19 @@ public class StatisticsCleaner extends MasterDaemon {
         } finally {
             colStatsTbl = null;
             idToCatalog = null;
-            idToDb = null;
-            idToTbl = null;
-            idToMVIdx = null;
+            internalCatalog = null;
         }
     }
 
     private void clearStats(OlapTable statsTbl, boolean isTableColumnStats) {
         ExpiredStats expiredStats;
+        boolean deleted;
         do {
             expiredStats = new ExpiredStats();
             findExpiredStats(statsTbl, expiredStats, 0, isTableColumnStats);
-            deleteExpiredStats(expiredStats, statsTbl.getName(), isTableColumnStats);
-        } while (expiredStats.isFull());
+            // Each round starts at the first row, so without a deletion the next one would find the same rows.
+            deleted = deleteExpiredStats(expiredStats, statsTbl.getName(), isTableColumnStats);
+        } while (deleted && expiredStats.isFull());
     }
 
     private void clearTableStats() {
@@ -214,87 +213,54 @@ public class StatisticsCleaner extends MasterDaemon {
         }
 
         idToCatalog = Env.getCurrentEnv().getCatalogMgr().getIdToCatalog();
-        idToDb = constructDbMap();
-        idToTbl = constructTblMap();
-        idToMVIdx = constructIdxMap();
+        internalCatalog = Env.getCurrentInternalCatalog();
         return true;
     }
 
-    private Map<Long, DatabaseIf<? extends TableIf>> constructDbMap() {
-        Map<Long, DatabaseIf<? extends TableIf>> idToDb = Maps.newHashMap();
-        Collection<DatabaseIf<? extends TableIf>> internalDBs = Env.getCurrentEnv().getInternalCatalog().getAllDbs();
-        for (DatabaseIf<? extends TableIf> db : internalDBs) {
-            idToDb.put(db.getId(), db);
-        }
-        return idToDb;
-    }
-
-    private Map<Long, TableIf> constructTblMap() {
-        Map<Long, TableIf> idToTbl = new HashMap<>();
-        for (DatabaseIf<? extends TableIf> db : idToDb.values()) {
-            for (TableIf tbl : db.getTables()) {
-                idToTbl.put(tbl.getId(), tbl);
-            }
-        }
-        return idToTbl;
-    }
-
-    private Map<Long, MaterializedIndexMeta> constructIdxMap() {
-        Map<Long, MaterializedIndexMeta> idToMVIdx = new HashMap<>();
-        for (TableIf t : idToTbl.values()) {
-            if (t instanceof OlapTable) {
-                OlapTable olapTable = (OlapTable) t;
-                olapTable.getCopyOfIndexIdToMeta()
-                        .entrySet()
-                        .stream()
-                        .filter(idx -> idx.getValue().getDefineStmt() != null)
-                        .forEach(e -> idToMVIdx.put(e.getKey(), e.getValue()));
-            }
-        }
-        return idToMVIdx;
-    }
-
-    private void deleteExpiredStats(ExpiredStats expiredStats, String tblName, boolean isTableColumnStats) {
-        doDelete("catalog_id", expiredStats.expiredCatalog.stream()
+    private boolean deleteExpiredStats(ExpiredStats expiredStats, String tblName, boolean isTableColumnStats) {
+        boolean deleted = doDelete("catalog_id", expiredStats.expiredCatalog.stream()
                         .map(String::valueOf).collect(Collectors.toList()),
                 FeConstants.INTERNAL_DB_NAME + "." + tblName);
-        doDelete("db_id", expiredStats.expiredDatabase.stream()
+        deleted |= doDelete("db_id", expiredStats.expiredDatabase.stream()
                         .map(String::valueOf).collect(Collectors.toList()),
                 FeConstants.INTERNAL_DB_NAME + "." + tblName);
-        doDelete("tbl_id", expiredStats.expiredTable.stream()
+        deleted |= doDelete("tbl_id", expiredStats.expiredTable.stream()
                         .map(String::valueOf).collect(Collectors.toList()),
                 FeConstants.INTERNAL_DB_NAME + "." + tblName);
-        doDelete("idx_id", expiredStats.expiredIdxId.stream()
+        deleted |= doDelete("idx_id", expiredStats.expiredIdxId.stream()
                         .map(String::valueOf).collect(Collectors.toList()),
                 FeConstants.INTERNAL_DB_NAME + "." + tblName);
         // Partition level column stats doesn't need to do the following deletion.
         // 1. For invalid part id, do it in next analyze
         // 2. Partition stats table doesn't have id column.
         if (isTableColumnStats) {
-            doDelete("part_id", expiredStats.expiredPartitionId.stream()
+            deleted |= doDelete("part_id", expiredStats.expiredPartitionId.stream()
                     .map(String::valueOf).collect(Collectors.toList()),
                     FeConstants.INTERNAL_DB_NAME + "." + tblName);
-            doDelete("id", expiredStats.ids.stream()
+            deleted |= doDelete("id", expiredStats.ids.stream()
                     .map(String::valueOf).collect(Collectors.toList()),
                     FeConstants.INTERNAL_DB_NAME + "." + tblName);
         }
+        return deleted;
     }
 
-    private void doDelete(String colName, List<String> pred, String tblName) {
+    private boolean doDelete(String colName, List<String> pred, String tblName) {
         String deleteTemplate = "DELETE FROM " + tblName + " WHERE ${left} IN (${right})";
-        if (CollectionUtils.isEmpty(pred)) {
-            return;
+        boolean deleted = false;
+        for (List<String> values : Lists.partition(pred, DELETE_BATCH_SIZE)) {
+            String right = values.stream().map(s -> "'" + s + "'").collect(Collectors.joining(","));
+            Map<String, String> params = new HashMap<>();
+            params.put("left", colName);
+            params.put("right", right);
+            String sql = new StringSubstitutor(params).replace(deleteTemplate);
+            try {
+                StatisticsUtil.execUpdate(sql);
+                deleted = true;
+            } catch (Exception e) {
+                LOG.warn("Failed to delete expired stats!", e);
+            }
         }
-        String right = pred.stream().map(s -> "'" + s + "'").collect(Collectors.joining(","));
-        Map<String, String> params = new HashMap<>();
-        params.put("left", colName);
-        params.put("right", right);
-        String sql = new StringSubstitutor(params).replace(deleteTemplate);
-        try {
-            StatisticsUtil.execUpdate(sql);
-        } catch (Exception e) {
-            LOG.warn("Failed to delete expired stats!", e);
-        }
+        return deleted;
     }
 
     protected long findExpiredStats(OlapTable statsTbl, ExpiredStats expiredStats,
@@ -328,24 +294,28 @@ public class StatisticsCleaner extends MasterDaemon {
                     if (catalogId != InternalCatalog.INTERNAL_CATALOG_ID) {
                         continue;
                     }
-                    long dbId = statsId.dbId;
-                    if (!idToDb.containsKey(dbId)) {
-                        expiredStats.expiredDatabase.add(dbId);
+                    // Ask the catalog now. A copy made at the start does not know what was created since.
+                    Database db = internalCatalog.getDbNullable(statsId.dbId);
+                    if (db == null) {
+                        expiredStats.expiredDatabase.add(statsId.dbId);
                         continue;
                     }
-                    long tblId = statsId.tblId;
-                    if (!idToTbl.containsKey(tblId)) {
-                        expiredStats.expiredTable.add(tblId);
+                    Table t = db.getTableNullable(statsId.tblId);
+                    if (t == null) {
+                        expiredStats.expiredTable.add(statsId.tblId);
                         continue;
                     }
-
                     long idxId = statsId.idxId;
-                    if (idxId != -1 && !idToMVIdx.containsKey(idxId)) {
+                    if (idxId != -1
+                            && (!(t instanceof OlapTable) || ((OlapTable) t).getIndexMetaByIndexId(idxId) == null)) {
                         expiredStats.expiredIdxId.add(idxId);
                         continue;
                     }
+                    // Nothing is deleted from partition_statistics by column or partition.
+                    if (!isTableColumnStats) {
+                        continue;
+                    }
 
-                    TableIf t = idToTbl.get(tblId);
                     String colId = statsId.colId;
                     if (!StatisticsUtil.isMvColumn(t, colId) && t.getColumn(colId) == null) {
                         expiredStats.ids.add(id);

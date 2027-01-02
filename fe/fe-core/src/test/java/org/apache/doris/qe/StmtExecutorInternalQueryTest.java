@@ -179,10 +179,13 @@ public class StmtExecutorInternalQueryTest {
         StmtExecutor executor = new StmtExecutor(ctx, "select k from t");
         try (MockedStatic<EnvFactory> factories = Mockito.mockStatic(EnvFactory.class);
                 MockedConstruction<NereidsPlanner> planners = Mockito.mockConstruction(NereidsPlanner.class,
-                        (planner, context) -> Mockito.doAnswer(plan -> {
-                            plan.getArgument(0, LogicalPlanAdapter.class).setColLabels(Lists.newArrayList("k"));
-                            return null;
-                        }).when(planner).plan(Mockito.any(StatementBase.class), Mockito.any(TQueryOptions.class)))) {
+                        (planner, context) -> {
+                            Mockito.when(planner.getStatementContext()).thenReturn(ctx.getStatementContext());
+                            Mockito.doAnswer(plan -> {
+                                plan.getArgument(0, LogicalPlanAdapter.class).setColLabels(Lists.newArrayList("k"));
+                                return null;
+                            }).when(planner).plan(Mockito.any(StatementBase.class), Mockito.any(TQueryOptions.class));
+                        })) {
             factories.when(EnvFactory::getInstance).thenReturn(factory);
             List<String> values = executor.executeInternalQuery().stream()
                     .map(row -> row.get(0)).collect(Collectors.toList());
