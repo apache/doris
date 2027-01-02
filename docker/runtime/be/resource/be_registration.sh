@@ -51,9 +51,11 @@ show_membership() {
         mysql_opts+=(--ssl-mode=VERIFY_CA --tls-version=TLSv1.2 --ssl-ca="${TLS_CA_CERTIFICATE_PATH}"
             --ssl-cert="${TLS_CERTIFICATE_PATH}" --ssl-key="${TLS_PRIVATE_KEY_PATH}")
     fi
-    local attempt
-    for attempt in 1 2 3; do
-        if result=$(timeout 15 mysql -uroot "${mysql_opts[@]}" 2>&1); then
+    local attempt status deadline=$((SECONDS + PROBE_TIMEOUT))
+    for ((attempt = 1; ; attempt++)); do
+        status=0
+        result=$(timeout 15 mysql -uroot "${mysql_opts[@]}" 2>&1) || status=$?
+        if (( status == 0 )); then
             printf '%s\n' "${result}"
             return 0
         fi
@@ -66,28 +68,36 @@ show_membership() {
                     return 0
                 fi ;;
             *'ERROR 1045 (28000)'*|*'ERROR 1820 (HY000)'*)
-                if result=$(management_mysql "${mysql_opts[@]}" 2>&1); then
+                status=0
+                result=$(management_mysql "${mysql_opts[@]}" 2>&1) || status=$?
+                if (( status == 0 )); then
                     printf '%s\n' "${result}"
                     return 0
                 fi ;;
             *) : ;;
         esac
-        # A follower may lose its connection to the master when forwarding
-        # SHOW after a restart. Retry only read-only discovery queries.
-        case "${result}" in
-            *'ERROR 1105 ('*|*'ERROR 2006 ('*|*'ERROR 2013 ('*)
-                if (( attempt < 3 )); then
+        # Without a master, an FE refuses SHOW, or tries to forward it until
+        # timeout stops the client with status 124. A follower may also lose
+        # its connection to a restarted master. Keep asking: each exit of the
+        # container delays its next start, up to five minutes. Retry only
+        # read-only discovery queries.
+        case "${status} ${result}" in
+            '124 '*|*'ERROR 1105 ('*|*'ERROR 200'[2356]' ('*|*'ERROR 2013 ('*)
+                if (( SECONDS < deadline )); then
                     log_stderr "[info] Retrying membership query on ${host}."
                     sleep "${PROBE_INTERVAL}"
                     continue
                 fi ;;
-            *) break ;;
+            *) : ;;
         esac
+        break
     done
     # Never feed client diagnostics into the membership parser. Only log the
     # error number, since client option errors can contain credential values.
     if [[ ${result} =~ ERROR[[:space:]]+([0-9]+) ]]; then
         log_stderr "[error] Membership query on ${host} failed with MySQL error ${BASH_REMATCH[1]}."
+    elif (( status == 124 )); then
+        log_stderr "[error] Membership query on ${host} got no answer."
     fi
     if [[ ${result} == *'ERROR 1045 (28000)'* || ${result} == *'ERROR 1820 (HY000)'* ]]; then
         log_stderr "[error] Check the management credentials. For a new cluster, initialize root on FE-0 before registering nodes."
@@ -95,6 +105,18 @@ show_membership() {
         log_stderr "[error] Check FE availability, the MySQL client, TLS settings and membership permissions on ${host}."
     fi
     return 1
+}
+
+# A node can be registered although SHOW BACKENDS does not list it yet, for
+# example if its container restarted right after ADD. The caller then waits
+# for the node to be listed, as it does after an accepted ADD.
+already_registered() {
+    case "$1" in
+        *'Same backend already exists'*|*'compute node endpoint has been added'*)
+            log_stderr "[info] This node is already registered. Waiting for SHOW BACKENDS to list it."
+            return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 show_frontends() {

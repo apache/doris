@@ -154,6 +154,74 @@ for role in fe be; do
     done
 done
 
+# Without a master, every FE refuses SHOW. An FE that restarts also breaks or
+# refuses connections. Starting nodes must wait for the election, but a
+# rejected login or an FE that never gets a master must still end the wait.
+for role in fe be; do
+    for script in "$runtime/$role/resource/"*entrypoint.sh; do
+        (
+            load_entrypoint "$script"
+            # Time passes with each sleep, so the real limits apply at once.
+            sleep() { SECONDS=$((SECONDS + $1)); }
+            # Each call takes the next reply. The last one is repeated.
+            mysql() {
+                local reply
+                echo call >> "$work/calls"
+                reply=$(sed -n "$(($(wc -l < "$work/calls")))p" "$work/replies")
+                [[ -n "$reply" ]] || reply=$(tail -n 1 "$work/replies")
+                # An FE that looks for its master does not answer before the timeout.
+                [[ "$reply" != hanging ]] || return 124
+                echo "$reply"
+                [[ "$reply" != ERROR* ]]
+            }
+            # run <function> <reply>... sets output and calls.
+            run() {
+                local function=$1
+                shift
+                : > "$work/calls"
+                printf '%s\n' "$@" > "$work/replies"
+                output=$("$function" fe 2> "$work/log") || output=failed
+                calls=$(($(wc -l < "$work/calls")))
+                echo "$function in ${script##*/}: '$output' after $calls calls. First reply: $1"
+            }
+            no_master='ERROR 1105 (HY000): Node catalog is not ready'
+            lost='ERROR 2013 (HY000): Lost connection to MySQL server during query'
+            refused='ERROR 2003 (HY000): Cannot connect'
+            denied='ERROR 1045 (28000): Access denied'
+            run show_frontends "$no_master" "$no_master" hanging hanging "$lost" "$refused" "$no_master" fe-0
+            [[ "$output" == fe-0 && "$calls" -eq 8 ]]
+            run show_frontends "$no_master"
+            [[ "$output" == failed && "$calls" -gt 20 ]]
+            grep -q 'failed with MySQL error 1105' "$work/log"
+            run show_frontends hanging
+            [[ "$output" == failed && "$calls" -gt 20 ]]
+            grep -q 'got no answer' "$work/log"
+            # Only an unreachable first probe can mean that there is no cluster yet.
+            run show_frontends "$refused"
+            [[ "$output" == '' && "$calls" -eq 1 ]]
+            run show_frontends "$no_master" "$refused"
+            [[ "$output" == failed && "$calls" -gt 20 ]]
+            # Once without a password and once with the management login.
+            run show_frontends "$denied"
+            [[ "$output" == failed && "$calls" -eq 2 ]]
+            # With a password, the first attempt is always rejected.
+            run show_frontends "$denied" hanging "$denied" "$no_master" "$denied" fe-0
+            [[ "$output" == fe-0 && "$calls" -eq 6 ]]
+            [[ "$role" == be ]] || exit 0
+            # A container that restarts right after its ADD may not be listed yet.
+            # It waits for the list like after an accepted ADD.
+            for add in add_self_as_backend_with_tls add_self_as_backend_with_no_tls; do
+                run "$add" 'ERROR 1105 (HY000): Same backend already exists[be-0:9050]'
+                [[ "$output" == '' ]]
+                run "$add" 'ERROR 1105 (HY000): compute node endpoint has been added, registered be node=be-0'
+                [[ "$output" == '' ]]
+                run "$add" "$no_master"
+                [[ "$output" == failed && "$calls" -eq 1 ]]
+            done
+        )
+    done
+done
+
 # Use the real no-metadata startup sequence, with immediate discovery timeouts.
 # The leader is unreachable for a fresh cluster and reachable with rejected
 # credentials when an existing cluster must not be replaced.
