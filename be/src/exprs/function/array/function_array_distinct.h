@@ -48,6 +48,7 @@
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exec/common/hash_table/hash.h"
+#include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exprs/function/function.h"
 #include "util/simd/bits.h"
 
@@ -149,7 +150,7 @@ private:
         auto& dest_data_concrete = reinterpret_cast<ColumnType&>(dest_column);
         PaddedPODArray<NestType>& dest_datas = dest_data_concrete.get_data();
 
-        using Set = phmap::flat_hash_set<ElementNativeType, DefaultHash<ElementNativeType>>;
+        using Set = flat_hash_set<ElementNativeType, DefaultHash<ElementNativeType>>;
         Set set;
 
         size_t prev_src_offset = 0;

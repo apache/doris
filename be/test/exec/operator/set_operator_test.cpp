@@ -18,10 +18,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "core/block/block.h"
+#include "core/data_type/data_type_number.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/operator/set_probe_sink_operator.h"
 #include "exec/operator/set_sink_operator.h"
@@ -58,6 +61,16 @@ struct SetOperatorTest : public ::testing::Test {
                 states.push_back(std::make_shared<MockRuntimeState>());
             }
         }
+    }
+
+    void init_nullable_int64(int children) {
+        DataTypes types {std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt64>())};
+        init_op(children, types);
+        sink_op->_child_exprs = MockSlotRef::create_mock_contexts(types);
+        for (auto& probe : probe_sink_ops) {
+            probe->_child_exprs = MockSlotRef::create_mock_contexts(types);
+        }
+        init_local_state();
     }
 
     void init_local_state() {
@@ -602,6 +615,93 @@ TEST_F(IntersectOperatorTest, test_extract_probe_column) {
         std::cout << block.dump_data() << std::endl;
         EXPECT_EQ(block.rows(), 1);
     }
+}
+
+TEST_F(IntersectOperatorTest, FloatingKeysMatchWithoutRewritingBuildRows) {
+    DataTypes types {std::make_shared<DataTypeFloat64>()};
+    init_op(3, types);
+    sink_op->_child_exprs = MockSlotRef::create_mock_contexts(types);
+    for (auto& probe : probe_sink_ops) {
+        probe->_child_exprs = MockSlotRef::create_mock_contexts(types);
+    }
+    init_local_state();
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto build = ColumnHelper::create_block<DataTypeFloat64>({-0.0, -nan, 0.0, nan, 1.0});
+    ASSERT_TRUE(sink_op->sink(state.get(), &build, true));
+    EXPECT_EQ(shared_state->get_hash_table_size(), 3);
+    for (size_t i = 0; i < probe_sink_ops.size(); ++i) {
+        auto probe = ColumnHelper::create_block<DataTypeFloat64>({nan, 0.0, nan});
+        ASSERT_TRUE(probe_sink_ops[i]->sink(states[i].get(), &probe, true));
+    }
+
+    Block result;
+    bool eos = false;
+    ASSERT_TRUE(source_op->get_block(state.get(), &result, &eos));
+    ASSERT_EQ(result.rows(), 2);
+    const auto& column = *result.get_by_position(0).column;
+    const auto first = column[0].get<TYPE_DOUBLE>();
+    const auto second = column[1].get<TYPE_DOUBLE>();
+    EXPECT_TRUE(std::signbit(first));
+    EXPECT_TRUE(std::signbit(second));
+    EXPECT_NE(std::isnan(first), std::isnan(second));
+}
+
+TEST_F(IntersectOperatorTest, RefreshClearsMatchesAfterShrinkingAndReusingTable) {
+    ASSERT_NO_FATAL_FAILURE(init_nullable_int64(4));
+    auto build = ColumnHelper::create_nullable_block<DataTypeInt64>({0, 1, 2, 3},
+                                                                    {true, false, false, false});
+    ASSERT_TRUE(sink_op->sink(state.get(), &build, true));
+
+    // Drop 1 on the first probe. The second matches every surviving key, so
+    // it keeps the table. Both refreshes must reset the NULL and ordinary slots.
+    for (size_t i = 0; i < 2; ++i) {
+        auto probe =
+                ColumnHelper::create_nullable_block<DataTypeInt64>({9, 2, 3}, {true, false, false});
+        ASSERT_TRUE(probe_sink_ops[i]->sink(states[i].get(), &probe, true));
+        ASSERT_EQ(3, shared_state->get_hash_table_size());
+        EXPECT_EQ(3, probe_sink_local_state[i]->_valid_element_in_hash_table->value());
+        EXPECT_EQ(0, shared_state->valid_element_in_hash_tbl);
+    }
+    auto last = ColumnHelper::create_nullable_block<DataTypeInt64>({2}, {false});
+    ASSERT_TRUE(probe_sink_ops[2]->sink(states[2].get(), &last, true));
+
+    Block result;
+    bool eos = false;
+    ASSERT_TRUE(source_op->get_block(state.get(), &result, &eos));
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(ColumnHelper::block_equal_with_sort(
+            result, ColumnHelper::create_nullable_block<DataTypeInt64>({2}, {false})));
+}
+
+TEST_F(ExceptOperatorTest, ShrinkKeepsUnmatchedNullForNextChild) {
+    ASSERT_NO_FATAL_FAILURE(init_nullable_int64(4));
+    auto build = ColumnHelper::create_nullable_block<DataTypeInt64>(
+            {0, 1, 2, 3, 4, 5, 6, 7, 8},
+            {true, false, false, false, false, false, false, false, false});
+    ASSERT_TRUE(sink_op->sink(state.get(), &build, true));
+
+    // Keep the first table and its marks. The next child repeats 4 and removes
+    // three more keys, leaving two of nine below the one-quarter threshold.
+    auto first = ColumnHelper::create_nullable_block<DataTypeInt64>({1, 2, 3, 4},
+                                                                    {false, false, false, false});
+    ASSERT_TRUE(probe_sink_ops[0]->sink(states[0].get(), &first, true));
+    EXPECT_EQ(9, shared_state->get_hash_table_size());
+    EXPECT_EQ(5, probe_sink_local_state[0]->_valid_element_in_hash_table->value());
+    auto second = ColumnHelper::create_nullable_block<DataTypeInt64>({4, 5, 6, 7},
+                                                                     {false, false, false, false});
+    ASSERT_TRUE(probe_sink_ops[1]->sink(states[1].get(), &second, true));
+    EXPECT_EQ(2, probe_sink_local_state[1]->_valid_element_in_hash_table->value());
+    ASSERT_EQ(2, shared_state->get_hash_table_size());
+    auto last = ColumnHelper::create_nullable_block<DataTypeInt64>({8}, {false});
+    ASSERT_TRUE(probe_sink_ops[2]->sink(states[2].get(), &last, true));
+
+    Block result;
+    bool eos = false;
+    ASSERT_TRUE(source_op->get_block(state.get(), &result, &eos));
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(ColumnHelper::block_equal_with_sort(
+            result, ColumnHelper::create_nullable_block<DataTypeInt64>({0}, {true})));
 }
 
 TEST_F(IntersectOperatorTest, test_refresh_hash_table) {

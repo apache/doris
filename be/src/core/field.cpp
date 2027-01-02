@@ -1235,3 +1235,16 @@ DECLARE_FUNCTION(TYPE_UINT32)
 DECLARE_FUNCTION(TYPE_UINT64)
 #undef DECLARE_FUNCTION
 } // namespace doris
+
+size_t std::hash<doris::Field>::operator()(const doris::Field& field) const {
+    switch (field.get_type()) {
+    case doris::TYPE_NULL:
+        return 0;
+    case doris::TYPE_FLOAT:
+        return doris::NormalizedFloatHash<float> {}(field.get<doris::TYPE_FLOAT>());
+    case doris::TYPE_DOUBLE:
+        return doris::NormalizedFloatHash<double> {}(field.get<doris::TYPE_DOUBLE>());
+    default:
+        return std::hash<std::string_view> {}(field.as_string_view());
+    }
+}

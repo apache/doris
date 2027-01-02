@@ -172,7 +172,11 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
                     NamedExpression output = intersect.getOutput().get(j);
                     replaceMap.put(intersect.getRegularChildOutput(i).get(j), output);
                 }
-                predicates.addAll(ExpressionUtils.replace(childFilters, replaceMap));
+                for (Expression predicate : ExpressionUtils.replace(childFilters, replaceMap)) {
+                    if (ExpressionUtils.preservesGroupingEquality(predicate)) {
+                        predicates.add(predicate);
+                    }
+                }
             }
             return getAvailableExpressions(ImmutableSet.copyOf(predicates), intersect);
         });
@@ -338,9 +342,13 @@ public class PullUpPredicates extends PlanVisitor<ImmutableSet<Expression>, Void
                             k -> new ArrayList<>()).add(output.toSlot());
                 }
             }
-            Set<Expression> pullPredicates = new LinkedHashSet<>(childPredicates);
+            Set<Expression> pullPredicates = new LinkedHashSet<>();
             boolean isScalar = aggregate.getGroupByExpressions().isEmpty();
             for (Expression childPredicate : childPredicates) {
+                if (!ExpressionUtils.preservesGroupingEquality(childPredicate)) {
+                    continue;
+                }
+                pullPredicates.add(childPredicate);
                 if (childPredicate instanceof ComparisonPredicate) {
                     ComparisonPredicate cmp = (ComparisonPredicate) childPredicate;
                     if (cmp.left() instanceof SlotReference && cmp.right() instanceof Literal

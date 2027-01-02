@@ -19,6 +19,8 @@
 
 #include <parallel_hashmap/phmap.h> // IWYU pragma: export
 
+#include <type_traits>
+
 #include "common/compare.h"
 #include "core/allocator.h"
 #include "core/allocator_fwd.h"
@@ -45,12 +47,18 @@ public:
     friend bool operator==(const Allocator_&, const Allocator_&) { return true; }
 };
 
+// Bind normalization to equality, including when a caller selects a different hash.
+template <typename T, typename Hash, typename Eq>
+using HashForEqualTo =
+        std::conditional_t<std::is_floating_point_v<T> && std::is_same_v<Eq, EqualTo<T>>,
+                           NormalizedFloatHash<T, Hash>, Hash>;
+
 template <typename K, typename V, typename Hash = phmap::Hash<K>, typename Eq = doris::EqualTo<K>,
           typename Alloc = Allocator_<phmap::Pair<const K, V>>>
-using flat_hash_map = phmap::flat_hash_map<K, V, Hash, Eq, Alloc>;
+using flat_hash_map = phmap::flat_hash_map<K, V, HashForEqualTo<K, Hash, Eq>, Eq, Alloc>;
 
 template <typename K, typename Hash = phmap::Hash<K>, typename Eq = doris::EqualTo<K>,
           typename Alloc = Allocator_<K>>
-using flat_hash_set = phmap::flat_hash_set<K, Hash, Eq, Alloc>;
+using flat_hash_set = phmap::flat_hash_set<K, HashForEqualTo<K, Hash, Eq>, Eq, Alloc>;
 
 } // namespace doris

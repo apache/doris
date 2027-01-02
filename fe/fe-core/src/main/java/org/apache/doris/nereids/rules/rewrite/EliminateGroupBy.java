@@ -138,6 +138,9 @@ public class EliminateGroupBy extends OneRewriteRuleFactory {
                     return null;
                 }
             } else {
+                if (!ne.getDataType().supportsValuePreservingGrouping()) {
+                    return null;
+                }
                 newOutput.add(ne);
             }
         }

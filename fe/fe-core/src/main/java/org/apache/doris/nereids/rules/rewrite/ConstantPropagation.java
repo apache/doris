@@ -213,6 +213,13 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         List<Expression> oldGroupByExprs = aggregate.getGroupByExpressions();
         List<Expression> newGroupByExprs = Lists.newArrayListWithExpectedSize(oldGroupByExprs.size());
         for (Expression expr : oldGroupByExprs) {
+            // A projected -0.0 is an exact input literal, but grouping emits +0.0.
+            // Keep this key and its output together through the aggregate.
+            Literal bound = childEqualTrait.second.get(expr);
+            if (expr instanceof Slot && bound != null && !ExpressionUtils.canInferSlotValue((Slot) expr, bound)) {
+                newGroupByExprs.add(expr);
+                continue;
+            }
             Expression newExpr
                     = replaceConstants(expr, false, rewriteContext, childEqualTrait.first, childEqualTrait.second);
             if (!newExpr.isConstant()) {
@@ -251,6 +258,13 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         for (NamedExpression expr : oldOutputExprs) {
             // ColumnPruning will also add all group by expression into output expressions
             // agg output need contains group by expression
+            Literal bound = childEqualTrait.second.get(expr);
+            if (expr instanceof Slot && newGroupByExprSet.contains(expr) && bound != null
+                    && !ExpressionUtils.canInferSlotValue((Slot) expr, bound)) {
+                newOutputExprs.add(expr);
+                projectBuilder.add(expr.toSlot());
+                continue;
+            }
             Expression replacedExpr = replaceConstants(expr, false, rewriteContext,
                     childEqualTrait.first, childEqualTrait.second);
             Expression newOutputExpr = newGroupByExprSet.contains(expr) ? expr : replacedExpr;
@@ -471,6 +485,13 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return replaceOrConstants((Or) expression, useInnerInfer, context, parentEqualSet, parentConstants);
         } else if (!parentConstants.isEmpty()
                 && expression.anyMatch(e -> e instanceof Slot && parentConstants.containsKey(e))) {
+            // A local equality may constrain a comparison (x = 0 AND x + 1 = 2)
+            // without fixing the sign observed by a sibling SIGNBIT(x).
+            if (!ExpressionUtils.preservesGroupingEquality(expression)
+                    && expression.getInputSlots().stream().anyMatch(slot -> parentConstants.containsKey(slot)
+                    && !ExpressionUtils.canInferSlotValue(slot, parentConstants.get(slot)))) {
+                return expression;
+            }
             Expression newExpr = ExpressionUtils.replaceIf(
                     expression, parentConstants, this::canReplaceExpression, true);
             if (!newExpr.equals(expression)) {

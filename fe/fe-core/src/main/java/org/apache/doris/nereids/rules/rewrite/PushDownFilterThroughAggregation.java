@@ -24,6 +24,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.PlanUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -70,7 +71,8 @@ public class PushDownFilterThroughAggregation extends OneRewriteRuleFactory {
                 //    e.g. 'select a, sum(a) from t group by a having a + random() >  10'
                 //    not equals 'select a, sum(a) from t where a + random() > 10 group by a'
                 if (!conjunct.containsVolatileOrNoneMovableExpression()
-                        && !conjunctSlots.isEmpty() && canPushDownSlots.containsAll(conjunctSlots)) {
+                        && !conjunctSlots.isEmpty() && canPushDownSlots.containsAll(conjunctSlots)
+                        && ExpressionUtils.preservesGroupingEquality(conjunct)) {
                     pushDownPredicates.add(conjunct);
                 } else {
                     filterPredicates.add(conjunct);

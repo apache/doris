@@ -160,7 +160,7 @@ TEST(AsofDenseGroupingTest, MatchesChainOrderAndSkipsGroupsWithOnlyNullTimes) {
     time_nulls.resize(rows, 0);
     std::vector<AsofIndexGroup<uint64_t>> groups;
     JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(rows, 8, true, 6);
+    table.prepare_build(JoinTableSize::for_build(rows, TJoinOp::ASOF_LEFT_OUTER_JOIN, 6), 8, true);
     table.init_asof_build(nullptr, false);
     const auto bytes = table.get_byte_size();
     table.build_asof_groups(
@@ -191,7 +191,7 @@ TEST(AsofDenseGroupingTest, NonNullableTimesPreserveReverseOrderAtThreshold) {
         buckets[row] = 1 + row % 3;
     }
     JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(rows, 8, false, 4);
+    table.prepare_build(JoinTableSize::for_build(rows, TJoinOp::ASOF_LEFT_INNER_JOIN, 4), 8, false);
     table.init_asof_build(nullptr, false);
     std::vector<AsofIndexGroup<int64_t>> groups;
     table.build_asof_groups(
@@ -217,7 +217,8 @@ TEST(AsofDirectGroupingTest, NonNullableTimesAndHighKeys) {
     const std::array<int64_t, 4> values {0, -20, 10, -10};
     std::vector<AsofIndexGroup<int64_t>> groups;
     JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, false, 4);
+    table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_INNER_JOIN, 4), 8,
+                        false);
     table.init_asof_build(keys.data(), false);
     const auto bytes = table.get_byte_size();
     table.build_asof_groups(
@@ -239,7 +240,8 @@ TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndSkipNullTimes) 
     // row 6 for key 31) are skipped without allocating empty groups or links.
     const std::array<uint32_t, 8> keys {0, 11, 21, 11, 21, 11, 31, 0};
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, true, 0);
+    table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_OUTER_JOIN, 0), 8,
+                        true);
     table.init_asof_build(keys.data(), false);
     const auto null_bucket = table.get_bucket_size();
     std::array<uint32_t, 8> buckets {0, 0, 0, 0, 0, 0, 0, null_bucket};
@@ -280,7 +282,8 @@ TEST(AsofHashedGroupingTest, AllNullTimesProduceNoGroups) {
         std::vector<uint8_t> time_nulls(rows, 1);
         std::vector<AsofIndexGroup<uint64_t>> groups;
         JoinHashTable<uint32_t, std::hash<uint32_t>, true> table;
-        table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(rows, 8, true, 4);
+        table.prepare_build(JoinTableSize::for_build(rows, TJoinOp::ASOF_LEFT_OUTER_JOIN, 4), 8,
+                            true);
         table.init_asof_build(nullptr, true);
         table.build_asof_groups(
                 buckets, time_nulls.data(), [](uint32_t) -> uint64_t { return 0; }, groups);
@@ -292,7 +295,8 @@ TEST(AsofHashedGroupingTest, AllNullTimesProduceNoGroups) {
     {
         const std::array<uint32_t, 5> keys {0, 11, 21, 0, 11};
         JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-        table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, true, 0);
+        table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_OUTER_JOIN, 0),
+                            8, true);
         table.init_asof_build(keys.data(), true);
         const auto null_bucket = table.get_bucket_size();
         std::array<uint32_t, 5> buckets {0, 0, 0, null_bucket, 1};
@@ -313,7 +317,8 @@ TEST(AsofHashedGroupingTest, PreservesFirstEncounterOrderOnCollisions) {
     const std::array<uint32_t, 6> keys {0, 11, 11, 21, 31, 11};
     std::array<uint32_t, 6> buckets {0, 0, 0, 0, 0, 0};
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, false, 0);
+    table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_INNER_JOIN, 0), 8,
+                        false);
     table.init_asof_build(keys.data(), false);
     std::vector<AsofIndexGroup<uint32_t>> groups;
     table.build_asof_groups(
@@ -345,7 +350,8 @@ TEST(AsofHashedGroupingTest, LastNullTimeKeepsPopulatedKeyAtHead) {
     const std::array<uint8_t, 8> time_nulls {1, 0, 0, 0, 0, 0, 0, 1};
     std::array<uint32_t, 8> buckets {};
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_OUTER_JOIN>(keys.size(), 8, false, 0);
+    table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_OUTER_JOIN, 0), 8,
+                        false);
     table.init_asof_build(keys.data(), false);
     std::vector<AsofIndexGroup<uint32_t>> groups;
     table.build_asof_groups(
@@ -375,7 +381,8 @@ TEST(AsofHashedGroupingTest, LinkGrowthStopsAtRealRowCount) {
     }
     auto buckets = keys;
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, false, 0);
+    table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_INNER_JOIN, 0), 8,
+                        false);
     table.init_asof_build(keys.data(), false);
     std::vector<AsofIndexGroup<uint32_t>> groups;
     table.build_asof_groups(
@@ -392,7 +399,8 @@ TEST(AsofHashedGroupingTest, LinkGrowthStopsAtRealRowCount) {
 TEST(AsofHashedGroupingTest, NullSafeBucketIsSeparateFromZero) {
     const std::array<uint32_t, 4> keys {};
     JoinHashTable<uint32_t, std::hash<uint32_t>, false> table;
-    table.prepare_build<TJoinOp::ASOF_LEFT_INNER_JOIN>(keys.size(), 8, true, 0);
+    table.prepare_build(JoinTableSize::for_build(keys.size(), TJoinOp::ASOF_LEFT_INNER_JOIN, 0), 8,
+                        true);
     table.init_asof_build(keys.data(), true);
     const auto null_bucket = table.get_bucket_size();
     std::array<uint32_t, 4> buckets {0, 0, null_bucket, null_bucket};

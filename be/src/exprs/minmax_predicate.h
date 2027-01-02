@@ -19,6 +19,9 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
+#include <cmath>
+#include <type_traits>
+
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/type_limit.h"
@@ -30,7 +33,8 @@ namespace doris {
 class MinMaxFuncBase : public FilterBase {
 public:
     MinMaxFuncBase(bool null_aware) : FilterBase(null_aware) {}
-    virtual void insert_fixed_len(const ColumnPtr& column, size_t start) = 0;
+    // False means that the input cannot be represented by a range. Discard the filter.
+    [[nodiscard]] virtual bool insert_fixed_len(const ColumnPtr& column, size_t start) = 0;
     virtual void* get_max() = 0;
     virtual void* get_min() = 0;
     // assign minmax data
@@ -51,20 +55,17 @@ public:
     MinMaxNumFunc(bool null_aware) : MinMaxFuncBase(null_aware) {}
     ~MinMaxNumFunc() override = default;
 
-    void insert_fixed_len(const ColumnPtr& column, size_t start) override {
+    bool insert_fixed_len(const ColumnPtr& column, size_t start) override {
         if (is_column_nullable(*column)) {
             const auto* nullable = assert_cast<const ColumnNullable*>(column.get());
             const auto& col = nullable->get_nested_column_ptr();
-            const auto& nullmap = nullable->get_null_map_data();
             if (nullable->has_null()) {
-                _update_batch(col, nullmap, start);
                 _contain_null = true;
-            } else {
-                _update_batch(col, start);
+                return _update_batch(col, nullable->get_null_map_data().data(), start);
             }
-        } else {
-            _update_batch(column, start);
+            return _update_batch(col, nullptr, start);
         }
+        return _update_batch(column, nullptr, start);
     }
 
     Status merge(MinMaxFuncBase* minmax_func) override {
@@ -142,52 +143,36 @@ private:
         }
     }
 
-    void _update_batch(const ColumnPtr& column, size_t start) {
+    bool _update_batch(const ColumnPtr& column, const uint8_t* nullmap, size_t start) {
         const auto size = column->size();
-        if constexpr (std::is_same_v<T, std::string>) {
+        if constexpr (IsStringValue) {
             if (column->is_column_string64()) {
-                _update_batch_string(assert_cast<const ColumnString64&>(*column), nullptr, start,
+                _update_batch_string(assert_cast<const ColumnString64&>(*column), nullmap, start,
                                      size);
             } else {
-                _update_batch_string(assert_cast<const ColumnString&>(*column), nullptr, start,
+                _update_batch_string(assert_cast<const ColumnString&>(*column), nullmap, start,
                                      size);
             }
         } else {
-            const T* data = (T*)column->get_raw_data().data;
-            for (size_t i = start; i < size; i++) {
+            const auto* data = reinterpret_cast<const T*>(column->get_raw_data().data);
+            for (size_t i = start; i < size; ++i) {
+                if (nullmap && nullmap[i]) {
+                    continue;
+                }
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(data[i])) {
+                        return false;
+                    }
+                }
                 if constexpr (NeedMin) {
-                    _min = std::min(_min, *(data + i));
+                    _min = std::min(_min, data[i]);
                 }
                 if constexpr (NeedMax) {
-                    _max = std::max(_max, *(data + i));
+                    _max = std::max(_max, data[i]);
                 }
             }
         }
-    }
-
-    void _update_batch(const ColumnPtr& column, const NullMap& nullmap, size_t start) {
-        const auto size = column->size();
-        if constexpr (std::is_same_v<T, std::string>) {
-            if (column->is_column_string64()) {
-                _update_batch_string(assert_cast<const ColumnString64&>(*column), nullmap.data(),
-                                     start, size);
-            } else {
-                _update_batch_string(assert_cast<const ColumnString&>(*column), nullmap.data(),
-                                     start, size);
-            }
-        } else {
-            const T* data = (T*)column->get_raw_data().data;
-            for (size_t i = start; i < size; i++) {
-                if (!nullmap[i]) {
-                    if constexpr (NeedMin) {
-                        _min = std::min(_min, *(data + i));
-                    }
-                    if constexpr (NeedMax) {
-                        _max = std::max(_max, *(data + i));
-                    }
-                }
-            }
-        }
+        return true;
     }
 
     T _max = type_limit<T>::min();

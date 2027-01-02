@@ -32,6 +32,8 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -152,6 +154,14 @@ public class RangeInference extends ExpressionVisitor<RangeInference.ValueDesc, 
                 && !right.isNullLiteral()
                 && (rightDataType.isNumericType() || rightDataType.isDateLikeType()
                 || rightDataType.isStringLikeType())) {
+            // Discrete predicates intersect hash sets, while ranges compare endpoints.
+            // Use the same zero for both without changing the input expression.
+            if (right instanceof DoubleLiteral && ((DoubleLiteral) right).getValue().equals(-0.0)) {
+                return Optional.of(new DoubleLiteral(0.0));
+            }
+            if (right instanceof FloatLiteral && ((FloatLiteral) right).getValue().equals(-0.0f)) {
+                return Optional.of(new FloatLiteral(0.0f));
+            }
             return Optional.of((ComparableLiteral) right);
         } else {
             return Optional.empty();

@@ -300,12 +300,14 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (checkedExpr.isPresent()) {
             return checkedExpr.get();
         }
-        if (equalTo.left() instanceof ComparableLiteral && equalTo.right() instanceof ComparableLiteral) {
-            return BooleanLiteral.of(((ComparableLiteral) equalTo.left())
-                    .compareTo((ComparableLiteral) equalTo.right()) == 0);
-        } else {
-            return BooleanLiteral.of(equalTo.left().equals(equalTo.right()));
+        return BooleanLiteral.of(equalNonNullLiterals(equalTo.left(), equalTo.right()));
+    }
+
+    private static boolean equalNonNullLiterals(Expression left, Expression right) {
+        if (left instanceof ComparableLiteral && right instanceof ComparableLiteral) {
+            return ((ComparableLiteral) left).compareTo((ComparableLiteral) right) == 0;
         }
+        return left.equals(right);
     }
 
     @Override
@@ -364,13 +366,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         if (l.isNullLiteral() && r.isNullLiteral()) {
             return BooleanLiteral.TRUE;
         } else if (!l.isNullLiteral() && !r.isNullLiteral()) {
-            if (nullSafeEqual.left() instanceof ComparableLiteral
-                    && nullSafeEqual.right() instanceof ComparableLiteral) {
-                return BooleanLiteral.of(((ComparableLiteral) nullSafeEqual.left())
-                        .compareTo((ComparableLiteral) nullSafeEqual.right()) == 0);
-            } else {
-                return BooleanLiteral.of(l.equals(r));
-            }
+            return BooleanLiteral.of(equalNonNullLiterals(l, r));
         } else {
             return BooleanLiteral.FALSE;
         }
@@ -777,10 +773,10 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         }
         boolean isOptionContainsNull = false;
         for (Expression item : inPredicate.getOptions()) {
-            if (value.equals(item)) {
-                return BooleanLiteral.TRUE;
-            } else if (item.isNullLiteral()) {
+            if (item.isNullLiteral()) {
                 isOptionContainsNull = true;
+            } else if (equalNonNullLiterals(value, item)) {
+                return BooleanLiteral.TRUE;
             }
         }
         return isOptionContainsNull

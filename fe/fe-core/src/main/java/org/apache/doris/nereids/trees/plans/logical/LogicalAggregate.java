@@ -476,9 +476,8 @@ public class LogicalAggregate<CHILD_TYPE extends Plan>
 
     @Override
     public void computeUniform(DataTrait.Builder builder) {
-        // always propagate uniform
         DataTrait childFd = child(0).getLogicalProperties().getTrait();
-        builder.addUniformSlot(childFd);
+        builder.addGroupedUniform(childFd);
 
         if (this.sourceRepeat.isPresent()) {
             // roll up may generate new data

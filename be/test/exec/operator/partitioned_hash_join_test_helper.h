@@ -99,7 +99,9 @@ public:
     Status init(RuntimeState* state, LocalSinkStateInfo& info) override { return Status::OK(); }
     Status open(RuntimeState* state) override { return Status::OK(); }
     Status close(RuntimeState* state, Status status) override { return Status::OK(); }
-    size_t get_reserve_mem_size(RuntimeState* state, bool eos) override { return 0; }
+    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override {
+        return 0;
+    }
 };
 
 class MockHashJoinBuildOperator : public HashJoinBuildSinkOperatorX {

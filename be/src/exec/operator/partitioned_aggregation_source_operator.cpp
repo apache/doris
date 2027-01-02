@@ -197,10 +197,10 @@ size_t PartitionedAggSourceOperatorX::revocable_mem_size(RuntimeState* state) co
         local_state._shared_state->_in_mem_shared_state->agg_data != nullptr) {
         auto* agg_data = local_state._shared_state->_in_mem_shared_state->agg_data.get();
         bytes += std::visit(Overload {[&](std::monostate& arg) -> size_t { return 0; },
-                                      [&](auto& agg_method) -> size_t {
-                                          return agg_method.hash_table->get_buffer_size_in_bytes();
+                                      [&](auto& context) -> size_t {
+                                          return context.table().get_buffer_size_in_bytes();
                                       }},
-                            agg_data->method_variant);
+                            agg_data->context);
 
         if (auto& aggregate_data_container =
                     local_state._shared_state->_in_mem_shared_state->aggregate_data_container;

@@ -80,6 +80,12 @@ public:
         return {TLocalPartitionType::NOOP};
     }
 
+    using Base::get_reserve_mem_size;
+    size_t get_reserve_mem_size(RuntimeState* state, bool eos, const Block* block) override {
+        return Base::get_reserve_mem_size(state, eos) +
+               (block ? get_local_state(state)._shared_state->key_memory(*block) : 0);
+    }
+
     Status sink_impl(RuntimeState* state, Block* input_block, bool eos) override {
         auto& local_state = get_local_state(state);
 

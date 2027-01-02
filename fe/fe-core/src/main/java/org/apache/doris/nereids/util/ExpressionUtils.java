@@ -36,6 +36,7 @@ import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.rules.expression.rules.TrySimplifyPredicateWithMarkJoinSlot;
 import org.apache.doris.nereids.trees.SuperClassId;
 import org.apache.doris.nereids.trees.TreeNode;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
@@ -75,6 +76,8 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOut
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
@@ -84,6 +87,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UniqueFunction;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FractionalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -1265,6 +1271,54 @@ public class ExpressionUtils {
             }
         }
         return builder.build();
+    }
+
+    /**
+     * Whether a match of slot = value permits substituting value in arbitrary expressions.
+     * In particular x = 0 admits both signs, so it does not determine SIGNBIT(x).
+     */
+    public static boolean canInferSlotValue(Slot slot, Expression value) {
+        if (value instanceof NullLiteral) {
+            return true;
+        }
+        if (slot.getDataType().isFloatLikeType() && value instanceof FractionalLiteral) {
+            double number = ((FractionalLiteral) value).getDouble();
+            return number != 0.0 && !Double.isNaN(number);
+        }
+        return slot.getDataType().supportsValuePreservingGrouping();
+    }
+
+    /** Equal inputs must yield the same group, even if their representations differ. */
+    public static boolean preservesGroupingEquality(Expression expr) {
+        if (expr instanceof Slot || expr instanceof Literal
+                || expr.getInputSlots().stream().allMatch(s -> s.getDataType().supportsValuePreservingGrouping())) {
+            return true;
+        }
+        // A comparison or ABS can consume either sign of zero. SIGNBIT and casts
+        // to strings can observe the sign even when nested below a comparison.
+        if (expr instanceof ComparisonPredicate || expr instanceof InPredicate
+                || expr instanceof IsNull || expr instanceof And || expr instanceof Or
+                || expr instanceof Not || expr instanceof Cardinality || expr instanceof Abs
+                || expr instanceof Add) {
+            return expr.children().stream().allMatch(ExpressionUtils::preservesGroupingEquality);
+        }
+        return false;
+    }
+
+    /** Boxed floating equality loses the sign and payload of NaNs. */
+    public static boolean sameUniformLiteral(Literal left, Literal right) {
+        if (!left.equals(right)) {
+            return false;
+        }
+        if (left instanceof DoubleLiteral) {
+            return Double.doubleToRawLongBits(((DoubleLiteral) left).getValue())
+                    == Double.doubleToRawLongBits(((DoubleLiteral) right).getValue());
+        }
+        if (left instanceof FloatLiteral) {
+            return Float.floatToRawIntBits(((FloatLiteral) left).getValue())
+                    == Float.floatToRawIntBits(((FloatLiteral) right).getValue());
+        }
+        return left instanceof NullLiteral || !left.getDataType().isComplexType();
     }
 
     // TODO: Add more injective functions

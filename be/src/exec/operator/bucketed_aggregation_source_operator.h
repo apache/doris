@@ -33,10 +33,9 @@ class BucketedAggSourceOperatorX;
 /// Source-side local state for bucketed hash aggregation.
 ///
 /// Pipelined merge model: source instances are woken up each time a sink instance
-/// finishes. They scan buckets [0..255], acquire per-bucket CAS locks, and merge
+/// finishes. They scan the active buckets, acquire per-bucket CAS locks, and merge
 /// data from finished sink instances into the merge target's bucket hash table.
 /// When all sinks have finished and a bucket is fully merged, it is output.
-/// After all 256 buckets are output, one source instance handles null key output.
 class BucketedAggLocalState final : public PipelineXLocalState<BucketedAggSharedState> {
 public:
     using Base = PipelineXLocalState<BucketedAggSharedState>;
@@ -67,13 +66,8 @@ private:
     Status _output_bucket(RuntimeState* state, Block* block, int bucket, int merge_target,
                           uint32_t* rows_output);
 
-    /// Merge null keys from all 256 buckets (in merge target) into one, and output.
-    Status _merge_and_output_null_keys(RuntimeState* state, Block* block);
-
     /// Build value columns (finalize or serialize), combine with key_columns,
-    /// and write the result into *block. Shared by _output_bucket and
-    /// _merge_and_output_null_keys to avoid duplicating the finalize/serialize
-    /// and Block assembly logic.
+    /// and write the result into *block.
     void _build_output_block(Block* block, MutableColumns& key_columns,
                              const std::vector<AggregateDataPtr>& values, uint32_t num_rows,
                              bool mem_reuse);

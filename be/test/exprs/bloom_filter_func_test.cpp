@@ -21,13 +21,16 @@
 #include <gtest/gtest-test-part.h>
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "core/column/column_decimal.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/value/vdatetime_value.h"
@@ -284,6 +287,27 @@ TEST_F(BloomFilterFuncTest, RawFixedProbeUsesTheSameHashAsColumnProbe) {
     std::array<uint8_t, 4> column_matches {};
     filter.find_fixed_len(probe_column, column_matches.data());
     EXPECT_EQ(column_matches, raw_matches);
+}
+
+TEST_F(BloomFilterFuncTest, RawFloatProbeMatchesEqualKeys) {
+    BloomFilterFunc<TYPE_FLOAT> filter(false);
+    RuntimeFilterParams params {.filter_type = RuntimeFilterType::BLOOM_FILTER,
+                                .column_return_type = TYPE_FLOAT,
+                                .bloom_filter_size = 256};
+    filter.init_params(&params);
+    ASSERT_TRUE(filter.init_with_fixed_length(1024).ok());
+    const auto nan = std::bit_cast<float>(uint32_t {0x7fc00001});
+    const auto other_nan = std::bit_cast<float>(uint32_t {0xffc00002});
+    const auto inf = std::numeric_limits<float>::infinity();
+    filter.insert_fixed_len(
+            ColumnHelper::create_column<DataTypeFloat32>({-0.0F, nan, -2.5F, inf, -inf}), 0);
+
+    const std::array<float, 5> probe {0.0F, other_nan, -2.5F, inf, -inf};
+    std::array<uint8_t, 5> matches {1, 1, 1, 1, 1};
+    ASSERT_TRUE(filter.find_batch_raw_fixed(reinterpret_cast<const uint8_t*>(probe.data()),
+                                            probe.size(), sizeof(float), matches.data())
+                        .ok());
+    EXPECT_EQ(matches, (std::array<uint8_t, 5> {1, 1, 1, 1, 1}));
 }
 
 TEST_F(BloomFilterFuncTest, EmptyRawIntBloomRejectsRowsAcrossBatchThreshold) {

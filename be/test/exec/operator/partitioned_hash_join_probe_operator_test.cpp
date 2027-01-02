@@ -1150,10 +1150,19 @@ TEST_F(PartitionedHashJoinProbeOperatorTest, get_reserve_mem_size) {
     ASSERT_EQ(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()),
               _helper.runtime_state->minimum_operator_memory_required_bytes());
 
-    // When not spilled, delegates to base class which returns minimum_operator_memory_required_bytes
-    local_state->_shared_state->_is_spilled = false;
-    ASSERT_GE(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()),
-              _helper.runtime_state->minimum_operator_memory_required_bytes());
+    // Non-spilled execution delegates to the nested operator in its own runtime state.
+    auto* inner = shared_state->_inner_runtime_state.get();
+    inner->resize_op_id_to_local_state(-1);
+    auto* probe = probe_operator->_inner_probe_operator.get();
+    auto nested = std::make_unique<MockHashJoinProbeLocalState>(inner, probe);
+    const int64_t peak =
+            _helper.runtime_state->minimum_operator_memory_required_bytes() + (1 << 20);
+    nested->estimate_memory_usage() = peak;
+    inner->emplace_local_state(probe->operator_id(), std::move(nested));
+    shared_state->_is_spilled = false;
+    ASSERT_EQ(probe_operator->get_reserve_mem_size(_helper.runtime_state.get()), peak);
+    probe_operator->reset_reserve_mem_size(_helper.runtime_state.get());
+    EXPECT_EQ(inner->get_local_state(probe->operator_id())->estimate_memory_usage(), 0);
 
     // When spilled and child_eos, no active partition: only baseline reservation
     local_state->_shared_state->_is_spilled = true;

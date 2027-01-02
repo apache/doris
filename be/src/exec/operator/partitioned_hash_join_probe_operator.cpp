@@ -901,13 +901,22 @@ size_t PartitionedHashJoinProbeOperatorX::revocable_mem_size(RuntimeState* state
     return mem_size > state->spill_min_revocable_mem() ? mem_size : 0;
 }
 
+void PartitionedHashJoinProbeOperatorX::reset_reserve_mem_size(RuntimeState* state) {
+    Base::reset_reserve_mem_size(state);
+    auto& local = get_local_state(state);
+    if (auto* inner = local._shared_state->_inner_runtime_state.get()) {
+        _inner_probe_operator->reset_reserve_mem_size(inner);
+    }
+}
+
 size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* state) {
     auto& local_state = get_local_state(state);
     const bool is_spilled = local_state._shared_state->_is_spilled;
 
-    // Non-spill path: delegate to the inner probe operator / base class.
+    auto* inner = local_state._shared_state->_inner_runtime_state.get();
     if (!is_spilled) {
-        return Base::get_reserve_mem_size(state);
+        const auto outer = Base::get_reserve_mem_size(state);
+        return inner ? std::max(outer, _inner_probe_operator->get_reserve_mem_size(inner)) : outer;
     }
 
     // Spill path, probe data still flowing in (child not yet EOS):
@@ -925,31 +934,17 @@ size_t PartitionedHashJoinProbeOperatorX::get_reserve_mem_size(RuntimeState* sta
                                 !local_state._current_partition.build_finished;
 
     if (about_to_build && local_state._recovered_build_block) {
-        // Estimate rows that will land in the hash table so we can reserve
-        // enough for JoinHashTable::first[] + JoinHashTable::next[].
-        size_t rows = std::max(static_cast<size_t>(state->batch_size()),
-                               static_cast<size_t>(local_state._recovered_build_block->rows()));
-
-        const size_t bucket_size = hash_join_table_calc_bucket_size(rows);
-        size_to_reserve += bucket_size * sizeof(uint32_t); // JoinHashTable::first
-        size_to_reserve += rows * sizeof(uint32_t);        // JoinHashTable::next
-
-        if (_join_op == TJoinOp::FULL_OUTER_JOIN || _join_op == TJoinOp::RIGHT_OUTER_JOIN ||
-            _join_op == TJoinOp::RIGHT_ANTI_JOIN || _join_op == TJoinOp::RIGHT_SEMI_JOIN) {
-            size_to_reserve += rows * sizeof(uint8_t); // JoinHashTable::visited
-        }
-
-        // It is hard to precisely estimate the memory needed for serialized
-        // keys when building the hash table, so use the current build block
-        // size as an estimate. This may be imprecise, but it should not
-        // underestimate the requirement. Hash table construction also merges
-        // blocks, so this approximation is reasonable here.
-        size_to_reserve += local_state._recovered_build_block->allocated_bytes();
+        // Recovery holds the source while the sink builds a merged block and its keys.
+        const auto& recovered = *local_state._recovered_build_block;
+        size_to_reserve += recovered.allocated_bytes() +
+                           _inner_sink_operator->estimate_build_bytes(recovered.rows(),
+                                                                      recovered.allocated_bytes());
+    } else if (inner && local_state._current_partition.build_finished) {
+        const auto& queue = local_state._queue_probe_blocks;
+        const auto keys =
+                queue.empty() ? 0 : _inner_probe_operator->probe_key_bytes(queue.back().rows());
+        size_to_reserve += std::max(keys, _inner_probe_operator->get_reserve_mem_size(inner));
     }
-    // Otherwise (not about to build): we only need the spill I/O baseline
-    // already included above — no hash table allocation is imminent.
-
-    COUNTER_SET(local_state._memory_usage_reserved, int64_t(size_to_reserve));
     return size_to_reserve;
 }
 

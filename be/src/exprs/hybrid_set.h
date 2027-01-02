@@ -239,24 +239,11 @@ struct IsBitSetContainer : std::false_type {};
 template <typename T>
 struct IsBitSetContainer<BitSetContainer<T>> : std::true_type {};
 
-template <typename T>
-struct DynamicContainerHash {
-    size_t operator()(const T& value) const {
-        if constexpr (std::is_floating_point_v<T>) {
-            T normalized = value;
-            // The hash must collapse NaN payloads and signed zeros exactly as Doris equality does.
-            NormalizeFloat(normalized);
-            return phmap::Hash<T> {}(normalized);
-        }
-        return phmap::Hash<T> {}(value);
-    }
-};
-
 /**
  * Dynamic Container uses phmap::flat_hash_set.
  * @tparam T Element Type
  */
-template <typename T, typename Hash = DynamicContainerHash<T>, typename Eq = doris::EqualTo<T>>
+template <typename T, typename Hash = phmap::Hash<T>, typename Eq = doris::EqualTo<T>>
 class DynamicContainer {
 public:
     using Set = flat_hash_set<T, Hash, Eq>;

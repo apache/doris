@@ -44,8 +44,7 @@ Status LocalExchangeSinkOperatorX::_create_partitioner(RuntimeState* state, int 
             state->query_options().enable_new_shuffle_hash_method) {
             _partitioner = std::make_unique<Crc32CHashPartitioner>(_num_partitions);
         } else {
-            _partitioner =
-                    std::make_unique<Crc32HashPartitioner<ShuffleChannelIds>>(_num_partitions);
+            _partitioner = std::make_unique<Crc32ShufflePartitioner>(_num_partitions);
         }
         RETURN_IF_ERROR(_partitioner->init(_texprs));
     } else if (_type == TLocalPartitionType::BUCKET_HASH_SHUFFLE) {

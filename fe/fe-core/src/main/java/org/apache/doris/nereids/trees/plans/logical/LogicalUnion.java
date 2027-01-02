@@ -246,7 +246,7 @@ public class LogicalUnion extends LogicalSetOperation implements Union, OutputPr
                 Literal literal = value.get();
                 if (constantExprsList.stream()
                         .map(exprs -> ExpressionUtils.checkConstantExpr(exprs.get(fi), context))
-                        .anyMatch(val -> !val.isPresent() || !val.get().equals(literal))) {
+                        .anyMatch(val -> !val.isPresent() || !ExpressionUtils.sameUniformLiteral(val.get(), literal))) {
                     continue;
                 }
             }
@@ -267,7 +267,7 @@ public class LogicalUnion extends LogicalSetOperation implements Union, OutputPr
                 }
                 if (!value.isPresent()) {
                     value = constExprOpt;
-                } else if (!value.equals(constExprOpt)) {
+                } else if (!ExpressionUtils.sameUniformLiteral(value.get(), constExprOpt.get())) {
                     value = Optional.empty();
                     break;
                 }

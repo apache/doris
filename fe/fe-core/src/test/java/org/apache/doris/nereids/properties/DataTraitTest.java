@@ -20,10 +20,13 @@ package org.apache.doris.nereids.properties;
 import org.apache.doris.nereids.properties.DataTrait.Builder;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEAnchor;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
@@ -55,6 +58,49 @@ class DataTraitTest extends TestWithFeService {
                 + "properties('replication_num' = '1');");
         connectContext.setDatabase("test");
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+    }
+
+    @Test
+    void testUniformFloatEqualityPreservesOnlyKnownValues() {
+        Slot input = new SlotReference("input", DoubleType.INSTANCE, true);
+        Slot constant = new SlotReference("constant", DoubleType.INSTANCE, true);
+        ImmutableSet<Slot> equal = ImmutableSet.of(input, constant);
+        for (double value : new double[] {0.0, -0.0, Double.NaN, 1.5}) {
+            Builder builder = new Builder();
+            DoubleLiteral literal = new DoubleLiteral(value);
+            builder.addUniformSlotAndLiteral(constant, literal);
+            builder.addUniformByEqualSet(equal);
+            DataTrait trait = builder.build();
+            Assertions.assertTrue(trait.isUniform(input));
+            Assertions.assertTrue(trait.isUniformAndNotNull(input));
+            Assertions.assertEquals(literal, trait.getUniformValue(constant).orElse(null));
+            Assertions.assertEquals(value == 1.5, trait.isUniformAndHasConstValue(input));
+        }
+
+        Builder builder = new Builder();
+        NullLiteral nullValue = new NullLiteral(DoubleType.INSTANCE);
+        builder.addUniformSlotAndLiteral(constant, nullValue);
+        builder.addUniformByEqualSet(equal);
+        Assertions.assertEquals(nullValue, builder.build().getUniformValue(input).orElse(null));
+    }
+
+    @Test
+    void testGroupedAndAliasedSignedZero() {
+        Slot x = new SlotReference("x", DoubleType.INSTANCE, true);
+        Slot alias = new SlotReference("alias", DoubleType.INSTANCE, true);
+        Builder input = new Builder();
+        input.addUniformSlotAndLiteral(x, new DoubleLiteral(-0.0));
+        Builder group = new Builder();
+        group.addGroupedUniform(input.build());
+        DataTrait grouped = group.build();
+        Assertions.assertTrue(grouped.isUniformAndNotNull(x));
+        Assertions.assertFalse(grouped.getUniformValue(x).isPresent());
+        Builder project = new Builder();
+        project.addUniformAlias(alias, x, grouped);
+        Assertions.assertTrue(project.build().isUniformAndNotNull(alias));
+        Builder nullableSide = new Builder();
+        nullableSide.addUniformSlotForOuterJoinNullableSide(grouped);
+        Assertions.assertFalse(nullableSide.build().isUniformAndNotNull(x));
     }
 
     @Test

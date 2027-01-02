@@ -170,7 +170,7 @@ public class LogicalPreFilter<CHILD_TYPE extends Plan> extends LogicalUnary<CHIL
         for (Expression e : getConjuncts()) {
             Map<Slot, Expression> uniformSlots = ExpressionUtils.extractUniformSlot(e);
             for (Map.Entry<Slot, Expression> entry : uniformSlots.entrySet()) {
-                builder.addUniformSlotAndLiteral(entry.getKey(), entry.getValue());
+                builder.addUniformFromEquality(entry.getKey(), entry.getValue());
             }
         }
         builder.addUniformSlot(child(0).getLogicalProperties().getTrait());

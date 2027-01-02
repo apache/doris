@@ -17,6 +17,8 @@
 
 #include "exec/partitioner/partitioner.h"
 
+#include <type_traits>
+
 #include "common/cast_set.h"
 #include "common/status.h"
 #include "core/column/column_const.h"
@@ -56,12 +58,29 @@ Status Crc32HashPartitioner<ChannelIds>::do_partitioning(RuntimeState* state, Bl
     return Status::OK();
 }
 
+namespace {
+// Storage bucket placement uses its original CRC. Only execution partitions
+// use comparison semantics. Nested floats already use the normalized range CRC.
+void update_execution_crc(const ColumnPtr& column, PrimitiveType type, uint32_t* result) {
+    const auto rows = cast_set<uint32_t>(column->size());
+    if (is_float_or_double(type)) {
+        column->as_equality_key_column()->update_crcs_with_value(result, type, rows);
+    } else {
+        column->update_crcs_with_value(result, type, rows);
+    }
+}
+} // namespace
+
 template <typename ChannelIds>
 void Crc32HashPartitioner<ChannelIds>::_do_hash(const ColumnPtr& column,
                                                 HashValType* __restrict result, int idx) const {
-    column->update_crcs_with_value(
-            result, _partition_expr_ctxs[idx]->root()->data_type()->get_primitive_type(),
-            cast_set<HashValType>(column->size()));
+    const auto type = _partition_expr_ctxs[idx]->root()->data_type()->get_primitive_type();
+    if constexpr (std::is_same_v<ChannelIds, SpillPartitionChannelIds> ||
+                  std::is_same_v<ChannelIds, SpillRePartitionChannelIds>) {
+        update_execution_crc(column, type, result);
+    } else {
+        column->update_crcs_with_value(result, type, cast_set<uint32_t>(column->size()));
+    }
 }
 
 template <typename ChannelIds>
@@ -70,6 +89,20 @@ Status Crc32HashPartitioner<ChannelIds>::clone(RuntimeState* state,
     auto* new_partitioner = new Crc32HashPartitioner<ChannelIds>(_partition_count);
     partitioner.reset(new_partitioner);
     return _clone_expr_ctxs(state, new_partitioner->_partition_expr_ctxs);
+}
+
+void Crc32ShufflePartitioner::_do_hash(const ColumnPtr& column, HashValType* result,
+                                       int idx) const {
+    const auto type = _partition_expr_ctxs[idx]->root()->data_type()->get_primitive_type();
+    update_execution_crc(column, type, result);
+}
+
+Status Crc32ShufflePartitioner::clone(RuntimeState* state,
+                                      std::unique_ptr<PartitionerBase>& partitioner) {
+    auto copy = std::make_unique<Crc32ShufflePartitioner>(_partition_count);
+    RETURN_IF_ERROR(_clone_expr_ctxs(state, copy->_partition_expr_ctxs));
+    partitioner = std::move(copy);
+    return Status::OK();
 }
 
 void Crc32CHashPartitioner::_do_hash(const ColumnPtr& column, HashValType* __restrict result,

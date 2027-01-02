@@ -150,8 +150,7 @@ public class PhysicalIntersect extends PhysicalSetOperation implements Intersect
     @Override
     public void computeUniform(DataTrait.Builder builder) {
         for (Plan child : children) {
-            builder.addUniformSlot(
-                    child.getLogicalProperties().getTrait());
+            builder.addGroupedUniform(child.getLogicalProperties().getTrait());
         }
         builder.replaceUniformBy(constructReplaceMap());
     }

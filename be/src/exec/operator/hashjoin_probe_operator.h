@@ -122,6 +122,8 @@ private:
     RuntimeProfile::Counter* _asof_probe_search_timer = nullptr;
 };
 
+class KeyLayoutSpec;
+
 class HashJoinProbeOperatorX MOCK_REMOVE(final)
         : public JoinProbeOperatorX<HashJoinProbeLocalState> {
 public:
@@ -134,6 +136,8 @@ public:
     Status pull(doris::RuntimeState* state, Block* output_block, bool* eos) const override;
 
     bool need_more_input_data(RuntimeState* state) const override;
+    size_t get_reserve_mem_size(RuntimeState* state) override;
+    size_t probe_key_bytes(size_t rows) const;
     DataDistribution required_data_distribution(RuntimeState* state) const override {
         if (_join_op == TJoinOp::NULL_AWARE_LEFT_ANTI_JOIN) {
             return {TLocalPartitionType::NOOP};
@@ -187,6 +191,8 @@ private:
     template <TJoinOp::type JoinOpType>
     friend struct ProcessHashTableProbe;
 
+    std::shared_ptr<const KeyLayoutSpec> _key_layout;
+    bool _mask_null_keys = false;
     const TJoinDistributionType::type _join_distribution;
 
     const bool _is_broadcast_join;

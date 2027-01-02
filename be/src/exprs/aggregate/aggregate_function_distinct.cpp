@@ -63,7 +63,7 @@ public:
         if (arguments.size() == 1) {
             AggregateFunctionPtr res(
                     creator_with_type_list<TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT,
-                                           TYPE_LARGEINT>::
+                                           TYPE_LARGEINT, TYPE_FLOAT, TYPE_DOUBLE>::
                             create<AggregateFunctionDistinctNumeric>(arguments, result_is_nullable,
                                                                      attr, nested_function));
             if (res) {
