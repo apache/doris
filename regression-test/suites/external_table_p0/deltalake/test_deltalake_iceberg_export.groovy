@@ -34,6 +34,23 @@ suite("test_deltalake_iceberg_export", "p0,external,deltalake,external_docker") 
         sql """create table shared_data (id int, payload string, p string) partition by list(p) ()
                properties ('delta.columnMapping.mode'='name', 'delta.enableIcebergCompatV2'='true')"""
         sql "insert into shared_data values (1, 'first', 'a'), (2, 'second', 'b')"
+        def checkPartitionStats = { String name ->
+            def initial = actions(name, 0).find { it.metaData }.metaData
+            def fields = new JsonSlurper().parseText(initial.schemaString).fields
+            String p = fields.find { it.name == 'p' }.metadata['delta.columnMapping.physicalName']
+            String id = fields.find { it.name == 'id' }.metadata['delta.columnMapping.physicalName']
+            def adds = actions(name, 1).findAll { it.add }.collect { it.add }
+            assertTrue(!adds.isEmpty())
+            adds.each { file ->
+                assertTrue(file.partitionValues.containsKey(p))
+                def stats = new JsonSlurper().parseText(file.stats)
+                ['minValues', 'maxValues', 'nullCount'].each { key ->
+                    assertTrue(stats[key].containsKey(id))
+                    assertFalse(stats[key].containsKey(p))
+                }
+            }
+        }
+        checkPartitionStats("shared_data")
         sql "alter table shared_data rename column payload new_payload"
         String source = "delta.`${support.warehouse}/m9_export/shared_data`"
         def version = { sql('select max(version) from `shared_data$history`')[0][0].toString() }
@@ -68,6 +85,28 @@ suite("test_deltalake_iceberg_export", "p0,external,deltalake,external_docker") 
         assertSparkDorisResultEquals(reference("select id, new_payload, p from ${source} order by id"),
                 sql("select id, new_payload, p from shared_data order by id"))
 
+        // V2 rewrites retain Delta's hidden row tracking columns without exposing them to Iceberg.
+        sql "drop table if exists v2_tracked"
+        sql """create table v2_tracked (id int, payload string)
+               properties ('delta.columnMapping.mode'='name', 'delta.enableIcebergCompatV2'='true',
+                           'delta.enableRowTracking'='true')"""
+        sql "insert into v2_tracked values (1, 'before'), (2, 'survivor')"
+        sql "update v2_tracked set payload = 'after' where id = 1"
+        def checkTracked = {
+            def result = sql("alter table v2_tracked execute export_iceberg()")
+            def metadata = read(result[0][2])
+            assertEquals(2, metadata['format-version'])
+            assertEquals(['id', 'payload'], metadata.schemas[0].fields.collect { it.name })
+            assertEquals('2', metadata.snapshots[0].summary['total-records'])
+            String expected = "select * from values (1,'after'), (2,'survivor') as t(id,payload) order by id"
+            assertSparkDorisResultEquals(reference(expected),
+                    sql("select id, payload from v2_tracked order by id"))
+        }
+        checkTracked()
+        def compacted = sql("alter table v2_tracked execute optimize()")
+        assertTrue((compacted[0][2] as long) >= 2)
+        checkTracked()
+
         // IcebergCompatV3 end-to-end: DEFAULT, DV DELETE, UPDATE post-images, Puffin DV export, and OPTIMIZE rewrite.
         sql "drop table if exists v3_shared"
         sql """create table v3_shared (id int, label string default 'init', p string) partition by list(p) ()
@@ -76,6 +115,7 @@ suite("test_deltalake_iceberg_export", "p0,external,deltalake,external_docker") 
         // Keep row 4 in the original file. Deleting 2 and updating 1 would otherwise retire the
         // entire file, leaving no live deletion vector for the snapshot to translate.
         sql "insert into v3_shared (id, p) values (1, 'a'), (2, 'a'), (3, 'b'), (4, 'a')"
+        checkPartitionStats("v3_shared")
         sql "delete from v3_shared where id = 2"
         sql "update v3_shared set label = 'updated' where id = 1"
         String v3Source = "delta.`${support.warehouse}/m9_export/v3_shared`"

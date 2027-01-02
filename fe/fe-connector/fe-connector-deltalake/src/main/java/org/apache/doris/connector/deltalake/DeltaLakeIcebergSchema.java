@@ -50,24 +50,23 @@ import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Type.Repetition;
 
 import java.nio.ByteBuffer;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /** An Iceberg view of Delta's existing field IDs. Never renumber a schema to match its current order. */
 final class DeltaLakeIcebergSchema {
-    private final Snapshot snapshot;
     private final Schema schema;
     private final PartitionSpec spec;
     private final List<StructField> partitions;
 
     DeltaLakeIcebergSchema(Snapshot snapshot) {
-        this.snapshot = snapshot;
         schema = new Schema(fields(snapshot.getSchema()));
         PartitionSpec.Builder builder = PartitionSpec.builderFor(schema);
         partitions = DeltaLakePartitionValues.fields(snapshot);
@@ -86,7 +85,9 @@ final class DeltaLakeIcebergSchema {
     }
 
     PartitionData partition(Map<String, String> raw) {
-        Map<String, String> normalized = DeltaLakePartitionValues.normalize(snapshot, raw, ZoneOffset.UTC);
+        // Both Iceberg compatibility versions require column mapping and physical partition keys.
+        Map<String, String> normalized = DeltaLakePartitionValues.normalize(
+                partitions, true, raw, Optional.empty(), ignored -> { });
         PartitionData data = new PartitionData(spec.partitionType());
         for (int i = 0; i < partitions.size(); i++) {
             StructField field = partitions.get(i);
@@ -118,9 +119,25 @@ final class DeltaLakeIcebergSchema {
     static void validateFile(Snapshot snapshot, GroupType physical) {
         Set<Integer> ids = new HashSet<>();
         for (var field : physical.getFields()) {
+            // V2 does not expose row lineage. Delta rewrites can materialize either or both
+            // tracking columns by physical name alone. All projected columns still require IDs.
+            if (field.getId() == null && isV2TrackingField(snapshot, field)) {
+                continue;
+            }
             collectIds(field, true, ids);
         }
         validateFields(snapshot.getSchema(), physical, snapshot.getPartitionColumnNames(), ids);
+    }
+
+    private static boolean isV2TrackingField(Snapshot snapshot, org.apache.parquet.schema.Type field) {
+        if (!Boolean.parseBoolean(snapshot.getTableProperties().get(DeltaLakeIcebergCompat.V2))
+                || !DeltaKernelCompat.rowTrackingEnabled(snapshot) || !field.isPrimitive()
+                || field.isRepetition(Repetition.REPEATED)
+                || field.asPrimitiveType().getPrimitiveTypeName() != PrimitiveTypeName.INT64) {
+            return false;
+        }
+        var tracking = DeltaKernelCompat.rowTrackingColumns(snapshot);
+        return field.getName().equals(tracking.id()) || field.getName().equals(tracking.version());
     }
 
     private static void collectIds(org.apache.parquet.schema.Type field, boolean required, Set<Integer> ids) {

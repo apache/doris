@@ -171,7 +171,10 @@ class DeltaLakeWriteSchemaTest {
             var sink = configure(binding);
             Assertions.assertTrue(binding.materializesPartitionColumns());
             List<TFieldPtr> fields = sink.getWriteSchema().getRootField().getFields();
-            Assertions.assertEquals(List.of(fields.get(0).getFieldPtr().getName()), sink.getStatsNullCountPaths());
+            Assertions.assertEquals(List.of(fields.get(0).getFieldPtr().getName()),
+                    sink.getPartitionColumnPhysicalNames());
+            Assertions.assertTrue(sink.getStatsNullCountPaths().isEmpty());
+            Assertions.assertTrue(sink.getStatsMinMaxPaths().isEmpty());
             var element = fields.get(1).getFieldPtr().getNestedField().getArrayField().getItemField().getFieldPtr();
             var map = fields.get(2).getFieldPtr().getNestedField().getMapField();
             for (TField pseudo : List.of(element, map.getKeyField().getFieldPtr(), map.getValueField().getFieldPtr())) {
@@ -235,8 +238,22 @@ class DeltaLakeWriteSchemaTest {
         Assertions.assertFalse(stats.get("minValues").has("a,b"));
         var materialized = configure(new DeltaLakeWriteSchema(logical, TDeltaLakeColumnMappingMode.ID, List.of("PART"),
                 true, Map.of(SELECTED, "`a,b`,part")));
-        Assertions.assertEquals(List.of("col-p", "col-s.leaf.with.dot", "col-s.col-v"),
+        Assertions.assertEquals(List.of("col-s.leaf.with.dot", "col-s.col-v"),
                 materialized.getStatsNullCountPaths());
+        Assertions.assertEquals(List.of("col-s.leaf.with.dot"), materialized.getStatsMinMaxPaths());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TDeltaLakeColumnMappingMode.class, names = {"NAME", "ID"})
+    void materializedPartitionsDoNotConsumeTheIndexedColumnLimit(TDeltaLakeColumnMappingMode mode) {
+        var schema = new StructType().add(mapped("p", "col-p", 1, StringType.STRING))
+                .add(mapped("id", "col-id", 2, IntegerType.INTEGER))
+                .add(mapped("other", "col-other", 3, IntegerType.INTEGER));
+        var sink = configure(new DeltaLakeWriteSchema(schema, mode, List.of("p"), true, Map.of(LIMIT, "1")));
+        Assertions.assertTrue(sink.isMaterializePartitionColumns());
+        Assertions.assertEquals(List.of("col-p"), sink.getPartitionColumnPhysicalNames());
+        Assertions.assertEquals(List.of("col-id"), sink.getStatsNullCountPaths());
+        Assertions.assertEquals(List.of("col-id"), sink.getStatsMinMaxPaths());
     }
 
     @Test

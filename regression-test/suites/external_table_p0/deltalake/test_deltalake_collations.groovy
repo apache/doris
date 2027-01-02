@@ -55,10 +55,29 @@ suite("test_deltalake_collations", "p0,external,deltalake,external_docker") {
         sql "delete from strings_by_byte where label = 'A'"
         assertSparkDorisResultEquals(reference("select id, label from ${data} where id <> 4 order by id"),
                 sql("select id, label from strings_by_byte order by id"))
+        sql "drop table if exists restore_labels"
+        sql """create table restore_labels (id int, label string)
+               properties ('delta.columnMapping.mode'='name', 'deltalake.column_collation.label'='SPARK.UTF8_LCASE')"""
+        sql "insert into restore_labels values (4, 'A'), (2, 'a')"
+        sql "alter table restore_labels drop column label"
         support.filesystem("delta_strict_comparison", "m9_collation")
         test {
             sql "select * from strings_by_byte"
             exception "deltalake.collation_mode=utf8_binary"
         }
+        // Only the historical schema contains a collated field. Reject before creating a new version.
+        test {
+            sql "alter table restore_labels execute restore('version'='1')"
+            exception "deltalake.collation_mode=utf8_binary"
+        }
+        sql "use delta_binary_comparison.m9_collation"
+        sql "refresh table restore_labels"
+        assertEquals(2L, sql('select max(version) from `restore_labels$history`')[0][0] as long)
+        sql "alter table restore_labels execute restore('version'='1')"
+        def restored = actions("restore_labels", 3).find { it.metaData }.metaData
+        assertEquals("SPARK.UTF8_LCASE", new JsonSlurper().parseText(restored.schemaString)
+                .fields.find { it.name == "label" }.metadata.__COLLATIONS.label)
+        assertSparkDorisResultEquals(reference("select id, label from ${data} where label = 'A' order by id"),
+                sql("select id, label from restore_labels where label = 'A' order by id"))
     }
 }

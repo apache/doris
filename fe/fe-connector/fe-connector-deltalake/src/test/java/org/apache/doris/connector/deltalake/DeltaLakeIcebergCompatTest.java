@@ -64,6 +64,8 @@ class DeltaLakeIcebergCompatTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(sink.isMaterializePartitionColumns());
         var fields = sink.getWriteSchema().getRootField().getFields();
         Assertions.assertEquals(List.of(fields.get(2).getFieldPtr().getName()), sink.getPartitionColumnPhysicalNames());
+        Assertions.assertEquals(List.of(fields.get(0).getFieldPtr().getName()), sink.getStatsNullCountPaths());
+        Assertions.assertEquals(sink.getStatsNullCountPaths(), sink.getStatsMinMaxPaths());
         var item = fields.get(1).getFieldPtr().getNestedField().getArrayField().getItemField().getFieldPtr();
         var map = item.getNestedField().getMapField();
         var ids = new HashSet<Integer>();

@@ -125,8 +125,9 @@ final class DeltaLakeWriteSchema {
         int limit = explicit == null ? intProperty(indexedLimit, NUM_INDEXED, 32) : -1;
         collect = explicit != null || limit != 0;
         List<Leaf> leaves = new ArrayList<>();
-        collectLeaves(logicalSchema, fileSchema.getRootField(), ROOT, ROOT,
-                materialized ? Set.of() : Set.copyOf(this.partitions), leaves);
+        // AddFile.partitionValues already describes these columns. Even when written to Parquet,
+        // they must not consume the dataSkippingNumIndexedCols budget of the data columns.
+        collectLeaves(logicalSchema, fileSchema.getRootField(), ROOT, ROOT, Set.copyOf(this.partitions), leaves);
         indexed = new LinkedHashMap<>();
         Set<String> ambiguous = new HashSet<>();
         Set<String> seen = new HashSet<>();

@@ -56,8 +56,11 @@ final class DeltaRestoreAction {
             Snapshot latest = table.loadLatest(runtime, engine);
             DeltaLakeProcedureOps.checkMaintenance("restore", properties, destination.managed(),
                     DeltaKernelCompat.tableFeatures(latest).contains("catalogManaged"));
+            DeltaLakeCollations.checkAccess(latest, properties);
             DeltaKernelCompat.validateRestore(latest, destination.catalog(), true);
             Snapshot target = DeltaLakeTimeTravel.restoreSnapshot(engine, runtime.resolver, table, latest, request);
+            // A dropped collated column can reappear when the historical schema becomes current.
+            DeltaLakeCollations.checkAccess(target, properties);
             DeltaKernelCompat.validateRestore(target, destination.catalog(), false);
             var plan = DeltaLakeRestorePlan.build(engine, latest, target, request);
             if (latest.getVersion() == target.getVersion()) {
