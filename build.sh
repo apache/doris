@@ -1308,7 +1308,7 @@ fi
 # Maven reads the same checkout-local binaries for full and FE-only builds.
 if [[ "${FE_MODULES}" != '' || "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
     if [[ "${BUILD_BE}" -eq 1 || "${BUILD_CLOUD}" -eq 1 ]]; then
-        java_targets=(doris_java_codegen)
+        java_targets=(thirdparty_codegen)
         if [[ "${BUILD_FE}" -eq 1 ]]; then
             java_targets+=(adbc_driver_jni)
         fi

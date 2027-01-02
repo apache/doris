@@ -33,7 +33,7 @@ fi
 export DORIS_THIRDPARTY="${DORIS_THIRDPARTY:-${ROOT}/thirdparty}"
 tp_build="${ROOT}/thirdparty/build"
 components="zlib;protobuf;thrift_compiler"
-targets=(doris_java_codegen)
+targets=(thirdparty_codegen)
 if [[ "${1:-}" == --fe ]]; then
     components+=";arrow_adbc"
     targets+=(adbc_driver_jni)

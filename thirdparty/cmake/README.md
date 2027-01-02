@@ -47,8 +47,13 @@ Define the executable in its thirdparty component. Use
 The executable becomes available during the build, so configure-time
 generation cannot rely on it. Cross compilation is unsupported.
 
-Maven and standalone Makefiles use the executables staged by
-`doris_java_codegen` in this checkout's `thirdparty/installed/bin`.
+The native build configures thirdparty, gensrc, BE and Cloud in one graph.
+Like brpc, gensrc uses `tp_protobuf_generate` to run the in-tree `protoc`.
+Thrift rules depend on `thrift_compiler`. Both generate C++ under
+`<build>/gensrc/gen_cpp`, shared by BE and Cloud in a combined build.
+
+Maven and the gensrc Makefiles use the executables staged by
+`thirdparty_codegen` in this checkout's `thirdparty/installed/bin`.
 Run `bash generated-source.sh --java` to prepare them without BE or Cloud.
 `DORIS_THIRDPARTY` selects the source cache only for this build.
 

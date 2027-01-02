@@ -512,7 +512,7 @@ can_reuse_configure() {
 
 configure_fingerprint() {
     {
-        printf '%s\0' 'be-ut-configure-v1' "${PWD}" "${CMAKE_CMD}" "${cmake_args[@]}" "${contrib_status}"
+        printf '%s\0' 'be-ut-configure-v3' "${PWD}" "${CMAKE_CMD}" "${cmake_args[@]}" "${contrib_status}"
         # CMake and its helpers read environment variables in addition to -D
         # arguments. Omit shell bookkeeping and persist only the digest.
         (

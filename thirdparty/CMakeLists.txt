@@ -277,14 +277,14 @@ foreach (_lib IN LISTS TP_LIBS)
     endif()
 endforeach()
 
-# Maven and the standalone gensrc Makefiles have no CMake build directory.
+# Maven and the gensrc Makefiles have no CMake build directory.
 # Publish only the two executables they consume, never the source cache's bin/.
 if (TARGET protoc AND TARGET thrift_compiler)
-    set(_java_bin "${DORIS_REPO_DIR}/thirdparty/installed/bin")
-    add_custom_target(doris_java_codegen
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_java_bin}"
+    set(_codegen_bin "${DORIS_REPO_DIR}/thirdparty/installed/bin")
+    add_custom_target(thirdparty_codegen
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_codegen_bin}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "$<TARGET_FILE:protoc>" "$<TARGET_FILE:thrift_compiler>" "${_java_bin}/"
+                "$<TARGET_FILE:protoc>" "$<TARGET_FILE:thrift_compiler>" "${_codegen_bin}/"
         DEPENDS protoc thrift_compiler
         VERBATIM)
 endif()

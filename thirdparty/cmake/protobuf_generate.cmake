@@ -80,12 +80,16 @@ function(tp_protobuf_generate OUT_SRCS OUT_HDRS)
             list(APPEND _srcs "${_pb_cc}" "${_grpc_cc}")
             list(APPEND _hdrs "${_pb_h}" "${_grpc_h}")
         else()
+            # Let protoc report transitive imports for incremental builds.
+            set(_depfile "${_pg_OUT_DIR}/${_stem}.pb.d")
             add_custom_command(
                 OUTPUT  "${_pb_cc}" "${_pb_h}"
                 COMMAND "$<TARGET_FILE:protoc>"
                         ${_inc_args}
                         "--cpp_out=${_pg_OUT_DIR}"
+                        "--dependency_out=${_depfile}"
                         "${_proto_abs}"
+                DEPFILE "${_depfile}"
                 DEPENDS "${_proto_abs}" protoc
                 COMMENT "[protoc] ${_proto_rel}"
                 VERBATIM)

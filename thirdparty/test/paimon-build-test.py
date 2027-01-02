@@ -89,30 +89,74 @@ class PaimonBuildTest(unittest.TestCase):
         self.assertIn("-DTP_ONLY=zlib;protobuf;thrift_compiler", args)
         self.assertEqual(Path(args[args.index("--build") + 1]).resolve(),
                          (self.work / "repo/thirdparty/build").resolve())
-        self.assertIn("doris_java_codegen", args)
+        self.assertIn("thirdparty_codegen", args)
         self.assertFalse(any(str(shared) in arg for arg in args))
 
     def test_gensrc_uses_only_local_compilers(self):
-        # Exercise standalone Make and Ninja's out-of-tree invocation, including
-        # the command-line override that would normally win over a Make variable.
+        self.env["DORIS_THIRDPARTY"] = str(self.work / "shared")
         for kind, tool, output in (("proto", "protoc", "sample.pb.cc"),
                                    ("thrift", "thrift", "sample_types.cpp")):
-            makefile = self.write(f"gensrc/{kind}/Makefile",
-                                  (ROOT / f"gensrc/{kind}/Makefile").read_text())
+            self.write(f"gensrc/{kind}/Makefile", (ROOT / f"gensrc/{kind}/Makefile").read_text())
             self.write(f"gensrc/{kind}/sample.{kind}")
-            for root in (self.work, self.work / "out"):
-                directory = root / "gensrc" / kind
-                directory.mkdir(parents=True, exist_ok=True)
-                dest = root / ("gensrc/build" if root == self.work else "gensrc") / "gen_cpp"
-                self.executable(f"{root.relative_to(self.work)}/thirdparty/installed/bin/{tool}",
-                                'touch "$EXPECTED"')
-                self.env["EXPECTED"] = str(dest / output)
-                result = subprocess.run(
-                    ["make", "-C", str(directory.resolve()), "-f", str(makefile.resolve()),
-                     f"{tool.upper()}=/does/not/exist", str((dest / output).resolve())],
-                    env=self.env, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertTrue((dest / output).is_file())
+            self.executable(f"thirdparty/installed/bin/{tool}", 'touch "$EXPECTED"')
+            self.executable(f"shared/installed/bin/{tool}", "exit 91")
+            dest = self.work / "gensrc/build/gen_cpp" / output
+            self.env["EXPECTED"] = str(dest)
+            result = self.run_bash(f"make -C gensrc/{kind} {tool.upper()}=/does/not/exist all")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(dest.is_file())
+
+    def test_native_gensrc_tracks_imports_in_one_build_tree(self):
+        # Exercise the real CMake rules without building the two compilers.
+        for name in ("CMakeLists.txt", "script/inspect_gensrc_deps.py"):
+            self.write(f"gensrc/{name}", (ROOT / "gensrc" / name).read_text())
+        self.write("gensrc/script/gen_build_version.sh",
+                   'touch "$DORIS_GEN_CPP_DIR/version.h" "$DORIS_GEN_CPP_DIR/cloud_version.h"')
+        self.write("gensrc/thrift/sample.thrift", "service Echo {}")
+        base = self.write("gensrc/proto/base.proto", "first")
+        self.write("gensrc/proto/child.proto", 'import "base.proto";')
+        self.executable("thrift_compiler", '''
+while [[ "$1" != -out ]]; do shift; done
+touch "$2"/{sample_types,Echo}.{cpp,h}
+''')
+        self.executable("protoc", '''
+for arg in "$@"; do
+    case "$arg" in
+        --cpp_out=*) out=${arg#*=} ;;
+        --dependency_out=*) dep=${arg#*=} ;;
+        *.proto) input=$arg ;;
+    esac
+done
+stem=$(basename "$input" .proto)
+base=$(dirname "$input")/base.proto
+cat "$base" > "$out/$stem.pb.cc"
+touch "$out/$stem.pb.h"
+echo "$out/$stem.pb.cc $out/$stem.pb.h: $base" > "$dep"
+''')
+        self.write("CMakeLists.txt", f'''
+cmake_minimum_required(VERSION 3.25)
+project(gensrc_fixture NONE)
+set(DORIS_REPO_DIR "${{CMAKE_SOURCE_DIR}}")
+set(GENSRC_DIR "${{CMAKE_BINARY_DIR}}/gensrc")
+include("{ROOT}/thirdparty/cmake/protobuf_generate.cmake")
+foreach(tool IN ITEMS protoc thrift_compiler)
+    add_executable(${{tool}} IMPORTED)
+    set_target_properties(${{tool}} PROPERTIES IMPORTED_LOCATION "${{CMAKE_SOURCE_DIR}}/${{tool}}")
+endforeach()
+add_subdirectory(gensrc)
+file(WRITE "${{CMAKE_BINARY_DIR}}/sources" "${{DORIS_GENSRC_SRCS}}")
+''')
+        build = "cmake --build out --target doris_gensrc"
+        result = self.run_bash(f"cmake -S . -B out\n{build}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        output = self.work / "out/gensrc/gen_cpp"
+        self.assertIn("Echo.cpp", (self.work / "out/sources").read_text())
+        self.assertTrue((output / "Echo.cpp").is_file())
+        self.assertEqual((output / "child.pb.cc").read_text(), "first")
+        base.write_text("second")
+        result = self.run_bash(build)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((output / "child.pb.cc").read_text(), "second")
 
     def test_env_sh_normalizes_legacy_installed_only_thirdparty(self):
         env_script = (ROOT / "env.sh").read_text()
