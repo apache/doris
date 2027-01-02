@@ -17,9 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans.commands.info;
 
-import org.apache.doris.analysis.AllPartitionDesc;
 import org.apache.doris.analysis.ResourceTypeEnum;
-import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -123,13 +121,8 @@ public class RefreshMTMVInfoAnalyzeTest {
         mockedEnvStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
 
         mockedPartitionUtilStatic = Mockito.mockStatic(MTMVPartitionUtil.class);
-        SinglePartitionDesc p1 = Mockito.mock(SinglePartitionDesc.class);
-        SinglePartitionDesc p2 = Mockito.mock(SinglePartitionDesc.class);
-        Mockito.when(p1.getPartitionName()).thenReturn("p1");
-        Mockito.when(p2.getPartitionName()).thenReturn("p2");
-        mockedPartitionUtilStatic.when(() -> MTMVPartitionUtil.getPartitionDescsByRelatedTable(
-                Mockito.anyMap(), Mockito.any(MTMVPartitionInfo.class), Mockito.anyMap(), Mockito.anyList()))
-                .thenReturn(Lists.<AllPartitionDesc>newArrayList(p1, p2));
+        mockedPartitionUtilStatic.when(() -> MTMVPartitionUtil.getShouldExistPartitionNames(Mockito.any(MTMV.class)))
+                .thenReturn(Sets.newHashSet("p1", "p2"));
 
         Mockito.when(catalog.getDbOrDdlException(Mockito.anyString())).thenReturn(db);
     }

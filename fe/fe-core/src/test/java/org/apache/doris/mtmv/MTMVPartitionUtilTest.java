@@ -17,24 +17,34 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.DistributionDesc;
 import org.apache.doris.analysis.PartitionKeyDesc;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
+import org.apache.doris.catalog.DistributionInfo;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshContext.PreparedPartitionSnapshots;
+import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
+import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
@@ -48,6 +58,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -288,6 +300,305 @@ public class MTMVPartitionUtilTest {
 
         Assertions.assertEquals("p_20241026000000000000000_20241027000000000000000",
                 MTMVPartitionUtil.generatePartitionName(rangeDesc));
+    }
+
+    @Test
+    public void testGeneratePartitionNameAvoidsUnicodeAndPunctuationCollisions() {
+        PartitionKeyDesc beijing = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("北京"))));
+        PartitionKeyDesc shanghai = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("上海"))));
+        PartitionKeyDesc emptyStr = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue(""))));
+        PartitionKeyDesc dash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a-b"))));
+        PartitionKeyDesc slash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a/b"))));
+        PartitionKeyDesc underscore = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a_b"))));
+        PartitionKeyDesc plain = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("ab"))));
+
+        Set<String> names = Sets.newHashSet(
+                MTMVPartitionUtil.generatePartitionName(beijing),
+                MTMVPartitionUtil.generatePartitionName(shanghai),
+                MTMVPartitionUtil.generatePartitionName(emptyStr),
+                MTMVPartitionUtil.generatePartitionName(dash),
+                MTMVPartitionUtil.generatePartitionName(slash),
+                MTMVPartitionUtil.generatePartitionName(underscore),
+                MTMVPartitionUtil.generatePartitionName(plain));
+        Assertions.assertEquals(7, names.size(), "all distinct list partition values must produce unique names");
+        for (String name : names) {
+            Assertions.assertTrue(name.length() <= 50, "partition name exceeds max length: " + name);
+            Assertions.assertTrue(name.matches("p_[a-zA-Z0-9_]+"), "invalid partition name: " + name);
+        }
+        // Deterministic across repeated calls
+        Assertions.assertEquals(
+                MTMVPartitionUtil.generatePartitionName(beijing),
+                MTMVPartitionUtil.generatePartitionName(beijing));
+
+        // Unique name fallback when two distinct values share the same readable name
+        PartitionKeyDesc spaced = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20201010 01:01:01"))));
+        PartitionKeyDesc compact = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20201010010101"))));
+        Set<String> used = Sets.newHashSet();
+        String first = MTMVPartitionUtil.generateUniquePartitionName(spaced, used);
+        used.add(first);
+        String second = MTMVPartitionUtil.generateUniquePartitionName(compact, used);
+        Assertions.assertNotEquals(first, second);
+        Assertions.assertTrue(second.length() <= 50);
+
+        // ISO DATE and DATETIME LIST partitions preserve existing readable names without hashing
+        PartitionKeyDesc dateList = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2024-01-01"))));
+        PartitionKeyDesc dtList = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2024-01-01 00:00:00"))));
+        Assertions.assertEquals("p_20240101", MTMVPartitionUtil.generatePartitionName(dateList));
+        Assertions.assertEquals("p_20240101000000", MTMVPartitionUtil.generatePartitionName(dtList));
+
+        // Over-50-char truncation with trailing underscore (baseName length > 38 && endsWith("_"))
+        String longAscii = "a".repeat(38);
+        PartitionKeyDesc longWithUnicode = PartitionKeyDesc.createIn(Arrays.asList(
+                Collections.singletonList(new PartitionValue(longAscii)),
+                Collections.singletonList(new PartitionValue("北京"))));
+        String truncatedName = MTMVPartitionUtil.generatePartitionName(longWithUnicode);
+        Assertions.assertTrue(truncatedName.length() <= 50,
+                "truncated name exceeds 50 chars: " + truncatedName + " (" + truncatedName.length() + ")");
+
+        // Length-only hashing trigger: 49 ASCII letters produce a 51-char base ("p_" + 49) without
+        // needing disambiguation for punctuation or Unicode.
+        PartitionKeyDesc longAsciiOnly = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a".repeat(49)))));
+        String longAsciiName = MTMVPartitionUtil.generatePartitionName(longAsciiOnly);
+        Assertions.assertEquals(50, longAsciiName.length(),
+                "expected 50-char hashed name for 49-letter ASCII value: " + longAsciiName);
+        Assertions.assertTrue(longAsciiName.matches("p_a+__[0-9a-f]{12}"),
+                "expected length-triggered hash suffix: " + longAsciiName);
+
+        // Hashed Unicode-only name uses p__<hash>, so an ASCII key equal to <hash> generates p_<hash> and never collides
+        String beijingName = MTMVPartitionUtil.generatePartitionName(beijing);
+        Assertions.assertTrue(beijingName.matches("p__[0-9a-f]{12}"),
+                "expected p__<hash> for Unicode-only value: " + beijingName);
+        String hashOnlyAscii = beijingName.substring("p__".length());
+        PartitionKeyDesc asciiEqualToHash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue(hashOnlyAscii))));
+        Assertions.assertEquals("p_" + hashOnlyAscii, MTMVPartitionUtil.generatePartitionName(asciiEqualToHash));
+        Assertions.assertNotEquals(beijingName, MTMVPartitionUtil.generatePartitionName(asciiEqualToHash));
+
+        // Numeric suffix fallback on a 50-char candidate must truncate before appending "_1" / "_2"
+        Set<String> crowdedLong = Sets.newHashSet(longAsciiName);
+        String longSuffix1 = MTMVPartitionUtil.generateUniquePartitionName(longAsciiOnly, crowdedLong);
+        Assertions.assertTrue(longSuffix1.endsWith("_1"), "expected _1 suffix: " + longSuffix1);
+        Assertions.assertEquals(50, longSuffix1.length(),
+                "expected 50-char truncated name with _1 suffix: " + longSuffix1);
+        crowdedLong.add(longSuffix1);
+        String longSuffix2 = MTMVPartitionUtil.generateUniquePartitionName(longAsciiOnly, crowdedLong);
+        Assertions.assertTrue(longSuffix2.endsWith("_2"), "expected _2 suffix: " + longSuffix2);
+        Assertions.assertEquals(50, longSuffix2.length(),
+                "expected 50-char truncated name with _2 suffix: " + longSuffix2);
+
+        // Numeric suffix fallback (_1, _2) when both candidate and hashed name already exist
+        Set<String> crowded = Sets.newHashSet();
+        String baseCand = MTMVPartitionUtil.generatePartitionName(plain);
+        crowded.add(baseCand);
+        String hashedCand = MTMVPartitionUtil.generateUniquePartitionName(plain, crowded);
+        crowded.add(hashedCand);
+        String suffix1 = MTMVPartitionUtil.generateUniquePartitionName(plain, crowded);
+        Assertions.assertTrue(suffix1.endsWith("_1"), "expected _1 suffix: " + suffix1);
+        Assertions.assertTrue(suffix1.length() <= 50);
+        crowded.add(suffix1);
+        String suffix2 = MTMVPartitionUtil.generateUniquePartitionName(plain, crowded);
+        Assertions.assertTrue(suffix2.endsWith("_2"), "expected _2 suffix: " + suffix2);
+        Assertions.assertTrue(suffix2.length() <= 50);
+    }
+
+    @Test
+    public void testGetShouldExistPartitionNamesPreservesStoredNames() throws AnalysisException {
+        PartitionKeyDesc legacyDash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("a-b"))));
+        PartitionKeyDesc compactDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20261101"))));
+        PartitionKeyDesc dashedDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2026-11-01"))));
+        PartitionKeyDesc droppedDesc = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("old"))));
+
+        // Stored MV keeps pre-upgrade name "p_ab" for ('a-b') and "p_20261101" for ('20261101'),
+        // plus "p_old" which has been dropped from the base table.
+        Map<String, PartitionKeyDesc> liveDescs = Maps.newHashMap();
+        liveDescs.put("p_ab", legacyDash);
+        liveDescs.put("p_20261101", compactDate);
+        liveDescs.put("p_old", droppedDesc);
+
+        MTMV mockMv = Mockito.mock(MTMV.class);
+        MTMVPartitionInfo mvPartInfo = Mockito.mock(MTMVPartitionInfo.class);
+        Mockito.when(mockMv.generateMvPartitionDescs()).thenReturn(liveDescs);
+        Mockito.when(mockMv.getMvPartitionInfo()).thenReturn(mvPartInfo);
+        Mockito.when(mockMv.getMvProperties()).thenReturn(Maps.newHashMap());
+        Mockito.when(mockMv.getPartitionColumns()).thenReturn(Lists.newArrayList());
+
+        Map<PartitionKeyDesc, Map<MTMVRelatedTableIf, Set<String>>> relatedDescs = Maps.newHashMap();
+        relatedDescs.put(legacyDash, Maps.newHashMap());
+        relatedDescs.put(compactDate, Maps.newHashMap());
+        relatedDescs.put(dashedDate, Maps.newHashMap());
+
+        try (MockedStatic<MTMVPartitionUtil> utilStatic = Mockito.mockStatic(
+                MTMVPartitionUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            utilStatic.when(() -> MTMVPartitionUtil.generateRelatedPartitionDescs(
+                    Mockito.eq(mvPartInfo), Mockito.anyMap(), Mockito.anyList(), Mockito.anyMap()))
+                    .thenReturn(relatedDescs);
+
+            Set<String> shouldExist = MTMVPartitionUtil.getShouldExistPartitionNames(mockMv);
+            Assertions.assertEquals(3, shouldExist.size());
+            Assertions.assertTrue(shouldExist.contains("p_ab"),
+                    "surviving legacy partition name must be preserved: " + shouldExist);
+            Assertions.assertTrue(shouldExist.contains("p_20261101"),
+                    "surviving partition name must be preserved: " + shouldExist);
+            Assertions.assertFalse(shouldExist.contains("p_old"),
+                    "dropped partition name must be excluded: " + shouldExist);
+            String expectedNewName = MTMVPartitionUtil.generateUniquePartitionName(
+                    dashedDate, Sets.newHashSet("p_ab", "p_20261101"));
+            Assertions.assertTrue(shouldExist.contains(expectedNewName),
+                    "missing colliding descriptor must reserve fallback name " + expectedNewName + ": " + shouldExist);
+        }
+    }
+
+    @Test
+    public void testResolvePartitionNameForAddIdempotentAndCollisionFallback() {
+        PartitionKeyDesc dashedDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2026-11-01"))));
+        PartitionKeyDesc compactDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20261101"))));
+
+        MTMV mockMv = Mockito.mock(MTMV.class);
+        PartitionInfo partInfo = Mockito.mock(PartitionInfo.class);
+        Mockito.when(mockMv.getPartitionInfo()).thenReturn(partInfo);
+
+        // 1. Free candidate: returns primary name without copying all partition names
+        Mockito.when(mockMv.checkPartitionNameExist("p_20261101")).thenReturn(false);
+        Assertions.assertEquals("p_20261101", MTMVPartitionUtil.resolvePartitionNameForAdd(mockMv, dashedDate));
+        Mockito.verify(mockMv, Mockito.never()).getPartitionNames();
+
+        // 2. Occupied by the SAME descriptor: idempotent null
+        Partition existingPart = Mockito.mock(Partition.class);
+        PartitionItem existingItem = Mockito.mock(PartitionItem.class);
+        Mockito.when(existingPart.getId()).thenReturn(100L);
+        Mockito.when(existingItem.toPartitionKeyDesc()).thenReturn(dashedDate);
+        Mockito.when(mockMv.checkPartitionNameExist("p_20261101")).thenReturn(true);
+        Mockito.when(mockMv.getPartition("p_20261101", false)).thenReturn(existingPart);
+        Map<Long, PartitionItem> idToItem = Maps.newHashMap();
+        idToItem.put(100L, existingItem);
+        Mockito.when(partInfo.getIdToItem(false)).thenReturn(idToItem);
+        Assertions.assertNull(MTMVPartitionUtil.resolvePartitionNameForAdd(mockMv, dashedDate));
+
+        // 3. Occupied by a DIFFERENT descriptor: allocates fallback hashed name
+        String expectedFallback = MTMVPartitionUtil.generateUniquePartitionName(
+                compactDate, Sets.newHashSet("p_20261101"));
+        Mockito.when(mockMv.checkPartitionNameExist(expectedFallback)).thenReturn(false);
+        Assertions.assertEquals(expectedFallback, MTMVPartitionUtil.resolvePartitionNameForAdd(mockMv, compactDate));
+
+        // 4. Fallback name also occupied by the SAME descriptor: idempotent null
+        Partition fallbackPart = Mockito.mock(Partition.class);
+        PartitionItem fallbackItem = Mockito.mock(PartitionItem.class);
+        Mockito.when(fallbackPart.getId()).thenReturn(200L);
+        Mockito.when(fallbackItem.toPartitionKeyDesc()).thenReturn(compactDate);
+        Mockito.when(mockMv.checkPartitionNameExist(expectedFallback)).thenReturn(true);
+        Mockito.when(mockMv.getPartition(expectedFallback, false)).thenReturn(fallbackPart);
+        idToItem.put(200L, fallbackItem);
+        Assertions.assertNull(MTMVPartitionUtil.resolvePartitionNameForAdd(mockMv, compactDate));
+    }
+
+    @Test
+    public void testAddPartitionRetriesOnConcurrentNameConflict() throws DdlException {
+        PartitionKeyDesc dashedDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2026-11-01"))));
+        PartitionKeyDesc compactDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20261101"))));
+        String expectedFallback = MTMVPartitionUtil.generateUniquePartitionName(
+                compactDate, Sets.newHashSet("p_20261101"));
+
+        MTMV mockMv = Mockito.mock(MTMV.class);
+        Database mockDb = Mockito.mock(Database.class);
+        PartitionInfo partInfo = Mockito.mock(PartitionInfo.class);
+        DistributionInfo distInfo = Mockito.mock(DistributionInfo.class);
+        DistributionDesc distDesc = Mockito.mock(DistributionDesc.class);
+        DistributionDescriptor distDescriptor = Mockito.mock(DistributionDescriptor.class);
+        Mockito.when(mockMv.getDatabase()).thenReturn(mockDb);
+        Mockito.when(mockMv.getName()).thenReturn("mv_test");
+        Mockito.when(mockDb.getTableNullable("mv_test")).thenReturn(mockMv);
+        Mockito.when(mockMv.getPartitionInfo()).thenReturn(partInfo);
+        Mockito.when(mockMv.getDefaultDistributionInfo()).thenReturn(distInfo);
+        Mockito.when(distInfo.toDistributionDesc()).thenReturn(distDesc);
+        Mockito.when(distDesc.toDistributionDescriptor()).thenReturn(distDescriptor);
+
+        // First read sees p_20261101 free; before catalog add publishes, another worker claims
+        // p_20261101 for a DIFFERENT key ('2026-11-01'). Retry must allocate expectedFallback.
+        Partition otherPart = Mockito.mock(Partition.class);
+        PartitionItem otherItem = Mockito.mock(PartitionItem.class);
+        Mockito.when(otherPart.getId()).thenReturn(101L);
+        Mockito.when(otherItem.toPartitionKeyDesc()).thenReturn(dashedDate);
+        Mockito.when(mockMv.checkPartitionNameExist("p_20261101")).thenReturn(false, true);
+        Mockito.when(mockMv.checkPartitionNameExist(expectedFallback)).thenReturn(false);
+        Mockito.when(mockMv.getPartition("p_20261101", false)).thenReturn(otherPart);
+        Mockito.when(partInfo.getIdToItem(false)).thenReturn(Collections.singletonMap(101L, otherItem));
+
+        Env mockEnv = Mockito.mock(Env.class);
+        List<String> attemptedNames = Lists.newArrayList();
+        Mockito.doAnswer(inv -> {
+            AddPartitionOp op = inv.getArgument(2);
+            Assertions.assertFalse(op.getSingeRangePartitionDesc().isSetIfNotExists());
+            String name = op.getSingeRangePartitionDesc().getPartitionName();
+            attemptedNames.add(name);
+            if ("p_20261101".equals(name)) {
+                throw new DdlException("Duplicate partition name p_20261101", ErrorCode.ERR_SAME_NAME_PARTITION);
+            }
+            return null;
+        }).when(mockEnv).addPartition(Mockito.eq(mockDb), Mockito.eq("mv_test"), Mockito.any(AddPartitionOp.class),
+                Mockito.eq(false), Mockito.eq(0L), Mockito.eq(true), Mockito.isNull());
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(mockEnv);
+            MTMVPartitionUtil.addPartition(mockMv, compactDate);
+        }
+        Assertions.assertEquals(Arrays.asList("p_20261101", expectedFallback), attemptedNames);
+    }
+
+    @Test
+    public void testAddPartitionExitsWhenMtmvReplaced() throws DdlException {
+        PartitionKeyDesc compactDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20261101"))));
+
+        MTMV staleMv = Mockito.mock(MTMV.class);
+        MTMV replacementMv = Mockito.mock(MTMV.class);
+        Database mockDb = Mockito.mock(Database.class);
+        DistributionInfo distInfo = Mockito.mock(DistributionInfo.class);
+        DistributionDesc distDesc = Mockito.mock(DistributionDesc.class);
+        DistributionDescriptor distDescriptor = Mockito.mock(DistributionDescriptor.class);
+        Mockito.when(staleMv.getDatabase()).thenReturn(mockDb);
+        Mockito.when(staleMv.getName()).thenReturn("mv_test");
+        Mockito.when(staleMv.checkPartitionNameExist("p_20261101")).thenReturn(false);
+        Mockito.when(staleMv.getDefaultDistributionInfo()).thenReturn(distInfo);
+        Mockito.when(distInfo.toDistributionDesc()).thenReturn(distDesc);
+        Mockito.when(distDesc.toDistributionDescriptor()).thenReturn(distDescriptor);
+
+        // Before Env.addPartition, staleMv is still registered; by the time ERR_SAME_NAME_PARTITION is caught,
+        // mv_test has been replaced by replacementMv. addPartition must exit instead of retrying infinitely.
+        Mockito.when(mockDb.getTableNullable("mv_test")).thenReturn(staleMv, replacementMv);
+
+        Env mockEnv = Mockito.mock(Env.class);
+        Mockito.doThrow(new DdlException("Duplicate partition name p_20261101", ErrorCode.ERR_SAME_NAME_PARTITION))
+                .when(mockEnv).addPartition(Mockito.eq(mockDb), Mockito.eq("mv_test"), Mockito.any(AddPartitionOp.class),
+                        Mockito.eq(false), Mockito.eq(0L), Mockito.eq(true), Mockito.isNull());
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(mockEnv);
+            Assertions.assertThrows(DdlException.class,
+                    () -> MTMVPartitionUtil.addPartition(staleMv, compactDate));
+        }
+        Mockito.verify(mockEnv, Mockito.times(1)).addPartition(
+                Mockito.eq(mockDb), Mockito.eq("mv_test"), Mockito.any(AddPartitionOp.class),
+                Mockito.eq(false), Mockito.eq(0L), Mockito.eq(true), Mockito.isNull());
     }
 
     @Test

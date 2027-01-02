@@ -17,8 +17,6 @@
 
 package org.apache.doris.nereids.trees.plans.commands.info;
 
-import org.apache.doris.analysis.AllPartitionDesc;
-import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
@@ -42,7 +40,6 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.Comparator;
@@ -204,13 +201,7 @@ public class RefreshMTMVInfo {
                         "The partition method of this asynchronous materialized view "
                                 + "does not support refreshing by partition");
             }
-            List<AllPartitionDesc> partitionDescs = MTMVPartitionUtil.getPartitionDescsByRelatedTable(
-                    mtmv.getTableProperty().getProperties(), mtmv.getMvPartitionInfo(), mtmv.getMvProperties(),
-                    mtmv.getPartitionColumns());
-            Set<String> shouldExistPartitionNames = Sets.newHashSetWithExpectedSize(partitionDescs.size());
-            partitionDescs.stream().forEach(desc -> {
-                shouldExistPartitionNames.add(((SinglePartitionDesc) desc).getPartitionName());
-            });
+            Set<String> shouldExistPartitionNames = MTMVPartitionUtil.getShouldExistPartitionNames(mtmv);
             for (String partition : partitions) {
                 if (!shouldExistPartitionNames.contains(partition)) {
                     throw new org.apache.doris.common.AnalysisException("partition not exist: " + partition);
