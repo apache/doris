@@ -169,6 +169,11 @@ private:
      *                         +-----------------+                                                        +------------------+
      */
     std::vector<std::shared_ptr<Dependency>> _local_channels_dependency;
+
+    // For RANDOM, the sender uses this object to select a local channel.
+    // When it exists, it is the only entry in _local_channels_dependency.
+    class RandomLocalDependency;
+    std::shared_ptr<RandomLocalDependency> _random_local;
     std::unique_ptr<PartitionerBase> _partitioner;
     std::unique_ptr<ExchangeWriterBase> _writer;
     size_t _partition_count = 0;
