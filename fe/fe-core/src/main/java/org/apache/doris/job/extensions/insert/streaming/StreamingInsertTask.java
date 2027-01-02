@@ -27,7 +27,7 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.job.base.Job;
-import org.apache.doris.job.common.TaskStatus;
+import org.apache.doris.job.common.FailureReason;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.InsertTask;
 import org.apache.doris.job.offset.SourceOffsetProvider;
@@ -120,7 +120,6 @@ public class StreamingInsertTask extends AbstractStreamingTask {
             log.info("streaming insert task has been canceled, task id is {}", getTaskId());
             return;
         }
-        this.status = TaskStatus.RUNNING;
         this.startTimeMs = System.currentTimeMillis();
         ctx = InsertTask.makeConnectContext(userIdentity, currentDb);
         ctx.setSessionVariable(jobProperties.getSessionVariable(ctx.getSessionVariable()));
@@ -270,23 +269,13 @@ public class StreamingInsertTask extends AbstractStreamingTask {
 
     @Override
     public boolean onSuccess() throws JobException {
-        if (getIsCanceled().get()) {
-            return false;
-        }
-        this.status = TaskStatus.SUCCESS;
-        this.finishTimeMs = System.currentTimeMillis();
-        if (!isCallable()) {
-            return false;
-        }
         Job job = Env.getCurrentEnv().getJobManager().getJob(getJobId());
         if (null == job) {
             log.info("job is null, job id is {}", jobId);
             return false;
         }
 
-        StreamingInsertJob streamingInsertJob = (StreamingInsertJob) job;
-        streamingInsertJob.onStreamTaskSuccess(this);
-        return true;
+        return ((StreamingInsertJob) job).onStreamTaskSuccess(this);
     }
 
     @Override
@@ -295,14 +284,18 @@ public class StreamingInsertTask extends AbstractStreamingTask {
     }
 
     @Override
-    public void cancel(boolean needWaitCancelComplete) {
-        super.cancel(needWaitCancelComplete);
-        if (null != stmtExecutor) {
+    boolean cancel(boolean needWaitCancelComplete, FailureReason taskFailure) {
+        if (!super.cancel(needWaitCancelComplete, taskFailure)) {
+            return false;
+        }
+        StmtExecutor executor = stmtExecutor;
+        if (executor != null) {
             log.info("cancelling streaming insert task, job id is {}, task id is {}",
                     getJobId(), getTaskId());
-            stmtExecutor.cancel(new Status(TStatusCode.CANCELLED, "streaming insert task cancelled"),
+            executor.cancel(new Status(TStatusCode.CANCELLED, "streaming insert task cancelled"),
                     needWaitCancelComplete);
         }
+        return true;
     }
 
     @Override

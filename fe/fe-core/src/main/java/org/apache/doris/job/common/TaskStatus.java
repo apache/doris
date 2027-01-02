@@ -23,4 +23,8 @@ public enum TaskStatus {
     RUNNING,
     SUCCESS,
     FAILED;
+
+    public static boolean isRunning(TaskStatus status) {
+        return PENDING.equals(status) || RUNNING.equals(status);
+    }
 }

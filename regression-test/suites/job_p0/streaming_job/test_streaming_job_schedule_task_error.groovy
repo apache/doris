@@ -63,10 +63,18 @@ suite("test_streaming_job_schedule_task_error", 'nonConcurrent') {
             Awaitility.await().atMost(300, SECONDS)
                     .pollInterval(1, SECONDS).until(
                     {
-                        def jobRes = sql """ select Status, errorMsg from jobs("type"="insert") where Name = '${jobName}' and ExecuteType='STREAMING' """
-                        // check job status and succeed task count larger than 2
+                        def jobRes = sql """select Status, ErrorMsg, FailedTaskCount, CanceledTaskCount
+                                from jobs("type"="insert") where Name = '${jobName}' and ExecuteType='STREAMING'"""
                         log.info("jobRes: " + jobRes)
-                        jobRes.size() == 1 && 'PAUSED'.equals(jobRes.get(0).get(0))
+                        if (jobRes.size() != 1 || jobRes[0][0] != 'PAUSED') {
+                            return false
+                        }
+                        def failedTasks = sql """select ErrorMsg from tasks("type"="insert")
+                                where JobName = '${jobName}' and Status = 'FAILED'"""
+                        def expectedError = "StreamingJob.scheduleTask.exception"
+                        jobRes[0][1]?.contains(expectedError)
+                                && (jobRes[0][2] as long) >= 1 && (jobRes[0][3] as long) == 0
+                                && failedTasks.any { it[0]?.contains(expectedError) }
                     }
             )
         } catch (Exception ex){
@@ -76,9 +84,6 @@ suite("test_streaming_job_schedule_task_error", 'nonConcurrent') {
             log.info("show task: " + showtask)
             throw ex;
         }
-
-        def errorMsg = sql """select ErrorMsg from jobs("type"="insert") where Name='${jobName}'"""
-        assert errorMsg.get(0).get(0).contains("StreamingJob.scheduleTask.exception")
 
         sql """
         DROP JOB IF EXISTS where jobname =  '${jobName}'

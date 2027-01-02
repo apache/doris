@@ -21,7 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.TimeUtils;
-import org.apache.doris.job.base.Job;
+import org.apache.doris.job.common.FailureReason;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.offset.Offset;
@@ -48,14 +48,13 @@ public abstract class AbstractStreamingTask {
     protected String labelName;
     protected Offset runningOffset;
     protected UserIdentity userIdentity;
-    @Setter
-    protected volatile TaskStatus status;
+    private volatile TaskStatus status = TaskStatus.PENDING;
     @Setter
     protected String errMsg;
     protected long jobId;
     protected long taskId;
     protected Long createTimeMs;
-    protected Long startTimeMs;
+    protected volatile Long startTimeMs;
     protected Long finishTimeMs;
     @Getter
     private AtomicBoolean isCanceled = new AtomicBoolean(false);
@@ -93,18 +92,33 @@ public abstract class AbstractStreamingTask {
         return -1;
     }
 
+    private synchronized boolean tryStart() {
+        if (status != TaskStatus.PENDING) {
+            return false;
+        }
+        status = TaskStatus.RUNNING;
+        return true;
+    }
+
     public void execute() throws JobException {
-        while (retryCount <= MAX_RETRY) {
+        if (!tryStart()) {
+            return;
+        }
+        while (retryCount <= MAX_RETRY && status == TaskStatus.RUNNING) {
             try {
                 before();
                 run();
                 onSuccess();
                 return;
             } catch (Exception e) {
-                if (TaskStatus.CANCELED.equals(status)) {
+                TaskStatus currentStatus = status;
+                if (!TaskStatus.isRunning(currentStatus)) {
+                    if (currentStatus == TaskStatus.FAILED) {
+                        // A concurrent pause recorded the failure, but CDC dispatch may have started a reader.
+                        releaseRemoteReader();
+                    }
                     return;
                 }
-                this.errMsg = e.getMessage();
                 retryCount++;
                 if (noRetry || retryCount > MAX_RETRY) {
                     log.error("Task execution failed, job id {}, task id {}, noRetry {}, retry {}.",
@@ -118,7 +132,7 @@ public abstract class AbstractStreamingTask {
                 // The cancel logic will call the closeOrReleased Resources method by itself.
                 // If it is also called here,
                 // it may result in the inability to obtain relevant information when canceling the task
-                if (!TaskStatus.CANCELED.equals(status)) {
+                if (!TaskStatus.CANCELED.equals(status) && !TaskStatus.FAILED.equals(status)) {
                     closeOrReleaseResources();
                 }
             }
@@ -129,15 +143,19 @@ public abstract class AbstractStreamingTask {
         if (getIsCanceled().get()) {
             return;
         }
-        this.errMsg = errMsg;
-        this.status = TaskStatus.FAILED;
-        this.finishTimeMs = System.currentTimeMillis();
-        if (!isCallable()) {
-            return;
+        StreamingInsertJob job = (StreamingInsertJob) Env.getCurrentEnv().getJobManager().getJob(jobId);
+        if (job != null) {
+            job.onStreamTaskFail(this, errMsg);
         }
-        Job job = Env.getCurrentEnv().getJobManager().getJob(getJobId());
-        StreamingInsertJob streamingInsertJob = (StreamingInsertJob) job;
-        streamingInsertJob.onStreamTaskFail(this);
+    }
+
+    synchronized boolean tryMarkSuccess() {
+        if (status != TaskStatus.RUNNING || isCanceled.get()) {
+            return false;
+        }
+        finishTimeMs = System.currentTimeMillis();
+        status = TaskStatus.SUCCESS;
+        return true;
     }
 
     protected boolean isCallable() {
@@ -151,16 +169,24 @@ public abstract class AbstractStreamingTask {
     }
 
     public void cancel(boolean needWaitCancelComplete) {
+        cancel(needWaitCancelComplete, null);
+    }
+
+    // Only the caller that moves an active task to a terminal state may count it.
+    synchronized boolean cancel(boolean needWaitCancelComplete, FailureReason taskFailure) {
         // Flip isCanceled even on terminal states so late BE callbacks short-circuit.
-        if (getIsCanceled().getAndSet(true)) {
-            return;
+        if (isCanceled.getAndSet(true) || !TaskStatus.isRunning(status)) {
+            return false;
         }
-        if (TaskStatus.SUCCESS.equals(status) || TaskStatus.FAILED.equals(status)
-                || TaskStatus.CANCELED.equals(status)) {
-            return;
+        if (taskFailure == null) {
+            errMsg = "task cancelled";
+            status = TaskStatus.CANCELED;
+        } else {
+            errMsg = taskFailure.getMsg();
+            finishTimeMs = System.currentTimeMillis();
+            status = TaskStatus.FAILED;
         }
-        status = TaskStatus.CANCELED;
-        this.errMsg = "task cancelled";
+        return true;
     }
 
     /**

@@ -23,6 +23,7 @@ import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogMgr;
@@ -33,8 +34,10 @@ import org.apache.doris.job.cdc.request.CommitOffsetRequest;
 import org.apache.doris.job.cdc.split.BinlogSplit;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
+import org.apache.doris.job.common.FailureReason;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskStatus;
+import org.apache.doris.job.common.TaskType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.job.manager.StreamingTaskManager;
@@ -49,6 +52,7 @@ import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.tablefunction.CdcStreamTableValuedFunction;
 import org.apache.doris.tablefunction.S3TableValuedFunction;
@@ -522,6 +526,237 @@ public class StreamingInsertJobOffsetPersistenceTest {
     }
 
     @Test
+    public void testRunningTaskCannotStartAgain() throws Exception {
+        AbstractStreamingTask task = Mockito.spy(new NoopStreamingMultiTblTask(1017L));
+        Mockito.doNothing().when(task).before();
+        Mockito.doNothing().when(task).run();
+        task.execute();
+        Assertions.assertEquals(TaskStatus.RUNNING, task.getStatus());
+        task.execute();
+        Mockito.verify(task).run();
+    }
+
+    @Test
+    public void testFailedTaskCannotRestartOrBeCanceledTwice() throws Exception {
+        AbstractStreamingTask task = Mockito.spy(new NoopStreamingMultiTblTask(1017L));
+        Assertions.assertTrue(task.cancel(true, new FailureReason("fetch failed")));
+        Assertions.assertTrue(task.getIsCanceled().get());
+        Assertions.assertFalse(task.cancel(true, null));
+        Mockito.doThrow(new AssertionError("failed task started")).when(task).before();
+        task.execute();
+        Assertions.assertEquals(TaskStatus.FAILED, task.getStatus());
+        Assertions.assertEquals("fetch failed", task.getErrMsg());
+    }
+
+    @Test
+    public void testEmptyTvfSuccessCannotOverwriteFailure() throws Exception {
+        TestStreamingInsertJob job = Mockito.spy(newJob(new S3SourceOffsetProvider(), 1017L));
+        StreamingInsertTask task = newRunningTvfTask(job, 1017L);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Deencapsulation.setField(task, "stmtExecutor", executor);
+        FailureReason reason = new FailureReason(InternalErrorCode.GET_REMOTE_DATA_ERROR, "fetch failed");
+
+        try (MockedStatic<Env> envMockedStatic = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            JobManager<?, ?> manager = Mockito.mock(JobManager.class);
+            StreamingTaskManager taskManager = new StreamingTaskManager();
+            taskManager.addRunningTask(task);
+            envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
+            Mockito.when(env.getJobManager()).thenReturn(manager);
+            Mockito.when(manager.getStreamingTaskManager()).thenReturn(taskManager);
+            // An empty insert has no transaction lock. Pause while onSuccess is looking up its job.
+            Mockito.doAnswer(invocation -> {
+                Assertions.assertTrue(job.tryPauseJob(reason));
+                return job;
+            }).doReturn(job).when(manager).getJob(9001L);
+
+            Assertions.assertFalse(task.onSuccess());
+            Assertions.assertEquals(TaskStatus.FAILED, task.getStatus());
+            Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+            Assertions.assertSame(reason, job.getFailureReason());
+            Assertions.assertEquals(1, job.getFailedTaskCount().get());
+            Assertions.assertEquals(0, job.getSucceedTaskCount().get());
+            Assertions.assertEquals(0, job.getCanceledTaskCount().get());
+            Assertions.assertNull(taskManager.getStreamingInsertTaskById(task.getTaskId()));
+            Mockito.verify(executor).cancel(Mockito.any(), Mockito.eq(true));
+            Mockito.verify(job, Mockito.never()).createStreamingTask();
+        }
+    }
+
+    @Test
+    public void testMetadataFailureFailsPendingTaskOnce() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        AbstractStreamingTask task = new StreamingMultiTblTask(
+                9001L, 1017L, null, null, null, null, null, null, null, null);
+        job.runningStreamTask = task;
+        Assertions.assertEquals(TaskStatus.PENDING, task.getStatus());
+        FailureReason reason = new FailureReason(InternalErrorCode.GET_REMOTE_DATA_ERROR, "fetch meta failed");
+        Assertions.assertTrue(job.tryPauseJob(reason));
+        Assertions.assertFalse(job.tryPauseJob(new FailureReason("late failure")));
+        task.before();
+        Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+        Assertions.assertSame(reason, job.getFailureReason());
+        Assertions.assertEquals(TaskStatus.FAILED, task.getStatus());
+        Assertions.assertEquals(reason.getMsg(), task.getErrMsg());
+        Assertions.assertNotNull(task.getFinishTimeMs());
+        Assertions.assertEquals(1, job.getFailedTaskCount().get());
+        Assertions.assertEquals(0, job.getCanceledTaskCount().get());
+    }
+
+    @Test
+    public void testFilterRatioFailureRejectsLateCommit() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        AbstractStreamingTask task = job.getRunningStreamTask();
+        Deencapsulation.setField(job, "targetProperties", Map.of("load.max_filter_ratio", "0.1"));
+        CommitOffsetRequest request = binlogRequest(1017L, "110");
+        request.setScannedRows(10L);
+        request.setFilteredRows(2L);
+        Assertions.assertThrows(JobException.class, () -> job.commitOffset(request));
+        job.commitOffset(request);
+        Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+        Assertions.assertEquals(InternalErrorCode.TOO_MANY_FAILURE_ROWS_ERR, job.getFailureReason().getCode());
+        Assertions.assertEquals(TaskStatus.FAILED, task.getStatus());
+        Assertions.assertEquals(job.getFailureReason().getMsg(), task.getErrMsg());
+        Assertions.assertEquals(1, job.getFailedTaskCount().get());
+        Assertions.assertEquals(0, job.getCanceledTaskCount().get());
+    }
+
+    @Test
+    public void testSchedulerFailurePausesActiveJob() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        StreamingJobSchedulerTask scheduler = job.createTasks(TaskType.STREAMING, null).get(0);
+        scheduler.setErrMsg("scheduler failed");
+        job.onTaskFail(scheduler);
+
+        Assertions.assertTrue(job.getRunningTasks().isEmpty());
+        Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+        Assertions.assertEquals("scheduler failed", job.getFailureReason().getMsg());
+        Assertions.assertEquals(TaskStatus.FAILED, job.getRunningStreamTask().getStatus());
+        Assertions.assertEquals(1, job.getFailedTaskCount().get());
+        Assertions.assertEquals(0, job.getCanceledTaskCount().get());
+    }
+
+    @Test
+    public void testLateSchedulerFailureKeepsManualPause() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        StreamingJobSchedulerTask scheduler = job.createTasks(TaskType.STREAMING, null).get(0);
+        scheduler.before();
+        FailureReason manual = new FailureReason(InternalErrorCode.MANUAL_PAUSE_ERR, "paused");
+        job.alterJobStatusManually(JobStatus.PAUSED, manual);
+
+        scheduler.setErrMsg("late scheduler failure");
+        job.onTaskFail(scheduler);
+        Assertions.assertTrue(job.getRunningTasks().isEmpty());
+        new StreamingJobSchedulerTask(job).run();
+        Assertions.assertSame(manual, job.getFailureReason());
+        Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+        Assertions.assertEquals(0, job.getAutoResumeCount());
+    }
+
+    @Test
+    public void testManualPauseWinsOverLateFailure() throws Exception {
+        TestStreamingInsertJob job = Mockito.spy(newJob(new JdbcSourceOffsetProvider(), 1017L));
+        AbstractStreamingTask task = Mockito.spy(job.getRunningStreamTask());
+        job.runningStreamTask = task;
+        job.setFailureReason(new FailureReason("connection reset"));
+        FailureReason manual = new FailureReason(InternalErrorCode.MANUAL_PAUSE_ERR, "paused");
+        Mockito.doAnswer(invocation -> {
+            Mockito.verify(task, Mockito.never()).releaseRemoteReader();
+            Assertions.assertSame(manual, job.getFailureReason());
+            new StreamingJobSchedulerTask(job).run();
+            return invocation.callRealMethod();
+        }).doCallRealMethod().when(job).logUpdateOperation();
+
+        job.alterJobStatusManually(JobStatus.PAUSED, manual);
+        Assertions.assertEquals(1, job.journalCount);
+        Mockito.verify(task).releaseRemoteReader();
+        Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+        Assertions.assertEquals(0, job.getAutoResumeCount());
+        assertLateFailureUnregistersTask(job, task);
+        Assertions.assertSame(manual, job.getFailureReason());
+        Assertions.assertEquals(TaskStatus.CANCELED, task.getStatus());
+        Assertions.assertEquals(0, job.getFailedTaskCount().get());
+        Assertions.assertEquals(1, job.getCanceledTaskCount().get());
+
+        job.alterJobStatusManually(JobStatus.PENDING, null);
+        Assertions.assertEquals(JobStatus.PENDING, job.getJobStatus());
+        Assertions.assertNull(job.getFailureReason());
+        FailureReason metadataError = new FailureReason(InternalErrorCode.GET_REMOTE_DATA_ERROR, "fetch failed");
+        Assertions.assertTrue(job.tryPauseJob(metadataError));
+        Assertions.assertSame(metadataError, job.getFailureReason());
+
+        // The failure can win the job lock after the manual PAUSE passed JobManager's status check.
+        job.alterJobStatusManually(JobStatus.PAUSED, manual);
+        Assertions.assertSame(manual, job.getFailureReason());
+    }
+
+    @Test
+    public void testLateFailureDoesNotPauseNextTask() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1018L);
+        AbstractStreamingTask previous = Mockito.spy(new NoopStreamingMultiTblTask(1017L));
+        Mockito.doNothing().when(previous).before();
+        Mockito.doThrow(new JobException("timeout")).when(previous).run();
+        Mockito.doAnswer(invocation -> {
+            // The commit wins before the worker can report its dispatch failure.
+            Assertions.assertTrue(previous.tryMarkSuccess());
+            assertLateFailureUnregistersTask(job, previous);
+            return null;
+        }).when(previous).onFail("timeout");
+        previous.execute();
+        Assertions.assertEquals(TaskStatus.SUCCESS, previous.getStatus());
+        Assertions.assertNull(previous.getErrMsg());
+        Assertions.assertEquals(JobStatus.RUNNING, job.getJobStatus());
+        Assertions.assertEquals(TaskStatus.RUNNING, job.getRunningStreamTask().getStatus());
+        Assertions.assertEquals(0, job.getFailedTaskCount().get());
+    }
+
+    @Test
+    public void testSuccessfulRetryLeavesTaskErrorEmpty() throws Exception {
+        StreamingInsertTask task = Mockito.spy(new StreamingInsertTask(9001L, 1017L, "",
+                new S3SourceOffsetProvider(), "test_db", null, Collections.emptyMap(), UserIdentity.ROOT, null));
+        Mockito.doNothing().when(task).before();
+        Mockito.doThrow(new JobException("transient failure")).doNothing().when(task).run();
+        Mockito.doAnswer(invocation -> task.tryMarkSuccess()).when(task).onSuccess();
+
+        task.execute();
+
+        Mockito.verify(task, Mockito.times(2)).run();
+        Assertions.assertEquals(TaskStatus.SUCCESS, task.getStatus());
+        Assertions.assertNull(task.getErrMsg());
+    }
+
+    @Test
+    public void testRetryErrorCannotOverwriteFailure() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        AbstractStreamingTask task = Mockito.spy(new NoopStreamingMultiTblTask(1017L));
+        job.runningStreamTask = task;
+        task.noRetry = false;
+        Mockito.doNothing().when(task).before();
+        Mockito.doThrow(new JobException("retry")).doAnswer(invocation -> {
+            Assertions.assertNull(task.getErrMsg());
+            job.tryPauseJob(new FailureReason("fetch failed"));
+            throw new JobException("late error");
+        }).when(task).run();
+        task.execute();
+        Mockito.verify(task, Mockito.times(2)).closeOrReleaseResources(); // Once for retry and once for pause.
+        Mockito.verify(task).releaseRemoteReader();
+        Assertions.assertEquals(1, job.getFailedTaskCount().get());
+        Assertions.assertEquals("fetch failed", task.getErrMsg());
+        Assertions.assertEquals(TaskStatus.FAILED, task.getStatus());
+    }
+
+    @Test
+    public void testFailureBeforeTaskCreationOnlyPausesJob() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        job.setJobStatus(JobStatus.PENDING);
+        Deencapsulation.setField(job, "runningStreamTask", null);
+        Assertions.assertTrue(job.tryPauseJob(new FailureReason("advance splits failed")));
+        Assertions.assertEquals(JobStatus.PAUSED, job.getJobStatus());
+        Assertions.assertEquals(0, job.getFailedTaskCount().get());
+        Assertions.assertEquals(0, job.getCanceledTaskCount().get());
+    }
+
+    @Test
     public void testNaturalFinishPersistsFinalState() throws Exception {
         TestStreamingInsertJob job = newJob(new EndJdbcSourceOffsetProvider(), 1012L);
         NoopStreamingMultiTblTask task =
@@ -553,10 +788,12 @@ public class StreamingInsertJobOffsetPersistenceTest {
 
     @Test
     public void testSuccessfulTaskClearsSchemaChangeToleranceBeforeNextTask() throws Exception {
-        TestStreamingInsertJob job = Mockito.spy(newJob(new JdbcSourceOffsetProvider(), 1017L));
-        NoopStreamingMultiTblTask task = Deencapsulation.getField(job, "runningStreamTask");
-        NoopStreamingMultiTblTask nextTask = new NoopStreamingMultiTblTask(1018L);
+        TestStreamingInsertJob job = Mockito.spy(newJob(new S3SourceOffsetProvider(), 1017L));
+        StreamingInsertTask task = newRunningTvfTask(job, 1017L);
+        StreamingInsertTask nextTask = Mockito.mock(StreamingInsertTask.class);
+        ReentrantReadWriteLock jobLock = Deencapsulation.getField(job, "lock");
         Mockito.doAnswer(invocation -> {
+            Assertions.assertEquals(1, jobLock.getWriteHoldCount());
             Assertions.assertFalse(job.isTolerateSchemaChange());
             return nextTask;
         }).when(job).createStreamingTask();
@@ -570,12 +807,19 @@ public class StreamingInsertJobOffsetPersistenceTest {
             Mockito.when(env.getJobManager()).thenReturn(jobManager);
             Mockito.when(jobManager.getStreamingTaskManager()).thenReturn(streamingTaskManager);
 
-            job.onStreamTaskSuccess(task);
-
+            // A normal insert carries the write lock from beforeCommitted into the success callback.
+            job.writeLock();
+            Assertions.assertTrue(job.onStreamTaskSuccess(task));
+            Assertions.assertEquals(0, jobLock.getWriteHoldCount());
+            Assertions.assertEquals(TaskStatus.SUCCESS, task.getStatus());
             Assertions.assertFalse(job.isTolerateSchemaChange());
             Assertions.assertEquals(JobStatus.RUNNING, job.getJobStatus());
             Assertions.assertSame(nextTask, Deencapsulation.getField(job, "runningStreamTask"));
             Mockito.verify(streamingTaskManager).removeRunningTask(task);
+
+            Assertions.assertFalse(job.onStreamTaskSuccess(task));
+            Assertions.assertEquals(1, job.getSucceedTaskCount().get());
+            Mockito.verify(streamingTaskManager, Mockito.never()).removeRunningTask(nextTask);
         }
     }
 
@@ -588,7 +832,6 @@ public class StreamingInsertJobOffsetPersistenceTest {
         S3Offset failedOffset = new S3Offset();
         failedOffset.setLastBatch(true);
         Deencapsulation.setField(failedTask, "runningOffset", failedOffset);
-        failedTask.setErrMsg("failed");
 
         TestStreamingInsertJob succeededJob = newJob(new S3SourceOffsetProvider(properties), 1018L);
         NoopStreamingMultiTblTask succeededTask =
@@ -612,7 +855,13 @@ public class StreamingInsertJobOffsetPersistenceTest {
 
             Assertions.assertEquals(JobStatus.RUNNING, failedJob.getJobStatus());
             Assertions.assertFalse(failedJob.hasReachedEnd());
-            failedJob.onStreamTaskFail(failedTask);
+            Mockito.doReturn(failedJob).when(jobManager).getJob(9001L);
+            failedTask.onFail("failed");
+            failedTask.onFail("duplicate");
+            Assertions.assertEquals(TaskStatus.FAILED, failedTask.getStatus());
+            Assertions.assertEquals("failed", failedTask.getErrMsg());
+            Assertions.assertEquals(1, failedJob.getFailedTaskCount().get());
+            Assertions.assertEquals(0, failedJob.getCanceledTaskCount().get());
             Assertions.assertEquals(JobStatus.PAUSED, failedJob.getJobStatus());
             Assertions.assertEquals(0, failedJob.journalCount);
 
@@ -1014,6 +1263,28 @@ public class StreamingInsertJobOffsetPersistenceTest {
         }
     }
 
+    private static void assertLateFailureUnregistersTask(StreamingInsertJob job, AbstractStreamingTask task)
+            throws JobException {
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            StreamingTaskManager manager = new StreamingTaskManager();
+            Mockito.when(env.getJobManager().getStreamingTaskManager()).thenReturn(manager);
+            manager.addRunningTask(task);
+            job.onStreamTaskFail(task, "timeout");
+            Assertions.assertTrue(manager.getRunningTasks().isEmpty());
+        }
+    }
+
+    private static StreamingInsertTask newRunningTvfTask(StreamingInsertJob job, long taskId) {
+        StreamingInsertTask task = new StreamingInsertTask(job.getJobId(), taskId, "", job.offsetProvider,
+                "test_db", null, Collections.emptyMap(), UserIdentity.ROOT, null);
+        Deencapsulation.invoke(task, "tryStart");
+        task.startTimeMs = System.currentTimeMillis();
+        job.runningStreamTask = task;
+        return task;
+    }
+
     private static TestStreamingInsertJob newJob(SourceOffsetProvider provider, long taskId) {
         TestStreamingInsertJob job = new TestStreamingInsertJob();
         Deencapsulation.setField(job, "lock", new ReentrantReadWriteLock(true));
@@ -1025,7 +1296,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
         Deencapsulation.setField(job, "properties", properties);
         Deencapsulation.setField(job, "jobProperties", new StreamingJobProperties(properties));
         Deencapsulation.setField(job, "targetProperties", new HashMap<String, String>());
-        Deencapsulation.setField(job, "runningStreamTask", new NoopStreamingMultiTblTask(taskId));
+        job.runningStreamTask = new NoopStreamingMultiTblTask(taskId);
+        Deencapsulation.invoke(job.runningStreamTask, "tryStart");
         return job;
     }
 
@@ -1079,7 +1351,6 @@ public class StreamingInsertJobOffsetPersistenceTest {
         NoopStreamingMultiTblTask(long taskId) {
             super(9001L, taskId, null, null, null, null, null,
                     new StreamingJobProperties(new HashMap<>()), null, null);
-            Deencapsulation.setField(this, "status", TaskStatus.RUNNING);
         }
 
         @Override

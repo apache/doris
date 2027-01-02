@@ -83,6 +83,10 @@ public class StreamingMultiTblTaskTimeoutTest {
 
     @Test
     public void localTimeoutGatesProgressPull() {
+        StreamingMultiTblTask starting = newTask(11 * 60_000L, 60L);
+        starting.startTimeMs = null;
+        Assertions.assertFalse(starting.isLocalTimeout());
+        Assertions.assertFalse(starting.isTimeout(null));
         Assertions.assertFalse(newTask(5 * 60_000L, 60L).isLocalTimeout());
         Assertions.assertTrue(newTask(11 * 60_000L, 60L).isLocalTimeout());
     }

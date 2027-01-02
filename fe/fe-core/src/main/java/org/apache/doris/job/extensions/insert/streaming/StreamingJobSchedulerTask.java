@@ -47,7 +47,14 @@ public class StreamingJobSchedulerTask extends AbstractTask {
                 handleRunningState();
                 break;
             case PAUSED:
-                autoResumeHandler();
+                streamingInsertJob.writeLock();
+                try {
+                    if (streamingInsertJob.getJobStatus() == JobStatus.PAUSED) {
+                        autoResumeHandler();
+                    }
+                } finally {
+                    streamingInsertJob.writeUnlock();
+                }
                 break;
             default:
                 break;
@@ -59,9 +66,7 @@ public class StreamingJobSchedulerTask extends AbstractTask {
             try {
                 streamingInsertJob.replayOnCloudMode();
             } catch (JobException e) {
-                streamingInsertJob.setFailureReason(
-                    new FailureReason(InternalErrorCode.INTERNAL_ERR, e.getMessage()));
-                streamingInsertJob.updateJobStatus(JobStatus.PAUSED);
+                streamingInsertJob.tryPauseJob(new FailureReason(InternalErrorCode.INTERNAL_ERR, e.getMessage()));
                 return;
             }
         }
@@ -77,14 +82,7 @@ public class StreamingJobSchedulerTask extends AbstractTask {
             streamingInsertJob.tryFinishJob();
             return;
         }
-        streamingInsertJob.createStreamingTask();
-        streamingInsertJob.setSampleStartTime(System.currentTimeMillis());
-        // The task is already visible to StreamingTaskScheduler, which pauses the job when it fails
-        // to schedule it. Only claim RUNNING while the job is still PENDING, so that PAUSED survives.
-        if (!streamingInsertJob.updateJobStatusIfCurrent(JobStatus.PENDING, JobStatus.RUNNING)) {
-            log.info("streaming job {} left PENDING while its task was dispatched, keep status {}",
-                    streamingInsertJob.getJobId(), streamingInsertJob.getJobStatus());
-        }
+        streamingInsertJob.tryStartJob();
     }
 
     private void handleRunningState() throws JobException {

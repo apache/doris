@@ -484,11 +484,11 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         lock.readLock().unlock();
     }
 
-    private void writeLock() {
+    void writeLock() {
         lock.writeLock().lock();
     }
 
-    private void writeUnlock() {
+    void writeUnlock() {
         if (lock.writeLock().isHeldByCurrentThread()) {
             lock.writeLock().unlock();
         }
@@ -711,16 +711,19 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     @Override
-    public void updateJobStatus(JobStatus status) throws JobException {
+    protected void updateJobStatus(JobStatus status, FailureReason taskFailure) throws JobException {
         lock.writeLock().lock();
         try {
             if (isFinalStatus() && !getJobStatus().equals(status)) {
                 throw new JobException("Can't update final job status " + getJobStatus() + " to " + status);
             }
             prepareSchemaChangeResume(status);
-            super.updateJobStatus(status);
+            super.updateJobStatus(status, taskFailure);
             if (JobStatus.PAUSED.equals(getJobStatus())) {
-                clearRunningStreamTask(status);
+                setFailureReason(taskFailure);
+                if (runningStreamTask != null) {
+                    runningStreamTask.closeOrReleaseResources();
+                }
             }
             if (isFinalStatus()) {
                 closeOffsetProvider();
@@ -744,24 +747,16 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         }
     }
 
-    /**
-     * Move the job to {@code newStatus} only if it is still in {@code expectedStatus}.
-     *
-     * <p>{@link #createStreamingTask()} hands the task to {@code StreamingTaskScheduler} before the
-     * caller has marked the job RUNNING, so that scheduler thread may already have failed the task
-     * and paused the job. Writing RUNNING unconditionally would drop that PAUSED, and the job would
-     * then sit in RUNNING with a canceled task forever: handleRunningState() never creates a task
-     * for a TVF source, and the auto resume handler only runs while PAUSED.
-     *
-     * @return true when the status was updated, false when another thread already moved the job
-     */
-    public boolean updateJobStatusIfCurrent(JobStatus expectedStatus, JobStatus newStatus) throws JobException {
+    // Publish the first task and RUNNING together so a pause cannot miss the new task.
+    boolean tryStartJob() throws JobException {
         lock.writeLock().lock();
         try {
-            if (!expectedStatus.equals(getJobStatus())) {
+            if (getJobStatus() != JobStatus.PENDING) {
                 return false;
             }
-            updateJobStatus(newStatus);
+            createStreamingTask();
+            setSampleStartTime(System.currentTimeMillis());
+            updateJobStatus(JobStatus.RUNNING);
             return true;
         } finally {
             lock.writeLock().unlock();
@@ -771,7 +766,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     public boolean tryFinishJob() throws JobException {
         lock.writeLock().lock();
         try {
-            if (!isActive()) {
+            if (!JobStatus.isRunning(getJobStatus())) {
                 return false;
             }
             if (runningStreamTask != null && TaskStatus.PENDING.equals(runningStreamTask.getStatus())) {
@@ -788,15 +783,21 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     boolean tryPauseJob(FailureReason reason) throws JobException {
+        return tryPauseJob(null, reason);
+    }
+
+    private boolean tryPauseJob(AbstractStreamingTask expectedTask, FailureReason reason) throws JobException {
         lock.writeLock().lock();
         try {
-            if (!isActive()
-                    || (getFailureReason() != null
-                    && InternalErrorCode.MANUAL_PAUSE_ERR.equals(getFailureReason().getCode()))) {
+            if (!JobStatus.isRunning(getJobStatus())) {
                 return false;
             }
-            updateJobStatus(JobStatus.PAUSED);
-            setFailureReason(reason);
+            // A late task failure must not pause its successor.
+            if (expectedTask != null && (expectedTask != runningStreamTask
+                    || !TaskStatus.isRunning(expectedTask.getStatus()))) {
+                return false;
+            }
+            updateJobStatus(JobStatus.PAUSED, reason);
             return true;
         } finally {
             lock.writeLock().unlock();
@@ -823,19 +824,24 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     @Override
     public void cancelAllTasks(boolean needWaitCancelComplete) throws JobException {
+        cancelAllTasks(needWaitCancelComplete, null);
+    }
+
+    @Override
+    protected void cancelAllTasks(boolean needWaitCancelComplete, FailureReason taskFailure) {
         lock.writeLock().lock();
         try {
-            if (runningStreamTask == null) {
+            if (runningStreamTask == null || !runningStreamTask.cancel(needWaitCancelComplete, taskFailure)) {
                 return;
             }
-            // Check status before cancel: if the task was still active (RUNNING or PENDING),
-            // count it as canceled. If already in a terminal state (e.g. FAILED), it was
-            // already counted by onStreamTaskFail(), so skip to avoid double-counting.
-            boolean wasActive = TaskStatus.RUNNING.equals(runningStreamTask.getStatus())
-                    || TaskStatus.PENDING.equals(runningStreamTask.getStatus());
-            runningStreamTask.cancel(needWaitCancelComplete);
-            if (wasActive) {
+            if (taskFailure == null) {
                 canceledTaskCount.incrementAndGet();
+                return;
+            }
+            needRebuildReader = true;
+            failedTaskCount.incrementAndGet();
+            if (MetricRepo.isInit) {
+                MetricRepo.COUNTER_STREAMING_JOB_TASK_FAILED_COUNT.increase(1L);
             }
         } finally {
             lock.writeLock().unlock();
@@ -880,8 +886,6 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         } else {
             this.runningStreamTask = createStreamingMultiTblTask();
         }
-        // Set PENDING before registering, else the scheduler thread may set RUNNING first and we clobber it.
-        this.runningStreamTask.setStatus(TaskStatus.PENDING);
         Env.getCurrentEnv().getJobManager().getStreamingTaskManager().registerTask(runningStreamTask);
         log.info("create new streaming insert task for job {}, task {} ",
                 getJobId(), runningStreamTask.getTaskId());
@@ -1024,31 +1028,18 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     public boolean needScheduleTask() {
         readLock();
         try {
-            return isActive();
+            return JobStatus.isRunning(getJobStatus());
         } finally {
             readUnlock();
         }
     }
 
-    private boolean isActive() {
-        return JobStatus.PENDING.equals(getJobStatus()) || JobStatus.RUNNING.equals(getJobStatus());
-    }
-
-    public void clearRunningStreamTask(JobStatus newJobStatus) {
-        if (runningStreamTask != null) {
-            log.info("clear running streaming insert task for job {}, task {}, status {} ",
-                    getJobId(), runningStreamTask.getTaskId(), runningStreamTask.getStatus());
-            runningStreamTask.cancel(JobStatus.STOPPED.equals(newJobStatus) ? false : true);
-            runningStreamTask.closeOrReleaseResources();
-        }
-    }
-
-    // Command entry for a manual status change: reset the failure/retry budget, and on manual pause
-    // release the reader (keep slot). "Manual" is decided by the caller, never by reading failureReason.
-    public void onManualStatusAltered(JobStatus newStatus, FailureReason reason) {
+    public void alterJobStatusManually(JobStatus newStatus, FailureReason reason) throws JobException {
         AbstractStreamingTask taskToRelease = null;
         lock.writeLock().lock();
         try {
+            // RESUME must inspect the old schema change error before resetting the retry budget.
+            updateJobStatus(newStatus);
             resetFailureInfo(reason);
             if (JobStatus.PAUSED.equals(newStatus) && runningStreamTask != null) {
                 // Force resume to swap in a fresh reader, in case the release RPC races or fails.
@@ -1058,6 +1049,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         } finally {
             lock.writeLock().unlock();
         }
+        logUpdateOperation();
         // Release outside the write lock: the RPC may block on first brpc connect and this is
         // best-effort (needRebuildReader already forces a fresh reader; a stale release is a no-op).
         if (taskToRelease != null) {
@@ -1071,11 +1063,13 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     @Override
     public void onTaskFail(StreamingJobSchedulerTask task) throws JobException {
-        if (task.getErrMsg() != null) {
-            this.failureReason = new FailureReason(task.getErrMsg());
+        try {
+            if (task.getErrMsg() != null) {
+                tryPauseJob(new FailureReason(task.getErrMsg()));
+            }
+        } finally {
+            getRunningTasks().remove(task);
         }
-        // Here is the failure of StreamingJobSchedulerTask, no processing is required
-        getRunningTasks().remove(task);
     }
 
     @Override
@@ -1084,27 +1078,29 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         getRunningTasks().remove(task);
     }
 
-    public void onStreamTaskFail(AbstractStreamingTask task) throws JobException {
+    public void onStreamTaskFail(AbstractStreamingTask task, String errMsg) throws JobException {
         try {
-            this.needRebuildReader = true;
-            failedTaskCount.incrementAndGet();
+            tryPauseJob(task, new FailureReason(errMsg));
             Env.getCurrentEnv().getJobManager().getStreamingTaskManager().removeRunningTask(task);
-            // Don't overwrite a manual pause: a late failure callback would otherwise let auto resume wake it.
-            if (this.getFailureReason() == null
-                    || !InternalErrorCode.MANUAL_PAUSE_ERR.equals(this.getFailureReason().getCode())) {
-                this.failureReason = new FailureReason(task.getErrMsg());
-            }
-            if (MetricRepo.isInit) {
-                MetricRepo.COUNTER_STREAMING_JOB_TASK_FAILED_COUNT.increase(1L);
-            }
         } finally {
             writeUnlock();
         }
-        updateJobStatus(JobStatus.PAUSED);
     }
 
-    public void onStreamTaskSuccess(AbstractStreamingTask task) throws JobException {
+    public boolean onStreamTaskSuccess(AbstractStreamingTask task) throws JobException {
+        // An empty TVF insert skips beforeCommitted(), which normally acquires the job lock.
+        if (!lock.isWriteLockedByCurrentThread()) {
+            writeLock();
+        }
         try {
+            Env.getCurrentEnv().getJobManager().getStreamingTaskManager().removeRunningTask(task);
+            if (runningStreamTask != task || !JobStatus.isRunning(getJobStatus())) {
+                return false;
+            }
+            // CDC already claimed success in its offset callback under this lock.
+            if (task instanceof StreamingInsertTask && !task.tryMarkSuccess()) {
+                return false;
+            }
             this.needRebuildReader = false;
             this.tolerateSchemaChange = false;
             resetFailureInfo(null);
@@ -1117,18 +1113,18 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                         task.getFinishTimeMs() - task.getStartTimeMs());
             }
 
-            Env.getCurrentEnv().getJobManager().getStreamingTaskManager().removeRunningTask(task);
             if (offsetProvider.hasReachedEnd()) {
                 // offset provider has reached a natural end, mark job as finished
                 log.info("Streaming insert job {} source data fully consumed, marking job as FINISHED", getJobId());
                 updateJobStatus(JobStatus.FINISHED);
                 logUpdateOperation();
-                return;
+                return true;
             }
             AbstractStreamingTask nextTask = createStreamingTask();
             this.runningStreamTask = nextTask;
             log.info("Streaming insert job {} create next streaming insert task {} after task {} success",
                     getJobId(), nextTask.getTaskId(), task.getTaskId());
+            return true;
         } finally {
             writeUnlock();
         }
@@ -1933,8 +1929,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                             "too many filtered rows: ratio %s exceeds load.max_filter_ratio %s. "
                                     + "Fix the source data or adjust the limit, then run RESUME JOB.",
                             ratio, maxFilterRatio));
-            this.setFailureReason(failureReason);
-            this.updateJobStatus(JobStatus.PAUSED);
+            tryPauseJob(failureReason);
             throw new JobException(failureReason.getMsg());
         }
     }
