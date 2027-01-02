@@ -45,6 +45,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.util.JsonUtil;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -54,10 +55,13 @@ import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.regex.Pattern;
 
 /** Serializable, borrowed read view for table-relative format v4 locations. */
@@ -68,9 +72,12 @@ public final class IcebergV4FileIO implements FileIO {
     private final String tableLocation;
     private final Map<String, MetadataLocation> taskLocations;
     private final transient TableMetadata metadata;
+    private transient Snapshot selectedSnapshot;
+    private transient ListProducers listProducers = new ListProducers();
     private transient LoadingCache<String, Integer> manifestVersions;
     private transient LoadingCache<Long, MetadataHeader> snapshotHeaders;
     private transient ConcurrentMap<String, MetadataLocation> metadataLocations;
+    private transient ConcurrentMap<String, FutureTask<Void>> manifestReads;
 
     public IcebergV4FileIO(FileIO delegate, String tableLocation) {
         this(delegate, tableLocation, null);
@@ -107,7 +114,10 @@ public final class IcebergV4FileIO implements FileIO {
     public IcebergV4FileIO withDelegate(FileIO replacement) {
         IcebergV4FileIO view = new IcebergV4FileIO(replacement, tableLocation, metadata, taskLocations);
         // Per-consumer authentication changes the IO delegate, not this statement's frozen path provenance.
+        view.selectedSnapshot = selectedSnapshot;
+        view.listProducers = listProducers;
         view.metadataLocations = locations();
+        view.manifestReads = manifestReads();
         return view;
     }
 
@@ -123,9 +133,9 @@ public final class IcebergV4FileIO implements FileIO {
         if (!file.location().startsWith("/")) {
             return new IcebergV4FileIO(delegate, tableLocation);
         }
-        snapshotHeader(file, snapshotId);
+        MetadataHeader header = snapshotHeader(file, snapshotId);
         return new IcebergV4FileIO(delegate, tableLocation, null,
-                Map.of(file.location(), locations().get(file.location())));
+                Map.of(file.location(), new MetadataLocation(header.location, snapshotId)));
     }
 
     public static String resolve(String tableLocation, String path) {
@@ -156,12 +166,7 @@ public final class IcebergV4FileIO implements FileIO {
     /** Resolve index keys only; position-delete payloads still compare the original stored file spelling. */
     public String contentFileIdentity(ContentFile<?> owner, String path) {
         String resolved = isAbsolute(path) || isLegacyEntry(owner) ? path : resolve(tableLocation, path);
-        FileIO storage = delegate;
-        while (storage instanceof Delegating) {
-            storage = ((Delegating) storage).delegate();
-        }
-        if (storage instanceof HadoopFileIO || (storage instanceof ResolvingFileIO
-                && HadoopFileIO.class.isAssignableFrom(((ResolvingFileIO) storage).ioClass(resolved)))) {
+        if (usesHadoopPaths(resolved)) {
             org.apache.hadoop.fs.Path hadoopPath = new org.apache.hadoop.fs.Path(resolved);
             java.net.URI uri = hadoopPath.toUri();
             if (uri.getScheme() != null && (uri.getAuthority() != null || "file".equals(uri.getScheme()))) {
@@ -172,6 +177,15 @@ public final class IcebergV4FileIO implements FileIO {
             return hadoopIdentity(input);
         }
         return resolved;
+    }
+
+    private boolean usesHadoopPaths(String resolved) {
+        FileIO storage = delegate;
+        while (storage instanceof Delegating) {
+            storage = ((Delegating) storage).delegate();
+        }
+        return storage instanceof HadoopFileIO || (storage instanceof ResolvingFileIO
+                && HadoopFileIO.class.isAssignableFrom(((ResolvingFileIO) storage).ioClass(resolved)));
     }
 
     private static String hadoopIdentity(HadoopInputFile input) {
@@ -210,16 +224,55 @@ public final class IcebergV4FileIO implements FileIO {
     public void prepareManifest(ManifestFile file) {
         String location = file.path().startsWith("/") ? metadataLocation(file) : resolve(tableLocation, file.path());
         if (file.keyMetadata() != null && FileFormat.fromFileName(file.path()) == FileFormat.AVRO) {
-            locations().compute(file.path(), (path, previous) -> {
-                if (previous != null && previous.formatVersion != null) {
-                    return previous;
+            MetadataLocation known = locations().get(file.path());
+            if (known != null && known.formatVersion != null) {
+                return;
+            }
+            // Share one header read per path without holding a hash-bin lock across remote I/O.
+            String path = file.path();
+            ConcurrentMap<String, FutureTask<Void>> reads = manifestReads();
+            FutureTask<Void> task = new FutureTask<>(() -> {
+                MetadataLocation bound = locations().get(path);
+                // The previous owner may have published and retired between lookup and insertion.
+                if (bound == null || bound.formatVersion == null) {
+                    int version = readAvroHeader(delegate.newInputFile(DorisRelocatedFiles.at(file, location))).version;
+                    locations().put(path, new MetadataLocation(location, file.snapshotId(), version));
                 }
-                // Keep only the producer version, never the decrypted bytes or keys. Later content-file
-                // identity checks have no manifest descriptor from which to recover this key chain.
-                int version = readAvroHeader(delegate.newInputFile(DorisRelocatedFiles.at(file, location))).version;
-                return new MetadataLocation(location, file.snapshotId(), version);
+                return null;
             });
+            FutureTask<Void> active = reads.putIfAbsent(path, task);
+            try {
+                if (active == null) {
+                    active = task;
+                    task.run();
+                }
+                active.get();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted waiting for manifest header", interrupted);
+            } catch (ExecutionException failure) {
+                Throwable cause = failure.getCause();
+                if (cause instanceof RuntimeException) {
+                    throw (RuntimeException) cause;
+                }
+                if (cause instanceof Error) {
+                    throw (Error) cause;
+                }
+                throw new IllegalStateException(cause);
+            } finally {
+                // An interrupted waiter must not retire another scan's in-flight read.
+                if (active.isDone()) {
+                    reads.remove(path, active);
+                }
+            }
         }
+    }
+
+    private synchronized ConcurrentMap<String, FutureTask<Void>> manifestReads() {
+        if (manifestReads == null) {
+            manifestReads = new ConcurrentHashMap<>();
+        }
+        return manifestReads;
     }
 
     /** A cached-only prefetch probe runs under its queue lock and must never bind provenance through I/O. */
@@ -247,9 +300,22 @@ public final class IcebergV4FileIO implements FileIO {
         return location;
     }
 
+    /** Resolve producer provenance without exposing a catalog snapshot's cached manifest descriptors. */
+    public interface ManifestListLookup {
+        ManifestListFile manifestList(long snapshotId);
+
+        Iterable<Snapshot> availableSnapshots();
+
+        Map<String, Long> latestListProducers(boolean hadoop);
+    }
+
     private synchronized LoadingCache<Long, MetadataHeader> snapshots() {
         if (snapshotHeaders == null) {
             snapshotHeaders = Caffeine.newBuilder().maximumSize(256).build(id -> {
+                if (metadata instanceof ManifestListLookup) {
+                    ManifestListFile list = ((ManifestListLookup) metadata).manifestList(id);
+                    return list == null ? null : snapshotHeader(list, id);
+                }
                 Snapshot snapshot = metadata == null ? null : metadata.snapshot(id);
                 String path = snapshot == null ? null : snapshot.manifestListLocation();
                 return path == null ? null : snapshotHeader(DorisRelocatedFiles.manifestList(snapshot), id);
@@ -264,10 +330,10 @@ public final class IcebergV4FileIO implements FileIO {
         MetadataHeader header = null;
         RuntimeException nonAvroCandidate = null;
         try {
-            if (path.startsWith("/") && relative != null && file.encryptionKeyID() != null) {
-                checkEncryptedManifestHeader(relative);
+            if (relative != null && (!path.startsWith("/") || file.encryptionKeyID() == null
+                    || (!hasLaterListProducer(path, snapshotId) && checkEncryptedManifestHeader(relative)))) {
+                header = existingAvroHeader(file, relative);
             }
-            header = relative == null ? null : existingAvroHeader(file, relative);
         } catch (RuntimeException failure) {
             if (!path.startsWith("/") || !(failure instanceof MetadataFormatMismatch
                     || (failure instanceof RuntimeIOException
@@ -277,9 +343,7 @@ public final class IcebergV4FileIO implements FileIO {
             nonAvroCandidate = failure;
         }
         if (header != null && Objects.equals(header.snapshotId, snapshotId)) {
-            if (path.startsWith("/")) {
-                remember(path, relative, snapshotId);
-            }
+            // Producer probes for inherited manifests must not rebind the selected scan's list.
             return header;
         }
         if (path.startsWith("/")) {
@@ -287,7 +351,6 @@ public final class IcebergV4FileIO implements FileIO {
             // Only a matching legacy producer proves that non-Avro bytes belong to an unrelated candidate.
             if (header != null && Objects.equals(header.snapshotId, snapshotId)
                     && (nonAvroCandidate == null || (header.version >= 1 && header.version < 4))) {
-                remember(path, path, snapshotId);
                 return header;
             }
         }
@@ -297,25 +360,81 @@ public final class IcebergV4FileIO implements FileIO {
         throw new NotFoundException("Cannot find manifest list for snapshot %s: %s", snapshotId, path);
     }
 
-    private void checkEncryptedManifestHeader(String location) {
-        InputFile raw = delegate.newInputFile(location);
-        if (!raw.exists()) {
-            return;
+    private boolean hasLaterListProducer(String path, long snapshotId) {
+        if (metadata == null) {
+            return false;
         }
-        // Namespace collisions can fail in AGS1 before Avro opens. Inspect only the public header;
-        // valid AGS1 followed by truncation or a bad tag must still fail rather than probe another file.
-        if (raw.getLength() < 8) {
-            throw new MetadataFormatMismatch();
+        Snapshot current = metadata.currentSnapshot();
+        if (current != null && current.snapshotId() == snapshotId
+                && current.sequenceNumber() == metadata.lastSequenceNumber()) {
+            return false;
         }
-        try (org.apache.iceberg.io.SeekableInputStream input = raw.newStream()) {
-            byte[] header = input.readNBytes(8);
-            if (header.length != 8) {
-                throw new IOException("Cannot read encrypted manifest header");
+        // A V4 upgrade is monotonic. Of two retained producers with the same spelling only the
+        // newer one can own the relative object. Never try the legacy key on its ciphertext.
+        // HDFS can also sit behind the SDK's opaque EncryptingFileIO.
+        boolean hadoop = tableLocation.regionMatches(true, 0, "hdfs:", 0, 5) || usesHadoopPaths(tableLocation);
+        return listProducers.latest(metadata, hadoop).getOrDefault(path, snapshotId) != snapshotId;
+    }
+
+    // Share one lazy index across snapshot views. Rebuilding it per list makes history scans quadratic.
+    private static final class ListProducers {
+        private Map<String, Long> latest;
+
+        synchronized Map<String, Long> latest(TableMetadata metadata, boolean hadoop) {
+            if (latest == null) {
+                latest = metadata instanceof ManifestListLookup lookup
+                        ? lookup.latestListProducers(hadoop) : indexListProducers(metadata, hadoop);
             }
-            if (header[0] != 'A' || header[1] != 'G' || header[2] != 'S' || header[3] != '1'
-                    || header[4] != 0 || header[5] != 0 || header[6] != 16 || header[7] != 0) {
+            return latest;
+        }
+    }
+
+    public static Map<String, Long> indexListProducers(TableMetadata metadata, boolean hadoop) {
+        Map<String, Long> latest = new HashMap<>();
+        String prefix = metadata.location() + "/";
+        for (Snapshot snapshot : metadata.snapshots()) {
+            String path = snapshot.manifestListLocation();
+            if (path != null && path.startsWith(prefix)) {
+                path = path.substring(prefix.length());
+            }
+            // Hadoop collapses the separator at the table boundary. Native object stores preserve it.
+            if (hadoop && path != null && !isAbsolute(path) && !path.startsWith("/")) {
+                path = "/" + path;
+            }
+            if (path != null && path.startsWith("/")) {
+                latest.merge(path, snapshot.snapshotId(), (a, b) ->
+                        metadata.snapshot(a).sequenceNumber() > metadata.snapshot(b).sequenceNumber() ? a : b);
+            }
+        }
+        return latest;
+    }
+
+    private boolean checkEncryptedManifestHeader(String location) {
+        try {
+            InputFile raw = delegate.newInputFile(location);
+            if (!raw.exists()) {
+                return false;
+            }
+            // Namespace collisions can fail in AGS1 before Avro opens. Inspect only the public header;
+            // valid AGS1 followed by truncation or a bad tag must still fail rather than probe another file.
+            if (raw.getLength() < 8) {
                 throw new MetadataFormatMismatch();
             }
+            try (org.apache.iceberg.io.SeekableInputStream input = raw.newStream()) {
+                byte[] header = input.readNBytes(8);
+                if (header.length != 8) {
+                    throw new IOException("Cannot read encrypted manifest header");
+                }
+                if (header[0] != 'A' || header[1] != 'G' || header[2] != 'S' || header[3] != '1'
+                        || header[4] != 0 || header[5] != 0 || header[6] != 16 || header[7] != 0) {
+                    throw new MetadataFormatMismatch();
+                }
+            }
+            return true;
+        } catch (NotFoundException | FileNotFoundException missing) {
+            // S3A may defer the first GET until read. Never reopen a vanished relative candidate,
+            // and let permission, truncation and authentication failures remain terminal.
+            return false;
         } catch (IOException failure) {
             throw new RuntimeIOException(failure, "Cannot read encrypted manifest header");
         }
@@ -408,14 +527,22 @@ public final class IcebergV4FileIO implements FileIO {
             return input.exists() ? readAvroHeader(input) : null;
         } catch (NotFoundException missing) {
             return null;
+        } catch (RuntimeIOException failure) {
+            // A typed Avro read can issue its first GET after the public header probe succeeded.
+            if (failure.getCause() instanceof FileNotFoundException) {
+                return null;
+            }
+            throw failure;
         }
     }
 
     private static MetadataHeader readAvroHeader(InputFile input) {
         try {
             Map<String, String> metadata;
-            try (CloseableIterable<?> header = InternalData.read(FileFormat.AVRO, input)
-                    .project(new Schema()).build()) {
+            // A first-block failure may occur before Avro registers its reader for cleanup.
+            try (IcebergAvroInputFile owned = new IcebergAvroInputFile(input);
+                    CloseableIterable<?> header = InternalData.read(FileFormat.AVRO, owned)
+                            .project(new Schema()).build()) {
                 metadata = ((AvroIterable<?>) header).getMetadata();
             }
             String snapshot = metadata.get("snapshot-id");
@@ -466,6 +593,9 @@ public final class IcebergV4FileIO implements FileIO {
     }
 
     private String inputLocation(String path) {
+        if (isSelectedList(path)) {
+            return selectedListLocation();
+        }
         if (path.startsWith("/")) {
             MetadataLocation bound = locations().get(path);
             if (bound != null) {
@@ -488,13 +618,62 @@ public final class IcebergV4FileIO implements FileIO {
         }
         // MANIFESTS also sizes its list through the string overload before opening the typed descriptor.
         if (path.startsWith("/") && metadata != null) {
-            for (Snapshot snapshot : metadata.snapshots()) {
-                if (path.equals(snapshot.manifestListLocation())) {
-                    return snapshotHeader(DorisRelocatedFiles.manifestList(snapshot), snapshot.snapshotId()).location;
-                }
+            Snapshot snapshot = manifestListSnapshot(path);
+            if (snapshot != null) {
+                MetadataHeader header = snapshotHeader(
+                        DorisRelocatedFiles.manifestList(snapshot), snapshot.snapshotId());
+                return remember(path, header.location, snapshot.snapshotId());
             }
         }
         return resolve(tableLocation, path);
+    }
+
+    /** Keep the selected producer on a scan-local view. Header IO stays lazy until the SDK opens the list. */
+    public IcebergV4FileIO forSnapshot(Snapshot snapshot) {
+        // Manifest provenance is shared by statement readers, while list selection belongs to this scan.
+        IcebergV4FileIO view = withDelegate(delegate);
+        view.selectedSnapshot = snapshot;
+        return view;
+    }
+
+    private boolean isSelectedList(String path) {
+        return selectedSnapshot != null && path.equals(selectedSnapshot.manifestListLocation());
+    }
+
+    private String selectedListLocation() {
+        // The statement-wide path map cannot distinguish the legacy and relative spellings.
+        long id = selectedSnapshot.snapshotId();
+        MetadataHeader header = metadata == null ? null : snapshots().get(id);
+        return header != null ? header.location
+                : snapshotHeader(DorisRelocatedFiles.manifestList(selectedSnapshot), id).location;
+    }
+
+    private Snapshot manifestListSnapshot(String path) {
+        if (metadata == null) {
+            return null;
+        }
+        if (metadata instanceof ManifestListLookup) {
+            // The private REST view already contains every ref and any history requested by this read.
+            Snapshot known = uniqueManifestList(path, ((ManifestListLookup) metadata).availableSnapshots());
+            if (known != null) {
+                return known;
+            }
+        }
+        return uniqueManifestList(path, metadata.snapshots());
+    }
+
+    private static Snapshot uniqueManifestList(String path, Iterable<Snapshot> snapshots) {
+        Snapshot found = null;
+        for (Snapshot snapshot : snapshots) {
+            if (path.equals(snapshot.manifestListLocation())) {
+                // A rooted legacy list and a table-relative v4 list can have identical spellings.
+                if (found != null && found.snapshotId() != snapshot.snapshotId()) {
+                    throw new IllegalArgumentException("Ambiguous legacy and V4 metadata reference: " + path);
+                }
+                found = snapshot;
+            }
+        }
+        return found;
     }
 
     private boolean matchesFrozenMetadata(InputFile candidate) {
@@ -553,16 +732,18 @@ public final class IcebergV4FileIO implements FileIO {
     @Override
     public InputFile newInputFile(ManifestListFile file) {
         String path = file.location();
+        if (isSelectedList(path)) {
+            return delegate.newInputFile(DorisRelocatedFiles.at(file, selectedListLocation()));
+        }
         if (!path.startsWith("/")) {
             return delegate.newInputFile(DorisRelocatedFiles.at(file, resolve(tableLocation, path)));
         }
         MetadataLocation bound = locations().get(path);
         if (bound == null) {
-            Long snapshotId = metadata == null ? null : metadata.snapshots().stream()
-                    .filter(snapshot -> path.equals(snapshot.manifestListLocation()))
-                    .map(Snapshot::snapshotId).findFirst().orElse(null);
-            if (snapshotId != null) {
-                snapshotHeader(file, snapshotId);
+            Snapshot snapshot = manifestListSnapshot(path);
+            if (snapshot != null) {
+                MetadataHeader header = snapshotHeader(file, snapshot.snapshotId());
+                remember(path, header.location, snapshot.snapshotId());
             } else {
                 // Directly serialized IO has no table history. Production metadata tasks bind the expected
                 // list identity on the FE; standalone readers still validate the candidate's list header.

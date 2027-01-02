@@ -141,7 +141,10 @@ final class IcebergCacheSizeEstimator {
         if (!(table instanceof HasTableOperations)) {
             return true;
         }
-        TableMetadata metadata = ((HasTableOperations) table).operations().current();
+        return areSnapshotsLoaded(((HasTableOperations) table).operations().current());
+    }
+
+    static boolean areSnapshotsLoaded(TableMetadata metadata) {
         try {
             return TABLE_METADATA_SNAPSHOTS_LOADED.getBoolean(metadata);
         } catch (IllegalAccessException e) {

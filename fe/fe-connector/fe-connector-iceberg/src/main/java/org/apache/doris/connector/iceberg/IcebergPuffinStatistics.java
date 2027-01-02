@@ -22,9 +22,13 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv
 
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.DorisReadTableMetadata;
+import org.apache.iceberg.DorisReadTableMetadata.SnapshotLineage;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -34,6 +38,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.LongFunction;
 
 /** Reads only the statistics descriptors in table metadata, without opening a Puffin file or a manifest. */
 final class IcebergPuffinStatistics {
@@ -52,10 +57,7 @@ final class IcebergPuffinStatistics {
                 return ConnectorSnapshotStatistics.EMPTY;
             }
             Map<Integer, ColumnNdv> ndvs = new HashMap<>();
-            // Most pins cannot inherit. Stay on this snapshot to keep refs-only REST history lazy:
-            // resolving an unreferenced parent would fetch the entire snapshot list.
-            if (!DataOperations.REPLACE.equals(snapshot.operation()) || snapshot.parentId() == null
-                    || !IcebergCacheSizeEstimator.areSnapshotsLoaded(table)) {
+            if (!DataOperations.REPLACE.equals(snapshot.operation()) || snapshot.parentId() == null) {
                 // Different descriptors for the same snapshot can cover disjoint sets of fields.
                 Map<Long, Long> source = Map.of(snapshot.snapshotId(), snapshot.timestampMillis());
                 for (StatisticsFile file : files) {
@@ -74,11 +76,29 @@ final class IcebergPuffinStatistics {
         }
     }
 
+    private static LongFunction<SnapshotLineage> loadedHistory(Table table) {
+        if (!(table instanceof HasTableOperations)) {
+            return id -> SnapshotLineage.from(table.snapshot(id));
+        }
+        TableMetadata metadata = ((HasTableOperations) table).operations().current();
+        if (IcebergCacheSizeEstimator.areSnapshotsLoaded(metadata)) {
+            return id -> SnapshotLineage.from(metadata.snapshot(id));
+        }
+        if (metadata instanceof DorisReadTableMetadata) {
+            return id -> ((DorisReadTableMetadata) metadata).lineageForStatistics(id,
+                    IcebergCacheSizeEstimator::areSnapshotsLoaded);
+        }
+        // Resolving an unreferenced parent on a refs-only table would fetch the entire history.
+        return id -> null;
+    }
+
     private static void collectRewrites(Table table, Snapshot snapshot, List<StatisticsFile> files,
             Map<Integer, ColumnNdv> ndvs) {
         // Keep only the data-preserving chain, newest first. The first data change ends inheritance.
         Map<Long, Long> sourceTimes = new LinkedHashMap<>();
-        for (Snapshot current = snapshot; current != null; current = table.snapshot(current.parentId())) {
+        LongFunction<SnapshotLineage> history = loadedHistory(table);
+        for (SnapshotLineage current = SnapshotLineage.from(snapshot); current != null;
+                current = history.apply(current.parentId())) {
             if (sourceTimes.put(current.snapshotId(), current.timestampMillis()) != null) {
                 return;
             }

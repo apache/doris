@@ -1078,7 +1078,8 @@ final class IcebergPartitionUtils {
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
             partitionFieldOrdinals.put(unifiedPartitionType.fields().get(i).fieldId(), i);
         }
-        Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS);
+        Table selected = IcebergSnapshotTableOperations.forSnapshot(table, () -> table.snapshot(snapshotId));
+        Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(selected, MetadataTableType.PARTITIONS);
         List<IcebergRawPartition> partitions = new ArrayList<>();
         var timeOnly = Suppliers.memoize(() -> isValidRelatedTable(table)
                 && hasOnlyTimeFiles(table, table.snapshot(snapshotId), table.spec().fields().get(0).sourceId()));

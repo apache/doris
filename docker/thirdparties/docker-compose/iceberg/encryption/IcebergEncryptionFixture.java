@@ -109,6 +109,7 @@ public final class IcebergEncryptionFixture {
     private final AtomicLong kmsDelayedRequests = new AtomicLong();
     private final AtomicLong restNotModifiedResponses = new AtomicLong();
     private final AtomicLong restEncryptedNotModifiedResponses = new AtomicLong();
+    private final AtomicLong restEncryptedDvNotModifiedResponses = new AtomicLong();
 
     private IcebergEncryptionFixture(String[] args) throws IOException {
         hms = args[0];
@@ -780,7 +781,8 @@ public final class IcebergEncryptionFixture {
             if (path.equals("/rest/access")) {
                 reply(request, 200, JsonUtil.mapper().writeValueAsString(
                         Map.of("notModifiedResponses", restNotModifiedResponses.get(),
-                                "encryptedNotModifiedResponses", restEncryptedNotModifiedResponses.get())));
+                                "encryptedNotModifiedResponses", restEncryptedNotModifiedResponses.get(),
+                                "encryptedDvNotModifiedResponses", restEncryptedDvNotModifiedResponses.get())));
                 return;
             }
             if (path.equals("/rest/v1/config")) {
@@ -831,6 +833,10 @@ public final class IcebergEncryptionFixture {
                                 if (metadata.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
                                         || !metadata.encryptionKeys().isEmpty()) {
                                     restEncryptedNotModifiedResponses.incrementAndGet();
+                                    if (EncryptedDvFixture.DB.equals(database)
+                                            && "encrypted_v4".equals(path.substring(prefix.length()))) {
+                                        restEncryptedDvNotModifiedResponses.incrementAndGet();
+                                    }
                                 }
                                 request.sendResponseHeaders(304, -1);
                                 request.close();

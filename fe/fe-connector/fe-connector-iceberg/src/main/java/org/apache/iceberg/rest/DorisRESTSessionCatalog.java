@@ -138,8 +138,9 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
                     endpoints, readQueryParams);
         }
         Objects.requireNonNull(shared, "REST catalog FileIO ownership");
-        // SDK 304 suppliers share snapshots whose manifest descriptors retain decrypted keys across statements.
-        TableMetadata privateMetadata = metadata.formatVersion() == 3
+        // An HTTP 304 can reuse SDK snapshots with decrypted manifest descriptors. Each encrypted
+        // read needs private snapshots so even a warm position-delete scan reauthorizes with KMS.
+        TableMetadata privateMetadata = metadata.formatVersion() >= 3
                 ? DorisReadTableMetadata.copy(metadata) : metadata;
         return new EncryptedTableOperations(client, path, readHeaders, mutationHeaders, io,
                 privateMetadata, endpoints, readQueryParams, io != shared);
