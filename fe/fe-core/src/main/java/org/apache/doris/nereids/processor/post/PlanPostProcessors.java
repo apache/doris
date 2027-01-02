@@ -20,6 +20,7 @@ package org.apache.doris.nereids.processor.post;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.processor.post.materialize.LazyMaterializeTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.util.GroupJoinFusionUtils;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TRuntimeFilterMode;
@@ -80,6 +81,11 @@ public class PlanPostProcessors {
 
         if (cascadesContext.getConnectContext().getSessionVariable().enableAggregateCse) {
             builder.add(new ProjectAggregateExpressionsForCse());
+        }
+        // Alignment can rebuild ancestor nodes. Finish it before attaching projection layers,
+        // Top-N bounds and runtime filters that refer to the final conjunct order.
+        if (GroupJoinFusionUtils.isEnabled(cascadesContext.getConnectContext())) {
+            builder.add(new AlignGroupJoinConjunctOrder());
         }
         builder.add(new CommonSubExpressionOpt());
         // DO NOT replace PLAN NODE from here

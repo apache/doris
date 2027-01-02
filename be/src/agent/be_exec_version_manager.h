@@ -46,6 +46,7 @@ constexpr inline int SUPPORT_LANCE_ROW_LOCATION_VERSION = 20;
 // unary requests with the old V2 flag use native columns; other nullable requests use String.
 // Version 21 unifies the native protocol for unary and variadic nullable aggregation.
 constexpr inline int USE_UNIFIED_NULLABLE_AGGREGATION_VERSION = 21;
+constexpr inline int SUPPORT_GROUP_JOIN_VERSION = 22;
 
 class BeExecVersionManager {
 public:

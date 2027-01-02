@@ -67,12 +67,12 @@ public:
         } else {
             bucket_size = hash_join_table_calc_bucket_size(num_elem + 1);
         }
-        first.resize(no_match_bucket(bucket_size) + 1);
+        first.assign(no_match_bucket(bucket_size) + 1, 0);
         _num_elem = num_elem;
         // ASOF heads are one-based group IDs. Hashed keys have one link per group.
         if constexpr (JoinOpType != TJoinOp::ASOF_LEFT_INNER_JOIN &&
                       JoinOpType != TJoinOp::ASOF_LEFT_OUTER_JOIN) {
-            next.resize(num_elem);
+            next.assign(num_elem, 0);
         }
 
         if constexpr (JoinOpType == TJoinOp::FULL_OUTER_JOIN ||
