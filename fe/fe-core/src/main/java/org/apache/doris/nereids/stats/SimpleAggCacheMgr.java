@@ -21,7 +21,12 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
+import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -38,6 +43,8 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Range;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.NonNull;
@@ -53,6 +60,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 
 /**
  * Async cache that stores exact MIN/MAX/COUNT values for OlapTable,
@@ -62,7 +70,9 @@ import java.util.function.LongSupplier;
  * <p>MIN/MAX values are obtained by executing
  * {@code SELECT min(col), max(col) FROM table}, and COUNT values by
  * {@code SELECT count(*) FROM table}, both as internal SQL queries
- * inside FE. Results are cached with a version stamp derived from
+ * inside FE. If the column is the partition key of a single-column RANGE partitioned table,
+ * only the first and last partitions are queried when both of them hold non-NULL values.
+ * Results are cached with a version stamp derived from
  * {@code OlapTable.getVisibleVersionTime()}.
  * When a caller provides a versionTime newer than the cached versionTime,
  * the stale entry is evicted and a background reload is triggered.
@@ -143,6 +153,57 @@ public class SimpleAggCacheMgr {
         @Override
         public String toString() {
             return "ColumnMinMaxKey{tableId=" + tableId + ", column=" + columnName + "}";
+        }
+    }
+
+    /**
+     * The first and last partitions of a range partitioned table, ordered by their range.
+     */
+    @VisibleForTesting
+    static final class OuterPartitions {
+        private final List<Long> ids;
+        private final List<String> names;
+        // exclusive upper bound of the first partition
+        private final String firstUpperBound;
+        // inclusive lower bound of the last partition
+        private final String lastLowerBound;
+
+        OuterPartitions(List<Long> ids, List<String> names, String firstUpperBound, String lastLowerBound) {
+            this.ids = ids;
+            this.names = names;
+            this.firstUpperBound = firstUpperBound;
+            this.lastLowerBound = lastLowerBound;
+        }
+
+        List<String> names() {
+            return names;
+        }
+
+        String firstUpperBound() {
+            return firstUpperBound;
+        }
+
+        String lastLowerBound() {
+            return lastLowerBound;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof OuterPartitions)) {
+                return false;
+            }
+            OuterPartitions that = (OuterPartitions) o;
+            return ids.equals(that.ids) && names.equals(that.names)
+                    && firstUpperBound.equals(that.firstUpperBound)
+                    && lastLowerBound.equals(that.lastLowerBound);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(ids, names, firstUpperBound, lastLowerBound);
         }
     }
 
@@ -533,6 +594,80 @@ public class SimpleAggCacheMgr {
     }
 
     /**
+     * Returns the first and last partitions if MIN/MAX of the column can be answered from them alone.
+     * That requires single-column RANGE partitioning on this column, an integer or date/datetime type,
+     * and at least three partitions.
+     */
+    @VisibleForTesting
+    static Optional<OuterPartitions> findOuterPartitions(OlapTable table, Column column) {
+        Type type = column.getType();
+        boolean isDate = type.isDate() || type.isDateV2() || type.isDatetime() || type.isDatetimeV2();
+        if (!type.isFixedPointType() && !isDate) {
+            return Optional.empty();
+        }
+        table.readLock();
+        try {
+            PartitionInfo partitionInfo = table.getPartitionInfo();
+            if (partitionInfo.getType() != PartitionType.RANGE) {
+                return Optional.empty();
+            }
+            List<Column> partitionColumns = partitionInfo.getPartitionColumns();
+            if (partitionColumns.size() != 1
+                    || !partitionColumns.get(0).getName().equalsIgnoreCase(column.getName())) {
+                return Optional.empty();
+            }
+            // Temporary partitions are not visible to queries.
+            Map<Long, PartitionItem> items = partitionInfo.getIdToItem(false);
+            if (items.size() < 3) {
+                return Optional.empty();
+            }
+            Map.Entry<Long, PartitionItem> first = null;
+            Map.Entry<Long, PartitionItem> last = null;
+            for (Map.Entry<Long, PartitionItem> entry : items.entrySet()) {
+                if (first == null || lowerBound(entry.getValue()).compareTo(lowerBound(first.getValue())) < 0) {
+                    first = entry;
+                }
+                if (last == null || lowerBound(entry.getValue()).compareTo(lowerBound(last.getValue())) > 0) {
+                    last = entry;
+                }
+            }
+            Range<PartitionKey> firstRange = first.getValue().getItems();
+            return Optional.of(new OuterPartitions(
+                    ImmutableList.of(first.getKey(), last.getKey()),
+                    ImmutableList.of(table.getPartition(first.getKey().longValue()).getName(),
+                            table.getPartition(last.getKey().longValue()).getName()),
+                    firstRange.upperEndpoint().getKeys().get(0).getStringValue(),
+                    lowerBound(last.getValue()).getKeys().get(0).getStringValue()));
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    private static PartitionKey lowerBound(PartitionItem item) {
+        Range<PartitionKey> range = item.getItems();
+        return range.lowerEndpoint();
+    }
+
+    /**
+     * Generate the internal SQL which reads min/max from the first and last partitions only.
+     * The HAVING clause returns no row unless the min lies in the first partition and the max lies
+     * in the last one, which means both of them hold visible non-NULL values.
+     */
+    @VisibleForTesting
+    static String genOuterPartitionsMinMaxSql(List<String> qualifiers, Column column, OuterPartitions outer) {
+        String quotedCol = "`" + StatisticsUtil.escapeColumnName(column.getName()) + "`";
+        String partitions = outer.names().stream()
+                .map(name -> "`" + StatisticsUtil.escapeColumnName(name) + "`")
+                .collect(Collectors.joining(", "));
+        // Date literals must be quoted. Integers stay bare so they are compared as integers.
+        String quote = column.getType().isFixedPointType() ? "" : "'";
+        return genMinMaxSql(qualifiers, column.getName())
+                + " PARTITION (" + partitions + ")"
+                + " HAVING min(" + quotedCol + ") < " + quote + outer.firstUpperBound() + quote
+                + " AND max(" + quotedCol + ") >= " + quote + outer.lastLowerBound() + quote;
+    }
+
+    /**
      * Generate the internal SQL for fetching exact row count.
      */
     @VisibleForTesting
@@ -655,12 +790,21 @@ public class SimpleAggCacheMgr {
 
             // Build and execute internal SQL
             List<String> qualifiers = olapTable.getFullQualifiers();
-            String sql = genMinMaxSql(qualifiers, column.getName());
 
-            List<ResultRow> rows;
-            try (AutoCloseConnectContext r = buildConnectContext()) {
-                StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
-                rows = stmtExecutor.executeInternalQuery();
+            // Try the first and last partitions before scanning the whole table.
+            Optional<OuterPartitions> outer = findOuterPartitions(olapTable, column);
+            List<ResultRow> rows = null;
+            if (outer.isPresent()) {
+                try {
+                    rows = executeQuery(genOuterPartitionsMinMaxSql(qualifiers, column, outer.get()));
+                } catch (Exception e) {
+                    // For example, a partition was dropped after it was chosen.
+                    LOG.warn("Failed to probe outer partitions for column: {}", key, e);
+                }
+            }
+            boolean fromOuterPartitions = rows != null && !rows.isEmpty();
+            if (!fromOuterPartitions) {
+                rows = executeQuery(genMinMaxSql(qualifiers, column.getName()));
             }
             if (rows == null || rows.isEmpty()) {
                 return Optional.empty();
@@ -685,8 +829,19 @@ public class SimpleAggCacheMgr {
             if (revisionCell.get() != revisionBefore) {
                 return Optional.empty();
             }
+            // The first or last partition must not have changed while it was being queried.
+            if (fromOuterPartitions && !outer.equals(findOuterPartitions(olapTable, column))) {
+                return Optional.empty();
+            }
             return Optional.of(new CacheValue(
                     new ColumnMinMax(minVal, maxVal), versionAfter, versionTimeBefore, revisionCell, revisionBefore));
+        }
+
+        private List<ResultRow> executeQuery(String sql) throws Exception {
+            try (AutoCloseConnectContext r = buildConnectContext()) {
+                StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
+                return stmtExecutor.executeInternalQuery();
+            }
         }
     }
 
