@@ -17,6 +17,7 @@
 
 package org.apache.doris.filesystem.obs;
 
+import org.apache.doris.filesystem.spi.ObjectListOptions;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
@@ -260,6 +261,46 @@ class ObsObjStorageTest {
         Assertions.assertEquals(2, captor.getValue().getKeyAndVersionsList().size());
         Assertions.assertEquals("a.txt", captor.getValue().getKeyAndVersionsList().get(0).getKey());
         Assertions.assertEquals("b.txt", captor.getValue().getKeyAndVersionsList().get(1).getKey());
+    }
+
+    @Test
+    void listObjectsWithOptions_returnsCommonPrefixesAndFallsBackToLastPrefixMarker() throws Exception {
+        ObsClient mockObs = Mockito.mock(ObsClient.class);
+        ObjectListing listing = Mockito.mock(ObjectListing.class);
+        Mockito.when(listing.getObjects()).thenReturn(Collections.emptyList());
+        Mockito.when(listing.getCommonPrefixes()).thenReturn(List.of("repo/__ss_a/", "repo/__ss_b/"));
+        Mockito.when(listing.isTruncated()).thenReturn(true);
+        Mockito.when(listing.getNextMarker()).thenReturn(null);
+        Mockito.when(mockObs.listObjects(Mockito.any(ListObjectsRequest.class))).thenReturn(listing);
+
+        ObsObjStorage storage = new TestableObsObjStorage(buildBasicProps(), mockObs);
+        RemoteObjects result = storage.listObjectsWithOptions(
+                "obs://my-obs-bucket/repo/__ss_",
+                ObjectListOptions.builder().delimiter("/").build());
+
+        ArgumentCaptor<ListObjectsRequest> captor = ArgumentCaptor.forClass(ListObjectsRequest.class);
+        Mockito.verify(mockObs).listObjects(captor.capture());
+        Assertions.assertEquals("repo/__ss_", captor.getValue().getPrefix());
+        Assertions.assertEquals("/", captor.getValue().getDelimiter());
+        Assertions.assertEquals(List.of("repo/__ss_a/", "repo/__ss_b/"), result.getCommonPrefixes());
+        Assertions.assertTrue(result.isTruncated());
+        Assertions.assertEquals("repo/__ss_b/", result.getContinuationToken());
+    }
+
+    @Test
+    void listObjectsWithOptions_throwsWhenTruncatedWithoutMarkerOrEntries() {
+        ObsClient mockObs = Mockito.mock(ObsClient.class);
+        ObjectListing listing = Mockito.mock(ObjectListing.class);
+        Mockito.when(listing.getObjects()).thenReturn(Collections.emptyList());
+        Mockito.when(listing.getCommonPrefixes()).thenReturn(Collections.emptyList());
+        Mockito.when(listing.isTruncated()).thenReturn(true);
+        Mockito.when(listing.getNextMarker()).thenReturn(null);
+        Mockito.when(mockObs.listObjects(Mockito.any(ListObjectsRequest.class))).thenReturn(listing);
+
+        ObsObjStorage storage = new TestableObsObjStorage(buildBasicProps(), mockObs);
+        Assertions.assertThrows(IOException.class, () -> storage.listObjectsWithOptions(
+                "obs://my-obs-bucket/repo/__ss_",
+                ObjectListOptions.builder().delimiter("/").build()));
     }
 
     // ------------------------------------------------------------------

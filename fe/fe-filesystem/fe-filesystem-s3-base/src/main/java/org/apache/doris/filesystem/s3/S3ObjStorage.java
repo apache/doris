@@ -39,6 +39,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -79,6 +80,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -247,7 +249,13 @@ public class S3ObjStorage implements ObjStorage<S3Client> {
                             s3Obj.size(),
                             s3Obj.lastModified() != null ? s3Obj.lastModified().toEpochMilli() : 0L))
                     .collect(Collectors.toList());
-            return new RemoteObjects(objects, response.isTruncated(),
+            List<String> commonPrefixes = response.commonPrefixes() == null
+                    ? List.of()
+                    : response.commonPrefixes().stream()
+                            .map(CommonPrefix::prefix)
+                            .filter(Objects::nonNull)
+                            .collect(Collectors.toList());
+            return new RemoteObjects(objects, commonPrefixes, Boolean.TRUE.equals(response.isTruncated()),
                     response.nextContinuationToken());
         } catch (SdkException e) {
             throw new IOException("Failed to list objects at " + remotePath + ": " + e.getMessage(), e);

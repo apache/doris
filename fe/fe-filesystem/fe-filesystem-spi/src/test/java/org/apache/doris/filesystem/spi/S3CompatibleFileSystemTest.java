@@ -296,16 +296,139 @@ class S3CompatibleFileSystemTest {
         }
     }
 
+    @Test
+    void listByPrefixWithDelimiter_paginatesCommonPrefixesAndContents() throws IOException {
+        List<String> capturedPaths = new ArrayList<>();
+        List<ObjectListOptions> capturedOptions = new ArrayList<>();
+        PagingObjStorage storage = new PagingObjStorage(List.of(
+                // Page 1: only CommonPrefixes, empty Contents, truncated
+                new RemoteObjects(
+                        List.of(),
+                        List.of("repo/__ss_snap1/", "repo/__ss_snap2/"),
+                        true,
+                        "tok-2"),
+                // Page 2: CommonPrefixes + direct bare object + directory marker in Contents
+                new RemoteObjects(
+                        List.of(
+                                new RemoteObject("repo/__ss_bare", "repo/__ss_bare", null, 12L, 100L),
+                                new RemoteObject("repo/__ss_marker/", "repo/__ss_marker/", null, 0L, 200L)),
+                        List.of("repo/__ss_snap3/"),
+                        false,
+                        null)),
+                capturedPaths, capturedOptions);
+
+        TestFileSystem fs = new TestFileSystem(storage);
+        List<FileEntry> entries = fs.listByPrefixWithDelimiter(Location.of("s3://bucket/repo/__ss_"), "/");
+
+        Assertions.assertEquals(2, capturedPaths.size(), "should issue exactly 2 paginated requests");
+        Assertions.assertEquals("s3://bucket/repo/__ss_", capturedPaths.get(0),
+                "prefix must not have a trailing slash appended");
+        Assertions.assertEquals("s3://bucket/repo/__ss_", capturedPaths.get(1));
+        Assertions.assertEquals("/", capturedOptions.get(0).delimiter());
+        Assertions.assertNull(capturedOptions.get(0).continuationToken());
+        Assertions.assertEquals("/", capturedOptions.get(1).delimiter());
+        Assertions.assertEquals("tok-2", capturedOptions.get(1).continuationToken());
+
+        Assertions.assertEquals(5, entries.size());
+        Assertions.assertEquals("s3://bucket/repo/__ss_snap1", entries.get(0).location().uri());
+        Assertions.assertTrue(entries.get(0).isDirectory());
+        Assertions.assertEquals("s3://bucket/repo/__ss_snap2", entries.get(1).location().uri());
+        Assertions.assertTrue(entries.get(1).isDirectory());
+        Assertions.assertEquals("s3://bucket/repo/__ss_snap3", entries.get(2).location().uri());
+        Assertions.assertTrue(entries.get(2).isDirectory());
+        Assertions.assertEquals("s3://bucket/repo/__ss_bare", entries.get(3).location().uri());
+        Assertions.assertFalse(entries.get(3).isDirectory());
+        Assertions.assertEquals(12L, entries.get(3).length());
+        Assertions.assertEquals("s3://bucket/repo/__ss_marker", entries.get(4).location().uri());
+        Assertions.assertTrue(entries.get(4).isDirectory());
+    }
+
+    @Test
+    void listByPrefixWithDelimiter_pathStyleAndBucketRoot() throws IOException {
+        PagingObjStorage pathStyleStorage = new PagingObjStorage(List.of(
+                new RemoteObjects(
+                        List.of(),
+                        List.of("dir/__palo_repository_r/__ss_a/"),
+                        false,
+                        null)));
+        S3CompatibleFileSystem pathStyleFs = new S3CompatibleFileSystem(
+                pathStyleStorage, true, Set.of("s3", "http", "https")) { };
+
+        List<FileEntry> entries = pathStyleFs.listByPrefixWithDelimiter(
+                Location.of("http://minio:9000/mybucket/dir/__palo_repository_r/__ss_"), "/");
+        Assertions.assertEquals(1, entries.size());
+        Assertions.assertEquals("http://minio:9000/mybucket/dir/__palo_repository_r/__ss_a",
+                entries.get(0).location().uri());
+        Assertions.assertTrue(entries.get(0).isDirectory());
+
+        PagingObjStorage rootStorage = new PagingObjStorage(List.of(
+                new RemoteObjects(
+                        List.of(),
+                        List.of("__palo_repository_r/__ss_root/"),
+                        false,
+                        null)));
+        TestFileSystem rootFs = new TestFileSystem(rootStorage);
+        List<FileEntry> rootEntries = rootFs.listByPrefixWithDelimiter(
+                Location.of("s3://mybucket/__palo_repository_r/__ss_"), "/");
+        Assertions.assertEquals(1, rootEntries.size());
+        Assertions.assertEquals("s3://mybucket/__palo_repository_r/__ss_root",
+                rootEntries.get(0).location().uri());
+    }
+
+    @Test
+    void listByPrefixWithDelimiter_throwsOnTruncatedPageWithoutToken() {
+        PagingObjStorage storage = new PagingObjStorage(List.of(
+                new RemoteObjects(List.of(), List.of("repo/__ss_a/"), true, null)));
+        TestFileSystem fs = new TestFileSystem(storage);
+
+        IOException ex = Assertions.assertThrows(IOException.class,
+                () -> fs.listByPrefixWithDelimiter(Location.of("s3://bucket/repo/__ss_"), "/"));
+        Assertions.assertTrue(ex.getMessage().contains("no continuation token"), ex.getMessage());
+    }
+
+    @Test
+    void listByPrefixWithDelimiter_rejectsEmptyDelimiter() {
+        TestFileSystem fs = new TestFileSystem(new PagingObjStorage(List.of()));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> fs.listByPrefixWithDelimiter(Location.of("s3://bucket/repo/__ss_"), ""));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> fs.listByPrefixWithDelimiter(Location.of("s3://bucket/repo/__ss_"), null));
+    }
+
+    @Test
+    void listFiles_ignoresCommonPrefixes() throws IOException {
+        PagingObjStorage storage = new PagingObjStorage(List.of(
+                new RemoteObjects(
+                        List.of(new RemoteObject("dir/file.csv", "file.csv", null, 5L, 1L)),
+                        List.of("dir/sub/"),
+                        false,
+                        null)));
+        TestFileSystem fs = new TestFileSystem(storage);
+        List<FileEntry> files = fs.listFiles(Location.of("s3://bucket/dir"));
+        Assertions.assertEquals(1, files.size());
+        Assertions.assertEquals("s3://bucket/dir/file.csv", files.get(0).location().uri());
+        Assertions.assertFalse(files.get(0).isDirectory());
+    }
+
     /**
      * {@link ObjStorage} stub serving a fixed sequence of listing pages, verifying that the
      * continuation token of page N is echoed back when fetching page N + 1.
      */
     private static class PagingObjStorage implements ObjStorage<Object> {
         private final List<RemoteObjects> pages;
+        private final List<String> capturedPaths;
+        private final List<ObjectListOptions> capturedOptions;
         private int pagesServed = 0;
 
         PagingObjStorage(List<RemoteObjects> pages) {
+            this(pages, null, null);
+        }
+
+        PagingObjStorage(List<RemoteObjects> pages, List<String> capturedPaths,
+                List<ObjectListOptions> capturedOptions) {
             this.pages = pages;
+            this.capturedPaths = capturedPaths;
+            this.capturedOptions = capturedOptions;
         }
 
         @Override
@@ -315,6 +438,18 @@ class S3CompatibleFileSystemTest {
                     "listObjects must resume from the previous page's continuation token");
             Assertions.assertTrue(pagesServed < pages.size(), "listed past the final page");
             return pages.get(pagesServed++);
+        }
+
+        @Override
+        public RemoteObjects listObjectsWithOptions(String remotePath, ObjectListOptions options) throws IOException {
+            if (capturedPaths != null) {
+                capturedPaths.add(remotePath);
+            }
+            if (capturedOptions != null) {
+                capturedOptions.add(options);
+            }
+            String token = options == null ? null : options.continuationToken();
+            return listObjects(remotePath, token);
         }
 
         @Override

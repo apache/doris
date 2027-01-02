@@ -68,6 +68,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -168,8 +169,13 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
             List<RemoteObject> objects = listing.getObjects().stream()
                     .map(obj -> toRemoteObject(uri.key(), obj))
                     .collect(Collectors.toList());
-            return new RemoteObjects(objects, listing.isTruncated(),
-                    listing.isTruncated() ? listing.getNextMarker() : null);
+            List<String> commonPrefixes = listing.getCommonPrefixes() == null
+                    ? List.of()
+                    : listing.getCommonPrefixes().stream()
+                            .filter(Objects::nonNull)
+                            .collect(Collectors.toList());
+            return new RemoteObjects(objects, commonPrefixes, listing.isTruncated(),
+                    resolveNextMarker(listing));
         } catch (ObsException e) {
             throw new IOException("Failed to list objects at " + remotePath + ": " + e.getMessage(), e);
         }
@@ -482,6 +488,33 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
             return key;
         }
         return key.substring(normalized.length());
+    }
+
+    private static String resolveNextMarker(ObjectListing listing) throws IOException {
+        if (!listing.isTruncated()) {
+            return null;
+        }
+        String nextMarker = listing.getNextMarker();
+        if (hasText(nextMarker)) {
+            return nextMarker;
+        }
+        String marker = null;
+        List<ObsObject> objects = listing.getObjects();
+        if (objects != null && !objects.isEmpty()) {
+            marker = objects.get(objects.size() - 1).getObjectKey();
+        }
+        List<String> commonPrefixes = listing.getCommonPrefixes();
+        if (commonPrefixes != null && !commonPrefixes.isEmpty()) {
+            String lastPrefix = commonPrefixes.get(commonPrefixes.size() - 1);
+            if (marker == null || lastPrefix.compareTo(marker) > 0) {
+                marker = lastPrefix;
+            }
+        }
+        if (marker == null) {
+            throw new IOException("OBS reported a truncated listing but returned no marker and no "
+                    + "keys to resume from; cannot paginate without looping from the start");
+        }
+        return marker;
     }
 
     private static boolean hasText(String value) {

@@ -19,6 +19,7 @@ package org.apache.doris.filesystem.oss;
 
 import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.spi.ObjectListOptions;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
@@ -627,6 +628,30 @@ class OssObjStorageTest {
         Assertions.assertEquals("my-bucket", captor.getValue().getBucketName());
         Assertions.assertTrue(captor.getValue().isQuiet());
         Assertions.assertEquals(List.of("a.txt", "b.txt"), captor.getValue().getKeys());
+    }
+
+    @Test
+    void listObjectsWithOptions_returnsCommonPrefixesAndResolvesPrefixOnlyMarker() throws Exception {
+        OSS mockOss = Mockito.mock(OSS.class);
+        ObjectListing listing = new ObjectListing();
+        listing.setCommonPrefixes(List.of("repo/__ss_a/", "repo/__ss_b/"));
+        listing.setTruncated(true);
+        listing.setNextMarker(null);
+        Mockito.when(mockOss.listObjects(Mockito.any(ListObjectsRequest.class))).thenReturn(listing);
+
+        OssObjStorage storage = new TestableOssObjStorage(buildBasicProps(), mockOss);
+        RemoteObjects result = storage.listObjectsWithOptions(
+                "oss://my-bucket/repo/__ss_",
+                ObjectListOptions.builder().delimiter("/").build());
+
+        ArgumentCaptor<ListObjectsRequest> captor = ArgumentCaptor.forClass(ListObjectsRequest.class);
+        Mockito.verify(mockOss).listObjects(captor.capture());
+        Assertions.assertEquals("repo/__ss_", captor.getValue().getPrefix());
+        Assertions.assertEquals("/", captor.getValue().getDelimiter());
+        Assertions.assertEquals(List.of("repo/__ss_a/", "repo/__ss_b/"), result.getCommonPrefixes());
+        Assertions.assertTrue(result.getObjectList().isEmpty());
+        Assertions.assertTrue(result.isTruncated());
+        Assertions.assertEquals("repo/__ss_b/", result.getContinuationToken());
     }
 
     // ------------------------------------------------------------------
