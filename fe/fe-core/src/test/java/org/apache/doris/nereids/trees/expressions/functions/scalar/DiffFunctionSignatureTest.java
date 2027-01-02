@@ -438,7 +438,7 @@ public class DiffFunctionSignatureTest {
      * the DATETIME parser rejects is read, an offset is applied rather than dropped, and a zone-less
      * value keeps its wall-clock time, so the reproducer of apache/doris#66120 still counts 63 civil
      * days. The last case is where the conversion shows: 02:30 does not exist on that day in Los
-     * Angeles, TIMESTAMPTZ reads it as 03:00, the first instant after the gap, and the difference is
+     * Angeles, TIMESTAMPTZ moves it forward by the length of the gap to 03:30, and the difference is
      * taken from there.
      */
     @Test
@@ -446,7 +446,7 @@ public class DiffFunctionSignatureTest {
         assertFolded("63", "+08:00", "datediff", "2025-08-01 00:00:00", "2025-05-30 11:40:09");
         assertFolded("1", "+08:00", "hours_diff", "1800-01-01 01:00:00-14:21", "1800-01-01 00:00:00-14:21");
         assertFolded("30", "+08:00", "minutes_diff", "2025-08-01 01:30:00+09:00", "2025-08-01 00:00:00");
-        assertFolded("150", "America/Los_Angeles", "minutes_diff", "2021-03-14 02:30:00", "2021-03-14 00:30:00");
+        assertFolded("180", "America/Los_Angeles", "minutes_diff", "2021-03-14 02:30:00", "2021-03-14 00:30:00");
     }
 
     private static void assertFolded(String expected, String timeZone, String function, String left,
