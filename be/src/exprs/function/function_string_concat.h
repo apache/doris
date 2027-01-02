@@ -897,7 +897,9 @@ private:
             return 0;
         }
         if constexpr (!is_utf8) {
-            return static_cast<size_t>(target_len) * input_rows_count;
+            const size_t target_bytes = static_cast<size_t>(target_len) * input_rows_count;
+            // With an empty pad, short rows yield an empty string and other rows are truncated.
+            return padding == nullptr ? std::min(target_bytes, strcol_chars.size()) : target_bytes;
         }
         if (padding != nullptr && padding->num_chars() > 0) {
             size_t pad_bytes_per_char =
