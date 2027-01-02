@@ -149,6 +149,7 @@ int ResourceManager::init() {
     }
 
     std::unique_lock l(mtx_);
+    published_instance_kvs_.clear();
     for (auto& [inst_id, inst] : instances) {
         // Match refresh_instance(): a rollback target replaces its predecessor.
         if (!inst.has_successor_instance_id()) {
@@ -683,7 +684,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    err = commit_and_refresh(*txn, instance_id, instance);
+    err = commit_and_refresh(*txn, instance_id, instance, std::move(val));
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err;
@@ -832,7 +833,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    err = commit_and_refresh(*txn, instance_id, new_instance);
+    err = commit_and_refresh(*txn, instance_id, new_instance, std::move(val));
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err;
@@ -975,7 +976,7 @@ std::string ResourceManager::update_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instanace_key=" << hex(key) << " instance_id=" << instance_id;
-    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance);
+    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance, std::move(val));
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << msg;
@@ -1025,6 +1026,12 @@ void ResourceManager::add_cluster_to_index_no_lock(const std::string& instance_i
 std::pair<TxnErrorCode, std::string> ResourceManager::get_instance(std::shared_ptr<Transaction> txn,
                                                                    const std::string& instance_id,
                                                                    InstanceInfoPB* inst_pb) {
+    return get_instance_impl(std::move(txn), instance_id, inst_pb, nullptr);
+}
+
+std::pair<TxnErrorCode, std::string> ResourceManager::get_instance_impl(
+        std::shared_ptr<Transaction> txn, const std::string& instance_id, InstanceInfoPB* inst_pb,
+        std::string* raw_val) {
     std::pair<TxnErrorCode, std::string> ec {TxnErrorCode::TXN_OK, ""};
     [[maybe_unused]] auto& [code, msg] = ec;
     std::stringstream ss;
@@ -1060,6 +1067,10 @@ std::pair<TxnErrorCode, std::string> ResourceManager::get_instance(std::shared_p
         code = TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
         msg = "failed to parse InstanceInfoPB, instance_id=" + instance_id;
         return ec;
+    }
+
+    if (raw_val != nullptr) {
+        *raw_val = std::move(val);
     }
 
     return ec;
@@ -1467,7 +1478,7 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance);
+    TxnErrorCode err_code = commit_and_refresh(*txn, instance_id, instance, std::move(val));
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err_code;
@@ -1480,7 +1491,8 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
 }
 
 TxnErrorCode ResourceManager::commit_and_refresh(Transaction& txn, const std::string& instance_id,
-                                                 const InstanceInfoPB& instance) {
+                                                 const InstanceInfoPB& instance,
+                                                 std::string raw_val) {
     // Serialize commit and publication with KV refreshes so we can publish
     // the committed instance directly without a second, fallible KV read.
     TEST_SYNC_POINT("ResourceManager::commit_and_refresh:before_lock");
@@ -1488,7 +1500,7 @@ TxnErrorCode ResourceManager::commit_and_refresh(Transaction& txn, const std::st
     auto err = txn.commit();
     if (err == TxnErrorCode::TXN_OK) {
         TEST_SYNC_POINT("ResourceManager::commit_and_refresh:after_commit_before_publish");
-        refresh_instance(instance_id, instance);
+        refresh_instance(instance_id, instance, std::move(raw_val));
     }
     return err;
 }
@@ -1518,7 +1530,8 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
     }
     std::shared_ptr<Transaction> txn(txn0.release());
     InstanceInfoPB instance;
-    auto [c0, m0] = get_instance(txn, instance_id, &instance);
+    std::string val;
+    auto [c0, m0] = get_instance_impl(txn, instance_id, &instance, &val);
     if (c0 != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::READ>(c0);
         msg = m0;
@@ -1526,28 +1539,80 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
     }
 
     TEST_SYNC_POINT("ResourceManager::refresh_instance:after_read_before_publish");
-    refresh_instance(instance_id, instance);
+    refresh_instance(instance_id, instance, std::move(val));
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:after_publish");
     LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq;
 
     return ret0;
 }
 
+void ResourceManager::enable_instance_tracking() {
+    std::lock_guard l(mtx_);
+    track_instances_ = true;
+}
+
+std::vector<std::string> ResourceManager::find_stale_instances(
+        const std::unordered_map<std::string, std::string>& scanned) {
+    // A refresh may already have read B when the scan sees A again. Wait for
+    // that publication before deciding whether the index still represents A.
+    TEST_SYNC_POINT("ResourceManager::find_stale_instances:before_lock");
+    std::lock_guard refresh_lock(refresh_mtx_);
+    TEST_SYNC_POINT_CALLBACK("ResourceManager::find_stale_instances:before_lookup", &refresh_mtx_);
+
+    std::vector<std::string> stale;
+    std::vector<std::string> absent;
+    {
+        std::shared_lock l(mtx_);
+        for (const auto& [id, value] : scanned) {
+            auto it = published_instance_kvs_.find(id);
+            if (it == published_instance_kvs_.end() || it->second != value) {
+                stale.push_back(id);
+            }
+        }
+        for (const auto& [id, _] : published_instance_kvs_) {
+            if (!scanned.contains(id)) {
+                absent.push_back(id);
+            }
+        }
+    }
+    if (!absent.empty()) {
+        std::lock_guard l(mtx_);
+        for (const auto& id : absent) {
+            published_instance_kvs_.erase(id);
+        }
+    }
+    return stale;
+}
+
 void ResourceManager::refresh_instance(const std::string& instance_id,
-                                       const InstanceInfoPB& instance) {
+                                       const InstanceInfoPB& instance, std::string raw_val) {
     bool is_successor_instance = instance.has_original_instance_id();
     std::string predecessor_instance_id =
             is_successor_instance ? instance.predecessor_instance_id() : "";
 
     std::lock_guard l(mtx_);
+    if (track_instances_) {
+        // Protobuf reserialization need not be byte-identical. Both KV reads and
+        // commits supply the original bytes; only PB-only callers need serialization.
+        published_instance_kvs_[instance_id] =
+                raw_val.empty() ? instance.SerializeAsString() : std::move(raw_val);
+    }
+
+    bool erased_predecessor = false;
     for (auto i = node_info_.begin(); i != node_info_.end();) {
         // erase all nodes belong to this instance_id
-        if (i->second.instance_id == instance_id ||
-            // ... or, if is_successor_instance, erase nodes belong to predecessor_instance_id
-            (is_successor_instance && i->second.instance_id == predecessor_instance_id)) {
+        if (i->second.instance_id == instance_id) {
             i = node_info_.erase(i);
+        } else if (is_successor_instance && i->second.instance_id == predecessor_instance_id) {
+            // ... or, if is_successor_instance, erase nodes belong to predecessor_instance_id
+            i = node_info_.erase(i);
+            erased_predecessor = true;
         } else {
             ++i;
         }
+    }
+    if (erased_predecessor) {
+        published_instance_kvs_.erase(predecessor_instance_id);
     }
 
     // If successor_instance_id is set, it means this instance has a successor instance,

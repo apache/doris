@@ -226,8 +226,9 @@ class NodeStatusResourceManager : public ResourceManager {
 public:
     using ResourceManager::ResourceManager;
 
-    void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance) override {
-        ResourceManager::refresh_instance(instance_id, instance);
+    void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance,
+                          std::string raw_val = {}) override {
+        ResourceManager::refresh_instance(instance_id, instance, std::move(raw_val));
         after_refresh();
     }
 

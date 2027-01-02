@@ -21,10 +21,13 @@
 #include <gen_cpp/cloud.pb.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "meta-store/txn_kv.h"
@@ -226,9 +229,9 @@ public:
      */
     bool is_instance_id_registered(const std::string& instance_id);
 
-    // Commit the instance update and publish its local cache entries before returning success.
+    // Publish the cache after successful commit. raw_val is the exact value passed to txn.put().
     TxnErrorCode commit_and_refresh(Transaction& txn, const std::string& instance_id,
-                                    const InstanceInfoPB& instance);
+                                    const InstanceInfoPB& instance, std::string raw_val);
 
     /**
      * Refreshes the cache of given instance. This process removes the instance in cache
@@ -240,14 +243,24 @@ public:
     virtual std::pair<MetaServiceCode, std::string> refresh_instance(
             const std::string& instance_id);
 
+    // Only managers with a watcher retain the bytes backing the node index.
+    void enable_instance_tracking();
+
+    // Compare a complete range scan with the values actually published, including
+    // local writers and peer REFRESH calls. Forget entries absent from the scan.
+    std::vector<std::string> find_stale_instances(
+            const std::unordered_map<std::string, std::string>& scanned);
+
     /**
      * Refreshes the cache of given instance from provided InstanceInfoPB. This process
      * removes the instance in cache and then replaces it with provided instance state.
      *
      * @param instance_id instance to manipulate
      * @param instance the instance info to refresh from
+     * @param raw_val exact bytes read from or written to KV, if available
      */
-    virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
+    virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance,
+                                  std::string raw_val = {});
 
     virtual bool is_version_read_enabled(std::string_view instance_id) const;
 
@@ -274,11 +287,16 @@ public:
             const std::vector<ClusterPB>& clusters_in_instance);
 
 private:
+    std::pair<TxnErrorCode, std::string> get_instance_impl(std::shared_ptr<Transaction> txn,
+                                                           const std::string& instance_id,
+                                                           InstanceInfoPB* inst_pb,
+                                                           std::string* raw_val);
+
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
-    // Serialize KV reads or commits through cache publication. Readers only take mtx_.
+    // Serialize KV reads or commits through cache publication. Hot-path readers only take mtx_.
     // Lock order: refresh_mtx_ -> mtx_.
     bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
@@ -291,6 +309,11 @@ private:
     // instance_id -> (source_instance_id, source_snapshot_version)
     std::unordered_map<std::string, std::pair<std::string, Versionstamp>>
             instance_source_snapshot_info_;
+
+    // Published atomically with node_info_ under mtx_. A missing entry forces a
+    // fresh read, including when a successor has evicted a predecessor's nodes.
+    bool track_instances_ = false;
+    std::unordered_map<std::string, std::string> published_instance_kvs_;
 
     std::shared_ptr<TxnKv> txn_kv_;
 };
