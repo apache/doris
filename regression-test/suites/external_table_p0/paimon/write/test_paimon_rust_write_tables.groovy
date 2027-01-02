@@ -229,9 +229,11 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
     def originalParallelism = sql "SELECT @@parallel_pipeline_task_num"
     def originalProfile = sql "SELECT @@enable_profile"
     def profiles = new ProfileAction(context)
+    // Forwarded INSERTs report their writer profile on the leader. SELECTs stay on the connected FE.
+    def writerProfiles = new ProfileAction(context, new InetSocketAddress(getMasterIp(), getMasterPort()))
     def checkWriter = { String backend = "Rust FFI", String reason = "supported_append" ->
         String queryId = sql("SELECT last_query_id()")[0][0].toString()
-        profiles.getProfile(queryId, ["PaimonWriteBackend: ${backend}".toString(),
+        writerProfiles.getProfile(queryId, ["PaimonWriteBackend: ${backend}".toString(),
                 "PaimonWriterSelectionReason: ${reason}".toString(),
                 "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
     }
