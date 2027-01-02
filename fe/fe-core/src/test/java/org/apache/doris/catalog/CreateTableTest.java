@@ -24,12 +24,17 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.encryption.EncryptionKey;
+import org.apache.doris.encryption.KeyManagerInterface;
+import org.apache.doris.encryption.TdeAlgorithmPolicy;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.thrift.TEncryptionAlgorithm;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -38,8 +43,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -57,6 +64,52 @@ public class CreateTableTest extends TestWithFeService {
         FeConstants.runningUnitTest = true;
         Config.allow_replica_on_same_host = true;
         createDatabase("test");
+    }
+
+    @Test
+    public void testTableTdePolicy() throws Exception {
+        Env env = Env.getCurrentEnv();
+        KeyManagerInterface original = Deencapsulation.getField(env, "keyManager");
+        String originalAlgorithm = Config.doris_tde_algorithm;
+        KeyManagerInterface manager = Mockito.mock(KeyManagerInterface.class);
+        try {
+            Config.doris_tde_algorithm = "PLAINTEXT";
+            Deencapsulation.setField(env, "keyManager", manager);
+            createTable("CREATE TABLE test.tde_example (k INT) DUPLICATE KEY(k) "
+                    + "DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1', 'tde_algorithm' = 'PLAINTEXT')");
+            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test");
+            OlapTable plain = (OlapTable) db.getTableOrDdlException("tde_example");
+            Assertions.assertEquals(TEncryptionAlgorithm.PLAINTEXT, plain.getTDEAlgorithm());
+            Mockito.verify(manager, Mockito.never()).getAllMasterKeys();
+
+            String sql = "CREATE TABLE test.tde_encrypted (k INT) DUPLICATE KEY(k) "
+                    + "DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1', 'tde_algorithm' = 'aes256')";
+            EncryptionKey key = new EncryptionKey();
+            key.algorithm = EncryptionKey.Algorithm.SM4;
+            Mockito.when(manager.getAllMasterKeys()).thenReturn(Collections.singletonList(key));
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class, "No TDE master key for AES256",
+                    () -> createTable(sql));
+            key.algorithm = EncryptionKey.Algorithm.AES256;
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class, "has not been decrypted",
+                    () -> createTable(sql));
+            key.plaintext = new byte[] {1};
+            createTable(sql);
+            OlapTable encrypted = (OlapTable) db.getTableOrDdlException("tde_encrypted");
+            Assertions.assertEquals(TEncryptionAlgorithm.AES256, encrypted.getTDEAlgorithm());
+            List<String> ddl = new ArrayList<>();
+            Env.getDdlStmt(encrypted, ddl, null, null, false, true, -1L);
+            Assertions.assertTrue(ddl.get(0).contains("\"tde_algorithm\" = \"AES256\""));
+            TdeAlgorithmPolicy.checkRestoredTable(encrypted);
+            Config.doris_tde_algorithm = "SM4";
+            ExceptionChecker.expectThrowsWithMsg(org.apache.doris.common.AnalysisException.class,
+                    "conflicts with the FE config", () -> TdeAlgorithmPolicy.checkRestoredTable(encrypted));
+            Assertions.assertEquals(TEncryptionAlgorithm.AES256, encrypted.getTDEAlgorithm());
+        } finally {
+            Config.doris_tde_algorithm = originalAlgorithm;
+            Deencapsulation.setField(env, "keyManager", original);
+        }
     }
 
     @Test

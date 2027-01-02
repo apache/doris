@@ -144,6 +144,12 @@ public class SinglePartitionDesc implements AllPartitionDesc {
             return;
         }
 
+        // The tde algorithm is a table level property, partitions always inherit it from the table.
+        if (properties != null && properties.containsKey(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM)) {
+            throw new AnalysisException("Property " + PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM
+                    + " cannot be specified for a partition, partitions always inherit the tde algorithm of the table");
+        }
+
         boolean hasStoragePolicy = false;
         if (properties != null) {
             hasStoragePolicy = properties.keySet().stream()
@@ -170,6 +176,9 @@ public class SinglePartitionDesc implements AllPartitionDesc {
         if (this.properties != null) {
             mergedMap.putAll(this.properties);
         }
+        // The partition's own tde algorithm is rejected above, so this one is inherited from the table. Drop it,
+        // otherwise PartitionDefinition.validate() rejects it when the desc is translated, e.g. by CREATE MTMV.
+        mergedMap.remove(PropertyAnalyzer.PROPERTIES_TDE_ALGORITHM);
         this.properties = mergedMap;
 
         // analyze data property
