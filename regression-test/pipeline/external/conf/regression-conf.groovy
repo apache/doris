@@ -20,8 +20,8 @@
 // **Note**: default db will be create if not exist
 defaultDb = "regression_test"
 
-jdbcUrl = "jdbc:mysql://172.19.0.2:9131/?useLocalSessionState=true&allowLoadLocalInfile=true"
-targetJdbcUrl = "jdbc:mysql://172.19.0.2:9131/?useLocalSessionState=true&allowLoadLocalInfile=true"
+jdbcUrl = "jdbc:mysql://172.19.0.2:9131/?useLocalSessionState=true"
+targetJdbcUrl = "jdbc:mysql://172.19.0.2:9131/?useLocalSessionState=true"
 jdbcUser = "root"
 jdbcPassword = ""
 
@@ -33,7 +33,7 @@ extArrowFlightSqlPassword= ""
 extArrowFlightHttpPort= 8131
 extFeThriftPort = 9020
 
-ccrDownstreamUrl = "jdbc:mysql://172.19.0.2:9131/?useLocalSessionState=true&allowLoadLocalInfile=true"
+ccrDownstreamUrl = "jdbc:mysql://172.19.0.2:9131/?useLocalSessionState=true"
 ccrDownstreamUser = "root"
 ccrDownstreamPassword = ""
 ccrDownstreamFeThriftAddress = "127.0.0.1:9020"

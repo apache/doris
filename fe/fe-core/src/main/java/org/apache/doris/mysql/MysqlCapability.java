@@ -82,7 +82,7 @@ public class MysqlCapability {
             | Flag.CLIENT_CONNECT_WITH_DB.getFlagBit() | Flag.CLIENT_SECURE_CONNECTION.getFlagBit()
             | Flag.CLIENT_PLUGIN_AUTH.getFlagBit() | Flag.CLIENT_CONNECT_ATTRS.getFlagBit()
             | Flag.CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA.getFlagBit()
-            | Flag.CLIENT_LOCAL_FILES.getFlagBit() | Flag.CLIENT_LONG_FLAG.getFlagBit()
+            | Flag.CLIENT_LONG_FLAG.getFlagBit()
             | Flag.CLIENT_DEPRECATE_EOF.getFlagBit()
             | Flag.CLIENT_MULTI_STATEMENTS.getFlagBit() | Flag.CLIENT_MULTI_RESULTS.getFlagBit()
             | Flag.CLIENT_PS_MULTI_RESULTS.getFlagBit();
@@ -158,10 +158,6 @@ public class MysqlCapability {
 
     public boolean isSessionTrack() {
         return (flags & Flag.CLIENT_SESSION_TRACK.getFlagBit()) != 0;
-    }
-
-    public boolean supportClientLocalFile() {
-        return (flags & Flag.CLIENT_LOCAL_FILES.getFlagBit()) != 0;
     }
 
     public boolean isDeprecatedEOF() {

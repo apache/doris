@@ -1041,8 +1041,6 @@ import org.apache.doris.nereids.trees.plans.commands.load.LoadProperty;
 import org.apache.doris.nereids.trees.plans.commands.load.LoadSeparator;
 import org.apache.doris.nereids.trees.plans.commands.load.LoadSequenceClause;
 import org.apache.doris.nereids.trees.plans.commands.load.LoadWhereClause;
-import org.apache.doris.nereids.trees.plans.commands.load.MysqlDataDescription;
-import org.apache.doris.nereids.trees.plans.commands.load.MysqlLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.PauseRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.ResumeRoutineLoadCommand;
 import org.apache.doris.nereids.trees.plans.commands.load.ShowCreateRoutineLoadCommand;
@@ -9224,88 +9222,6 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             columnMappingList = ImmutableList.of();
         }
         return columnMappingList;
-    }
-
-    @Override
-    public MysqlDataDescription visitMysqlDataDesc(DorisParser.MysqlDataDescContext ctx) {
-        List<String> filePaths = new ArrayList<>();
-        filePaths.add(stripQuotes(ctx.filePath.getText()));
-        TableNameInfo tableNameInfo = new TableNameInfo(visitMultipartIdentifier(ctx.multipartIdentifier()));
-        boolean isClientLocal = ctx.LOCAL() != null;
-
-        List<String> partitions;
-        if (ctx.partition != null) {
-            partitions = visitIdentifierList(ctx.partition);
-        } else {
-            partitions = ImmutableList.of();
-        }
-        PartitionNamesInfo partitionNamesInfo = new PartitionNamesInfo(false, partitions);
-
-        Optional<String> columnSeparator;
-        Optional<String> lineDelimiter;
-        if (ctx.comma != null) {
-            columnSeparator = Optional.of(ctx.comma.getText().substring(1, ctx.comma.getText().length() - 1));
-        } else {
-            columnSeparator = Optional.empty();
-        }
-        if (ctx.separator != null) {
-            lineDelimiter = Optional.of(ctx.separator.getText().substring(1, ctx.separator.getText().length() - 1));
-        } else {
-            lineDelimiter = Optional.empty();
-        }
-
-        int skipLines = ctx.skipLines() == null
-                ? 0 : Integer.parseInt(ctx.skipLines().INTEGER_VALUE().getText());
-
-        List<String> columns;
-        if (ctx.columns != null) {
-            columns = visitIdentifierList(ctx.columns);
-        } else {
-            columns = ImmutableList.of();
-        }
-
-        List<Expression> columnMappingList = visitColMappingList(ctx.colMappingList());
-
-        Map<String, String> properties;
-        if (ctx.propertyClause() != null) {
-            properties = visitPropertyItemList(ctx.propertyClause().propertyItemList());
-        } else {
-            properties = ImmutableMap.of();
-        }
-
-        // MySQL load only support csv, set it explicitly
-        if (!properties.containsKey("format")) {
-            Map<String, String> newProperties = Maps.newHashMap(properties);
-            newProperties.put("format", "csv");
-            properties = ImmutableMap.copyOf(newProperties);
-        }
-        MysqlDataDescription mysqlDataDescription = new MysqlDataDescription(
-                filePaths,
-                tableNameInfo,
-                isClientLocal,
-                partitionNamesInfo,
-                columnSeparator,
-                lineDelimiter,
-                skipLines,
-                columns,
-                columnMappingList,
-                properties
-        );
-        return mysqlDataDescription;
-    }
-
-    @Override
-    public LogicalPlan visitMysqlLoad(DorisParser.MysqlLoadContext ctx) {
-        MysqlDataDescription mysqlDataDescription = visitMysqlDataDesc(ctx.mysqlDataDesc());
-        Map<String, String> properties;
-        if (ctx.properties != null) {
-            properties = new HashMap<>();
-            properties.putAll(visitPropertyItemList(ctx.properties));
-        } else {
-            properties = ImmutableMap.of();
-        }
-        String comment = visitCommentSpec(ctx.commentSpec());
-        return new MysqlLoadCommand(mysqlDataDescription, properties, comment);
     }
 
     @Override

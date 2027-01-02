@@ -204,7 +204,6 @@ queryOrDmlStatement
     | nonExplainableDmlStatement        #dmlStatementAlias
     | describeStatement                 #describeStatementAlias
     | otherStatement                    #otherStatementAlias
-    | loadDmlStatement                  #loadStatementAlias
     ;
 
 createStatementDispatch
@@ -756,12 +755,6 @@ syncLoadStatement
 
 createLoadStatement
     : createRoutineLoad                                                             #createRoutineLoadAlias
-    ;
-
-loadDmlStatement
-    : LOAD mysqlDataDesc
-        (PROPERTIES LEFT_PAREN properties=propertyItemList RIGHT_PAREN)?
-        (commentSpec)?                                                              #mysqlLoad
     ;
 
 pauseLoadStatement
@@ -1525,21 +1518,6 @@ withRemoteStorageSystem
 resourceDesc
     : WITH RESOURCE resourceName=identifierOrText (LEFT_PAREN propertyItemList RIGHT_PAREN)?
     ;
-
-mysqlDataDesc
-    : DATA LOCAL?
-        INFILE filePath=STRING_LITERAL
-        INTO TABLE tableName=multipartIdentifier
-        (PARTITION partition=identifierList)?
-        (COLUMNS TERMINATED BY comma=STRING_LITERAL)?
-        (LINES TERMINATED BY separator=STRING_LITERAL)?
-        (skipLines)?
-        (columns=identifierList)?
-        (colMappingList)?
-        (propertyClause)?
-    ;
-
-skipLines : IGNORE lines=INTEGER_VALUE LINES | IGNORE lines=INTEGER_VALUE ROWS ;
 
 //  -----------------Query-----------------
 // add queryOrganization for parse (q1) union (q2) union (q3) order by keys, otherwise 'order' will be recognized to be

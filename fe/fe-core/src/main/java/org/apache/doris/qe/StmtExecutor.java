@@ -259,7 +259,6 @@ public class StmtExecutor {
     private boolean isCached;
     private String stmtName;
     private String prepareStmtName; // for prox
-    private String mysqlLoadId;
     // Handle selects that fe can do without be
     private boolean isHandleQueryInFe = false;
     // The profile of this execution
@@ -1677,9 +1676,6 @@ public class StmtExecutor {
         Coordinator coordRef = coord;
         if (coordRef != null) {
             coordRef.cancel(coordinatorCancelReason);
-        }
-        if (mysqlLoadId != null) {
-            Env.getCurrentEnv().getLoadManager().getMysqlLoadManager().cancelMySqlLoad(mysqlLoadId);
         }
         if (cancelableCommand.isPresent() && needWaitCancelComplete) {
             // Wait for the command to run or cancel completion

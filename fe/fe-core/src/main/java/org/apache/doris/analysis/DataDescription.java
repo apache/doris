@@ -101,7 +101,6 @@ public class DataDescription {
     private String dbName;
     private final PartitionNamesInfo partitionNamesInfo;
     private final List<String> filePaths;
-    private boolean clientLocal = false;
     private final boolean isNegative;
     // column names in the path
     private final List<String> columnsFromPath;
@@ -135,7 +134,6 @@ public class DataDescription {
     private final LoadTask.MergeType mergeType;
     private final Expr deleteCondition;
     private final Map<String, String> properties;
-    private boolean isMysqlLoad = false;
     // use for copy into
     private boolean ignoreCsvRedundantCol = false;
 
@@ -195,11 +193,9 @@ public class DataDescription {
                            List<ImportColumnDesc> parsedColumnExprList,
                            Map<String, Pair<String, List<String>>> columnToHadoopFunction,
                            TUniqueKeyUpdateMode uniquekeyUpdateMode,
-                           boolean clientLocal,
                            List<Long> fileSize,
                            String columnDef,
                            long backendId,
-                           boolean isMysqlLoad,
                            boolean ignoreCsvRedundantCol,
                            FileFormatProperties fileFormatProperties,
                            Map<String, String> analysisMap) {
@@ -241,11 +237,9 @@ public class DataDescription {
         this.parsedColumnExprList = parsedColumnExprList;
         this.columnToHadoopFunction.putAll(columnToHadoopFunction);
         this.uniquekeyUpdateMode = uniquekeyUpdateMode;
-        this.clientLocal = clientLocal;
         this.fileSize = fileSize;
         this.columnDef = columnDef;
         this.backendId = backendId;
-        this.isMysqlLoad = isMysqlLoad;
         this.ignoreCsvRedundantCol = ignoreCsvRedundantCol;
         this.fileFormatProperties = fileFormatProperties;
         this.analysisMap = analysisMap;
@@ -403,10 +397,6 @@ public class DataDescription {
 
     public List<ImportColumnDesc> getParsedColumnExprList() {
         return parsedColumnExprList;
-    }
-
-    public boolean isClientLocal() {
-        return clientLocal;
     }
 
     public String getSrcTableName() {
@@ -720,10 +710,7 @@ public class DataDescription {
 
     public String toSql() {
         StringBuilder sb = new StringBuilder();
-        if (isMysqlLoad) {
-            sb.append("DATA ").append(isClientLocal() ? "LOCAL " : "");
-            sb.append("INFILE '").append(filePaths.get(0)).append("'");
-        } else if (isLoadFromTable()) {
+        if (isLoadFromTable()) {
             sb.append(mergeType.toString());
             sb.append(" DATA FROM TABLE ").append(srcTableName);
         } else {
@@ -734,8 +721,7 @@ public class DataDescription {
         if (isNegative) {
             sb.append(" NEGATIVE");
         }
-        sb.append(" INTO TABLE ");
-        sb.append(isMysqlLoad ? dbName + "." + tableName : tableName);
+        sb.append(" INTO TABLE ").append(tableName);
         if (partitionNamesInfo != null) {
             sb.append(" ");
             sb.append(partitionNamesInfo.toSql());
@@ -744,12 +730,6 @@ public class DataDescription {
             sb.append(" COLUMNS TERMINATED BY ")
                     .append("'")
                     .append(analysisMap.get(CsvFileFormatProperties.PROP_COLUMN_SEPARATOR))
-                    .append("'");
-        }
-        if (analysisMap.get(CsvFileFormatProperties.PROP_LINE_DELIMITER) != null && isMysqlLoad) {
-            sb.append(" LINES TERMINATED BY ")
-                    .append("'")
-                    .append(analysisMap.get(CsvFileFormatProperties.PROP_LINE_DELIMITER))
                     .append("'");
         }
         if (!Strings.isNullOrEmpty(analysisMap.get(FileFormatProperties.PROP_FORMAT))) {

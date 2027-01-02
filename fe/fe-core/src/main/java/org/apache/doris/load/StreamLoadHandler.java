@@ -160,10 +160,8 @@ public class StreamLoadHandler {
         }
         if (!Strings.isNullOrEmpty(request.getCloudCluster())) {
             if (Strings.isNullOrEmpty(request.getUser())) {
-                // mysql load
                 ctx.setCloudCluster(request.getCloudCluster());
             } else {
-                // stream load
                 ((CloudEnv) Env.getCurrentEnv()).changeCloudCluster(request.getCloudCluster(), ctx);
             }
         }
