@@ -18,15 +18,27 @@
 package org.apache.doris.job.manager;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.base.JobExecuteType;
 import org.apache.doris.job.base.JobExecutionConfiguration;
+import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.job.extensions.insert.InsertJob;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.jobs.load.LabelProcessor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -36,6 +48,7 @@ import org.mockito.Mockito;
 import java.io.IOException;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 public class JobManagerTest {
     @Test
@@ -64,6 +77,107 @@ public class JobManagerTest {
                 Assertions.assertTrue(e.getMessage().contains("Admin_priv,Load_priv"));
                 Assertions.assertTrue(e.getMessage().contains("table1"));
             }
+        }
+    }
+
+    @Test
+    public void testCancelLoadJob() throws Exception {
+        try (CancelLoadJobFixture fixture = new CancelLoadJobFixture()) {
+            // A caller with LOAD privilege can cancel database- and table-level matching jobs.
+            allowLoadPrivilege(fixture);
+            fixture.manager.cancelLoadJob("db", "db_job", null, null);
+            Mockito.verify(fixture.dbJob).updateJobStatus(JobStatus.STOPPED);
+
+            fixture.manager.cancelLoadJob("db", "table_job", null, null);
+            Mockito.verify(fixture.tableJob).updateJobStatus(JobStatus.STOPPED);
+        }
+
+        try (CancelLoadJobFixture fixture = new CancelLoadJobFixture()) {
+            // A caller without LOAD privilege must fail at the JobManager authorization stage.
+            denyLoadPrivilege(fixture);
+
+            AnalysisException dbException = Assertions.assertThrows(AnalysisException.class,
+                    () -> fixture.manager.cancelLoadJob("db", "db_job", null, null));
+            Assertions.assertEquals(ErrorCode.ERR_DBACCESS_DENIED_ERROR, dbException.getMysqlErrorCode());
+            Mockito.verify(fixture.dbJob, Mockito.never()).updateJobStatus(JobStatus.STOPPED);
+
+            AnalysisException tableException = Assertions.assertThrows(AnalysisException.class,
+                    () -> fixture.manager.cancelLoadJob("db", "table_job", null, null));
+            Assertions.assertEquals(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, tableException.getMysqlErrorCode());
+            Mockito.verify(fixture.tableJob, Mockito.never()).updateJobStatus(JobStatus.STOPPED);
+        }
+    }
+
+    private static void allowLoadPrivilege(CancelLoadJobFixture fixture) {
+        Mockito.when(fixture.accessManager.checkDbPriv(fixture.ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "db", PrivPredicate.LOAD)).thenReturn(true);
+        Mockito.when(fixture.accessManager.checkTblPriv(fixture.ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "db", "table1", PrivPredicate.LOAD)).thenReturn(true);
+    }
+
+    private static void denyLoadPrivilege(CancelLoadJobFixture fixture) {
+        Mockito.when(fixture.accessManager.checkDbPriv(fixture.ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "db", PrivPredicate.LOAD)).thenReturn(false);
+        Mockito.when(fixture.accessManager.checkTblPriv(fixture.ctx, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "db", "table1", PrivPredicate.LOAD)).thenReturn(false);
+    }
+
+    private static InsertJob mockInsertJob(long id, String label, Set<String> tableNames) {
+        InsertJob job = Mockito.mock(InsertJob.class);
+        Mockito.when(job.getJobId()).thenReturn(id);
+        Mockito.when(job.getLabelName()).thenReturn(label);
+        Mockito.when(job.getJobStatus()).thenReturn(JobStatus.RUNNING);
+        Mockito.when(job.isCancelled()).thenReturn(false);
+        Mockito.when(job.isRunning()).thenReturn(true);
+        Mockito.when(job.getTableNames()).thenReturn(tableNames);
+        return job;
+    }
+
+    private static final class CancelLoadJobFixture implements AutoCloseable {
+        private final MockedStatic<ConnectContext> mockedContext;
+        private final MockedStatic<Env> mockedEnv;
+        private final ConnectContext ctx;
+        private final AccessControllerManager accessManager;
+        private final InsertJob dbJob;
+        private final InsertJob tableJob;
+        private final JobManager<InsertJob, Map<Object, Object>> manager;
+
+        @SuppressWarnings("unchecked")
+        private CancelLoadJobFixture() throws DdlException, JobException {
+            Env env = Mockito.mock(Env.class);
+            InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+            Database db = Mockito.mock(Database.class);
+            LabelProcessor labelProcessor = Mockito.mock(LabelProcessor.class);
+            accessManager = Mockito.mock(AccessControllerManager.class);
+            Mockito.when(catalog.getDbOrDdlException("db")).thenReturn(db);
+            Mockito.when(env.getLabelProcessor()).thenReturn(labelProcessor);
+            Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+
+            dbJob = mockInsertJob(1L, "db_job", Sets.newHashSet());
+            tableJob = mockInsertJob(2L, "table_job", Sets.newHashSet("table1"));
+            Mockito.when(labelProcessor.getJobs(db)).thenReturn(Lists.newArrayList(dbJob, tableJob));
+
+            ctx = Mockito.mock(ConnectContext.class);
+            Mockito.when(ctx.getQualifiedUser()).thenReturn("cancelLoadUser");
+            Mockito.when(ctx.getRemoteIP()).thenReturn("%");
+            Mockito.when(ctx.getState()).thenReturn(new QueryState());
+
+            mockedContext = Mockito.mockStatic(ConnectContext.class);
+            mockedContext.when(ConnectContext::get).thenReturn(ctx);
+            mockedEnv = Mockito.mockStatic(Env.class);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            mockedEnv.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+
+            manager = new JobManager<>();
+            Map<Long, InsertJob> jobMap = (Map<Long, InsertJob>) Deencapsulation.getField(manager, "jobMap");
+            jobMap.put(1L, dbJob);
+            jobMap.put(2L, tableJob);
+        }
+
+        @Override
+        public void close() {
+            mockedEnv.close();
+            mockedContext.close();
         }
     }
 

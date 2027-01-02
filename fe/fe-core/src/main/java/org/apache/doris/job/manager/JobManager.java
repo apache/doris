@@ -640,7 +640,7 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
         }
         // check auth
         if (unfinishedLoadJob.size() > 1 || unfinishedLoadJob.get(0).getTableNames().isEmpty()) {
-            if (Env.getCurrentEnv().getAccessManager()
+            if (!Env.getCurrentEnv().getAccessManager()
                     .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                     PrivPredicate.LOAD)) {
                 ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR, "LOAD",
@@ -649,7 +649,7 @@ public class JobManager<T extends AbstractJob<?, C>, C> implements Writable {
             }
         } else {
             for (String tableName : unfinishedLoadJob.get(0).getTableNames()) {
-                if (Env.getCurrentEnv().getAccessManager()
+                if (!Env.getCurrentEnv().getAccessManager()
                         .checkTblPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                         tableName,
                         PrivPredicate.LOAD)) {
