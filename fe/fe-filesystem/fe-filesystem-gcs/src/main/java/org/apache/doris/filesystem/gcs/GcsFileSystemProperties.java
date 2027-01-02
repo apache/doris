@@ -111,10 +111,19 @@ public final class GcsFileSystemProperties extends AbstractDelegatingS3Propertie
             description = "Whether to force standard URI parsing.")
     private String forceParsingByStandardUrl = "false";
 
+    @ConnectorProperty(names = {GcpCredential.OAUTH2_TOKEN},
+            required = false, sensitive = true, description = "Externally supplied GCS OAuth2 access token.")
+    private String oauth2Token = "";
+
+    @ConnectorProperty(names = {GcpCredential.OAUTH2_TOKEN_EXPIRES_AT},
+            required = false, description = "GCS OAuth2 token expiration in epoch milliseconds.")
+    private String oauth2TokenExpiresAt = "";
+
     private GcsAuth auth;
 
     @ConnectorProperty(names = {GcpCredential.CREDENTIAL_PROVIDER_TYPE}, required = false,
-            description = "GCP credential source: DEFAULT, COMPUTE_ENGINE or ANONYMOUS; defaults to ADC without HMAC.")
+            description = "GCP credential source: DEFAULT, COMPUTE_ENGINE, ANONYMOUS or ACCESS_TOKEN; "
+                    + "defaults to ADC without HMAC.")
     private String credentialProviderType = "";
 
     @ConnectorProperty(names = {GcpCredential.IMPERSONATION_SERVICE_ACCOUNT}, required = false,
@@ -199,6 +208,15 @@ public final class GcsFileSystemProperties extends AbstractDelegatingS3Propertie
         if (auth.getMode() != GcsAuth.Mode.HMAC) {
             matched.put(GcpCredential.CREDENTIAL_PROVIDER_TYPE, auth.isAnonymous() ? "ANONYMOUS"
                     : auth.getNativeCredential().orElseThrow().getCredentialProviderType().name());
+            if (auth.getMode() == GcsAuth.Mode.ACCESS_TOKEN) {
+                GcpCredential credential = auth.getNativeCredential().orElseThrow();
+                matched.put(GcpCredential.OAUTH2_TOKEN, credential.getAccessToken());
+                if (credential.getExpiresAtMillis() > 0) {
+                    matched.put(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, Long.toString(credential.getExpiresAtMillis()));
+                } else {
+                    matched.remove(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT);
+                }
+            }
             matched.put(GcpCredential.IMPERSONATION_SERVICE_ACCOUNT,
                     auth.getNativeCredential().map(GcpCredential::getImpersonationServiceAccount).orElse(""));
         }
@@ -210,6 +228,12 @@ public final class GcsFileSystemProperties extends AbstractDelegatingS3Propertie
         if (auth.getNativeCredential().isPresent()) {
             GcpCredential credential = auth.getNativeCredential().get();
             kv.remove("AWS_CREDENTIALS_PROVIDER_TYPE");
+            if (credential.getCredentialProviderType() == GcpCredentialProviderType.ACCESS_TOKEN) {
+                kv.put(GcpCredential.OAUTH2_TOKEN, credential.getAccessToken());
+                if (credential.getExpiresAtMillis() > 0) {
+                    kv.put(GcpCredential.OAUTH2_TOKEN_EXPIRES_AT, Long.toString(credential.getExpiresAtMillis()));
+                }
+            }
             kv.put(GcpCredential.CREDENTIAL_PROVIDER_TYPE, credential.getCredentialProviderType().name());
             putIfNotBlank(kv, GcpCredential.IMPERSONATION_SERVICE_ACCOUNT,
                     credential.getImpersonationServiceAccount());
@@ -222,6 +246,10 @@ public final class GcsFileSystemProperties extends AbstractDelegatingS3Propertie
             return super.toHadoopConfigurationMap();
         }
         GcpCredential credential = auth.getNativeCredential().get();
+        if (credential.getCredentialProviderType() == GcpCredentialProviderType.ACCESS_TOKEN) {
+            throw new IllegalArgumentException(
+                    "GCS access tokens are not supported on the Hadoop GCS filesystem");
+        }
         Map<String, String> cfg = new HashMap<>();
         cfg.put("fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem");
         String storageRoot = getEndpoint();

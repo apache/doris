@@ -2582,18 +2582,60 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             fileIO = fileIO instanceof IcebergV4FileIO.Delegating
                     ? ((IcebergV4FileIO.Delegating) fileIO).delegate() : ((IcebergV4FileIO) fileIO).delegate();
         }
-        if (fileIO instanceof VendedS3FileIO) {
+        if (fileIO instanceof VendedFileIO) {
+            VendedFileIO vended = (VendedFileIO) fileIO;
+            if (vended.isGcs()) {
+                String gcsTarget = gcsTargetLocation(table, outputPath);
+                return IcebergVendedCredentials.normalizeGcsVendedProperties(
+                        vended.propertiesFor(gcsTarget != null ? gcsTarget : ""));
+            }
             // Native scans have one credential map per node, chosen before split enumeration.
             String root = outputPath != null ? outputPath : IcebergWritePlanProvider.storageLocation(table);
-            return ((VendedS3FileIO) fileIO).propertiesFor(root);
+            return vended.propertiesFor(root);
         }
+        String gcsTarget = gcsTargetLocation(table, outputPath);
         Map<String, String> ioProps = new HashMap<>(properties);
         if (fileIO instanceof SupportsStorageCredentials) {
-            for (StorageCredential storageCredential : ((SupportsStorageCredentials) fileIO).credentials()) {
-                ioProps.putAll(storageCredential.config());
+            List<StorageCredential> credentials = ((SupportsStorageCredentials) fileIO).credentials();
+            if (gcsTarget != null && gcsTarget.startsWith("gs://") && !credentials.isEmpty()) {
+                StorageCredential matched = IcebergVendedCredentials.matchCredential(credentials, gcsTarget);
+                if (matched != null) {
+                    ioProps.putAll(matched.config());
+                }
+            } else {
+                for (StorageCredential storageCredential : credentials) {
+                    ioProps.putAll(storageCredential.config());
+                }
             }
         }
-        return ioProps;
+        return IcebergVendedCredentials.normalizeGcsVendedProperties(ioProps);
+    }
+
+    private static String gcsTargetLocation(Table table, String outputPath) {
+        if (outputPath != null) {
+            return outputPath;
+        }
+        Map<String, String> tableProps = table.properties();
+        if (tableProps != null) {
+            String writeDataLocation = tableProps.get(TableProperties.WRITE_DATA_LOCATION);
+            if (writeDataLocation != null && !writeDataLocation.isEmpty()) {
+                return writeDataLocation;
+            }
+            if (Boolean.parseBoolean(tableProps.get(TableProperties.OBJECT_STORE_ENABLED))) {
+                String objectStorePath = tableProps.get(TableProperties.OBJECT_STORE_PATH);
+                if (objectStorePath != null && !objectStorePath.isEmpty()) {
+                    return objectStorePath;
+                }
+            }
+            String folderLocation = tableProps.get(TableProperties.WRITE_FOLDER_STORAGE_LOCATION);
+            if (folderLocation != null && !folderLocation.isEmpty()) {
+                return folderLocation;
+            }
+        }
+        if (table.location() == null || table.location().isEmpty()) {
+            return null;
+        }
+        return tableProps == null ? table.location() : IcebergWritePlanProvider.storageLocation(table);
     }
 
     /**
@@ -2707,7 +2749,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (context != null && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
             Map<String, String> vendedBeProps =
                     storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
-            vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));
+            IcebergVendedCredentials.applyVendedBackendOverlay(
+                    props, ScanNodePropertyKeys.LOCATION_PREFIX, vendedBeProps);
         }
         // Field-id schema dictionary (T06). Under a time-travel pin (T07, Option A): the query slots carry the
         // PINNED schema's names, but the generic node builds the column handles from the LATEST schema (the pin

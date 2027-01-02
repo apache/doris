@@ -401,4 +401,32 @@ class GcsFileSystemPropertiesTest {
         Assertions.assertEquals(implicit.matchedProperties(), explicit.matchedProperties());
         Assertions.assertEquals(implicit.toMap(), explicit.toMap());
     }
+
+    @Test
+    void accessTokenPropertiesEmitBackendKeysAndRejectPersistenceOrHadoop() {
+        GcsFileSystemProperties gsForm = GcsFileSystemProperties.of(Map.of(
+                "gs.oauth2.token", "ya29.catalog-token",
+                "gs.oauth2.token-expires-at", "4102444800000"));
+        GcsFileSystemProperties explicitForm = GcsFileSystemProperties.of(Map.of(
+                "gs.credential_provider_type", "ACCESS_TOKEN",
+                "gs.oauth2.token", "ya29.catalog-token",
+                "gs.oauth2.token-expires-at", "4102444800000"));
+        Assertions.assertEquals(gsForm.matchedProperties(), explicitForm.matchedProperties());
+        Assertions.assertEquals("ACCESS_TOKEN", gsForm.toMap().get("gs.credential_provider_type"));
+        Assertions.assertEquals("ya29.catalog-token", gsForm.toMap().get("gs.oauth2.token"));
+        Assertions.assertEquals("4102444800000", gsForm.toMap().get("gs.oauth2.token-expires-at"));
+        Assertions.assertFalse(gsForm.toMap().containsKey("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertThrows(IllegalArgumentException.class, gsForm::toHadoopConfigurationMap);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new GcsFileSystemProvider()
+                .resolveAuthentication(Map.of("gs.oauth2.token", "ya29.catalog-token")));
+
+        // SDK-only gcs.oauth2.token on non-vended catalogs must leave static HMAC and Hadoop config intact.
+        GcsFileSystemProperties hmacWithSdkToken = GcsFileSystemProperties.of(Map.of(
+                "provider", "GCP",
+                "gs.access_key", "ak",
+                "gs.secret_key", "sk",
+                "gcs.oauth2.token", "ya29.sdk-token"));
+        Assertions.assertEquals("ak", hmacWithSdkToken.toMap().get("AWS_ACCESS_KEY"));
+        Assertions.assertDoesNotThrow(hmacWithSdkToken::toHadoopConfigurationMap);
+    }
 }

@@ -70,6 +70,26 @@ class DefaultConnectorContextGcsVendedCredentialsTest {
     }
 
     @Test
+    void validGcsVendedTokenProducesBackendAccessTokenAndMalformedTokenFailsLoud() {
+        AtomicInteger staticLookups = new AtomicInteger();
+        DefaultConnectorContext context = context(staticLookups);
+        Map<String, String> overlay = context.vendStorageCredentials(Map.of(
+                "gs.credential_provider_type", "ACCESS_TOKEN",
+                "gs.oauth2.token", "ya29.vended-token",
+                "gs.oauth2.token-expires-at", "4102444800000"));
+        Assertions.assertEquals("GCP", overlay.get("provider"));
+        Assertions.assertEquals("ACCESS_TOKEN", overlay.get("gs.credential_provider_type"));
+        Assertions.assertEquals("ya29.vended-token", overlay.get("gs.oauth2.token"));
+        Assertions.assertEquals("4102444800000", overlay.get("gs.oauth2.token-expires-at"));
+        Assertions.assertFalse(overlay.containsKey("AWS_CREDENTIALS_PROVIDER_TYPE"));
+
+        // Invalid syntax must propagate instead of silently falling back to static catalog credentials.
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> context.vendStorageCredentials(Map.of("gs.oauth2.token", " ")));
+        Assertions.assertEquals(0, staticLookups.get(), "invalid credentials must not select a base identity");
+    }
+
+    @Test
     void validGcsHmacStillProducesBackendCredentials() {
         Map<String, String> overlay = context(new AtomicInteger()).vendStorageCredentials(Map.of(
                 "gs.endpoint", "https://storage.googleapis.com", "gs.access_key", "fixture-key",

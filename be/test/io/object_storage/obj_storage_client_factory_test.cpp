@@ -2098,4 +2098,52 @@ TEST_F(S3ClientFactoryTest, OssClientFactoryUsesOssChainAndPreservesExplicitCred
     }
 }
 
+TEST_F(S3ClientFactoryTest, GcsVendedTokenConfigRetainsTokenAndExpiration) {
+    std::map<std::string, std::string> properties {
+            {"provider", "GCP"},
+            {"AWS_ENDPOINT", "https://storage.googleapis.com"},
+            {"gs.oauth2.token", "catalog-token"},
+            {"gs.oauth2.token-expires-at", "4102444800000"}};
+    auto parsed = parse_gcp_obj_storage_config(properties, AwsCredentialImplementation::V2);
+    ASSERT_TRUE(std::holds_alternative<GcpObjStorageConfig>(parsed));
+    const auto& config = std::get<GcpObjStorageConfig>(parsed);
+    const auto& auth = std::get<GcpNativeObjStorageAuth>(config.auth);
+    EXPECT_EQ(auth.source, GcpCredentialSource::AccessToken);
+    EXPECT_EQ(auth.access_token, "catalog-token");
+    EXPECT_EQ(auth.expires_at_ms, 4102444800000);
+    auto rotated = config;
+    std::get<GcpNativeObjStorageAuth>(rotated.auth).access_token = "new-token";
+    EXPECT_NE(ObjStorageClientHash {}(config), ObjStorageClientHash {}(rotated));
+    EXPECT_EQ(obj_storage_config_to_string(config).find("catalog-token"), std::string::npos);
+
+    properties["gs.oauth2.token-expires-at"] = "1";
+    EXPECT_TRUE(std::holds_alternative<std::string>(
+            parse_gcp_obj_storage_config(properties, AwsCredentialImplementation::V2)));
+
+    // Empty token or expiry combined with DEFAULT must fail rather than fall back to ADC.
+    std::map<std::string, std::string> empty_token_with_default {
+            {"provider", "GCP"},
+            {"AWS_ENDPOINT", "https://storage.googleapis.com"},
+            {"gs.credential_provider_type", "DEFAULT"},
+            {"gs.oauth2.token", ""}};
+    EXPECT_TRUE(std::holds_alternative<std::string>(parse_gcp_obj_storage_config(
+            empty_token_with_default, AwsCredentialImplementation::V2)));
+
+    std::map<std::string, std::string> expiry_with_default {
+            {"provider", "GCP"},
+            {"AWS_ENDPOINT", "https://storage.googleapis.com"},
+            {"gs.credential_provider_type", "DEFAULT"},
+            {"gs.oauth2.token-expires-at", "4102444800000"}};
+    EXPECT_TRUE(std::holds_alternative<std::string>(
+            parse_gcp_obj_storage_config(expiry_with_default, AwsCredentialImplementation::V2)));
+
+    std::map<std::string, std::string> token_with_impersonation {
+            {"provider", "GCP"},
+            {"AWS_ENDPOINT", "https://storage.googleapis.com"},
+            {"gs.oauth2.token", "catalog-token"},
+            {"gs.impersonation_service_account", "sa@proj.iam.gserviceaccount.com"}};
+    EXPECT_TRUE(std::holds_alternative<std::string>(parse_gcp_obj_storage_config(
+            token_with_impersonation, AwsCredentialImplementation::V2)));
+}
+
 } // namespace doris

@@ -29,11 +29,14 @@ import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.rest.responses.LoadCredentialsResponse;
+import org.apache.iceberg.rest.responses.LoadTableResponse;
 
 import org.apache.doris.connector.iceberg.IcebergRestEncryptionFileIO;
 import org.apache.doris.connector.iceberg.IcebergVendedCredentials;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -42,7 +45,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * Adds renewable S3 credentials and encrypted metadata reads to the pinned SDK's REST operations.
+ * Adds renewable S3 and GCS credentials and encrypted metadata reads to the pinned SDK's REST operations.
  * The protected factory returns package-private RESTTableOperations, so it must be overridden here.
  */
 public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
@@ -55,9 +58,40 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
 
     public DorisRESTSessionCatalog(Function<Map<String, String>, RESTClient> clientBuilder,
             Function<RESTSessionCatalog, FileIO> catalogFileIO, IcebergVendedCredentials vendedCredentials) {
-        super(clientBuilder, null);
+        this(new AtomicReference<>(), clientBuilder, catalogFileIO, vendedCredentials);
+    }
+
+    private DorisRESTSessionCatalog(AtomicReference<DorisRESTSessionCatalog> self,
+            Function<Map<String, String>, RESTClient> clientBuilder,
+            Function<RESTSessionCatalog, FileIO> catalogFileIO, IcebergVendedCredentials vendedCredentials) {
+        super(vendedCredentials == null ? clientBuilder
+                : config -> wrapClient(clientBuilder.apply(config), self, vendedCredentials), null);
+        self.set(this);
         this.catalogFileIO = catalogFileIO;
         this.vendedCredentials = vendedCredentials;
+    }
+
+    private static RESTClient wrapClient(RESTClient delegate, AtomicReference<DorisRESTSessionCatalog> self,
+            IcebergVendedCredentials vendedCredentials) {
+        return (RESTClient) Proxy.newProxyInstance(
+                RESTClient.class.getClassLoader(),
+                new Class<?>[] {RESTClient.class},
+                (proxy, method, args) -> {
+                    try {
+                        Object result = method.invoke(delegate, args);
+                        if ("withAuthSession".equals(method.getName()) && result instanceof RESTClient) {
+                            return wrapClient((RESTClient) result, self, vendedCredentials);
+                        }
+                        if (result instanceof LoadTableResponse) {
+                            DorisRESTSessionCatalog catalog = self.get();
+                            vendedCredentials.validateLoadTableResponse(
+                                    catalog != null ? catalog.properties() : Map.of(), (LoadTableResponse) result);
+                        }
+                        return result;
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 
     @Override

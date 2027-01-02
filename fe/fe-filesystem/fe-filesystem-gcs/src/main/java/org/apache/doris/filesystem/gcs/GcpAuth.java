@@ -20,6 +20,7 @@ package org.apache.doris.filesystem.gcs;
 import org.apache.doris.filesystem.gcs.auth.GcpCredential;
 import org.apache.doris.filesystem.gcs.auth.GcsEndpoint;
 
+import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.ComputeEngineCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ImpersonatedCredentials;
@@ -44,6 +45,7 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
@@ -108,6 +110,20 @@ public final class GcpAuth {
     public static GoogleCredentials createCredentials(GcpCredential credential) throws IOException {
         GoogleCredentials source;
         switch (credential.getCredentialProviderType()) {
+            case ACCESS_TOKEN:
+                return new GoogleCredentials(new AccessToken(credential.getAccessToken(),
+                        credential.getExpiresAtMillis() == 0 ? null : new Date(credential.getExpiresAtMillis()))) {
+                    @Override
+                    public AccessToken refreshAccessToken() throws IOException {
+                        // The auth library refreshes before expiry. A catalog token has no refresh
+                        // credential, but remains usable until its actual expiration.
+                        if (credential.getExpiresAtMillis() > 0
+                                && credential.getExpiresAtMillis() <= System.currentTimeMillis()) {
+                            throw new IOException("GCS access token has expired; reload catalog credentials");
+                        }
+                        return getAccessToken();
+                    }
+                };
             case DEFAULT:
                 source = GoogleCredentials.getApplicationDefault();
                 break;
