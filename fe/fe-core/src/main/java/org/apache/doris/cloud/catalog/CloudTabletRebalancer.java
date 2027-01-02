@@ -965,14 +965,17 @@ public class CloudTabletRebalancer extends MasterDaemon {
                 if (!backend.isDecommissioning()) {
                     continue;
                 }
-                // here check wal
+                if (beToDecommissionedTime.containsKey(beId)) {
+                    continue;
+                }
+                // A single-backend cluster can finish even with tablets still assigned.
+                if (tabletNum != 0 && beList.size() != 1) {
+                    continue;
+                }
                 long walNum = Env.getCurrentEnv().getGroupCommitManager().getAllWalQueueSize(backend);
                 LOG.info("check decommissioning be {} state {} tabletNum {} isActive {} beList {}, wal num {}",
                         backend.getId(), backend.isDecommissioning(), tabletNum, backend.isActive(), beList, walNum);
-                if ((tabletNum != 0 || backend.isActive() || walNum != 0) && beList.size() != 1) {
-                    continue;
-                }
-                if (beToDecommissionedTime.containsKey(beId)) {
+                if ((backend.isActive() || walNum != 0) && beList.size() != 1) {
                     continue;
                 }
                 LOG.info("prepare to notify meta service be {} decommissioned", backend.getAddress());

@@ -32,6 +32,7 @@ import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.load.GroupCommitManager;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.system.Backend;
@@ -310,6 +311,38 @@ public class CloudTabletRebalancerTest {
 
         Assertions.assertFalse(inflightTasks.containsKey(missingClusterKey));
         Assertions.assertTrue(inflightTasks.containsKey(existingClusterKey));
+    }
+
+    @Test
+    public void testSkipWalChecksDuringTabletMigrationAndAfterNotification() throws Exception {
+        CloudSystemInfoService service = Mockito.mock(CloudSystemInfoService.class);
+        Backend backend = Mockito.mock(Backend.class);
+        Mockito.when(service.getBackend(1L)).thenReturn(backend);
+        Mockito.when(backend.isDecommissioning()).thenReturn(true);
+        TestRebalancer rebalancer = new TestRebalancer(service);
+        Map<String, List<Long>> cluster = Map.of("cluster", List.of(1L, 2L));
+        Map<Long, Set<Long>> tablets = getField(rebalancer, "beToTabletsGlobal");
+        Map<Long, Long> notified = getField(rebalancer, "beToDecommissionedTime");
+
+        Env env = Mockito.mock(Env.class);
+        GroupCommitManager manager = Mockito.mock(GroupCommitManager.class);
+        Mockito.when(env.getGroupCommitManager()).thenReturn(manager);
+        Mockito.when(manager.getAllWalQueueSize(backend)).thenReturn(1L);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            tablets.put(1L, Set.of(10L));
+            rebalancer.checkDecommissionState(cluster);
+            Mockito.verifyNoInteractions(manager);
+
+            tablets.clear();
+            rebalancer.checkDecommissionState(cluster);
+            Mockito.verify(manager).getAllWalQueueSize(backend);
+            Assertions.assertTrue(notified.isEmpty());
+
+            notified.put(1L, 1L);
+            rebalancer.checkDecommissionState(cluster);
+            Mockito.verifyNoMoreInteractions(manager);
+        }
     }
 
     @Test
