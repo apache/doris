@@ -21,3 +21,20 @@
 4	\N	4
 5	\N	5
 
+-- !null_safe_off --
+1	\N	\N
+2	7	7
+
+-- !no_null_off --
+2	7	7
+
+-- !null_safe_on --
+1	\N	\N
+2	7	7
+
+-- !no_null_on --
+2	7	7
+
+-- !equal --
+2	7	7
+
