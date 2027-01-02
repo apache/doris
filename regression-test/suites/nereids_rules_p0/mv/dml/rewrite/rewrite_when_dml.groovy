@@ -238,16 +238,14 @@ suite("rewrite_when_dml") {
         sql """SHOW ALTER TABLE COLUMN WHERE TableName='lineitem' ORDER BY CreateTime DESC LIMIT 1"""
     }
 
-    try {
-        mv_not_part_in(query2_0, "mv2_0")
-    } catch (Exception e) {
-        // Unknown column because drop
+    test {
+        sql """EXPLAIN MEMO PLAN ${query2_0}"""
+        exception "Unknown column 'l_suppkey'"
     }
     sql """ DROP MATERIALIZED VIEW IF EXISTS mv2_0"""
 
 
-    // rewrite should fail when table drop column which is not used by query
-    // can be optimized in the future
+    // Only the MV references O_COMMENT. Dropping it must invalidate the MV but leave the query valid.
     def mv3_0 = """
             select
             o_orderstatus,
@@ -255,6 +253,7 @@ suite("rewrite_when_dml") {
             sum_union(sum_state(o_shippriority)),
             group_concat_union(group_concat_state(o_orderstatus)),
             avg_union(avg_state(l_linenumber)),
+            max_by_union(max_by_state(O_COMMENT,o_totalprice)),
             count_union(count_state(l_orderkey)),
             multi_distinct_count_union(multi_distinct_count_state(l_shipmode))
             from lineitem
@@ -289,6 +288,7 @@ suite("rewrite_when_dml") {
         AS ${mv3_0}
     """
     waitingMTMVTaskFinishedByMvName("mv3_0")
+    mv_rewrite_success_without_check_chosen(query3_0, "mv3_0")
     sql """ALTER TABLE orders DROP COLUMN O_COMMENT;"""
     waitForSchemaChangeDone {
         sql """SHOW ALTER TABLE COLUMN WHERE TableName='orders' ORDER BY CreateTime DESC LIMIT 1"""
