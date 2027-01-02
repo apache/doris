@@ -213,7 +213,9 @@ Additional Iceberg transitions include the following.
 
 * `alterPartition` uses Doris for the same add/drop transitions as
   `setPartition`. `dynamicOverwrite` replaces the identity partitions in
-  the supplied rows before spec evolution. `overwriteEmpty` clears the table
+  the supplied rows before spec evolution. Partition-scoped overwrite is
+  eligible only before spec evolution because older files can cross the new
+  partition boundaries. `overwriteEmpty` clears the table
   using an empty source. `mergeDelete` deletes matches on (id,pt).
 * On v3, supply an integer `defaultValue` on `add`. `insertDefault` takes
   four cells per row and omits the fifth column, distinct from writing NULL.

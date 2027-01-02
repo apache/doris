@@ -143,8 +143,10 @@ class LakeHistory extends RowHistory {
             case 'createTextIndex': return rows && rows.size() <= RowBatch.MAX_ROWS
             case 'vectorSearch':
             case 'textSearch': return !searchRefs(op).isEmpty()
-            case 'insertPartition':
-            case 'overwritePartition': return partitioned()
+            case 'insertPartition': return partitioned()
+            case 'overwritePartition':
+                // Old data files can span new partitions after spec evolution, so a filtered overwrite is unsafe.
+                return partitioned() && !evolved
             case 'addPartition':
             case 'repairPartitions': return hivePartitioned
             case 'renamePartition':

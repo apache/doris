@@ -353,6 +353,8 @@ class LakeHistoryTest {
         assert !state.accepts('expireSnapshot', [:])
         state.apply([op:'alterPartition', partition:'identity'])
         assert !state.accepts('equalityDelete', [:])
+        assert !state.accepts('overwritePartition', [:])
+        assert state.accepts('insertPartition', [:])
     }
 
     @Test
