@@ -23,10 +23,12 @@ add_library(Common STATIC ${SRC_FILES})
 
 pch_reuse(Common)
 
-# Unity build for the small common TUs. Seven files leak file-scope macros
+# Unity build for the small common TUs. Keep files that leak file-scope macros
 # (SET_FIELD/UPDATE_FIELD, MEMORY_SANITIZER, DW_* tables, the DEFINE_*_METRIC
-# families, USE_PHDR_CACHE/UNW_LOCAL_ONLY) and stay individual -- that set
-# also keeps the three same-name metric-hook statics (_s_hook_name) apart.
+# families, USE_PHDR_CACHE/UNW_LOCAL_ONLY) separate. This also keeps the three
+# same-name metric-hook statics (_s_hook_name) apart.
+# version_internal.cpp includes <gen_cpp/version.h>, regenerated on each build.
+# Compile it separately so a new build stamp doesn't invalidate the whole batch.
 set(COMMON_UNITY_SKIP
     ${CMAKE_CURRENT_SOURCE_DIR}/config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/demangle.cpp
@@ -34,7 +36,8 @@ set(COMMON_UNITY_SKIP
     ${CMAKE_CURRENT_SOURCE_DIR}/metrics/doris_metrics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metrics/jvm_metrics.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metrics/system_metrics.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/phdr_cache.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/phdr_cache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/version_internal.cpp)
 doris_skip_unity_inclusion(${COMMON_UNITY_SKIP})
 set_target_properties(Common PROPERTIES UNITY_BUILD ${DORIS_UNITY_BUILD}
                                         UNITY_BUILD_BATCH_SIZE 0)
