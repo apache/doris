@@ -27,6 +27,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.VariableMgr;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
 
 class AddDefaultLimitTest implements MemoPatternMatchSupported {
@@ -51,5 +52,24 @@ class AddDefaultLimitTest implements MemoPatternMatchSupported {
                                         && limit.getOffset() == 0
                                         && limit.getPhase() == LimitPhase.ORIGIN))))
                 .nonMatch(logicalCTEProducer(logicalLimit()));
+    }
+
+    @Test
+    void testInternalQueryIsNotLimited() throws Exception {
+        for (String variable : ImmutableList.of(SessionVariable.SQL_SELECT_LIMIT,
+                SessionVariable.DEFAULT_ORDER_BY_LIMIT)) {
+            rewriteWithLimit(variable, false).matchesFromRoot(logicalResultSink(logicalLimit(logicalSort())));
+            rewriteWithLimit(variable, true).matchesFromRoot(logicalResultSink(logicalSort()));
+        }
+    }
+
+    private PlanChecker rewriteWithLimit(String variable, boolean internal) throws Exception {
+        ConnectContext connectContext = MemoTestUtils.createConnectContext();
+        VariableMgr.setVar(connectContext.getSessionVariable(), new SetVar(variable, new StringLiteral("1")));
+        connectContext.getState().setInternal(internal);
+        return PlanChecker.from(connectContext)
+                .analyze("SELECT k FROM (SELECT 1 AS k UNION ALL SELECT 2) t ORDER BY k")
+                .setIsQuery()
+                .applyCustom(new AddDefaultLimit());
     }
 }

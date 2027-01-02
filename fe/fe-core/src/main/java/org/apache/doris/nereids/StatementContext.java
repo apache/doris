@@ -717,10 +717,6 @@ public class StatementContext implements Closeable {
         return copyExpressionState(internalContext, true);
     }
 
-    public boolean isShowQuery() {
-        return showQuery;
-    }
-
     private StatementContext copyExpressionState(ConnectContext context, boolean showQuery) {
         // Already parsed or analyzed expressions may hold ids allocated by this context.
         StatementContext next = new StatementContext(context, originStatement,
