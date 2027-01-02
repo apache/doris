@@ -522,6 +522,40 @@ public class QueryCacheNormalizerTest extends TestWithFeService {
     }
 
     @Test
+    public void testMorValuePredicatePushdownChangesDigest() throws Exception {
+        String sql = "select v1, count(*) from db1.uniq_mor where v1 = 100 group by v1";
+        String digestWithoutPushdown = getDigest(sql);
+        connectContext.getSessionVariable().enableMorValuePredicatePushdownTables = "db1.uniq_mor";
+        try {
+            Assertions.assertNotEquals(digestWithoutPushdown, getDigest(sql));
+        } finally {
+            connectContext.getSessionVariable().enableMorValuePredicatePushdownTables = "";
+        }
+    }
+
+    // The variable lists tables by name. A rename can end the pushdown while the text of the variable stays the same.
+    @Test
+    public void testRenameThatEndsMorValuePredicatePushdownChangesDigest() throws Exception {
+        createDatabase("mor_before_rename");
+        createTable("create table mor_before_rename.uniq_mor("
+                + "  k1 int,\n"
+                + "  v1 int)\n"
+                + "UNIQUE KEY(k1)\n"
+                + "distributed by hash(k1) buckets 3\n"
+                + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'false')");
+        connectContext.getSessionVariable().enableMorValuePredicatePushdownTables = "mor_before_rename.uniq_mor";
+        try {
+            String digestWithPushdown = getDigest(
+                    "select v1, count(*) from mor_before_rename.uniq_mor where v1 = 100 group by v1");
+            executeNereidsSql("alter database mor_before_rename rename mor_after_rename");
+            Assertions.assertNotEquals(digestWithPushdown, getDigest(
+                    "select v1, count(*) from mor_after_rename.uniq_mor where v1 = 100 group by v1"));
+        } finally {
+            connectContext.getSessionVariable().enableMorValuePredicatePushdownTables = "";
+        }
+    }
+
+    @Test
     public void testRowTtlDisablesQueryCache() throws Exception {
         Assertions.assertTrue(normalize("select count(*) from db1.row_ttl").isEmpty());
     }

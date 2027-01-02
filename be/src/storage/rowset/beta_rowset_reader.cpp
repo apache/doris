@@ -48,6 +48,7 @@
 #include "storage/segment/segment.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "util/hash_util.hpp"
 
 namespace doris {
 using namespace ErrorCode;
@@ -180,10 +181,12 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
         }
     }
 
+    bool value_predicates_pushed_down = false;
     if (_should_push_down_value_predicates()) {
         // sequence mapping currently only support merge on read, so can not push down value predicates
         if (_read_context->value_predicates != nullptr &&
             !_read_context->read_schema->tablet_has_sequence_map()) {
+            value_predicates_pushed_down = !_read_context->value_predicates->empty();
             _read_options.column_predicates.insert(_read_options.column_predicates.end(),
                                                    _read_context->value_predicates->begin(),
                                                    _read_context->value_predicates->end());
@@ -230,7 +233,16 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
             _read_context->condition_cache_digest =
                     key_range.get_digest(_read_context->condition_cache_digest);
         }
-        _read_options.condition_cache_digest = _read_context->condition_cache_digest;
+        // Which blocks of this rowset match depends on whether the value predicates filter it, and
+        // the digest of the scan does not tell. Say a merge-on-read table has (k = 1, v = 100) in an
+        // old rowset and (k = 1, v = 500) in a newer one. With `v = 100` pushed down, no block of
+        // the newer rowset matches. Without the pushdown, e.g. after a rename of the table, which
+        // enable_mor_value_predicate_pushdown_tables lists by name, the same query must read that
+        // rowset, or the old row comes back. The flag goes only into the options of this rowset,
+        // because all rowsets of a scan share _read_context.
+        _read_options.condition_cache_digest = HashUtil::hash64(
+                &value_predicates_pushed_down, sizeof(value_predicates_pushed_down),
+                _read_context->condition_cache_digest);
     }
 
     _read_options.io_ctx.expiration_time = read_context->file_cache_expiration_time;

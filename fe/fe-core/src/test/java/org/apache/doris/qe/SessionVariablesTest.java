@@ -27,6 +27,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.VariableAnnotation;
+import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.rules.rewrite.eageraggregation.EagerAggHints.Action;
 import org.apache.doris.thrift.TQueryOptions;
@@ -467,6 +468,23 @@ public class SessionVariablesTest extends TestWithFeService {
         sv.enableMorValuePredicatePushdownTables = "ctl1.db1.tbl1";
         Assertions.assertTrue(sv.isMorValuePredicatePushdownEnabled("db1", "tbl1"));
         Assertions.assertFalse(sv.isMorValuePredicatePushdownEnabled("db2", "tbl1"));
+    }
+
+    @Test
+    public void testMorValuePredicatePushdownSeparatesCachedResults() {
+        SessionVariable off = new SessionVariable();
+        SessionVariable on = new SessionVariable();
+        on.enableMorValuePredicatePushdownTables = "*";
+
+        // what the SQL cache compares
+        Assertions.assertNotEquals(SqlCacheContext.computeAffectQueryResultVariables(off),
+                SqlCacheContext.computeAffectQueryResultVariables(on));
+        // what the BE uses as a part of the key of the condition cache
+        Assertions.assertTrue(off.toThrift().isSetConditionCacheDigest());
+        Assertions.assertNotEquals(off.toThrift().getConditionCacheDigest(), on.toThrift().getConditionCacheDigest());
+        // Only the scan in the BE depends on the variable, so a view or an MV has no reason to store its value.
+        Assertions.assertFalse(on.getAffectQueryResultInPlanVariables()
+                .containsKey(SessionVariable.ENABLE_MOR_VALUE_PREDICATE_PUSHDOWN_TABLES));
     }
 
     @Test
