@@ -21,11 +21,15 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Truncate;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DecimalV3Type;
@@ -65,6 +69,29 @@ class IvmAggAvgProcessorTest extends IvmAggProcessorTestBase {
         Assertions.assertTrue(finalByName.get("avg_v").anyMatch(node -> node instanceof If));
         Assertions.assertTrue(finalByName.get("__ivm_sum") instanceof Add);
         Assertions.assertTrue(finalByName.get("__ivm_count").anyMatch(node -> node instanceof AssertTrue));
+    }
+
+    @Test
+    void testAvgResetsHiddenDoubleSumWhenNonNullCountReachesZero() {
+        IvmAggAvgProcessor processor = new IvmAggAvgProcessor();
+        Slot sum = slot("__ivm_sum", DoubleType.INSTANCE);
+        Slot count = slot("__ivm_count", BigIntType.INSTANCE);
+        IvmAggTarget target = target(1, IvmAggFunctionKind.AVG, "avg_v", DoubleType.INSTANCE,
+                ImmutableMap.of(IvmAggStateKey.SUM, sum, IvmAggStateKey.COUNT, count),
+                ImmutableList.of(slot("v", DoubleType.INSTANCE)));
+
+        Map<String, Expression> finalByName = apply(processor, target,
+                ImmutableList.of(target.getVisibleSlot(), sum, count),
+                mappedDeltaSlots(processor, target, deltaOutputs(processor, target)),
+                slot("delta_group_count", BigIntType.INSTANCE));
+
+        // A NULL row can keep the group alive after the last non-NULL value is deleted.
+        Expression hiddenSum = finalByName.get(sum.getName());
+        Assertions.assertTrue(hiddenSum instanceof If);
+        Assertions.assertEquals(new GreaterThan(finalByName.get(count.getName()), new BigIntLiteral(0)),
+                hiddenSum.child(0));
+        Assertions.assertTrue(((If) hiddenSum).getTrueValue() instanceof Add);
+        Assertions.assertEquals(new DoubleLiteral(0.0), ((If) hiddenSum).getFalseValue());
     }
 
     @Test

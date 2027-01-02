@@ -20,6 +20,7 @@ package org.apache.doris.mtmv.ivm.agg;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -59,11 +60,16 @@ class IvmAggAvgProcessor extends IvmAggSumLikeProcessor {
     @Override
     public void appendApplyExpressions(IvmAggTarget target, IvmAggApplyContext applyContext) {
         IvmAggExpressionBuilder ctx = applyContext.expressions();
+        Slot sumSlot = target.getHiddenStateSlot(IvmAggStateKey.SUM);
         Expression newSum = new Add(
-                applyContext.oldMvSlotZeroIfNull(target.getHiddenStateSlot(IvmAggStateKey.SUM).getName()),
+                applyContext.oldMvSlotZeroIfNull(sumSlot.getName()),
                 applyContext.deltaSlotValue(target, IvmAggFunctionKind.SUM));
         Expression newCount = applyContext.buildNewHiddenCount(target);
-        applyContext.putFinalExpression(target, target.getHiddenStateSlot(IvmAggStateKey.SUM).getName(), newSum);
+        // Deletions can leave a floating-point residual. Do not carry it into the next non-empty AVG.
+        Expression storedSum = sumSlot.getDataType().isFloatLikeType()
+                ? new If(ctx.isPositive(newCount), newSum, ctx.zeroOf(sumSlot.getDataType()))
+                : newSum;
+        applyContext.putFinalExpression(target, sumSlot.getName(), storedSum);
         applyContext.putFinalExpression(target, target.getHiddenStateSlot(IvmAggStateKey.COUNT).getName(), newCount);
         Divide coercedDivide = (Divide) TypeCoercionUtils.processDivide(new Divide(newSum, newCount));
         Expression guardedCount = new If(ctx.isPositive(newCount), coercedDivide.right(),
