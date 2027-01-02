@@ -1438,7 +1438,7 @@ std::unique_ptr<::avro::GenericDatum> AvroContainerReader::make_datum() {
 
 void AvroContainerReader::read(::avro::GenericDatum& datum) {
     auto& s = *_impl;
-    s.read_value(s.schema.root(), &datum);
+    s.read_value(s.schema.root(), &datum, true, &s.projected_schema.root());
     --s.remaining_rows;
 }
 

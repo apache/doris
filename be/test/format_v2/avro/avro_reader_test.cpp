@@ -2829,6 +2829,46 @@ TEST_F(AvroReaderTest, LogicalUuidsAndWideFixedDecimals) {
                                          "00112233-4455-6677-8899-aabbccddeeff", "-123.45"}));
 }
 
+TEST_F(AvroReaderTest, PaimonNullableRecordRootKeepsWriterBranchAndFieldOrdinals) {
+    const std::string record = R"({"type":"record","name":"event","fields":[
+        {"name":"ignored","type":"int"},{"name":"payload","type":["null","int"]},
+        {"name":"revision","type":"long"}]})";
+    for (bool null_first : {true, false}) {
+        const auto json = null_first ? R"(["null",)" + record + "]" : "[" + record + R"(,"null"])";
+        const uint8_t branch = null_first ? 2 : 0;
+        // Each row starts with its union tag. Project a field beyond both union ordinals.
+        write_header_json(json, std::vector<uint8_t> {branch, 2, 2, 42, 8, branch, 4, 0, 10}, 2);
+        auto input = dialect_reader(SchemaInterpretation::PAIMON);
+        const auto status = initialize(input.get());
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(schema.size(), 3);
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({2, 1}, request.get());
+        ASSERT_TRUE(input->open(request).ok());
+        EXPECT_EQ(read_all(input.get(), block),
+                  (std::vector<std::vector<std::string>> {{"4", "21"}, {"5", "NULL"}}));
+        ASSERT_TRUE(input->close().ok());
+        auto plain = reader();
+        EXPECT_FALSE(initialize(plain.get()).ok());
+    }
+}
+
+TEST_F(AvroReaderTest, PaimonRejectsNullRootDatum) {
+    write_header_json(
+            R"(["null",{"type":"record","name":"event","fields":[{"name":"k","type":"int"}]}])",
+            std::vector<uint8_t> {0});
+    auto input = dialect_reader(SchemaInterpretation::PAIMON);
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = input->get_block(&block, &rows, &eof);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("null root"), std::string::npos);
+}
+
 TEST_F(AvroReaderTest, PaimonLogicalTypesAreScopedToTheTableReader) {
     state.set_timezone("Asia/Shanghai");
     const std::string json = R"({"type":"record","name":"r","fields":[
