@@ -181,7 +181,7 @@ Status CloudIndexChangeCompaction::request_global_lock(bool& should_skip_err) {
             LOG_WARNING("[index_change]failed to prepare index change compaction")
                     .tag("job_id", _uuid)
                     .tag("msg", resp.status().msg());
-            return Status::Error<ErrorCode::CUMULATIVE_NO_SUITABLE_VERSION>(
+            return Status::ObtainLockFailed(
                     "index change compaction no suitable versions: job tablet busy");
         } else if (resp.status().code() == cloud::JOB_CHECK_ALTER_VERSION) {
             // NOTE: usually index change job and schema change job won't run run simultaneously.

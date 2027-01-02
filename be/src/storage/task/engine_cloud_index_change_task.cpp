@@ -87,20 +87,19 @@ Status EngineCloudIndexChangeTask::execute() {
                 std::make_shared<CloudIndexChangeCompaction>(_engine, tablet, _schema_version,
                                                              _index_list, _columns);
 
-        Defer defer {[&]() {
-            _engine.unregister_index_change_compaction(_tablet_id, is_current_iter_base_compact);
-            VLOG_DEBUG << "[index_change] unregister compaction , " << tablet_id_str;
-        }};
-
         std::string err_msg;
         bool is_register_succ = _engine.register_index_change_compaction(
                 index_change_compact, _tablet_id, is_current_iter_base_compact, err_msg);
         if (!is_register_succ) {
-            LOG_EVERY_T(INFO, 60) << "[index_change]register index change compaction failed,"
-                                  << tablet_id_str << ", reason:" << err_msg;
-            sleep(30);
-            continue;
+            return Status::ObtainLockFailed(
+                    "register index change compaction failed, tablet_id={}, {}", _tablet_id,
+                    err_msg);
         }
+
+        Defer defer {[&]() {
+            _engine.unregister_index_change_compaction(_tablet_id, is_current_iter_base_compact);
+            VLOG_DEBUG << "[index_change] unregister compaction , " << tablet_id_str;
+        }};
 
         VLOG_DEBUG << "[index_change] begin prepare index change compact, " << tablet_id_str;
         Status prepare_ret = index_change_compact->prepare_compact();

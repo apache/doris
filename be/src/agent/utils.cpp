@@ -42,6 +42,7 @@
 
 #include "common/config.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "runtime/cluster_info.h"
 #include "util/client_cache.h"
 
@@ -76,6 +77,7 @@ MasterServerClient::MasterServerClient(const ClusterInfo* cluster_info)
 }
 
 Status MasterServerClient::finish_task(const TFinishTaskRequest& request, TMasterResult* result) {
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("MasterServerClient::finish_task", Status::OK(), &request);
     Status client_status;
     FrontendServiceConnection client(_client_cache.get(), _cluster_info->master_fe_addr,
                                      config::thrift_rpc_timeout_ms, &client_status);
