@@ -22,6 +22,7 @@
 #include <memory>
 #include <roaring/roaring.hh>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -75,18 +76,30 @@ query_v2::QueryPtr term_query(const IndexQueryContextPtr& context, const std::ws
     return std::make_shared<query_v2::TermQuery>(context, field, term);
 }
 
-// One term is queried as itself; several form the boolean the set asks for. SEARCH counts a
-// threshold before a set reaches here.
+// Any of `terms`; one term is queried as itself.
+query_v2::QueryPtr any_term_query(const IndexQueryContextPtr& context, const std::wstring& field,
+                                  const std::string& binding_key,
+                                  std::span<const std::string> terms) {
+    if (terms.size() == 1) {
+        return term_query(context, field, terms.front());
+    }
+    auto builder = query_v2::create_operator_boolean_query_builder(query_v2::OperatorType::OP_OR);
+    for (const auto& term : terms) {
+        builder->add(term_query(context, field, term), binding_key);
+    }
+    return builder->build();
+}
+
+// The boolean the set asks for. SEARCH counts a threshold before a set reaches here.
 query_v2::QueryPtr term_set_query(const IndexQueryContextPtr& context, const std::wstring& field,
                                   const std::string& binding_key, const logical::TermSet& set) {
     DORIS_CHECK(set.min_should_match == 0);
-    if (set.terms.size() == 1) {
-        return term_query(context, field, set.terms.front());
+    if (!set.require_all || set.terms.size() == 1) {
+        return any_term_query(context, field, binding_key, set.terms);
     }
-    auto builder = query_v2::create_operator_boolean_query_builder(
-            set.require_all ? query_v2::OperatorType::OP_AND : query_v2::OperatorType::OP_OR);
-    for (const auto& term : set.terms) {
-        builder->add(term_query(context, field, term), binding_key);
+    auto builder = query_v2::create_operator_boolean_query_builder(query_v2::OperatorType::OP_AND);
+    for (const auto terms : set.alternatives()) {
+        builder->add(any_term_query(context, field, binding_key, terms), binding_key);
     }
     return builder->build();
 }

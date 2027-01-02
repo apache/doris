@@ -384,6 +384,29 @@ TEST_F(SniiIndexReaderAnalyzedQueryTest, MatchAnyAndMatchAllEqualTheRawQuery) {
               docids_where(is_even));
 }
 
+// All-of takes any term of each position, and the same terms grouped another way are another
+// query, so the second one must not read the first one's cached rows.
+TEST_F(SniiIndexReaderAnalyzedQueryTest, AllOfTakesAnyTermOfEachPosition) {
+    const auto all_of = [&](std::vector<size_t> position_ends, QueryExecution& execution) {
+        const index_query::logical::Node leaf {
+                .value = index_query::logical::TermSet {.field = {},
+                                                        .terms = {"alpha", "beta", "betamax"},
+                                                        .require_all = true,
+                                                        .position_ends = std::move(position_ends)}};
+        std::shared_ptr<roaring::Roaring> bitmap;
+        assert_ok(_reader->query_leaf(execution.context, "content", leaf, bitmap));
+        return bitmap != nullptr ? docids_of(*bitmap) : std::vector<uint32_t> {};
+    };
+    QueryExecution alpha_then_either;
+    EXPECT_EQ(all_of({1, 3}, alpha_then_either), docids_where(has_beta_prefix));
+    QueryExecution either_then_betamax;
+    EXPECT_EQ(all_of({2, 3}, either_then_betamax),
+              docids_where([](uint32_t docid) { return docid % 2 != 0 && docid % 3 == 0; }));
+    EXPECT_EQ(either_then_betamax.stats.inverted_index_query_cache_hit, 0);
+    QueryExecution every_term;
+    EXPECT_TRUE(all_of({}, every_term).empty());
+}
+
 TEST_F(SniiIndexReaderAnalyzedQueryTest, TermsAreTakenVerbatim) {
     QueryExecution raw_run;
     EXPECT_EQ(raw(raw_run, "Alpha", InvertedIndexQueryType::MATCH_ANY_QUERY),
