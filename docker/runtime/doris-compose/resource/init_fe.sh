@@ -16,11 +16,11 @@
 # under the License.
 
 DIR=$(
-    cd $(dirname $0)
+    cd "$(dirname "${BASH_SOURCE[0]}")"
     pwd
 )
 
-source $DIR/common.sh
+source "$DIR/common.sh"
 
 REGISTER_FILE="${DORIS_HOME}/status/fe-${MY_ID}-register"
 MASTER_EDITLOG_PORT=""
@@ -124,48 +124,8 @@ register_sql_server_cluster() {
         node_type=FE_FOLLOWER
     fi
 
-    nodes='{
-        "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
-        "ip": "'"${MY_IP}"'",
-        "edit_log_port": "'"${MY_EDITLOG_PORT}"'",
-        "node_type": "'"${node_type}"'"
-    }'
-
-    lock_cluster
-
-    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/${action}?token=greedisgood9999" \
-        -d '{"instance_id": "'"${INSTANCE_ID}"'",
-        "cluster": {
-            "type": "SQL",
-            "cluster_name": "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER",
-            "cluster_id": "RESERVED_CLUSTER_ID_FOR_SQL_SERVER",
-            "nodes": ['"${nodes}"']
-        }}')
-
-    unlock_cluster
-
-    health_log "add cluster. output: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    if [ "$code" != "OK" ]; then
-        health_log "add cluster failed,  exit."
-        exit 1
-    fi
-
-    output=$(curl -s "${META_SERVICE_ENDPOINT}/MetaService/http/get_cluster?token=greedisgood9999" \
-        -d '{"instance_id": "'"${INSTANCE_ID}"'",
-            "cloud_unique_id": "'"${CLOUD_UNIQUE_ID}"'",
-            "cluster_name": "RESERVED_CLUSTER_NAME_FOR_SQL_SERVER",
-            "cluster_id": "RESERVED_CLUSTER_ID_FOR_SQL_SERVER"}')
-
-    health_log "get cluster is: $output"
-    code=$(jq -r '.code' <<<$output)
-
-    if [ "$code" != "OK" ]; then
-        health_log "get cluster failed,  exit."
-        exit 1
-    fi
-
+    register_cloud_node "$action" SQL RESERVED_CLUSTER_NAME_FOR_SQL_SERVER \
+        RESERVED_CLUSTER_ID_FOR_SQL_SERVER "$node_type" || exit 1
     touch $REGISTER_FILE
 }
 
@@ -314,4 +274,6 @@ main() {
     wait_process
 }
 
-main
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi

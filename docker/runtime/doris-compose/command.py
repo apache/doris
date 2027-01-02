@@ -1037,6 +1037,8 @@ class UpCommand(Command):
                     config[key] = line[line.find('=') + 1:].strip()
 
         for key, value in config.items():
+            if key == "DORIS_CLOUD_PREFIX":
+                continue
             if not value:
                 raise Exception(
                     "Should provide none empty property '{}' in file {}".
@@ -1058,7 +1060,7 @@ class UpCommand(Command):
                 )
             key = item[:pos].strip()
             value = item[pos + 1:].strip()
-            if not key or not value:
+            if not key or (not value and key != "DORIS_CLOUD_PREFIX"):
                 raise Exception(
                     "cloud config override '{}' error format, should be like 'name=value'".
                     format(item)
