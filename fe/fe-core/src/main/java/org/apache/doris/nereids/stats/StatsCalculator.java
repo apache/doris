@@ -1200,7 +1200,13 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         PhysicalRelation relation = storageLayerAggregate.getRelation();
         Statistics scanStats = relation.accept(this, context);
         if (storageLayerAggregate.getAggOp() == PushDownAggOp.MIN_MAX && relation instanceof PhysicalOlapScan) {
-            List<Slot> slots = ((PhysicalOlapScan) relation).getOperativeSlots();
+            // Unique-key MIN/MAX retains the delete-sign predicate. Its hidden slot is
+            // auxiliary, so it must not prevent the single value column's null estimate.
+            List<Slot> slots = ((PhysicalOlapScan) relation).getOperativeSlots().stream()
+                    .filter(slot -> !(slot instanceof SlotReference)
+                            || !((SlotReference) slot).getOriginalColumn()
+                                    .map(Column::isDeleteSignColumn).orElse(false))
+                    .collect(Collectors.toList());
             if (slots.size() == 1 && slots.get(0).nullable()) {
                 // Use the same estimate of effective input rows as a scan with the redundant NOT NULL filter.
                 return new FilterEstimation().estimate(new Not(new IsNull(slots.get(0))), scanStats);

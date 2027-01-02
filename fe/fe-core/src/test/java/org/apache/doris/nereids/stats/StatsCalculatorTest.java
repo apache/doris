@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.stats;
 
 import org.apache.doris.analysis.IntLiteral;
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -27,6 +28,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.CascadesContext;
@@ -42,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Or;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
@@ -66,6 +69,9 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate.PushDownAggOp;
 import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
@@ -111,6 +117,38 @@ public class StatsCalculatorTest {
                 new LogicalProperties(Collections::emptyList, () -> DataTrait.EMPTY_TRAIT));
         group.getLogicalExpressions().remove(0);
         return group;
+    }
+
+    @Test
+    public void testMinMaxNullEstimateWithDeleteSign() {
+        SlotReference value = new SlotReference("v", IntegerType.INSTANCE, true);
+        SlotReference anotherValue = new SlotReference("other", IntegerType.INSTANCE, true);
+        Column deleteSignColumn = new Column(Column.DELETE_SIGN, Type.TINYINT, false,
+                AggregateType.REPLACE, false, "0", "");
+        deleteSignColumn.setIsVisible(false);
+        SlotReference deleteSign = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                scan1.getTable(), deleteSignColumn, Collections.emptyList());
+        ColumnStatistic valueStats = new ColumnStatisticBuilder(100).setNdv(50).setNumNulls(50).build();
+        Statistics scanStats = new Statistics(100, Map.of(value, valueStats, anotherValue, valueStats));
+        PhysicalOlapScan scan = Mockito.mock(PhysicalOlapScan.class);
+        StatsCalculator calculator = new StatsCalculator(null);
+        Mockito.when(scan.accept(calculator, null)).thenReturn(scanStats);
+        PhysicalStorageLayerAggregate aggregate = Mockito.mock(PhysicalStorageLayerAggregate.class);
+        Mockito.when(aggregate.getRelation()).thenReturn(scan);
+        Mockito.when(aggregate.getAggOp()).thenReturn(PushDownAggOp.MIN_MAX);
+
+        for (List<Slot> slots : ImmutableList.of(ImmutableList.<Slot>of(value),
+                ImmutableList.<Slot>of(value, deleteSign))) {
+            Mockito.when(scan.getOperativeSlots()).thenReturn(slots);
+            Statistics result = calculator.visitPhysicalStorageLayerAggregate(aggregate, null);
+            Assertions.assertEquals(50, result.getRowCount());
+            Assertions.assertEquals(0, result.findColumnStatistics(value).numNulls);
+        }
+        Mockito.when(scan.getOperativeSlots()).thenReturn(ImmutableList.of(value, anotherValue, deleteSign));
+        Assertions.assertEquals(100, calculator.visitPhysicalStorageLayerAggregate(aggregate, null).getRowCount());
+        Mockito.when(aggregate.getAggOp()).thenReturn(PushDownAggOp.COUNT_ON_MATCH);
+        Mockito.when(scan.getOperativeSlots()).thenReturn(ImmutableList.of(value, deleteSign));
+        Assertions.assertEquals(100, calculator.visitPhysicalStorageLayerAggregate(aggregate, null).getRowCount());
     }
 
     @Test
