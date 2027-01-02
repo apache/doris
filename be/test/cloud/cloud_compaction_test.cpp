@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1416,6 +1417,7 @@ TEST_F(CloudCompactionTest, test_set_storage_resource_from_input_rowsets) {
         ASSERT_FALSE(ctx.storage_resource.has_value());
     }
 }
+
 DORIS_TEST_CONFIG(CloudCompactionTest, should_cache_compaction_output) {
     config::enable_file_cache_write_index_file_only = false;
     config::enable_file_cache_keep_base_compaction_output = false;
@@ -1423,53 +1425,40 @@ DORIS_TEST_CONFIG(CloudCompactionTest, should_cache_compaction_output) {
 
 TEST_F(CloudCompactionTest, should_cache_compaction_output) {
     CloudTabletSPtr tablet = std::make_shared<CloudTablet>(_engine, std::make_shared<TabletMeta>());
-    CloudBaseCompaction cloud_base_compaction(_engine, tablet);
-    cloud_base_compaction._input_rowsets_total_size = 0;
-    cloud_base_compaction._input_rowsets_cached_data_size = 0;
-    cloud_base_compaction._input_rowsets_cached_index_size = 0;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
+    CloudBaseCompaction compaction(_engine, tablet);
+    auto check_cache = [&](double threshold, int64_t cached_data, int64_t cached_index,
+                           bool expected) {
+        test::set_config(config::file_cache_keep_base_compaction_output_min_hit_ratio, threshold);
+        compaction._input_rowsets_cached_data_size = cached_data;
+        compaction._input_rowsets_cached_index_size = cached_index;
+        EXPECT_EQ(expected, compaction.should_cache_compaction_output())
+                << "threshold=" << threshold << ", cached_data=" << cached_data
+                << ", cached_index=" << cached_index;
+    };
 
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 0;
-    cloud_base_compaction._input_rowsets_cached_index_size = 0;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
+    compaction._input_rowsets_total_size = 0;
+    check_cache(0.0, 0, 0, false);
 
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 70;
-    cloud_base_compaction._input_rowsets_cached_index_size = 0;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
-
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 0;
-    cloud_base_compaction._input_rowsets_cached_index_size = 70;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
-
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 0;
-    cloud_base_compaction._input_rowsets_cached_index_size = 70;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
-
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 80;
-    cloud_base_compaction._input_rowsets_cached_index_size = 0;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), true);
-
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 0;
-    cloud_base_compaction._input_rowsets_cached_index_size = 80;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), true);
-
-    cloud_base_compaction._input_rowsets_total_size = 100;
-    cloud_base_compaction._input_rowsets_cached_data_size = 50;
-    cloud_base_compaction._input_rowsets_cached_index_size = 50;
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), true);
+    // Only a strictly greater ratio qualifies. Both data and index bytes count.
+    compaction._input_rowsets_total_size = 100;
+    check_cache(0.0, 0, 0, false);
+    check_cache(0.0, 1, 0, true);
+    check_cache(0.5, 49, 0, false);
+    check_cache(0.5, 40, 10, false);
+    check_cache(0.5, 40, 11, true);
+    check_cache(0.7, 70, 0, false);
+    check_cache(0.7, 0, 70, false);
+    check_cache(0.7, 80, 0, true);
+    check_cache(0.7, 0, 80, true);
+    check_cache(0.9, 90, 0, false);
+    check_cache(0.9, 91, 0, true);
+    check_cache(1.0, 50, 50, false);
 
     test::set_config(config::enable_file_cache_keep_base_compaction_output, true);
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), true);
+    check_cache(1.0, 0, 0, true);
 
     test::set_config(config::enable_file_cache_write_index_file_only, true);
-    ASSERT_EQ(cloud_base_compaction.should_cache_compaction_output(), false);
-    LOG(INFO) << "should_cache_compaction_output done";
+    check_cache(0.0, 50, 50, false);
 }
 
 DORIS_TEST_CONFIG(CloudCompactionTest, single_rowset_grouped_compaction_execution_path_conditions) {
