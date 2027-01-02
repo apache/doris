@@ -691,6 +691,10 @@ Status OlapScanner::_init_read_schema() {
     _tablet_reader_params.read_schema =
             std::make_shared<ReadSchema>(std::move(read_columns), std::move(expected_types));
     const auto& scan_node = assert_cast<OlapScanLocalState*>(_local_state)->olap_scan_node();
+    _tablet_reader_params.changelog_projected_min_delta =
+            _tablet_reader_params.changelog_scan_type == TChangelogScanType::MIN_DELTA &&
+            scan_node.__isset.changelog_projected_min_delta &&
+            scan_node.changelog_projected_min_delta;
     return _init_changelog_read_mappings(
             scan_node, _output_tuple_desc->slots(), *_tablet_reader_params.tablet_schema,
             _tablet_reader_params.changelog_scan_type, *_tablet_reader_params.read_schema);
@@ -745,6 +749,8 @@ Status OlapScanner::_init_changelog_read_mappings(const TOlapScanNode& scan_node
         if (!read_schema.changelog_value_pairs_complete()) {
             return Status::InvalidArgument("MIN_DELTA requires complete current and before values");
         }
+        const bool projected_min_delta = scan_node.__isset.changelog_projected_min_delta &&
+                                         scan_node.changelog_projected_min_delta;
         for (ColumnId cid = 0; cid < tablet_schema.num_columns(); ++cid) {
             if (static_cast<int32_t>(cid) == tablet_schema.changelog_tso_col_idx() ||
                 static_cast<int32_t>(cid) == tablet_schema.changelog_lsn_col_idx() ||
@@ -753,8 +759,14 @@ Status OlapScanner::_init_changelog_read_mappings(const TOlapScanNode& scan_node
             }
             const auto& column = tablet_schema.column(cid);
             const int32_t ordinal = read_schema.ordinal_by_uid(column.unique_id());
-            // Even an unprojected value may change: comparing only v1 would incorrectly
-            // suppress an UPDATE that changed v2. Require the entire original value shape.
+            if (projected_min_delta && !column.is_key() && ordinal < 0) {
+                // Projected MIN_DELTA compares only the projected (current, before) value pairs
+                // and still requires all key columns for grouping.
+                continue;
+            }
+            // Even an unprojected value may change in full MIN_DELTA: comparing only v1 would
+            // incorrectly suppress an UPDATE that changed v2. Require the exact storage type for
+            // every checked column.
             const auto storage_type = remove_nullable(column.get_vec_type());
             if (ordinal < 0 || static_cast<size_t>(ordinal) >= read_schema.num_block_columns() ||
                 !remove_nullable(read_schema.data_type(ordinal))->equals(*storage_type) ||

@@ -99,8 +99,9 @@ Status BlockIteratorBuilder::build(Mode mode, std::unique_ptr<BlockIterator>* ou
     case Mode::CHANGELOG_MIN_DELTA: {
         std::unique_ptr<BlockIterator> input;
         RETURN_IF_ERROR(_init_changelog_input_iter(&input));
-        *out_iter = std::make_unique<ChangelogMinDeltaBlockIterator>(std::move(input), _batch_limit,
-                                                                     _read_schema);
+        *out_iter = std::make_unique<ChangelogMinDeltaBlockIterator>(
+                std::move(input), _batch_limit, _read_schema,
+                _read_params.changelog_projected_min_delta);
         return Status::OK();
     }
     case Mode::CHANGELOG_DETAIL: {
