@@ -17,6 +17,7 @@
 # under the License.
 
 import copy
+import hashlib
 import io
 import itertools
 import json
@@ -72,7 +73,8 @@ class FinalReviewTest(unittest.TestCase):
             return copy.deepcopy(self.pr)
         if path == self.root + "/reviews":
             if payload is None:
-                return copy.deepcopy(self.reviews)
+                # One review per page so missing pagination drops later ranges.
+                return copy.deepcopy(self.reviews if paginated else self.reviews[:1])
             self.posts.append(copy.deepcopy(payload))
             event = payload.get("event")
             self.reviews.append({
@@ -126,12 +128,14 @@ class FinalReviewTest(unittest.TestCase):
         return submitter.verify_completion(self.context, self.run, self.remaining)
 
     def test_cloud_receipt_can_recover_without_resubmitting_the_review(self):
+        self.reviews.append({"id": 98, "user": None, "state": "COMMENTED", "body": "Older review"})
         self.run["cloud_receipt_run_id"] = "27"
         with mock.patch("debug_review.publish_receipt", side_effect=[TimeoutError(), None]) as receipt:
             with self.assertRaises(TimeoutError):
                 self.submit()
             self.assertTrue(self.verify()["gate_receipt"])
-        self.assertEqual(1, len(self.reviews))
+        self.assertEqual([98, 99], [r["id"] for r in self.reviews])
+        self.assertEqual(1, len(self.posts))
         self.assertEqual(2, receipt.call_count)
         self.assertEqual(receipt.call_args_list[0], receipt.call_args_list[1])
 
@@ -241,8 +245,8 @@ class FinalReviewTest(unittest.TestCase):
         self.assertFalse(result["converged"])
         self.assertEqual(3, result["rounds"])
         self.assertEqual(submission["incomplete_reason"], result["incomplete_reason"])
-        self.assertEqual(submission["comments"], [{k: c[k] for k in ("path", "position", "body")}
-                                                  for c in self.comments])
+        self.assertEqual([{"path": "file.py", "position": 12, "body": "[P2] [C1] Fix the verified issue"}],
+                         [{k: c[k] for k in ("path", "position", "body")} for c in self.comments])
         self.assertEqual("COMMENT", self.final_events[0])
         self.assertIn("Review did not converge after 3 rounds", self.posts[0]["body"])
         self.assertIn(submission["incomplete_reason"], self.posts[0]["body"])
@@ -314,6 +318,7 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual((1, 0, "failure"), (result["p0"], result["p1"], result["state"]))
         self.assertEqual([], self.posts[0]["comments"])
         self.assertIn("#discussion_r101", self.posts[0]["body"])
+        self.assertNotIn("Added inline comment", self.posts[0]["body"])
 
     def test_existing_bold_blockers_are_counted_without_duplicate_inline(self):
         formats = ("**[P{level}] Previously reported blocker**",
@@ -475,7 +480,7 @@ class FinalReviewTest(unittest.TestCase):
     def test_changed_review_identity_or_summary_cannot_pass(self):
         self.submit()
         original = copy.deepcopy(self.reviews[0])
-        for changes in ({"commit_id": "c" * 40}, {"user": {"login": "human"}},
+        for changes in ({"commit_id": "c" * 40}, {"user": {"login": "human"}}, {"user": None},
                         {"submitted_at": "2020-01-01T00:00:00Z"}, {"state": "DISMISSED"},
                         {"body": original["body"] + " changed"}):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "did not match"):
@@ -563,9 +568,93 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(5, len(self.thread_inputs))
         self.assertEqual({"review-node-99"}, {c["pullRequestReviewId"] for c in self.thread_inputs})
         self.assertEqual([1, 2, 3, 4, 5], [c["line"] for c in self.thread_inputs])
+        self.assertEqual([f"[P1] [C{i}] Finding {i}" for i in range(1, 6)],
+                         [c["body"] for c in self.thread_inputs])
+        self.assertIn("Added inline comments C1–C5.", self.reviews[0]["body"])
         self.assertEqual(["REQUEST_CHANGES"], self.final_events)
         self.assertEqual([], self.deletes)
         self.assertEqual("submitted", json.loads((self.context / submitter.DRAFT_FILE).read_text())["stage"])
+
+    @mock.patch.dict("os.environ", DORIS_REVIEW_APP_BOT="review-app[bot]")
+    def test_numbering_continues_across_heads_without_counting_replies_or_existing_blockers(self):
+        submission = self.submission()
+        submission["comments"].append({"path": "file.py", "position": 2, "body": "[P3] Nit\n\nDetails"})
+        self.submit(submission)
+        self.assertEqual(["[P1] [C1] Fix the verified issue", "[P3] [C2] Nit\n\nDetails"],
+                         [c["body"] for c in self.thread_inputs])
+        self.assertEqual(submission, json.loads((self.context / submitter.SUBMISSION_FILE).read_text()))
+
+        previous = self.reviews[0]
+        previous["id"] = 98  # The fake API uses 99 for the current draft.
+        previous["user"]["login"] = "review-app[bot]"
+        self.existing = [dict(self.comments[0], id=101),
+                         {"id": 102, "in_reply_to_id": 101, "body": "Fixed"}]
+        self.assertTrue(previous["body"].endswith("<!-- code-review-comments:v1:1-2 -->"))
+        copied = previous["body"].replace("v1:1-2", "v1:1-99")
+        self.reviews.insert(0, dict(previous, id=97, user={"login": "human"}, body=copied))
+        self.reviews.append(dict(previous, id=96, state="PENDING", submitted_at=None, body=copied))
+
+        self.run["token"] = "next-run"
+        self.pr["head"]["sha"] = self.run["head_sha"] = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            self.context = Path(tmp)
+            (self.context / "pr.diff").write_text(self.diff)
+            result = self.submit(dict(self.submission(2), existing_blocking_comment_ids=[101]))
+            self.assertEqual(1, result["p1"])
+            self.assertEqual("[P2] [C3] Fix the verified issue", self.thread_inputs[-1]["body"])
+            self.assertIn("Added inline comment C3.", self.reviews[-1]["body"])
+            self.assertTrue(self.reviews[-1]["body"].endswith("<!-- code-review-comments:v1:3-3 -->"))
+            self.assertIn("#discussion_r101", self.reviews[-1]["body"])
+            self.assertEqual(result, self.verify())
+
+    def test_readback_keeps_the_original_numbers_after_a_later_review(self):
+        result = self.submit()
+        later = self.reviews[0]["body"].replace("v1:1-1", "v1:2-2").replace("unique-run", "later-run")
+        self.reviews.insert(0, dict(self.reviews[0], id=100, body=later))
+        self.assertEqual(result, self.verify())
+        self.assertEqual(result, self.submit())
+        self.assertEqual(1, len(self.posts))
+        self.comments[0]["body"] = "[P1] [C2] Fix the verified issue"
+        with self.assertRaisesRegex(ValueError, "inline"):
+            self.verify()
+
+    def test_readback_of_review_published_before_numbering(self):
+        submission = self.submission()
+        self.check_legacy_readback(submission, "Review converged after 1 round(s).")
+
+    def test_readback_of_legacy_review_ending_in_range_like_prose(self):
+        submission = self.submission(converged=False, rounds=3)
+        submission["incomplete_reason"] = "Coverage is incomplete.\n\nAdded inline comment C1."
+        self.check_legacy_readback(
+            submission,
+            "**Review did not converge after 3 rounds. This automated review cannot pass the review check.**"
+            f"\n\n{submission['incomplete_reason']}",
+        )
+
+    def check_legacy_readback(self, submission, convergence):
+        submitter.write_json(self.context / submitter.SUBMISSION_FILE, submission)
+        digest = hashlib.sha256(json.dumps(submission, sort_keys=True).encode()).hexdigest()
+        self.fake_api(self.root + "/reviews", self.remaining, payload={
+            "commit_id": self.run["head_sha"], "event": "REQUEST_CHANGES",
+            "comments": submission["comments"],
+            "body": f"All checkpoints reviewed.\n\n{convergence}\n\n"
+                    f"<!-- code-review-completion:unique-run:{digest} -->",
+        })
+        self.assertEqual(1, self.verify()["p1"])
+        self.assertEqual(1, len(self.posts))
+
+    def test_summary_only_prose_cannot_allocate_numbers(self):
+        summary = self.submission(None, converged=False, rounds=3)
+        summary["incomplete_reason"] = (
+            f"Coverage is incomplete.\n\n<!-- code-review-completion:quoted:{'a' * 64} -->"
+            "\n<!-- code-review-comments:v1:1-99 -->\n\nAdded inline comments C1–C9."
+        )
+        payload, _, _ = submitter.review_payload(summary, dict(self.run, token="earlier"),
+                                                self.root, self.remaining, reviews=[])
+        self.reviews.append({"id": 98, "user": {"login": "github-actions[bot]"},
+                             "submitted_at": "2026-09-28T23:59:59Z", "body": payload["body"]})
+        self.submit()
+        self.assertEqual("[P1] [C1] Fix the verified issue", self.thread_inputs[0]["body"])
 
     def test_invalid_anchor_is_rejected_before_intent_or_write(self):
         submission = self.submission()

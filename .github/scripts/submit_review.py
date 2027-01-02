@@ -40,7 +40,11 @@ API_ERRORS_FILE = "review-api-errors.jsonl"
 DRAFT_FILE = "review-draft.json"
 RUN_FILE = "review-run.json"
 RESULT_FILE = "review-result.json"
-PRIORITY = re.compile(r"^\[P([0-3])\]\s+\S")
+PRIORITY = re.compile(r"^\[P([0-3])\](?=\s+\S)")
+REVIEW_FOOTER = re.compile(
+    r"\n\n<!-- code-review-completion:(?P<token>[^\r\n]+):[0-9a-f]{64} -->"
+    r"(?:\n<!-- code-review-comments:v1:(?P<first>[1-9][0-9]*)-(?P<last>[1-9][0-9]*) -->)?\Z"
+)
 
 
 def write_json(path, value):
@@ -169,7 +173,34 @@ def check_target(run, remaining):
     return root
 
 
-def review_payload(submission, run, root, remaining):
+def author_login(item):
+    # GitHub may return a null user for a deleted account.
+    return (item.get("user") or {}).get("login")
+
+
+def first_comment_number(reviews, token):
+    # Count only ranges published by this helper, across all heads of the PR.
+    # The review list is already paginated for duplicate detection.
+    review_authors = ("github-actions[bot]", os.getenv("DORIS_REVIEW_APP_BOT", ""))
+    last = 0
+    for review in reviews:
+        if author_login(review) not in review_authors:
+            continue
+        # Only metadata after the final completion marker belongs to the publisher.
+        # The summary and incomplete_reason can contain any text, including ranges.
+        footer = REVIEW_FOOTER.search(review.get("body") or "")
+        if not footer:
+            continue
+        if footer["token"] == token:
+            # Rebuild this invocation's payload even after later reviews. Reviews
+            # delivered before numbering must still verify with the old digest.
+            return int(footer["first"]) if footer["first"] else None
+        if footer["last"] and review.get("submitted_at"):
+            last = max(last, int(footer["last"]))
+    return last + 1
+
+
+def review_payload(submission, run, root, remaining, reviews):
     counts = [0, 0, 0, 0]
     for comment in submission["comments"]:
         counts[priority(comment["body"])] += 1
@@ -189,8 +220,14 @@ def review_payload(submission, run, root, remaining):
             if level > 1:
                 raise ValueError(f"Existing finding {comment_id} is not P0/P1")
             counts[level] += 1
-    # The marker binds the entire declared final submission to this invocation,
-    # including the deduplicated findings. A parallel run cannot satisfy it.
+    # Keep the agent's input and frozen intent unchanged. Bind the rendered
+    # numbers to the digest and verify the same bodies in the draft and on GitHub.
+    first = first_comment_number(reviews, run["token"]) if submission["comments"] else None
+    if first is not None:
+        submission = dict(submission, comments=[
+            dict(c, body=PRIORITY.sub(rf"\g<0> [C{number}]", c["body"]))
+            for number, c in enumerate(submission["comments"], first)
+        ])
     digest = hashlib.sha256(json.dumps(submission, sort_keys=True).encode()).hexdigest()
     marker = f"<!-- code-review-completion:{run['token']}:{digest} -->"
     body = submission["body"]
@@ -208,11 +245,16 @@ def review_payload(submission, run, root, remaining):
             f"https://github.com/{run['repository']}/pull/{run['pr_number']}#discussion_r{i}"
             for i in ids
         )
-    body += f"\n\n{marker}"
+    footer = f"\n\n{marker}"
+    if first is not None:
+        last = first + len(submission["comments"]) - 1
+        body += (f"\n\nAdded inline comment C{first}." if first == last
+                 else f"\n\nAdded inline comments C{first}–C{last}.")
+        footer += f"\n<!-- code-review-comments:v1:{first}-{last} -->"
     return {
         "commit_id": run["head_sha"],
         "event": "REQUEST_CHANGES" if counts[0] + counts[1] else "COMMENT",
-        "body": body,
+        "body": body + footer,
         "comments": submission["comments"],
     }, counts, marker
 
@@ -273,14 +315,14 @@ def inline_locations(context, comments):
 
 
 def another_bot_review(reviews, run):
-    return any(r.get("user", {}).get("login") == "github-actions[bot]"
+    return any(author_login(r) == "github-actions[bot]"
                and r.get("commit_id") == run["head_sha"]
                and (r.get("submitted_at") or "") >= run["started_at"] for r in reviews)
 
 
 def owned_draft(review, payload):
     return (review.get("state") == "PENDING"
-            and review.get("user", {}).get("login") == "github-actions[bot]"
+            and author_login(review) == "github-actions[bot]"
             and review.get("commit_id") == payload["commit_id"]
             and review.get("body") == payload["body"])
 
@@ -293,7 +335,7 @@ def verify_inline_comments(root, review, payload, run, remaining, *, pending=Fal
     actual = Counter((c["path"], c.get("original_position") if pending else c.get("position"), c["body"])
                      for c in comments)
     if actual != expected or any(
-        c.get("user", {}).get("login") != "github-actions[bot]"
+        author_login(c) != "github-actions[bot]"
         or c.get("commit_id") != run["head_sha"] for c in comments
     ):
         raise ValueError("Final review inline comments were not completely verified")
@@ -404,8 +446,8 @@ def _verify_completion(context, run, remaining, *, submit=False, submission=None
     if path.exists() and json.loads(path.read_text()) != submission:
         raise ValueError("Final submission already declared; refusing a different review")
     root = check_target(run, remaining)
-    payload, counts, marker = review_payload(submission, run, root, remaining)
     reviews = api(f"{root}/reviews", remaining, paginated=True)
+    payload, counts, marker = review_payload(submission, run, root, remaining, reviews)
     matching = [r for r in reviews if marker in (r.get("body") or "")]
     if not matching and submit:
         if another_bot_review(reviews, run):
@@ -450,7 +492,7 @@ def _verify_completion(context, run, remaining, *, submit=False, submission=None
                and str(e["dismissed_review"]["review_id"]) == str(review["id"])
                and e["dismissed_review"]["state"] == "changes_requested" for e in timeline):
             state = expected_state
-    if (review.get("user", {}).get("login") != "github-actions[bot]"
+    if (author_login(review) != "github-actions[bot]"
             or review.get("commit_id") != run["head_sha"]
             or (review.get("submitted_at") or "") < run["started_at"]
             or state != expected_state
