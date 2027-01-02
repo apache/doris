@@ -204,6 +204,12 @@ final class CdcClientWriteHarness implements AutoCloseable {
         return this;
     }
 
+    /** Set or override one source property, as a user would in {@code FROM MYSQL/POSTGRES (...)}. */
+    CdcClientWriteHarness withSourceProperty(String key, String value) {
+        config.put(key, value);
+        return this;
+    }
+
     /**
      * Override the MySQL JDBC url's {@code serverTimezone}, which both the driver and Debezium use
      * to interpret TIMESTAMP columns. MySQL only — the url is rebuilt from the original host/port/db.

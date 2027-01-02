@@ -39,7 +39,7 @@ import com.github.shyiko.mysql.binlog.event.deserialization.RotateEventDataDeser
 import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
 import com.github.shyiko.mysql.binlog.jmx.BinaryLogClientMXBean;
 import com.github.shyiko.mysql.binlog.network.AuthenticationException;
-import com.github.shyiko.mysql.binlog.network.Authenticator;
+import org.apache.doris.cdcclient.source.reader.mysql.BinlogAuthenticator;
 import com.github.shyiko.mysql.binlog.network.ClientCapabilities;
 import com.github.shyiko.mysql.binlog.network.DefaultSSLSocketFactory;
 import com.github.shyiko.mysql.binlog.network.SSLMode;
@@ -578,7 +578,7 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                 detectMariaDB(greetingPacket);
                 tryUpgradeToSSL(greetingPacket);
 
-                new Authenticator(greetingPacket, channel, schema, username, password).authenticate();
+                new BinlogAuthenticator(greetingPacket, channel, schema, username, password).authenticate(); // also mysql_clear_password
                 channel.authenticationComplete();
 
                 connectionId = greetingPacket.getThreadId();
