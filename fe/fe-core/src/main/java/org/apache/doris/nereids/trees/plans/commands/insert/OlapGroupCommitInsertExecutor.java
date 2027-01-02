@@ -69,10 +69,10 @@ public class OlapGroupCommitInsertExecutor extends OlapInsertExecutor {
     /**
      * check if the sql can run in group commit mode
      */
-    public static void fastAnalyzeGroupCommit(ConnectContext ctx, LogicalPlan logicalPlan) {
+    public static void fastAnalyzeGroupCommit(ConnectContext ctx, TableIf table) {
         try {
-            if (ctx.getSessionVariable().isEnableInsertGroupCommit() && !ctx.isTxnModel() && !ctx.getSessionVariable()
-                    .isEnableUniqueKeyPartialUpdate()) {
+            if (ctx.getSessionVariable().isEnableInsertGroupCommit(table) && !ctx.isTxnModel()
+                    && !ctx.getSessionVariable().isEnableUniqueKeyPartialUpdate()) {
                 ctx.setGroupCommit(true);
             }
         } catch (Throwable e) {
@@ -86,9 +86,6 @@ public class OlapGroupCommitInsertExecutor extends OlapInsertExecutor {
     public static void analyzeGroupCommit(ConnectContext ctx, LogicalPlan logicalPlan) {
         try {
             if (ctx.isGroupCommit()) {
-                return;
-            }
-            if (!ctx.getSessionVariable().isEnableInsertGroupCommit()) {
                 return;
             }
             if (logicalPlan instanceof PrepareCommand) {
@@ -114,8 +111,8 @@ public class OlapGroupCommitInsertExecutor extends OlapInsertExecutor {
         if (logicalQuery instanceof UnboundTableSink) {
             UnboundTableSink<?> tableSink = (UnboundTableSink<?>) logicalQuery;
             List<Pair<BooleanSupplier, Supplier<String>>> conditions = new ArrayList<>();
-            conditions.add(Pair.of(() -> ctx.getSessionVariable().isEnableInsertGroupCommit(),
-                    () -> "group_commit session variable: " + ctx.getSessionVariable().groupCommit));
+            conditions.add(Pair.of(() -> ctx.getSessionVariable().isEnableInsertGroupCommit(table),
+                    () -> "group_commit mode: " + ctx.getSessionVariable().getGroupCommit(table)));
             conditions.add(Pair.of(() -> !ctx.isTxnModel(), () -> "isTxnModel"));
             conditions.add(Pair.of(() -> !ctx.getSessionVariable().isEnableUniqueKeyPartialUpdate(),
                     () -> "enableUniqueKeyPartialUpdate"));

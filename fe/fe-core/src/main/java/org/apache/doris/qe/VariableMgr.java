@@ -392,6 +392,7 @@ public class VariableMgr {
                 // revert session value
                 setValue(obj, field, sessionOriginValue.get(field));
             }
+            obj.restoreOriginGroupCommitExplicitlySet();
         }
     }
 
@@ -664,6 +665,9 @@ public class VariableMgr {
             }
         }
         setValueInternal(sessionVariable, sessionVariableField, value);
+        if (setVar.getValue() == null && SessionVariable.GROUP_COMMIT.equals(attr.name())) {
+            sessionVariable.setGroupCommitExplicitlySet(false);
+        }
     }
 
     private static void setGlobalVarAndWriteEditLog(VarContext ctx, String name, String value) throws DdlException {
@@ -672,6 +676,9 @@ public class VariableMgr {
         try {
 
             setValueInternal(ctx.getObj(), new SessionVariableField(ctx.getField()), value);
+            if (SessionVariable.GROUP_COMMIT.equals(name) && "off_mode".equalsIgnoreCase(value)) {
+                defaultSessionVariable.setGroupCommitExplicitlySet(false);
+            }
             // write edit log
             GlobalVarPersistInfo info = new GlobalVarPersistInfo(defaultSessionVariable, Lists.newArrayList(name));
             Env.getCurrentEnv().getEditLog().logGlobalVariableV2(info);
