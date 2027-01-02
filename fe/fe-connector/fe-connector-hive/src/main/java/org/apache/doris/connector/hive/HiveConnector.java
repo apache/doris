@@ -274,6 +274,9 @@ public class HiveConnector implements Connector {
                 ConnectorCapability.SUPPORTS_VIEW,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT);
+        if (props.dlfRest() != null) {
+            capabilities.remove(ConnectorCapability.SUPPORTS_VIEW);
+        }
         if (props.viewDialectModeEnabled()) {
             capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
         }
@@ -315,6 +318,10 @@ public class HiveConnector implements Connector {
      */
     @Override
     public void invalidateAll() {
+        HmsClient client = hmsClient;
+        if (client instanceof DlfRestClient) {
+            ((DlfRestClient) client).invalidateCatalog();
+        }
         metaCache.invalidateCatalog();
         forEachBuiltSibling(Connector::invalidateAll);
     }
@@ -419,8 +426,10 @@ public class HiveConnector implements Connector {
                 return existing;
             }
             String type = format.connectorType();
-            Connector connector = context.createSiblingConnector(type,
-                    format.siblingProperties(props.getHmsClientProperties()));
+            Map<String, String> options = props.dlfRest() == null
+                    ? format.siblingProperties(props.getHmsClientProperties())
+                    : props.dlfRest().siblingProperties(format);
+            Connector connector = context.createSiblingConnector(type, options);
             if (connector == null) {
                 throw new DorisConnectorException("Cannot serve " + type + "-on-HMS tables in catalog '"
                         + context.getCatalogName() + "': the " + type + " connector plugin is not available");
@@ -446,6 +455,9 @@ public class HiveConnector implements Connector {
     }
 
     private HmsClient createClient() {
+        if (props.dlfRest() != null) {
+            return new DlfRestClient(props.dlfRest());
+        }
         // No removed-type / required-URI check here: both are invariants of HiveCatalogProperties, which this
         // connector's constructor built. A catalog created before the type was removed, or one carrying no
         // metastore URI, fails when the connector is (re)built — including on the lazy build an FE does for a

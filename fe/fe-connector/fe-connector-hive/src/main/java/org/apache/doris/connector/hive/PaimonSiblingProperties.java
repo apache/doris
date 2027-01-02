@@ -20,24 +20,64 @@ package org.apache.doris.connector.hive;
 import org.apache.doris.connector.hms.HmsClientConfig;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.commons.lang3.StringUtils;
+
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
-/** Keep the gateway's HMS, storage, authentication, type mapping and Paimon options together. */
+/** Keep the gateway's metastore, storage, authentication, type mapping and Paimon options together. */
 final class PaimonSiblingProperties {
     private PaimonSiblingProperties() {
     }
 
     static Map<String, String> synthesize(Map<String, String> properties) {
-        if (HmsClientConfig.isDlfOnlyMetastore(properties)) {
-            throw new DorisConnectorException("Paimon tables in Hive catalogs require a Hive Metastore");
-        }
+        boolean dlfOnly = HmsClientConfig.isDlfOnlyMetastore(properties);
         Map<String, String> result = new HashMap<>(properties);
         // The connector selects its backend by paimon.catalog.type. The SDK also accepts a raw
         // metastore override through the paimon.* passthrough. Neither may redirect this sibling.
         result.keySet().removeIf(key -> "paimon.catalog.type".equalsIgnoreCase(key)
                 || "paimon.metastore".equalsIgnoreCase(key));
-        result.put("paimon.catalog.type", "hms");
+        if (dlfOnly) {
+            validateWarehouse(properties.get("warehouse"));
+            result.keySet().removeIf(PaimonSiblingProperties::isDlfOverride);
+        }
+        // DLF_ONLY has no Thrift endpoint. Hybrid modes keep using the gateway's HMS connection.
+        result.put("paimon.catalog.type", dlfOnly ? "dlf" : "hms");
         return result;
+    }
+
+    private static boolean isDlfOverride(String key) {
+        String prefix = "paimon.";
+        if (!key.regionMatches(true, 0, prefix, 0, prefix.length())) {
+            return false;
+        }
+        // Paimon strips the prefix before Hadoop trims keys. For example, "paimon. dlf.catalog.id"
+        // would replace the gateway's catalog ID when Paimon applies its options last.
+        String option = key.substring(prefix.length()).trim().toLowerCase(Locale.ROOT);
+        return option.startsWith("dlf.") || option.equals("doris.dlf.client-pool.identity")
+                || option.equals("warehouse");
+    }
+
+    private static void validateWarehouse(String warehouse) {
+        // Opening a Paimon catalog calls checkOrMkdirs even for a read. A local path would
+        // create a directory on the FE before the first table lookup.
+        if (StringUtils.isBlank(warehouse)) {
+            throw new DorisConnectorException("Paimon tables in a DLF_ONLY Hive catalog require a warehouse");
+        }
+        try {
+            URI uri = new URI(warehouse);
+            if ("oss".equalsIgnoreCase(uri.getScheme()) && uri.getHost() != null
+                    && uri.getRawAuthority().equals(uri.getHost()) && uri.getQuery() == null
+                    && uri.getFragment() == null) {
+                return;
+            }
+        } catch (URISyntaxException e) {
+            // Report the expected form without echoing the configured location.
+        }
+        throw new DorisConnectorException("Paimon tables in a DLF_ONLY Hive catalog require an OSS warehouse "
+                + "of the form oss://<bucket>/<path>");
     }
 }

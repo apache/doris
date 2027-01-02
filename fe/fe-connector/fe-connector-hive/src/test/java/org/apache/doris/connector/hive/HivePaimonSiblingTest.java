@@ -122,6 +122,86 @@ public class HivePaimonSiblingTest {
     }
 
     @Test
+    public void dlfGatewayLoadsPaimonWithoutAThriftUri() throws Exception {
+        Map<String, String> props = HiveDlfCatalogPropertiesTest.dlfProperties();
+        props.put("warehouse", "oss://test-bucket/warehouse");
+        props.put("oss.endpoint", "oss.example.test");
+        props.put("paimon.catalog.type", "jdbc");
+        props.put("Paimon.Metastore", "rest");
+        props.put("paimon.dlf.catalog.id", "other-catalog");
+        props.put("paimon.doris.dlf.client-pool.identity", "other-pool");
+        props.put("paimon. dlf.catalog.id", "other-catalog");
+        props.put("paimon. doris.dlf.client-pool.identity", "other-pool");
+        props.put("Paimon.Dlf.catalog.endpoint", "other.example.test");
+        props.put("paimon.warehouse", "file:///local");
+        props.put("paimon.table-option.bucket", "4");
+        try (HiveConnector gateway = new HiveConnector(props, context)) {
+            HiveConnectorMetadata md = metadata(gateway);
+            ConnectorTableHandle handle = md.getTableHandle(session, "db", "t").orElseThrow();
+            Assertions.assertSame(context.plugin.handle, handle);
+            Assertions.assertEquals("paimon", md.getTableSchema(session, handle).getDelegation().connectorType());
+            Assertions.assertEquals("dlf", context.properties.get("paimon.catalog.type"));
+            Assertions.assertFalse(context.properties.containsKey("Paimon.Metastore"));
+            Assertions.assertFalse(context.properties.containsKey("paimon.dlf.catalog.id"));
+            Assertions.assertFalse(context.properties.containsKey("paimon.doris.dlf.client-pool.identity"));
+            Assertions.assertFalse(context.properties.containsKey("paimon. dlf.catalog.id"));
+            Assertions.assertFalse(context.properties.containsKey("paimon. doris.dlf.client-pool.identity"));
+            Assertions.assertFalse(context.properties.containsKey("Paimon.Dlf.catalog.endpoint"));
+            Assertions.assertFalse(context.properties.containsKey("paimon.warehouse"));
+            Assertions.assertEquals("4", context.properties.get("paimon.table-option.bucket"));
+            for (String key : List.of("dlf.catalog_id", "dlf.endpoint", "dlf.access_key", "dlf.secret_key",
+                    "dlf.session_token", "oss.endpoint", "warehouse")) {
+                Assertions.assertEquals(props.get(key), context.properties.get(key));
+            }
+            Assertions.assertEquals("jdbc", props.get("paimon.catalog.type"));
+        }
+    }
+
+    @Test
+    public void dlfRequiresWarehouseOnlyWhenOpeningPaimon() throws Exception {
+        try (HiveConnector gateway = new HiveConnector(HiveDlfCatalogPropertiesTest.dlfProperties(), context)) {
+            HiveConnectorMetadata md = metadata(gateway);
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> md.getTableHandle(session, "db", "t"));
+            Assertions.assertTrue(error.getMessage().contains("warehouse"), error.getMessage());
+            Assertions.assertEquals(0, context.builds);
+        }
+    }
+
+    @Test
+    public void dlfRejectsInvalidWarehousesBeforeBuildingPaimon() throws Exception {
+        for (String location : List.of("file:///local", "/local", "relative", "oss:///missing-bucket",
+                "oss://", "oss://user@bucket/path", "hdfs://cluster/data")) {
+            Map<String, String> props = HiveDlfCatalogPropertiesTest.dlfProperties();
+            props.put("warehouse", location);
+            try (HiveConnector gateway = new HiveConnector(props, context)) {
+                HiveConnectorMetadata md = metadata(gateway);
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> md.getTableHandle(session, "db", "t"), location);
+                Assertions.assertTrue(error.getMessage().contains("warehouse"), error.getMessage());
+                Assertions.assertEquals(0, context.builds);
+            }
+        }
+    }
+
+    @Test
+    public void dlfProxyModeDeterminesPaimonBackend() {
+        Map<String, String> props = HiveDlfCatalogPropertiesTest.dlfProperties();
+        props.put("warehouse", "oss://test-bucket/warehouse");
+        props.put("dlf.proxy.mode", "DLF_ONLY");
+        Assertions.assertEquals("dlf", PaimonSiblingProperties.synthesize(props).get("paimon.catalog.type"));
+
+        props.remove("warehouse");
+        props.put("paimon.warehouse", "hdfs://cluster/data");
+        props.put("hive.metastore.uris", HiveTestProperties.METASTORE_URI);
+        props.put("dlf.catalog.proxyMode", "METASTORE_DLF_SUCCESS");
+        Map<String, String> sibling = PaimonSiblingProperties.synthesize(props);
+        Assertions.assertEquals("hms", sibling.get("paimon.catalog.type"));
+        Assertions.assertEquals("hdfs://cluster/data", sibling.get("paimon.warehouse"));
+        Assertions.assertEquals(HiveTestProperties.METASTORE_URI, sibling.get("hive.metastore.uris"));
+    }
+
+    @Test
     public void forwardsScanPolicySnapshotStatisticsSearchAndCreationUnderSiblingLoader() throws Exception {
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();

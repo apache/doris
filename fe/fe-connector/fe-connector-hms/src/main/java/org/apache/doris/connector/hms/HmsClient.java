@@ -94,6 +94,11 @@ public interface HmsClient extends Closeable {
      */
     HmsTableInfo getTable(String dbName, String tableName);
 
+    /** REST metastores can resolve both existence and format with one lookup. */
+    default Optional<HmsTableInfo> getTableIfExists(String dbName, String tableName) {
+        return tableExists(dbName, tableName) ? Optional.of(getTable(dbName, tableName)) : Optional.empty();
+    }
+
     /**
      * Get table metadata bypassing any connector-side table cache — always a fresh metastore read. Used by
      * SHOW CREATE TABLE, which must reflect the latest remote schema even while {@code DESC} (served from the
