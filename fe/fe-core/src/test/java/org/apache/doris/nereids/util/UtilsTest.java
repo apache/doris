@@ -31,6 +31,14 @@ public class UtilsTest {
 
         String en = "database123";
         Assertions.assertFalse(Utils.containChinese(en));
+
+        String prefix = "café".repeat(4096);
+        Assertions.assertFalse(Utils.containChinese(prefix));
+        Assertions.assertTrue(Utils.containChinese(prefix + "汉"));
+        Assertions.assertTrue(Utils.containChinese("〇"));
+        // Literal sizing historically checks UTF-16 code units, even for supplementary Han.
+        Assertions.assertFalse(Utils.containChinese("😀𠀀"));
+        Assertions.assertTrue(Utils.containChinese("😀𠀀汉"));
     }
 
     @Test

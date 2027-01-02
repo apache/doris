@@ -4017,7 +4017,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public Literal visitStringLiteral(StringLiteralContext ctx) {
         String s = decodeStringLiteral(ctx);
-        int strLength = Utils.containChinese(s) ? s.length() * StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH : s.length();
+        int strLength = s.length();
+        if (strLength <= ScalarType.MAX_VARCHAR_LENGTH && Utils.containChinese(s)) {
+            strLength *= StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH;
+        }
         if (strLength > ScalarType.MAX_VARCHAR_LENGTH) {
             return new StringLiteral(s);
         }

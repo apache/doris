@@ -32,45 +32,48 @@ public final class SqlLiteralUtils {
      * Decode backslash escape sequences used in SQL string literals.
      */
     public static String unescapeBackSlash(String value) {
-        StringBuilder result = new StringBuilder();
         int length = value.length();
-        for (int i = 0; i < length; ++i) {
-            char current = value.charAt(i);
-            if (current == '\\' && (i + 1) < length) {
-                switch (value.charAt(i + 1)) {
-                    case 'n':
-                        result.append('\n');
-                        break;
-                    case 't':
-                        result.append('\t');
-                        break;
-                    case 'r':
-                        result.append('\r');
-                        break;
-                    case 'b':
-                        result.append('\b');
-                        break;
-                    case '0':
-                        result.append('\0');
-                        break;
-                    case 'Z':
-                        result.append('\032');
-                        break;
-                    case '_':
-                    case '%':
-                        result.append('\\');
-                        result.append(value.charAt(i + 1));
-                        break;
-                    default:
-                        result.append(value.charAt(i + 1));
-                        break;
-                }
-                i++;
-            } else {
-                result.append(current);
-            }
+        int slash = value.indexOf('\\');
+        if (slash < 0 || slash == length - 1) {
+            return value;
         }
-        return result.toString();
+
+        StringBuilder result = new StringBuilder(length);
+        int start = 0;
+        do {
+            result.append(value, start, slash);
+            char escaped = value.charAt(slash + 1);
+            switch (escaped) {
+                case 'n':
+                    result.append('\n');
+                    break;
+                case 't':
+                    result.append('\t');
+                    break;
+                case 'r':
+                    result.append('\r');
+                    break;
+                case 'b':
+                    result.append('\b');
+                    break;
+                case '0':
+                    result.append('\0');
+                    break;
+                case 'Z':
+                    result.append('\032');
+                    break;
+                case '_':
+                case '%':
+                    result.append('\\').append(escaped);
+                    break;
+                default:
+                    result.append(escaped);
+                    break;
+            }
+            start = slash + 2;
+            slash = value.indexOf('\\', start);
+        } while (slash >= 0 && slash < length - 1);
+        return result.append(value, start, length).toString();
     }
 
     /**

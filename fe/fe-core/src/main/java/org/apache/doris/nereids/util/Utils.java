@@ -482,12 +482,12 @@ public class Utils {
         return Lists.newArrayList(Objects.requireNonNull(list, "non-null list is required"));
     }
 
-    /**
-     * Check the content if contains chinese or not, if true when contains chinese or false
-     */
+    /** Check UTF-16 code units for Han script, preserving SQL literal length semantics. */
     public static boolean containChinese(String text) {
-        for (char textChar : text.toCharArray()) {
-            if (Character.UnicodeScript.of(textChar) == Character.UnicodeScript.HAN) {
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch > 0xff && !Character.isSurrogate(ch)
+                    && Character.UnicodeScript.of(ch) == Character.UnicodeScript.HAN) {
                 return true;
             }
         }
