@@ -879,6 +879,9 @@ public abstract class DataType {
      *  same-like type means: string-like, date-like, number type
      */
     public boolean isSameTypeForComplexTypeParam(DataType paramType) {
+        if (this.equals(paramType)) {
+            return true;
+        }
         if (this.isArrayType() && paramType.isArrayType()) {
             return ((ArrayType) this).getItemType()
                     .isSameTypeForComplexTypeParam(((ArrayType) paramType).getItemType());
