@@ -251,6 +251,16 @@ public class QueryCacheNormalizerTest extends TestWithFeService {
     }
 
     @Test
+    public void testQueryCacheWithProjectedTimeCast() {
+        String sql = "select %s, count(*) from db1.non_part group by k1";
+        // TIME to DATETIME supplies the query date, which can change between cache hits.
+        Assertions.assertEquals(1, phaseAgg(1, () -> normalize(
+                String.format(sql, "cast(k1 as datetime)"))).size());
+        Assertions.assertEquals(0, phaseAgg(1, () -> normalize(
+                String.format(sql, "cast(cast(k1 as time) as datetime)"))).size());
+    }
+
+    @Test
     public void testPartitionTable() throws Throwable {
         TQueryCacheParam queryCacheParam1 = getQueryCacheParam(
                 "select k1 as k, sum(v1) as v from db1.part1 group by 1");

@@ -2424,6 +2424,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             TupleDescriptor tupleDescriptor = generateTupleDesc(slots, null, context);
             inputPlanNode.setProjectList(projectionExprs);
             inputPlanNode.setOutputTupleDesc(tupleDescriptor);
+            if (inputPlanNode instanceof AggregationNode) {
+                // The cache stores the projected block. The earlier check only saw the aggregate and its inputs.
+                AggregationNode aggregation = (AggregationNode) inputPlanNode;
+                if (aggregation.isQueryCacheCandidate() && hasUndeterministicExpression(project)) {
+                    aggregation.setQueryCacheCandidate(false);
+                }
+            }
         }
         return inputFragment;
     }
