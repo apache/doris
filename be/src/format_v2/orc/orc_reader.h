@@ -244,6 +244,7 @@ private:
     int64_t _format_split_id = -1;
     int64_t _format_split_id_end = -1;
 #ifdef BE_TEST
+    std::vector<uint64_t> _lazy_filter_type_ids_for_test() const;
     mutable size_t _stripe_ownership_visits = 0;
     size_t _timestamp_stripe_visits = 0;
 #endif

@@ -803,7 +803,7 @@ public:
                 (projected_nanos || orc_serde_utils::has_nanosecond_timestamp(file_schema)) &&
                 std::ranges::any_of(read_columns, [&](const auto column_id) {
                     return !is_virtual_column(column_id) &&
-                           has_timestamp(*file_schema.getSubtype(column_id.value()), false);
+                           has_timestamp(*file_schema.getSubtype(column_id.value()));
                 });
         _timezone_source =
                 needs_writer_timezone ? TimezoneSource::STRIPE_WRITER : TimezoneSource::SESSION;
@@ -813,10 +813,27 @@ public:
         return _timezone_source == TimezoneSource::STRIPE_WRITER;
     }
 
-    bool requires_dense_decoding(const ::orc::Type& column_type) const {
-        // The pinned SDK's selected timestamp decoder checks a fraction at the wrong row index.
-        // Decode timestamp leaders densely while retaining lazy reads for other followers.
-        return requires_stripe_reader() && has_timestamp(column_type, true);
+    static void collect_dense_timestamp_ids(const ::orc::Type& column_type,
+                                            const std::set<uint64_t>& projected_ids,
+                                            std::set<uint64_t>* dense_ids) {
+        // The pinned ORC reader checks the fraction at the selection ordinal instead of the
+        // physical row. Only timestamp leaves need to be leaders; promoting their siblings
+        // would decode rejected-row payloads and defeat lazy materialization.
+        if (!projected_ids.empty() && !projected_ids.contains(column_type.getColumnId())) {
+            return;
+        }
+        // ORC LIST/MAP readers pass no row selection to their children. Promoting a descendant
+        // would split a compound element across phases and leave its non-timestamp siblings unread.
+        if (column_type.getKind() == ::orc::LIST || column_type.getKind() == ::orc::MAP) {
+            return;
+        }
+        if (column_type.getKind() == ::orc::TIMESTAMP ||
+            column_type.getKind() == ::orc::TIMESTAMP_INSTANT) {
+            dense_ids->insert(column_type.getColumnId());
+        }
+        for (uint64_t child = 0; child < column_type.getSubtypeCount(); ++child) {
+            collect_dense_timestamp_ids(*column_type.getSubtype(child), projected_ids, dense_ids);
+        }
     }
 
     Status configure_stripe(const ::orc::StripeInformation& stripe, ::orc::WriterId writer,
@@ -855,13 +872,12 @@ public:
 private:
     enum class TimezoneSource { SESSION, STRIPE_WRITER };
 
-    static bool has_timestamp(const ::orc::Type& type, bool include_instant) {
-        if (type.getKind() == ::orc::TIMESTAMP ||
-            (include_instant && type.getKind() == ::orc::TIMESTAMP_INSTANT)) {
+    static bool has_timestamp(const ::orc::Type& type) {
+        if (type.getKind() == ::orc::TIMESTAMP) {
             return true;
         }
         for (uint64_t child = 0; child < type.getSubtypeCount(); ++child) {
-            if (has_timestamp(*type.getSubtype(child), include_instant)) {
+            if (has_timestamp(*type.getSubtype(child))) {
                 return true;
             }
         }
@@ -1191,6 +1207,13 @@ OrcReader::OrcReader(std::shared_ptr<io::FileSystemProperties>& system_propertie
           _format_split_id_end(format_split_id_end) {}
 
 OrcReader::~OrcReader() = default;
+
+#ifdef BE_TEST
+std::vector<uint64_t> OrcReader::_lazy_filter_type_ids_for_test() const {
+    const auto& ids = _state->active_row_reader_options.getFilterTypeIds();
+    return {ids.begin(), ids.end()};
+}
+#endif
 
 void OrcReader::set_batch_size(size_t batch_size) {
     _batch_size = std::max<size_t>(1, batch_size);
@@ -2000,7 +2023,8 @@ bool OrcReader::_can_apply_orc_lazy_callback() const {
 static void configure_whole_orc_columns(const ::orc::Type& root,
                                         const std::vector<format::LocalColumnId>& columns,
                                         const std::vector<format::LocalColumnIndex>& filters,
-                                        bool lazy, ::orc::RowReaderOptions* options) {
+                                        const std::set<uint64_t>& dense_timestamp_ids, bool lazy,
+                                        ::orc::RowReaderOptions* options) {
     std::list<uint64_t> include_columns;
     for (const auto file_column_id : columns) {
         if (is_virtual_column(file_column_id)) {
@@ -2010,21 +2034,23 @@ static void configure_whole_orc_columns(const ::orc::Type& root,
     }
     options->include(include_columns);
     if (lazy) {
-        std::list<std::string> filter_columns;
+        std::list<uint64_t> filter_columns;
         for (const auto& projection : filters) {
             if (is_row_position_column(projection.column_id())) {
                 continue;
             }
             DORIS_CHECK(!is_virtual_column(projection.column_id()));
-            // ORC RowReader lazy filter uses column names (or type ids) to mark leaders.
-            // Passing field indexes does not activate the callback in this ORC build.
-            filter_columns.push_back(root.getFieldName(projection.column_id().value()));
+            // A dotted root name can collide with a nested path in the SDK's name map.
+            filter_columns.push_back(
+                    root.getSubtype(projection.column_id().value())->getColumnId());
         }
+        filter_columns.insert(filter_columns.end(), dense_timestamp_ids.begin(),
+                              dense_timestamp_ids.end());
         if (filter_columns.empty()) {
             DORIS_CHECK(!include_columns.empty());
-            filter_columns.push_back(root.getFieldName(include_columns.front()));
+            filter_columns.push_back(root.getSubtype(include_columns.front())->getColumnId());
         }
-        options->filter(filter_columns);
+        options->filterTypes(filter_columns);
     }
 }
 
@@ -2050,44 +2076,53 @@ Status OrcReader::_configure_row_reader_projection() {
     }
     _state->timestamp_plan.configure(*_state->root_type, _state->read_columns, _state->timezone_obj,
                                      projected_nanos);
-    auto filter_projections = _request->predicate_columns;
+    std::set<uint64_t> include_type_ids;
+    if (has_complex_projection) {
+        include_type_ids.insert(_state->root_type->getColumnId());
+        for (const auto file_column_id : _state->read_columns) {
+            if (is_virtual_column(file_column_id)) {
+                continue;
+            }
+            const auto* type =
+                    _state->root_type->getSubtype(static_cast<uint64_t>(file_column_id.value()));
+            DORIS_CHECK(type != nullptr);
+            const auto* projection = find_request_projection(*_request, file_column_id);
+            DORIS_CHECK(projection != nullptr);
+            RETURN_IF_ERROR(collect_projected_type_ids(*type, *projection, &include_type_ids));
+        }
+    }
+    std::set<uint64_t> dense_timestamp_ids;
     if (_state->orc_lazy_read_enabled) {
         for (const auto column_id : _state->read_columns) {
-            if (!is_virtual_column(column_id) &&
-                _state->timestamp_plan.requires_dense_decoding(
-                        *_state->root_type->getSubtype(column_id.value())) &&
-                std::ranges::none_of(filter_projections, [column_id](const auto& projection) {
-                    return projection.column_id() == column_id;
-                })) {
-                filter_projections.push_back(*find_request_projection(*_request, column_id));
+            if (!is_virtual_column(column_id)) {
+                const auto* type = _state->root_type->getSubtype(column_id.value());
+                const size_t before = dense_timestamp_ids.size();
+                OrcTimestampReadPlan::collect_dense_timestamp_ids(*type, include_type_ids,
+                                                                  &dense_timestamp_ids);
+                // Without row indexes ORC cannot seek a promoted nullable STRUCT after a
+                // rejected batch. Decode the scan densely instead of losing the next batch.
+                if (type->getKind() == ::orc::STRUCT && _state->reader->getRowIndexStride() == 0 &&
+                    dense_timestamp_ids.size() != before) {
+                    _state->orc_lazy_read_enabled = false;
+                    break;
+                }
             }
         }
     }
     if (!has_complex_projection) {
-        configure_whole_orc_columns(*_state->root_type, _state->read_columns, filter_projections,
+        configure_whole_orc_columns(*_state->root_type, _state->read_columns,
+                                    _request->predicate_columns, dense_timestamp_ids,
                                     _state->orc_lazy_read_enabled, &_state->row_reader_options);
         return Status::OK();
     }
 
-    std::set<uint64_t> include_type_ids;
-    include_type_ids.insert(_state->root_type->getColumnId());
-    for (const auto file_column_id : _state->read_columns) {
-        if (is_virtual_column(file_column_id)) {
-            continue;
-        }
-        const auto* type =
-                _state->root_type->getSubtype(static_cast<uint64_t>(file_column_id.value()));
-        DORIS_CHECK(type != nullptr);
-        const auto* projection = find_request_projection(*_request, file_column_id);
-        DORIS_CHECK(projection != nullptr);
-        RETURN_IF_ERROR(collect_projected_type_ids(*type, *projection, &include_type_ids));
-    }
     std::list<uint64_t> include_type_id_list(include_type_ids.begin(), include_type_ids.end());
     _state->row_reader_options.includeTypes(include_type_id_list);
     if (_state->orc_lazy_read_enabled) {
         std::set<uint64_t> filter_type_ids;
-        RETURN_IF_ERROR(collect_lazy_filter_type_ids(*_state->root_type, filter_projections,
-                                                     &filter_type_ids));
+        RETURN_IF_ERROR(collect_lazy_filter_type_ids(
+                *_state->root_type, _request->predicate_columns, &filter_type_ids));
+        filter_type_ids.insert(dense_timestamp_ids.begin(), dense_timestamp_ids.end());
         DORIS_CHECK(!filter_type_ids.empty());
         std::list<uint64_t> filter_type_id_list(filter_type_ids.begin(), filter_type_ids.end());
         _state->row_reader_options.filterTypes(filter_type_id_list);
