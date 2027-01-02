@@ -60,7 +60,9 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         // Paimon renders commit_time in the JVM default zone without an offset. Interpret it
         // in that same zone so the scan stays on the snapshot before the column rename.
         String sessionZone = spark_paimon("SELECT current_timezone()")[0][0].toString()
-        try {
+        // Keep the snapshot error primary if the same broken connection also fails during restore.
+        AutoCloseable restoreZone = { spark_paimon "SET TIME ZONE '${sessionZone}'" } as AutoCloseable
+        return restoreZone.withCloseable {
             spark_paimon "SET TIME ZONE LOCAL"
             List<List<Object>> rows = spark_paimon """
                 SELECT unix_millis(CAST(commit_time AS TIMESTAMP_LTZ))
@@ -69,8 +71,6 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
             """
             assertEquals(1, rows.size())
             return rows[0][0].toString()
-        } finally {
-            spark_paimon "SET TIME ZONE '${sessionZone}'"
         }
     }
 
