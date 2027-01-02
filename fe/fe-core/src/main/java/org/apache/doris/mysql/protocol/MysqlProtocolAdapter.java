@@ -78,6 +78,7 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     // Whether the current COM_STMT_EXECUTE requested a server-side read-only cursor.
     private boolean cursorFetchRequested;
     private boolean resultHasRows;
+    private boolean capabilityProbe;
     private boolean emptyCursorSupported = true;
     private PreparedStatementContext executingPreparedStatement;
 
@@ -117,7 +118,16 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
 
     @Override
     public boolean supportsSqlCacheReplay() {
-        return true;
+        return !capabilityProbe;
+    }
+
+    public void beginCapabilityProbe() {
+        capabilityProbe = true;
+    }
+
+    @Override
+    public boolean isCapabilityProbe() {
+        return capabilityProbe;
     }
 
     @Override
@@ -360,6 +370,7 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
 
     @Override
     public void afterStatement(ConnectContext ctx) {
+        capabilityProbe = false;
         prepareExecuteBuffer = null;
         cursorFetchRequested = false;
         executingPreparedStatement = null;

@@ -61,6 +61,11 @@ public interface ProtocolAdapter {
      */
     boolean supportsSqlCacheReplay();
 
+    /** Whether the current command is a client capability check that expects only a status packet. */
+    default boolean isCapabilityProbe() {
+        return false;
+    }
+
     /**
      * Whether a query forwarded to the master can be answered with the result the master sends
      * back. The master produces it as MySQL wire packets ({@code TMasterOpResult.queryResultBufList}),
