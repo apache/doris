@@ -17,10 +17,13 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
-import org.apache.doris.backup.CatalogMocker;
+import org.apache.doris.analysis.ResourceTypeEnum;
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.cloud.CacheHotspotManager;
+import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -28,80 +31,98 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.trees.plans.commands.info.WarmUpItem;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.ConnectContext;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.util.ArrayList;
-import java.util.List;
-
 public class WarmUpClusterCommandTest {
-    private static final String internalCtl = InternalCatalog.INTERNAL_CATALOG_NAME;
-
-    private Env env;
-    private AccessControllerManager accessControllerManager;
-    private InternalCatalog catalog;
-    private ConnectContext connectContext;
-    private Database db;
-    private MockedStatic<Env> envMockedStatic;
-    private MockedStatic<ConnectContext> ctxMockedStatic;
+    private final ConnectContext context = Mockito.mock(ConnectContext.class);
+    private final AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+    private final CacheHotspotManager hotspots = Mockito.mock(CacheHotspotManager.class);
+    private MockedStatic<Env> envStatic;
+    private MockedStatic<Config> config;
 
     @BeforeEach
-    public void setUp() throws Exception {
-        db = CatalogMocker.mockDb();
-        env = Mockito.mock(Env.class);
-        accessControllerManager = Mockito.mock(AccessControllerManager.class);
-        catalog = Mockito.mock(InternalCatalog.class);
-        connectContext = Mockito.mock(ConnectContext.class);
+    public void setUp() {
+        CloudEnv env = Mockito.mock(CloudEnv.class);
+        CloudSystemInfoService groups = Mockito.mock(CloudSystemInfoService.class);
+        Mockito.when(groups.containClusterName("src")).thenReturn(true);
+        Mockito.when(groups.containClusterName("dst")).thenReturn(true);
+        Mockito.when(env.getCacheHotspotMgr()).thenReturn(hotspots);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(context.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);
+        Mockito.when(access.checkCloudPriv(Mockito.eq(UserIdentity.ROOT), Mockito.anyString(),
+                Mockito.eq(PrivPredicate.USAGE), Mockito.eq(ResourceTypeEnum.CLUSTER))).thenReturn(true);
 
-        envMockedStatic = Mockito.mockStatic(Env.class);
-        ctxMockedStatic = Mockito.mockStatic(ConnectContext.class);
-        envMockedStatic.when(Env::getCurrentEnv).thenReturn(env);
-        ctxMockedStatic.when(ConnectContext::get).thenReturn(connectContext);
-
-        Mockito.when(env.getAccessManager()).thenReturn(accessControllerManager);
-        Mockito.when(connectContext.isSkipAuth()).thenReturn(true);
-        Mockito.when(accessControllerManager.checkGlobalPriv(
-                Mockito.nullable(ConnectContext.class), Mockito.eq(PrivPredicate.ADMIN))).thenReturn(true);
+        envStatic = Mockito.mockStatic(Env.class);
+        envStatic.when(Env::getCurrentEnv).thenReturn(env);
+        envStatic.when(Env::getCurrentSystemInfo).thenReturn(groups);
+        config = Mockito.mockStatic(Config.class, Mockito.CALLS_REAL_METHODS);
+        config.when(Config::isCloudMode).thenReturn(true);
     }
 
     @AfterEach
     public void tearDown() {
-        if (envMockedStatic != null) {
-            envMockedStatic.close();
-        }
-        if (ctxMockedStatic != null) {
-            ctxMockedStatic.close();
-        }
+        config.close();
+        envStatic.close();
+    }
+
+    private WarmUpClusterCommand parse(String sql) {
+        return (WarmUpClusterCommand) new NereidsParser().parseSingle(sql);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"CLUSTER", "COMPUTE GROUP"})
+    public void testWarmUpByComputeGroup(String keyword) throws Exception {
+        WarmUpClusterCommand command = parse("WARM UP " + keyword + " dst WITH " + keyword + " src");
+        command.validate(context);
+        Assertions.assertEquals("src", command.getSrcCluster());
+        Assertions.assertEquals("dst", command.getDstCluster());
+        Assertions.assertFalse(command.isWarmUpWithTable());
+        Assertions.assertFalse(command.isForce());
+        Assertions.assertTrue(command.getProperties().isEmpty());
     }
 
     @Test
-    public void testValidate() throws Exception {
-        if (Config.isCloudMode()) {
-            List<String> cloudClusterNames = ((CloudSystemInfoService) Env.getCurrentSystemInfo()).getCloudClusterNames();
-            if (cloudClusterNames.isEmpty()) {
-                WarmUpClusterCommand command = new WarmUpClusterCommand(null, "test_clusterxxx", null, false, false);
-                Assertions.assertThrows(AnalysisException.class, () -> command.validate(connectContext));
-            } else {
-                String srcClusterName = cloudClusterNames.get(0);
-                String dstClusterName = "test_clusterxxx";
-                TableNameInfo tableNameInfo = new TableNameInfo(internalCtl, CatalogMocker.TEST_DB_NAME, CatalogMocker.TEST_TBL_NAME);
-                String partitionName = "";
-                WarmUpItem warmUpItem = new WarmUpItem(tableNameInfo, partitionName);
-                List<WarmUpItem> warmUpItems = new ArrayList<>();
-                warmUpItems.add(warmUpItem);
-                WarmUpClusterCommand command = new WarmUpClusterCommand(warmUpItems, srcClusterName, dstClusterName, false, true);
-                Assertions.assertDoesNotThrow(() -> command.validate(connectContext));
-            }
-        } else {
-            WarmUpClusterCommand command = new WarmUpClusterCommand(null, null, null, false, false);
-            Assertions.assertThrows(UserException.class, () -> command.validate(connectContext));
-        }
+    public void testInvalidComputeGroups() {
+        assertInvalid("WARM UP CLUSTER dst WITH CLUSTER missing", "srcClusterName doesn't exist");
+        assertInvalid("WARM UP CLUSTER missing WITH CLUSTER src", "dstClusterName missing doesn't exist");
+        assertInvalid("WARM UP CLUSTER src WITH CLUSTER src", "is same with srcClusterName");
+    }
+
+    private void assertInvalid(String sql, String message) {
+        WarmUpClusterCommand command = parse(sql);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> command.validate(context));
+        Assertions.assertTrue(error.getMessage().contains(message), error.getMessage());
+    }
+
+    @Test
+    public void testWarmUpWithTable() throws Exception {
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database db = Mockito.mock(Database.class);
+        envStatic.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+        Mockito.when(catalog.getDbNullable("db1")).thenReturn(db);
+        Mockito.when(db.getTableNullable("orders")).thenReturn(Mockito.mock(OlapTable.class));
+        Mockito.when(access.checkTblPriv(context, InternalCatalog.INTERNAL_CATALOG_NAME,
+                "db1", "orders", PrivPredicate.SELECT)).thenReturn(true);
+        WarmUpClusterCommand command = parse("WARM UP CLUSTER dst WITH TABLE internal.db1.orders");
+        command.validate(context);
+        Assertions.assertEquals(1, command.getTables().size());
+    }
+
+    @Test
+    public void testNonCloudMode() {
+        config.when(Config::isCloudMode).thenReturn(false);
+        WarmUpClusterCommand command = parse("WARM UP CLUSTER dst WITH CLUSTER src");
+        UserException error = Assertions.assertThrows(UserException.class, () -> command.validate(context));
+        Assertions.assertTrue(error.getMessage().contains("cloud mode"), error.getMessage());
     }
 }
