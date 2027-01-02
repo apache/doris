@@ -32,7 +32,7 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.dictionary.Dictionary.DictionaryStatus;
 import org.apache.doris.job.extensions.insert.InsertTask;
-import org.apache.doris.job.manager.TaskDisruptorGroupManager;
+import org.apache.doris.job.manager.TaskProcessorGroupManager;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateDictionaryInfo;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoDictionaryCommand;
@@ -107,10 +107,10 @@ public class DictionaryManager extends MasterDaemon implements Writable {
 
     private static final int DISPATCH_DICTIONARY_THREAD_NUM = Config.job_dictionary_task_consumer_thread_num > 0
             ? Config.job_dictionary_task_consumer_thread_num
-            : TaskDisruptorGroupManager.DEFAULT_CONSUMER_THREAD_NUM;
+            : TaskProcessorGroupManager.DEFAULT_CONSUMER_THREAD_NUM;
 
-    private static final int DISPATCH_DICTIONARY_TASK_QUEUE_SIZE = TaskDisruptorGroupManager
-            .normalizeRingbufferSize(Config.dictionary_task_queue_size);
+    private static final int DISPATCH_DICTIONARY_TASK_QUEUE_SIZE = TaskProcessorGroupManager
+            .normalizeQueueSize(Config.dictionary_task_queue_size);
 
     // thread pool for dictionary data load and unload
     private ExecutorService executor;

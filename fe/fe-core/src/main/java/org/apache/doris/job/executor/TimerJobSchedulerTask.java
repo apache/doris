@@ -18,21 +18,21 @@
 package org.apache.doris.job.executor;
 
 import org.apache.doris.job.base.AbstractJob;
-import org.apache.doris.job.disruptor.TaskDisruptor;
+import org.apache.doris.job.manager.TaskProcessorGroupManager;
 
 import io.netty.util.Timeout;
 import io.netty.util.TimerTask;
 import lombok.extern.log4j.Log4j2;
 
 @Log4j2
-public class TimerJobSchedulerTask<T extends AbstractJob> implements TimerTask {
+public class TimerJobSchedulerTask<T extends AbstractJob<?, ?>> implements TimerTask {
 
-    private TaskDisruptor dispatchDisruptor;
+    private final TaskProcessorGroupManager taskProcessorGroupManager;
 
     private final T job;
 
-    public TimerJobSchedulerTask(TaskDisruptor dispatchDisruptor, T job) {
-        this.dispatchDisruptor = dispatchDisruptor;
+    public TimerJobSchedulerTask(TaskProcessorGroupManager taskProcessorGroupManager, T job) {
+        this.taskProcessorGroupManager = taskProcessorGroupManager;
         this.job = job;
     }
 
@@ -43,20 +43,15 @@ public class TimerJobSchedulerTask<T extends AbstractJob> implements TimerTask {
                 log.info("job status is not running, job id is {}, skip dispatch", this.job.getJobId());
                 return;
             }
-            if (!dispatchDisruptor.publishEvent(this.job)) {
-                log.warn("dispatch timer job failed, queue maybe full. job id is {}, job name is {}",
-                        this.job.getJobId(), this.job.getJobName() + getMsgWhenExecuteQueueFull());
+            if (!taskProcessorGroupManager.dispatchTimerJob(job)) {
+                log.warn("Failed to enqueue timer job {}, job name {}. If the queue is full, check "
+                        + "job_dispatch_timer_job_queue_size and job_dispatch_timer_job_thread_num.",
+                        job.getJobId(), job.getJobName());
+                return;
             }
-            log.info("dispatch timer job success, job id is {}, job name is {}", this.job.getJobId(),
-                    this.job.getJobName());
+            log.info("Enqueued timer job {}, job name {}", job.getJobId(), job.getJobName());
         } catch (Exception e) {
-            log.warn("dispatch timer job error, task id is {}", this.job.getJobId(), e);
+            log.warn("Failed to enqueue timer job {}", job.getJobId(), e);
         }
-    }
-
-    private String getMsgWhenExecuteQueueFull() {
-        return "you can increase the queue size by setting the property "
-                + "job_dispatch_timer_job_queue_size in the fe.conf file or increase the value of "
-                + "the property job_dispatch_timer_job_thread_num in the fe.conf file";
     }
 }

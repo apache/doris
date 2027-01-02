@@ -24,9 +24,8 @@ import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.JobType;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.common.TaskType;
-import org.apache.doris.job.disruptor.TimerJobEvent;
-import org.apache.doris.job.executor.DispatchTaskHandler;
 import org.apache.doris.job.executor.TaskProcessor;
+import org.apache.doris.job.executor.TimerJobSchedulerTask;
 import org.apache.doris.job.extensions.insert.InsertTask;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingJobSchedulerTask;
@@ -43,29 +42,30 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
-public class TaskDisruptorGroupManagerTest {
+public class TaskProcessorGroupManagerTest {
 
     private final CountDownLatch release = new CountDownLatch(1);
-    private final TaskDisruptorGroupManager<AbstractTask> manager = new TaskDisruptorGroupManager<>();
+    private final TaskProcessorGroupManager manager = new TaskProcessorGroupManager(1, 1);
+    private ThreadPoolExecutor dispatchExecutor;
     private Map<JobType, TaskProcessor> processors;
     private TaskProcessor streamingTaskProcessor;
 
     @BeforeEach
     public void setUp() {
-        manager.init();
-        processors = Deencapsulation.getField(manager, "disruptorMap");
+        dispatchExecutor = Deencapsulation.getField(manager, "dispatchExecutor");
+        processors = Deencapsulation.getField(manager, "processors");
         streamingTaskProcessor = Deencapsulation.getField(manager, "streamingTaskProcessor");
     }
 
     @AfterEach
     public void tearDown() {
         release.countDown();
-        manager.getDispatchDisruptor().shutdown();
-        processors.values().forEach(TaskProcessor::shutdown);
-        streamingTaskProcessor.shutdown();
+        manager.shutdown();
     }
 
     @Test
@@ -108,10 +108,10 @@ public class TaskDisruptorGroupManagerTest {
     public void testTimerRejectionAllowsNextTick() throws Exception {
         saturate(true);
         TestStreamingJob job = new TestStreamingJob();
-        TimerJobEvent<StreamingInsertJob> event = new TimerJobEvent<>();
-        event.setJob(job);
-        DispatchTaskHandler<StreamingInsertJob> handler = new DispatchTaskHandler<>(processors, streamingTaskProcessor);
-        handler.onEvent(event);
+        TimerJobSchedulerTask<StreamingInsertJob> timer = new TimerJobSchedulerTask<>(manager, job);
+        timer.run(null);
+        awaitDispatch();
+        Assertions.assertEquals(0L, job.created.getCount());
         Assertions.assertTrue(job.getRunningTasks().isEmpty());
         Assertions.assertTrue(job.isReadyForScheduling(null));
         Assertions.assertEquals(1L, job.completed.getCount());
@@ -122,8 +122,102 @@ public class TaskDisruptorGroupManagerTest {
         // Wait for one worker to drain the bounded queue before submitting the next tick.
         Assertions.assertTrue(executor.getQueue().offer(drained::countDown, 5, TimeUnit.SECONDS));
         Assertions.assertTrue(drained.await(5, TimeUnit.SECONDS));
-        handler.onEvent(event);
+        timer.run(null);
         Assertions.assertTrue(job.completed.await(5, TimeUnit.SECONDS));
+    }
+
+    private void awaitDispatch() throws Exception {
+        // A marker on the single dispatch worker runs after the preceding tick.
+        CountDownLatch drained = new CountDownLatch(1);
+        Assertions.assertTrue(dispatchExecutor.getQueue().offer(drained::countDown, 5, TimeUnit.SECONDS));
+        Assertions.assertTrue(drained.await(5, TimeUnit.SECONDS));
+    }
+
+    private void blockDispatchWorker() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        dispatchExecutor.execute(() -> {
+            started.countDown();
+            await(release);
+        });
+        Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testDispatchRetriesUntilCapacityReturns() throws Exception {
+        Assertions.assertEquals(1, dispatchExecutor.getPoolSize());
+        blockDispatchWorker();
+        TestStreamingJob queued = new TestStreamingJob();
+        Assertions.assertTrue(manager.dispatchTimerJob(queued));
+        TestStreamingJob next = new TestStreamingJob();
+        CountDownLatch submitting = new CountDownLatch(1);
+        FutureTask<Boolean> submitted = new FutureTask<>(() -> {
+            submitting.countDown();
+            return manager.dispatchTimerJob(next);
+        });
+        new Thread(submitted).start();
+        Assertions.assertTrue(submitting.await(5, TimeUnit.SECONDS));
+        Assertions.assertThrows(TimeoutException.class, () -> submitted.get(100, TimeUnit.MILLISECONDS));
+        queued.setJobStatus(JobStatus.STOPPED);
+        release.countDown();
+        Assertions.assertTrue(submitted.get(5, TimeUnit.SECONDS));
+        Assertions.assertTrue(next.completed.await(5, TimeUnit.SECONDS));
+        Assertions.assertEquals(1L, queued.created.getCount());
+    }
+
+    @Test
+    public void testFullDispatchQueueTimesOut() throws Exception {
+        blockDispatchWorker();
+        Assertions.assertTrue(manager.dispatchTimerJob(new TestStreamingJob()));
+        TestStreamingJob rejected = new TestStreamingJob();
+        long start = System.nanoTime();
+        Assertions.assertFalse(manager.dispatchTimerJob(rejected));
+        long elapsed = System.nanoTime() - start;
+        Assertions.assertTrue(elapsed >= TimeUnit.SECONDS.toNanos(1));
+        Assertions.assertTrue(elapsed < TimeUnit.SECONDS.toNanos(5));
+        release.countDown();
+        manager.shutdown();
+        Assertions.assertEquals(1L, rejected.created.getCount());
+    }
+
+    @Test
+    public void testFullDispatchQueuePreservesInterrupt() throws Exception {
+        blockDispatchWorker();
+        Assertions.assertTrue(manager.dispatchTimerJob(new TestStreamingJob()));
+        Thread.currentThread().interrupt();
+        try {
+            Assertions.assertFalse(manager.dispatchTimerJob(new TestStreamingJob()));
+            Assertions.assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testShutdownDrainsAcceptedJobsAndRejectsNewJobs() throws Exception {
+        FutureTask<Thread> worker = new FutureTask<>(Thread::currentThread);
+        dispatchExecutor.execute(worker);
+        Thread thread = worker.get(5, TimeUnit.SECONDS);
+        Assertions.assertTrue(thread.isDaemon());
+        Assertions.assertTrue(thread.getName().startsWith("dispatch-task-"));
+        TestStreamingJob job = new TestStreamingJob();
+        Assertions.assertTrue(manager.dispatchTimerJob(job));
+        manager.shutdown();
+        Assertions.assertEquals(0L, job.completed.getCount());
+        Assertions.assertTrue(dispatchExecutor.isTerminated());
+        Assertions.assertFalse(manager.dispatchTimerJob(new TestStreamingJob()));
+    }
+
+    @Test
+    public void testSchedulerCloseStopsDispatch() {
+        ThreadPoolExecutor executor;
+        try (JobScheduler<StreamingInsertJob, Map<Object, Object>> scheduler =
+                new JobScheduler<>(Collections.emptyMap())) {
+            scheduler.start();
+            TaskProcessorGroupManager group = Deencapsulation.getField(scheduler, "taskProcessorGroupManager");
+            executor = Deencapsulation.getField(group, "dispatchExecutor");
+            Assertions.assertFalse(executor.isShutdown());
+        }
+        Assertions.assertTrue(executor.isTerminated());
     }
 
     @Test
@@ -131,7 +225,7 @@ public class TaskDisruptorGroupManagerTest {
         saturate(false);
         TestStreamingJob job = new TestStreamingJob();
         JobScheduler<StreamingInsertJob, Map<Object, Object>> scheduler = new JobScheduler<>(Collections.emptyMap());
-        Deencapsulation.setField(scheduler, "taskDisruptorGroupManager", manager);
+        Deencapsulation.setField(scheduler, "taskProcessorGroupManager", manager);
         scheduler.schedulerInstantJob(job, TaskType.MANUAL, null);
         Assertions.assertTrue(job.completed.await(5, TimeUnit.SECONDS));
     }
@@ -149,11 +243,12 @@ public class TaskDisruptorGroupManagerTest {
         task.setStatus(TaskStatus.PENDING);
         JobExecutionConfiguration config = new JobExecutionConfiguration();
         config.setExecuteType(JobExecuteType.RECURRING);
-        Assertions.assertTrue(manager.dispatchInstantTask(task, JobType.MV, config));
+        Assertions.assertTrue(manager.dispatchTask(task, JobType.MV, config));
         Assertions.assertTrue(completed.await(5, TimeUnit.SECONDS));
     }
 
     private static class TestStreamingJob extends StreamingInsertJob {
+        private final CountDownLatch created = new CountDownLatch(1);
         private final CountDownLatch completed = new CountDownLatch(1);
 
         TestStreamingJob() {
@@ -167,6 +262,7 @@ public class TaskDisruptorGroupManagerTest {
 
         @Override
         public List<StreamingJobSchedulerTask> createTasks(TaskType taskType, Map<Object, Object> context) {
+            created.countDown();
             StreamingJobSchedulerTask task = new StreamingJobSchedulerTask(this) {
                 @Override
                 public void runTask() {
@@ -183,7 +279,7 @@ public class TaskDisruptorGroupManagerTest {
     private boolean submit(boolean streaming, Runnable action) {
         JobExecutionConfiguration config = new JobExecutionConfiguration();
         config.setExecuteType(streaming ? JobExecuteType.STREAMING : JobExecuteType.RECURRING);
-        return manager.dispatchInstantTask(task(streaming, action), JobType.INSERT, config);
+        return manager.dispatchTask(task(streaming, action), JobType.INSERT, config);
     }
 
     private AbstractTask task(boolean streaming, Runnable action) {
@@ -218,12 +314,12 @@ public class TaskDisruptorGroupManagerTest {
 
     @Test
     public void testInit() {
-        Assertions.assertEquals(1024, TaskDisruptorGroupManager.normalizeRingbufferSize(1024));
-        Assertions.assertEquals(1024, TaskDisruptorGroupManager.normalizeRingbufferSize(-1));
-        Assertions.assertEquals(16, TaskDisruptorGroupManager.normalizeRingbufferSize(15));
-        Assertions.assertEquals(1024, TaskDisruptorGroupManager.normalizeRingbufferSize(1023));
-        Assertions.assertEquals(1024, TaskDisruptorGroupManager.normalizeRingbufferSize(-8));
-        Assertions.assertEquals(2048, TaskDisruptorGroupManager.normalizeRingbufferSize(1025));
-        Assertions.assertEquals(4096, TaskDisruptorGroupManager.normalizeRingbufferSize(2049));
+        Assertions.assertEquals(1024, TaskProcessorGroupManager.normalizeQueueSize(1024));
+        Assertions.assertEquals(1024, TaskProcessorGroupManager.normalizeQueueSize(-1));
+        Assertions.assertEquals(16, TaskProcessorGroupManager.normalizeQueueSize(15));
+        Assertions.assertEquals(1024, TaskProcessorGroupManager.normalizeQueueSize(1023));
+        Assertions.assertEquals(1024, TaskProcessorGroupManager.normalizeQueueSize(-8));
+        Assertions.assertEquals(2048, TaskProcessorGroupManager.normalizeQueueSize(1025));
+        Assertions.assertEquals(4096, TaskProcessorGroupManager.normalizeQueueSize(2049));
     }
 }
