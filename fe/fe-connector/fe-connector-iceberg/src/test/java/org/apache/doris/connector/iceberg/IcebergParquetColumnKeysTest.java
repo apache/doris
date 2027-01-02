@@ -17,7 +17,11 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.Files;
@@ -27,6 +31,7 @@ import org.apache.iceberg.encryption.KeyManagementClient;
 import org.apache.iceberg.encryption.NativeEncryptionKeyMetadata;
 import org.apache.iceberg.encryption.StandardEncryptionManager;
 import org.apache.iceberg.hadoop.HadoopFileIO;
+import org.apache.iceberg.io.OutputFile;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.crypto.ColumnDecryptionProperties;
 import org.apache.parquet.crypto.ColumnEncryptionProperties;
@@ -217,6 +222,7 @@ class IcebergParquetColumnKeysTest {
                     IllegalArgumentException failure = Assertions.assertThrows(
                             IllegalArgumentException.class, source::hasNext);
                     Assertions.assertTrue(failure.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"));
+                    Assertions.assertTrue(failure.getMessage().contains("per-task planning budget"));
                 } else {
                     Assertions.assertThrows(java.util.concurrent.CancellationException.class, source::hasNext);
                 }
@@ -225,11 +231,69 @@ class IcebergParquetColumnKeysTest {
             Assertions.assertEquals(limitKeys ? 0 : 1, CancellingProvider.calls.get());
             Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, opened.get(),
                     "A stopped task must not open the next delete footer");
-            Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, RecordingProvider.closed.get());
+            Assertions.assertEquals(plaintextPrefix ? 0 : 1, RecordingProvider.closed.get(),
+                    "One source owns one provider across distinct file footers and closes it once");
             Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.calls.get());
             Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.closed.get());
         } finally {
             CancellingProvider.scan = null;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void eagerScanChargesResolvedColumnKeysAndClosesProvider(boolean reject) throws Exception {
+        Path file = write(false, ParquetCipher.AES_GCM_V1);
+        byte[] bytes = java.nio.file.Files.readAllBytes(file);
+        int groups = IcebergParquetFooter.read(Files.localInput(file.toFile()), FOOTER_KEY, PREFIX)
+                .metadata().getRow_groupsSize();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(3, false)) {
+            AppendFiles append = new BaseTable(fixture, "writer").newFastAppend();
+            long weight = 0;
+            for (int i = 0; i < 2; i++) {
+                OutputFile output = fixture.io().newOutputFile(fixture.current().location() + "/" + i + ".parquet");
+                try (var stream = output.create()) {
+                    stream.write(bytes);
+                }
+                NativeEncryptionKeyMetadata key = ((StandardEncryptionManager) fixture.encryption())
+                        .encrypt(output).keyMetadata();
+                key.encryptionKey().duplicate().put(FOOTER_KEY);
+                key.aadPrefix().duplicate().put(PREFIX);
+                DataFile data = DataFiles.builder(PartitionSpec.unpartitioned()).withPath(output.location())
+                        .withRecordCount(8).withFileSizeInBytes(bytes.length)
+                        .withEncryptionKeyMetadata(key.copyWithLength(bytes.length)).build();
+                append.appendFile(data);
+                // Each row group resolves two independent column keys. Both file keys alone fit either limit.
+                weight += IcebergFileEncryption.fromMetadata(data.keyMetadata()).cacheWeight() + groups * 2L * 128;
+            }
+            append.commit();
+            long limit = reject ? weight - 1 : weight;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            context.nativeFileEncryptionSupported = true;
+            context.connectorConfig = Map.of("enable_encryption_read", "true",
+                    IcebergParquetColumnKeys.PROVIDER_CONFIG, BudgetProvider.class.getName());
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = fixture.queryTable();
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")), ops, context) {
+                @Override
+                IcebergEncryptionPlanBudget newEncryptionPlanBudget(boolean encryptedFiles) {
+                    return new IcebergEncryptionPlanBudget(limit, encryptedFiles);
+                }
+            };
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    new IcebergTableHandle("db", "table"), List.of()).build();
+            BudgetProvider.calls.set(0);
+            RecordingProvider.closed.set(0);
+            if (reject) {
+                IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> provider.planScan(null, request));
+                Assertions.assertTrue(error.getMessage().contains("eager scan planning budget"), error.getMessage());
+            } else {
+                Assertions.assertEquals(2, provider.planScan(null, request).size());
+            }
+            Assertions.assertEquals(4, BudgetProvider.calls.get());
+            Assertions.assertEquals(1, RecordingProvider.closed.get());
         }
     }
 
@@ -489,7 +553,10 @@ class IcebergParquetColumnKeysTest {
                 .withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(path))).build();
         RecordingConnectorContext context = new RecordingConnectorContext();
         context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG, CallbackProvider.class.getName());
+        CallbackProvider.atUnwrap.set(false);
+        CallbackKms.requests.set(0);
         CallbackKms.initialized.set(null);
+        CallbackKms.created.set(0);
         CallbackKms.closed.set(0);
         try (HadoopFileIO raw = new HadoopFileIO(new Configuration(false))) {
             Assertions.assertTrue(raw.properties().isEmpty(), "default HMS FileIO has no catalog KMS options");
@@ -497,9 +564,32 @@ class IcebergParquetColumnKeysTest {
                 raw.initialize(Map.of("fixture.kms.context", "io"));
             }
             org.apache.iceberg.io.FileIO io = EncryptingFileIO.combine(raw, manager);
-            Map<Integer, byte[]> keys = IcebergParquetColumnKeys.read(io, file, context, Map.of(
-                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"));
-            Assertions.assertFalse(keys.isEmpty());
+            Path secondPath = temporary.resolve("second-kms-file.parquet");
+            java.nio.file.Files.copy(path, secondPath);
+            DataFile secondFile = DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath(secondPath.toUri().toString()).withFileSizeInBytes(java.nio.file.Files.size(secondPath))
+                    .withRecordCount(8).withEncryptionKeyMetadata(key.copyWithLength(
+                            java.nio.file.Files.size(secondPath))).build();
+            try (IcebergParquetColumnKeys.Reader reader = new IcebergParquetColumnKeys.Reader(io, context, Map.of(
+                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"))) {
+                Assertions.assertFalse(reader.read(file, () -> { }).isEmpty());
+                int requests = CallbackKms.requests.get();
+                var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+                Assertions.assertTrue(requests > 0);
+                Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                        () -> reader.read(secondFile, () -> {
+                            if (CallbackProvider.atUnwrap.get()) {
+                                cancelled.set(true);
+                            }
+                            if (cancelled.get()) {
+                                throw new java.util.concurrent.CancellationException();
+                            }
+                        }), "The reused client must check this read's cancellation immediately before unwrap");
+                Assertions.assertEquals(requests, CallbackKms.requests.get());
+                Assertions.assertFalse(reader.read(secondFile, () -> { }).isEmpty());
+                Assertions.assertEquals(1, CallbackKms.created.get(), "Distinct files reuse the scan-owned client");
+                Assertions.assertEquals(0, CallbackKms.closed.get(), "The client lives until scan close");
+            }
             Assertions.assertEquals(ioOverride ? "io" : "catalog",
                     CallbackKms.initialized.get().get("fixture.kms.context"));
             Assertions.assertEquals("urlconnection", CallbackKms.initialized.get().get("http-client.type"));
@@ -508,18 +598,27 @@ class IcebergParquetColumnKeysTest {
     }
 
     public static class CallbackProvider implements IcebergParquetColumnKeyProvider {
+        static final java.util.concurrent.atomic.AtomicBoolean atUnwrap = new java.util.concurrent.atomic.AtomicBoolean();
+
         public CallbackProvider() {
         }
 
         @Override
         public byte[] keyFor(Request request, KeyUnwrapper kms) {
             byte[] wrapped = request.physicalPath().equals(List.of("nested", "value")) ? FIRST_KEY : SECOND_KEY;
-            return kms.unwrap(wrapped, "fixture-wrapping-key");
+            atUnwrap.set(true);
+            try {
+                return kms.unwrap(wrapped, "fixture-wrapping-key");
+            } finally {
+                atUnwrap.set(false);
+            }
         }
     }
 
     public static class CallbackKms implements KeyManagementClient {
+        static final AtomicInteger requests = new AtomicInteger();
         static final AtomicReference<Map<String, String>> initialized = new AtomicReference<>();
+        static final AtomicInteger created = new AtomicInteger();
         static final AtomicInteger closed = new AtomicInteger();
 
         public CallbackKms() {
@@ -529,6 +628,7 @@ class IcebergParquetColumnKeysTest {
         public void initialize(Map<String, String> properties) {
             Assertions.assertNotNull(properties.get("fixture.kms.context"));
             initialized.set(Map.copyOf(properties));
+            created.incrementAndGet();
         }
 
         @Override
@@ -538,6 +638,7 @@ class IcebergParquetColumnKeysTest {
 
         @Override
         public ByteBuffer unwrapKey(ByteBuffer value, String keyId) {
+            requests.incrementAndGet();
             Assertions.assertEquals("fixture-wrapping-key", keyId);
             return value.duplicate();
         }
