@@ -4766,4 +4766,162 @@ TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
               "Index: arr1_ann_index, row: 0");
 }
 
+TEST_F(IndexBuilderTest, DropInvertedIndexUnderflowClampTest) {
+    auto tablet_path = _absolute_dir + "/" + std::to_string(15691);
+    _tablet->_tablet_path = tablet_path;
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
+
+    TabletIndex initial_index;
+    initial_index._index_id = 1;
+    initial_index._index_name = "k1_index";
+    initial_index._index_type = IndexType::INVERTED;
+    initial_index._col_unique_ids.push_back(1);
+    _tablet_schema->append_index(std::move(initial_index));
+
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
+    writer_context.tablet_id = 15691;
+    writer_context.tablet_schema_hash = 567997577;
+    writer_context.partition_id = 10;
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet_path;
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = _tablet_schema;
+    writer_context.version.first = 10;
+    writer_context.version.second = 10;
+
+    auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    auto rowset_writer = std::move(res).value();
+
+    RowsetSharedPtr rowset;
+    {
+        Block block = _tablet_schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int row_idx = 0; row_idx < 1000; ++row_idx) {
+            int32_t k1 = row_idx * 10;
+            int32_t k2 = row_idx % 100;
+            columns[0]->insert_data((const char*)&k1, sizeof(k1));
+            columns[1]->insert_data((const char*)&k2, sizeof(k2));
+        }
+        block.set_columns(std::move(columns));
+        ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+        ASSERT_TRUE(rowset_writer->flush().ok());
+        ASSERT_TRUE(rowset_writer->build(rowset).ok());
+    }
+
+    // Simulate drifted metadata where index_disk_size is smaller than the on-disk .idx file.
+    const int64_t orig_data_size = rowset->rowset_meta()->data_disk_size();
+    ASSERT_GT(orig_data_size, 0);
+    ASSERT_GT(rowset->rowset_meta()->index_disk_size(), 0);
+    rowset->rowset_meta()->set_index_disk_size(0);
+    rowset->rowset_meta()->set_total_disk_size(orig_data_size);
+    ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
+
+    _alter_indexes.clear();
+    TOlapTableIndex drop_index;
+    drop_index.index_type = TIndexType::INVERTED;
+    drop_index.index_id = 1;
+    drop_index.columns.emplace_back("k1");
+    _alter_indexes.push_back(drop_index);
+
+    IndexBuilder builder(ExecEnv::GetInstance()->storage_engine().to_local(), _tablet, _columns,
+                         _alter_indexes, true);
+    ASSERT_TRUE(builder.init().ok());
+    ASSERT_TRUE(builder.do_build_inverted_index().ok());
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+
+    const auto& output_meta = builder._output_rowsets[0]->rowset_meta();
+    EXPECT_EQ(output_meta->index_disk_size(), 0);
+    EXPECT_EQ(output_meta->data_disk_size(), orig_data_size);
+    EXPECT_EQ(output_meta->total_disk_size(), orig_data_size);
+}
+
+TEST_F(IndexBuilderTest, DropIndexV1FormatUnderflowClampTest) {
+    auto v1_schema = std::make_shared<TabletSchema>();
+    create_tablet_schema(v1_schema, KeysType::DUP_KEYS);
+    v1_schema->_inverted_index_storage_format = InvertedIndexStorageFormatPB::V1;
+
+    TabletIndex initial_index;
+    initial_index._index_id = 1;
+    initial_index._index_name = "k1_index";
+    initial_index._index_type = IndexType::INVERTED;
+    initial_index._col_unique_ids.push_back(1);
+    v1_schema->append_index(std::move(initial_index));
+
+    TabletMetaPB tablet_meta_pb;
+    _tablet_meta->to_meta_pb(&tablet_meta_pb, false);
+    TabletSchemaPB v1_schema_pb;
+    v1_schema->to_schema_pb(&v1_schema_pb);
+    tablet_meta_pb.mutable_schema()->CopyFrom(v1_schema_pb);
+    _tablet_meta->init_from_pb(tablet_meta_pb);
+
+    _tablet = std::make_shared<Tablet>(*_engine_ref, _tablet_meta, _data_dir.get());
+    ASSERT_TRUE(_tablet->init().ok());
+    auto tablet_path = _absolute_dir + "/" + std::to_string(15692);
+    _tablet->_tablet_path = tablet_path;
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
+
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
+    writer_context.tablet_id = 15692;
+    writer_context.tablet_schema_hash = 567997577;
+    writer_context.partition_id = 10;
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet_path;
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = v1_schema;
+    writer_context.version.first = 10;
+    writer_context.version.second = 10;
+
+    auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    auto rowset_writer = std::move(res).value();
+
+    RowsetSharedPtr rowset;
+    {
+        Block block = v1_schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int row_idx = 0; row_idx < 1000; ++row_idx) {
+            int32_t k1 = row_idx * 10;
+            int32_t k2 = row_idx % 100;
+            columns[0]->insert_data((const char*)&k1, sizeof(k1));
+            columns[1]->insert_data((const char*)&k2, sizeof(k2));
+        }
+        block.set_columns(std::move(columns));
+        ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+        ASSERT_TRUE(rowset_writer->flush().ok());
+        ASSERT_TRUE(rowset_writer->build(rowset).ok());
+    }
+
+    // Simulate drifted metadata where index_disk_size is smaller than the on-disk V1 .idx file.
+    const int64_t orig_data_size = rowset->rowset_meta()->data_disk_size();
+    ASSERT_GT(orig_data_size, 0);
+    ASSERT_GT(rowset->rowset_meta()->index_disk_size(), 0);
+    rowset->rowset_meta()->set_index_disk_size(0);
+    rowset->rowset_meta()->set_total_disk_size(orig_data_size);
+    ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
+
+    _alter_indexes.clear();
+    TOlapTableIndex drop_index;
+    drop_index.index_id = 1;
+    drop_index.columns.emplace_back("k1");
+    drop_index.index_name = "k1_index";
+    drop_index.index_type = TIndexType::INVERTED;
+    _alter_indexes.push_back(drop_index);
+
+    IndexBuilder builder(ExecEnv::GetInstance()->storage_engine().to_local(), _tablet, _columns,
+                         _alter_indexes, true);
+    ASSERT_TRUE(builder.init().ok());
+    ASSERT_TRUE(builder.do_build_inverted_index().ok());
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+
+    const auto& output_meta = builder._output_rowsets[0]->rowset_meta();
+    EXPECT_EQ(output_meta->index_disk_size(), 0);
+    EXPECT_EQ(output_meta->data_disk_size(), orig_data_size);
+    EXPECT_EQ(output_meta->total_disk_size(), orig_data_size);
+}
+
 } // namespace doris

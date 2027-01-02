@@ -650,17 +650,32 @@ int64_t Compaction::get_avg_segment_rows() {
     // input_rowsets_size is total disk_size of input_rowset, this size is the
     // final size after codec and compress, so expect dest segment file size
     // in disk is config::vertical_compaction_max_segment_size
+    int64_t input_rowsets_data_size = _input_rowsets_data_size;
+    int64_t input_row_num = _input_row_num;
+    // Guard against corrupted negative rowset metadata (e.g., data_disk_size < 0 from
+    // legacy versions or cloud compaction where build_basic_info does not re-stat disk files).
+    // When -(input_row_num + 1) >= input_rowsets_data_size > -2 * (input_row_num + 1)
+    // (e.g., input_row_num = 99 and input_rowsets_data_size = -150),
+    // input_rowsets_data_size / (input_row_num + 1) evaluates to -1, making the divisor
+    // (-1 + 1) == 0 and triggering SIGFPE. Smaller negative values produce a negative quotient
+    // that subsequently fails cast_set<uint32_t>(get_avg_segment_rows()).
+    if (input_rowsets_data_size < 0 || input_row_num < 0) {
+        LOG(WARNING) << "invalid compaction input stats, tablet=" << _tablet->tablet_id()
+                     << ", input_rowsets_data_size=" << input_rowsets_data_size
+                     << ", input_row_num=" << input_row_num;
+        input_rowsets_data_size = std::max<int64_t>(0, input_rowsets_data_size);
+        input_row_num = std::max<int64_t>(0, input_row_num);
+    }
+    int64_t avg_row_bytes = input_rowsets_data_size / (input_row_num + 1) + 1;
     const auto& meta = _tablet->tablet_meta();
     if (meta->compaction_policy() == CUMULATIVE_TIME_SERIES_POLICY) {
         int64_t compaction_goal_size_mbytes = meta->time_series_compaction_goal_size_mbytes();
         // The output segment rows should be less than total input rows
-        return std::min((compaction_goal_size_mbytes * 1024 * 1024 * 2) /
-                                (_input_rowsets_data_size / (_input_row_num + 1) + 1),
-                        _input_row_num + 1);
+        return std::min((compaction_goal_size_mbytes * 1024 * 1024 * 2) / avg_row_bytes,
+                        input_row_num + 1);
     }
-    return std::min(config::vertical_compaction_max_segment_size /
-                            (_input_rowsets_data_size / (_input_row_num + 1) + 1),
-                    _input_row_num + 1);
+    return std::min(config::vertical_compaction_max_segment_size / avg_row_bytes,
+                    input_row_num + 1);
 }
 
 CompactionMixin::CompactionMixin(StorageEngine& engine, TabletSharedPtr tablet,
@@ -754,6 +769,15 @@ Status CompactionMixin::build_basic_info(bool is_ordered_compaction) {
         auto index_size = rowset_meta->index_disk_size();
         auto total_size = rowset_meta->total_disk_size();
         auto data_size = rowset_meta->data_disk_size();
+        // Corrupted data size caused by legacy metadata bugs; try to get real segment file size
+        // from disk. For example, if a legacy rowset has data_disk_size = -1024, passing it
+        // through poisons _input_rowsets_data_size and ordered compaction output rowset metadata.
+        if (data_size < 0) {
+            LOG(ERROR) << "invalid data size:" << data_size << " total size:" << total_size
+                       << " index size:" << index_size << " tablet:" << rowset_meta->tablet_id()
+                       << " rowset:" << rowset_meta->rowset_id();
+            data_size = rowset_meta->fs() ? tablet()->get_segment_file_size(rowset_meta) : 0;
+        }
         // corrupted index size caused by bug before 2.1.5 or 3.0.0 version
         // try to get real index size from disk.
         if (index_size < 0 || index_size > total_size * 2) {
@@ -765,6 +789,11 @@ Status CompactionMixin::build_basic_info(bool is_ordered_compaction) {
             if (!st.ok()) {
                 LOG(ERROR) << "failed to get inverted index size. res=" << st;
             }
+        }
+        // Repair negative total_size (e.g., when a legacy rowset had negative data_size or
+        // index_size that dragged total_disk_size below zero) using the repaired sizes.
+        if (total_size < 0) {
+            total_size = data_size + index_size;
         }
         _input_rowsets_data_size += data_size;
         _input_rowsets_index_size += index_size;

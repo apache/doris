@@ -826,8 +826,21 @@ Status VBaseSchemaChangeWithSorting::_external_sorting(std::vector<RowsetSharedP
             input_rowsets_data_size += rowset->data_disk_size();
             input_row_num += rowset->num_rows();
         }
-        int64_t avg_segment_rows = config::vertical_compaction_max_segment_size /
-                                   (input_rowsets_data_size / (input_row_num + 1) + 1);
+        // Guard against corrupted negative rowset metadata (e.g., input_row_num = 99 and
+        // input_rowsets_data_size = -150 would make the divisor (-1 + 1) == 0 and trigger
+        // SIGFPE, while smaller negative values yield a negative quotient that fails
+        // cast_set<uint32_t>).
+        if (input_rowsets_data_size < 0 || input_row_num < 0) {
+            LOG(WARNING) << "invalid schema change input stats, tablet=" << new_tablet->tablet_id()
+                         << ", input_rowsets_data_size=" << input_rowsets_data_size
+                         << ", input_row_num=" << input_row_num;
+            input_rowsets_data_size = std::max<int64_t>(0, input_rowsets_data_size);
+            input_row_num = std::max<int64_t>(0, input_row_num);
+        }
+        int64_t avg_segment_rows =
+                std::min(config::vertical_compaction_max_segment_size /
+                                 (input_rowsets_data_size / (input_row_num + 1) + 1),
+                         input_row_num + 1);
         RETURN_IF_ERROR(Merger::vertical_merge_rowsets(
                 new_tablet, ReaderType::READER_ALTER_TABLE, *new_tablet_schema, rs_readers,
                 rowset_writer, cast_set<uint32_t>(avg_segment_rows), way_num, &stats));
