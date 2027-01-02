@@ -118,7 +118,7 @@ ENV DORIS_HOME=/opt/apache-doris \
 
 COPY docker/runtime/base-image/install-runtime.sh /tmp/install-runtime.sh
 RUN set -eux; \
-    bash /tmp/install-runtime.sh mysql-client-core curl tini procps tzdata; \
+    bash /tmp/install-runtime.sh mysql-client-core curl libomp5 tini procps tzdata; \
     rm /tmp/install-runtime.sh; \
     mkdir -p /usr/lib/jvm; \
     ln -sfn "${JAVA_HOME}" /usr/lib/jvm/java; \

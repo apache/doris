@@ -231,6 +231,7 @@ fi
 # Download thirdparties.
 bash "${TP_DIR}/download-thirdparty.sh" "${packages[@]}"
 
+export PATH="${TP_DIR}/installed/bin:${PATH}"
 export LD_LIBRARY_PATH="${TP_DIR}/installed/lib:${LD_LIBRARY_PATH}"
 
 # toolchain specific warning options and settings

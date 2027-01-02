@@ -179,6 +179,8 @@ in `.my.cnf` or a system option file.
 
 ## Runtime changes
 
+- Ubuntu runtime package sets include `libomp5` so BE binaries linked to
+  OpenMP can resolve `libomp.so.5`.
 - The MySQL CLI comes from Ubuntu's `mysql-client-core` (MySQL 8.4) or
   UBI's `mysql` package (MySQL 8.0). Both retain the TLS options used by
   the entry points. UBI keeps `curl-minimal` to avoid conflicting with the

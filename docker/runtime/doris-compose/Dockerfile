@@ -62,7 +62,7 @@ FROM ${JDK_IMAGE} AS runtime-base
 ARG JACOCO_VERSION
 ENV JACOCO_VERSION=${JACOCO_VERSION}
 COPY docker/runtime/base-image/install-runtime.sh /tmp/install-runtime.sh
-RUN bash /tmp/install-runtime.sh mysql-client-core python-is-python3 lsof \
+RUN bash /tmp/install-runtime.sh mysql-client-core python-is-python3 lsof libomp5 \
         tzdata curl xz-utils jq procps util-linux gosu && \
     rm /tmp/install-runtime.sh && \
     ln -fs /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
