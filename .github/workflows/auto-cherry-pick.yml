@@ -31,6 +31,9 @@ permissions:
 jobs:
   auto_cherry_pick:
     runs-on: ubuntu-24.04
+    outputs:
+      pr41: ${{ steps.pick41.outputs.pr_number }}
+      pr42: ${{ steps.pick42.outputs.pr_number }}
     if: >-
       ${{ github.event.pull_request.merged == true &&
           (contains(github.event.pull_request.labels.*.name, 'dev/4.1.x') ||
@@ -50,7 +53,7 @@ jobs:
       - name: Check SHA
         id: check_sha
         run: |
-            expected_sha="5439ca6304c986a5b26e8f48d528253909b417597088fe98969afee5c2eccbe6d60c5cd1eb03d452eb8082ce2a8ff4ea18854770375487a30bd4af7af9afd322"
+            expected_sha="d6c887a05019bb64eaca6db3a155cc45e67d12971f71ef7954fc29460e1ae2ad78fe13b59e6ee059966b24d00ff557f67c7aa3f9c0a5d777d4052f79354f2ffd"
             calculated_sha=$(sha512sum tools/auto-pick-script.py | awk '{ print $1 }')
             if [ "$calculated_sha" != "$expected_sha" ]; then
               echo "SHA mismatch! Expected: $expected_sha, but got: $calculated_sha"
@@ -60,6 +63,7 @@ jobs:
             fi    
 
       - name: Auto cherry-pick to branch-4.1
+        id: pick41
         # Match the opening JSON quote so p0_ must start a label name.
         if: >-
           ${{ contains(github.event.pull_request.labels.*.name, 'dev/4.1.x') &&
@@ -78,6 +82,7 @@ jobs:
           python tools/auto-pick-script.py ${{ github.event.pull_request.number }} branch-4.1
 
       - name: Auto cherry-pick to branch-4.2
+        id: pick42
         if: >-
           ${{ !cancelled() && steps.check_sha.outcome == 'success' &&
               contains(github.event.pull_request.labels.*.name, 'dev/4.2.x') &&
@@ -89,3 +94,19 @@ jobs:
           CONFLICT_LABEL: dev/4.2.x-conflict
         run: |
           python tools/auto-pick-script.py ${{ github.event.pull_request.number }} branch-4.2
+
+  # A PR created with GITHUB_TOKEN may not trigger pull_request_target.
+  check_picks:
+    needs: auto_cherry_pick
+    if: ${{ !cancelled() && (needs.auto_cherry_pick.outputs.pr41 || needs.auto_cherry_pick.outputs.pr42) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pick: [pr41, pr42]
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    uses: ./.github/workflows/be-exec-version.yml
+    with:
+      pr_number: ${{ needs.auto_cherry_pick.outputs[matrix.pick] }}

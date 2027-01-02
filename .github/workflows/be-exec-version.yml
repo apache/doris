@@ -1,0 +1,120 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: BE execution version compatibility
+
+on:
+  # Run the same trusted checker even on release branches predating this workflow.
+  pull_request_target:
+    branches: [master, 'branch-[0-9]+.[0-9]+']
+    types: [opened, synchronize, reopened, edited]
+  workflow_call:
+    inputs:
+      pr_number:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Recheck an open PR against the current release snapshots
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - '.github/scripts/*be_exec_version.py'
+      - '.github/workflows/be-exec-version.yml'
+      - '.github/workflows/auto-cherry-pick.yml'
+      - 'tools/auto-pick-script.py'
+      - '.asf.yaml'
+
+permissions: {}
+
+jobs:
+  tests:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows
+            tools/auto-pick-script.py
+            .asf.yaml
+          sparse-checkout-cone-mode: false
+      - run: python3 -B -m unittest discover -s .github/scripts -p test_check_be_exec_version.py
+
+  compare:
+    if: >-
+      github.repository == 'apache/doris' &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')) &&
+      (inputs.pr_number != '' || github.event.pull_request.state == 'open')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    concurrency:
+      group: be-exec-version-${{ inputs.pr_number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout the trusted checker only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/master
+          persist-credentials: false
+          sparse-checkout: .github/scripts/check_be_exec_version.py
+          sparse-checkout-cone-mode: false
+      - name: Check and report the current PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          snapshot() {
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '[.state, .base.ref, .base.sha, .head.sha] | @tsv'
+          }
+          pr=$(snapshot)
+          read -r state branch base head <<< "$pr"
+          [[ "$state" == open ]] || exit 0
+          [[ "$branch" == master || "$branch" =~ ^branch-[0-9]+\.[0-9]+$ ]]
+          status() {
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$head" -X POST --silent \
+              -f context=be-exec-version -f state="$1" -f description="$2" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          }
+          status pending "Checking PR #$PR_NUMBER against released BE execution versions"
+          result=0
+          python3 -B .github/scripts/check_be_exec_version.py \
+            --repository "$GITHUB_REPOSITORY" --branch "$branch" --base "$base" --head "$head" || result=$?
+          current=$(snapshot)
+          read -r current_state current_branch _ current_head <<< "$current"
+          [[ "$current_state" == open && "$current_head" == "$head" && "$current_branch" == "$branch" ]] || exit 0
+          case "$result" in
+            0) status success "No new or wider BE execution version inversion on $branch" ;;
+            3) status failure "PR #$PR_NUMBER introduces or widens a BE execution version inversion" ;;
+            *) status error "Could not verify BE execution versions. See the run log and retry." ;;
+          esac
+          exit "$result"
