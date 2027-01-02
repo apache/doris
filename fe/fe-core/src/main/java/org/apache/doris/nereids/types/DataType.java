@@ -47,6 +47,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -801,19 +802,57 @@ public abstract class DataType {
         return this instanceof UnsupportedType;
     }
 
+    /**
+     * Inspect logical types, including unresolved signature placeholders, without allocating
+     * an equivalent catalog type tree.
+     */
+    public boolean anySubTypeMatch(Predicate<DataType> predicate) {
+        if (predicate.test(this)) {
+            return true;
+        }
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().anySubTypeMatch(predicate);
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().anySubTypeMatch(predicate)
+                    || ((MapType) this).getValueType().anySubTypeMatch(predicate);
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getDataType().anySubTypeMatch(predicate));
+        } else if (this instanceof AggStateType) {
+            return ((AggStateType) this).getSubTypes().stream()
+                    .anyMatch(t -> t.anySubTypeMatch(predicate));
+        }
+        return false;
+    }
+
     /** Inspect logical types, including unresolved signature placeholders, for a FILE leaf. */
     public boolean typeContainsFile() {
-        if (this instanceof ArrayType) {
-            return ((ArrayType) this).getItemType().typeContainsFile();
-        } else if (this instanceof MapType) {
-            return ((MapType) this).getKeyType().typeContainsFile()
-                    || ((MapType) this).getValueType().typeContainsFile();
-        } else if (this instanceof StructType) {
-            return ((StructType) this).getFields().stream().anyMatch(field -> field.getDataType().typeContainsFile());
-        } else if (this instanceof AggStateType) {
-            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsFile);
-        }
-        return isFileType();
+        return anySubTypeMatch(DataType::isFileType);
+    }
+
+    /** Whether this type or a nested complex type contains TIME. */
+    public boolean typeContainsTime() {
+        return anySubTypeMatch(DataType::isTimeType);
+    }
+
+    /** Whether this type or a nested complex type contains VARBINARY. */
+    public boolean typeContainsVarbinary() {
+        return anySubTypeMatch(DataType::isVarBinaryType);
+    }
+
+    /** Whether this type or a nested complex type contains GEOMETRY or GEOGRAPHY. */
+    public boolean typeContainsSpatialType() {
+        return anySubTypeMatch(t -> t instanceof GeometryType || t instanceof GeographyType);
+    }
+
+    /** Validate explicit VARIANT<...> predefined field templates using the standard DDL whitelist. */
+    public void validateVariantTemplates() {
+        anySubTypeMatch(t -> {
+            if (t instanceof VariantType && !((VariantType) t).getPredefinedFields().isEmpty()) {
+                t.validateDataType();
+            }
+            return false;
+        });
     }
 
     public boolean isFileType() {
@@ -1075,6 +1114,12 @@ public abstract class DataType {
                     }
                 }
             }
+        } else if (catalogType.isAggStateType()) {
+            org.apache.doris.catalog.AggStateType aggState =
+                    (org.apache.doris.catalog.AggStateType) catalogType;
+            for (Type subType : aggState.getSubTypes()) {
+                validateCatalogDataType(subType, allowNestedSpatialTypes, allowNestedVarbinary);
+            }
         }
     }
 
@@ -1290,6 +1335,10 @@ public abstract class DataType {
                 Set<String> fieldPatterns = new HashSet<>();
                 for (org.apache.doris.catalog.VariantField field : predefinedFields) {
                     Type fieldType = field.getType();
+                    if (fieldType.anySubTypeMatch(t -> t.getPrimitiveType()
+                            == org.apache.doris.catalog.PrimitiveType.DECIMAL256)) {
+                        throw new AnalysisException("Decimal256 is not supported in VARIANT templates");
+                    }
                     validateNestedType(scalarType, fieldType);
                     if (!fieldPatterns.add(field.getPattern())) {
                         throw new AnalysisException("Duplicate field name " + field.getPattern()

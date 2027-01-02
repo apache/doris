@@ -36,7 +36,7 @@ public enum ColumnNullableType {
     };
 
     public Boolean getNullable(PrimitiveType type) {
-        if (type.isBitmapType() || type.isHllType() || type.isQuantileStateType()) {
+        if (type.isBitmapType() || type.isHllType() || type.isQuantileStateType() || type == PrimitiveType.AGG_STATE) {
             return false;
         }
         return true;

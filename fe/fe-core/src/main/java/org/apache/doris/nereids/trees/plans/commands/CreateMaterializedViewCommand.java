@@ -46,6 +46,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
@@ -139,7 +140,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         originStatement = executor.getOriginStmt();
-        validate(ctx);
+        validate(ctx, true);
         ctx.getEnv().createMaterializedView(this);
     }
 
@@ -201,11 +202,20 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
      * @throws Exception auth denied
      */
     public void validate(ConnectContext ctx) throws Exception {
+        validate(ctx, false);
+    }
+
+    /**
+     * Analyze and validate the synchronous MV plan. Replay callers pass {@code validateCasts = false}
+     * so session-sensitive statement-time cast checks never run during catalog image or EditLog load.
+     */
+    public void validate(ConnectContext ctx, boolean validateCasts) throws Exception {
         Pair<LogicalPlan, CascadesContext> result = analyzeLogicalPlan(logicalPlan, ctx);
         CheckPrivileges checkPrivileges = new CheckPrivileges();
         checkPrivileges.rewriteRoot(result.first, result.second.getCurrentJobContext());
+        LogicalPlan validatedPlan = CheckCast.rewriteCasts(result.first, result.second, validateCasts);
         PlanValidator planValidator = new PlanValidator();
-        planValidator.validate(result.first, result.second);
+        planValidator.validate(validatedPlan, result.second);
         mvColumnItemList = planValidator.context.selectItems;
         whereClauseItem = planValidator.context.filterItem;
         mvKeysType = planValidator.context.keysType;
@@ -374,7 +384,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
             int groupByExprCount = aggregate.getGroupByExpressions().size();
             context.groupByExprs = Maps.newHashMap();
             for (int i = 0; i < groupByExprCount; ++i) {
-                if (outputs.get(i).getDataType().isObjectOrVariantType()) {
+                if (outputs.get(i).getDataType().isOnlyMetricType()) {
                     throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
                 }
                 context.groupByExprs.put(outputs.get(i).getExprId(), outputs.get(i));
@@ -391,7 +401,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
             }
             checkNoNondeterministicFunctionOrUnnest(sort);
             if (sort.getOrderKeys().stream().anyMatch((
-                    orderKey -> orderKey.getExpr().getDataType().isObjectOrVariantType()))) {
+                    orderKey -> orderKey.getExpr().getDataType().isOnlyMetricType()))) {
                 throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
             }
             context.orderByExprs = (List<NamedExpression>) sort.getExpressions();

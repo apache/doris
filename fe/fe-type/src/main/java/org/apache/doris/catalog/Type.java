@@ -42,8 +42,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Abstract class describing an Impala data type (scalar/complex type).
@@ -505,59 +507,128 @@ public abstract class Type {
         return false;
     }
 
-    /** Whether this type or a nested complex type contains spatial values. */
-    public boolean typeContainsSpatialType() {
-        if (getPrimitiveType() == PrimitiveType.GEOMETRY || getPrimitiveType() == PrimitiveType.GEOGRAPHY) {
+    /**
+     * Whether this type or any nested type inside ARRAY, MAP, STRUCT, or AGG_STATE
+     * matches {@code predicate}.
+     */
+    public boolean anySubTypeMatch(Predicate<Type> predicate) {
+        if (predicate.test(this)) {
             return true;
-        } else if (isStructType()) {
+        }
+        if (isStructType()) {
             return ((StructType) this).getFields().stream()
-                    .anyMatch(field -> field.getType().typeContainsSpatialType());
+                    .anyMatch(field -> field.getType().anySubTypeMatch(predicate));
         } else if (isMapType()) {
             MapType mapType = (MapType) this;
-            return mapType.getKeyType().typeContainsSpatialType()
-                    || mapType.getValueType().typeContainsSpatialType();
+            return mapType.getKeyType().anySubTypeMatch(predicate)
+                    || mapType.getValueType().anySubTypeMatch(predicate);
         } else if (isArrayType()) {
-            return ((ArrayType) this).getItemType().typeContainsSpatialType();
+            return ((ArrayType) this).getItemType().anySubTypeMatch(predicate);
         } else if (isAggStateType()) {
-            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsSpatialType);
+            return ((AggStateType) this).getSubTypes().stream()
+                    .anyMatch(t -> t.anySubTypeMatch(predicate));
         }
         return false;
+    }
+
+    /** Whether this type or a nested complex type contains spatial values. */
+    public boolean typeContainsSpatialType() {
+        return anySubTypeMatch(t -> t.getPrimitiveType() == PrimitiveType.GEOMETRY
+                || t.getPrimitiveType() == PrimitiveType.GEOGRAPHY);
     }
 
     /** Whether this type or a nested complex type contains FILE. */
     public boolean typeContainsFile() {
-        if (isStructType()) {
-            return ((StructType) this).getFields().stream()
-                    .anyMatch(field -> field.getType().typeContainsFile());
-        } else if (isMapType()) {
-            MapType mapType = (MapType) this;
-            return mapType.getKeyType().typeContainsFile() || mapType.getValueType().typeContainsFile();
-        } else if (isArrayType()) {
-            return ((ArrayType) this).getItemType().typeContainsFile();
-        } else if (isAggStateType()) {
-            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsFile);
-        }
-        return isFileType();
+        return anySubTypeMatch(Type::isFileType);
+    }
+
+    /** Whether this type or a nested complex type contains TIME. */
+    public boolean typeContainsTime() {
+        return anySubTypeMatch(Type::isTimeType);
+    }
+
+    /** Whether this type or a nested complex type contains VARBINARY. */
+    public boolean typeContainsVarbinary() {
+        return anySubTypeMatch(Type::isVarbinaryType);
     }
 
     /** Whether this type or a nested complex type contains Variant. */
     public boolean typeContainsVariant() {
-        if (isVariantType()) {
+        return anySubTypeMatch(Type::isVariantType);
+    }
+
+    private boolean hasDecimal256VariantTemplate() {
+        return isVariantType() && ((VariantType) this).getPredefinedFields().stream()
+                .anyMatch(field -> field.getType().anySubTypeMatch(
+                        t -> t.getPrimitiveType() == PrimitiveType.DECIMAL256));
+    }
+
+    private boolean hasInvalidVariantTemplate() {
+        return isVariantType() && ((VariantType) this).getPredefinedFields().stream()
+                .anyMatch(field -> !isSupportedPersistedVariantTemplateField(field.getType()));
+    }
+
+    private boolean isSupportedPersistedVariantTemplateField(Type fieldType) {
+        if (fieldType.isNull()) {
+            return false;
+        }
+        // Pre-#67675 tables may already persist TIMESTAMPTZ or 1-D ARRAY<TIMESTAMPTZ> Variant paths;
+        // keep them valid when existing VARIANT columns are projected into synchronous MVs.
+        if (fieldType.getPrimitiveType() == PrimitiveType.TIMESTAMPTZ
+                || (fieldType.isArrayType()
+                        && ((ArrayType) fieldType).getItemType().getPrimitiveType() == PrimitiveType.TIMESTAMPTZ)) {
             return true;
-        } else if (isStructType()) {
-            return ((StructType) this).getFields().stream()
-                    .anyMatch(field -> field.getType().typeContainsVariant());
+        }
+        return supportSubType(fieldType);
+    }
+
+    private boolean hasUnsupportedOlapSubType() {
+        if (isArrayType()) {
+            return !ARRAY.supportSubType(((ArrayType) this).getItemType());
         } else if (isMapType()) {
             MapType mapType = (MapType) this;
-            return mapType.getKeyType().typeContainsVariant()
-                    || mapType.getValueType().typeContainsVariant();
-        } else if (isArrayType()) {
-            return ((ArrayType) this).getItemType().typeContainsVariant();
-        } else if (isAggStateType()) {
-            return ((AggStateType) this).getSubTypes().stream()
-                    .anyMatch(Type::typeContainsVariant);
+            return mapType.getKeyType().isComplexType()
+                    || !MAP.supportSubType(mapType.getKeyType())
+                    || !MAP.supportSubType(mapType.getValueType());
+        } else if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> !STRUCT.supportSubType(field.getType()));
         }
         return false;
+    }
+
+    /**
+     * Checks whether this type (including nested container elements, AGG_STATE argument types,
+     * and VARIANT predefined templates) contains a non-persistable data type (spatial, FILE,
+     * TIME, VARBINARY, NULL_TYPE, or unsupported catalog type) or violates container/VARIANT
+     * subtype whitelists for Doris internal OLAP storage. Aggregate-function-specific AGG_STATE
+     * compatibility is owned by aggregate function binding rather than catalog Type.
+     */
+    public Optional<String> getUnsupportedOlapStorageReason(String columnName) {
+        if (typeContainsSpatialType()) {
+            return Optional.of("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables");
+        }
+        if (typeContainsFile()) {
+            return Optional.of("Invalid type " + toSql() + " for column '" + columnName
+                    + "': FILE and types containing FILE cannot be used as table columns");
+        }
+        if (typeContainsTime()) {
+            return Optional.of("Time type is not supported for olap table");
+        }
+        if (typeContainsVarbinary()) {
+            return Optional.of("doris do not support varbinary create table, could use it by catalog");
+        }
+        if (anySubTypeMatch(Type::hasDecimal256VariantTemplate)) {
+            return Optional.of("Decimal256 is not supported in VARIANT templates for column '"
+                    + columnName + "'");
+        }
+        if (!isSupported() || anySubTypeMatch(t -> t.isNull() || !t.isSupported()
+                || t.hasInvalidVariantTemplate() || t.hasUnsupportedOlapSubType()
+                || (t.isAggStateType() && ((AggStateType) t).getResultType() != null
+                        && ((AggStateType) t).getResultType().isNull()))) {
+            return Optional.of("Unsupported data type: " + toSql());
+        }
+        return Optional.empty();
     }
 
     public String hideVersionForVersionColumn(Boolean isToSql) {
