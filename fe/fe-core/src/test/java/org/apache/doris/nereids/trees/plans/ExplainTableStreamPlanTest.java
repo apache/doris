@@ -158,7 +158,28 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
         bumpPartitionAndReplicas(unconsumedBaseTable.getPartition("p1"), 1001L);
         createTable("create stream if not exists test_stream.s_unconsumed on table test_stream.tbl_stream_unconsumed"
                 + " properties('show_initial_rows' = 'false')");
+        // APPEND_ONLY and DETAIL reads of the same merge-on-write table keep reading the changelog for such a
+        // partition: reading it from the base table would forge the change type or the before image.
+        createTable("create stream if not exists test_stream.s_unconsumed_append_only"
+                + " on table test_stream.tbl_stream_unconsumed"
+                + " properties('type' = 'append_only', 'show_initial_rows' = 'false')");
+        createTable("create stream if not exists test_stream.s_unconsumed_detail"
+                + " on table test_stream.tbl_stream_unconsumed"
+                + " properties('type' = 'detail', 'show_initial_rows' = 'false')");
         bumpPartitionsAndReplicas(unconsumedBaseTable, 2002L);
+
+        // The same shape over a duplicate-key table: a duplicate-key stream has no before image, so a base-table
+        // snapshot answers its partition without a consumption baseline.
+        createTable("create table test_stream.tbl_dup_unconsumed (k1 int, k2 int not null) duplicate key(k1)\n"
+                + "partition by range(k1) (partition p1 values less than (\"100\"),"
+                + " partition p2 values less than (\"200\"))\n"
+                + "distributed by hash(k1) buckets 1 properties(\"replication_num\"=\"1\","
+                + "\"changelog.enable\"=\"true\",\"changelog.ttl_seconds\"=\"9223372036854775807\")");
+        OlapTable dupUnconsumedBaseTable = (OlapTable) db.getTableOrMetaException("tbl_dup_unconsumed");
+        bumpPartitionAndReplicas(dupUnconsumedBaseTable.getPartition("p1"), 1001L);
+        createTable("create stream if not exists test_stream.s_dup_unconsumed"
+                + " on table test_stream.tbl_dup_unconsumed properties('show_initial_rows' = 'false')");
+        bumpPartitionsAndReplicas(dupUnconsumedBaseTable, 2002L);
 
         String createDuplicateBaseTable = "create table test_stream.tbl_dup_stream_base (\n"
                 + "  k1 int,\n"
@@ -353,17 +374,51 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     }
 
     @Test
-    public void testUserStreamReadsPartitionWithoutBaselineFromChangelog() throws Exception {
-        // A user stream reads every partition with data after its offset from the changelog, the one without a
-        // consumption baseline included: from the first retained TSO, which is what the stream retains.
+    public void testUserStreamReadsPartitionWithoutBaselineFromBaseTable() throws Exception {
+        // A MIN_DELTA user stream reads the partition without a consumption baseline from the base table: none
+        // of its rows have been read yet, and its changelog may no longer reach back to its first row. The
+        // partition with an offset is still read from the changelog.
         OlapTable baseTable = (OlapTable) ((Database) Env.getCurrentInternalCatalog()
                 .getDbOrMetaException("test_stream")).getTableOrMetaException("tbl_stream_unconsumed");
         Plan plan = normalizeStreamRead("select * from test_stream.s_unconsumed",
                 TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis()), Optional.empty());
 
-        Assertions.assertEquals(ImmutableSet.of(baseTable.getPartition("p1").getId(),
-                baseTable.getPartition("p2").getId()), scannedPartitionIds(plan, true));
-        Assertions.assertEquals(ImmutableSet.of(), scannedPartitionIds(plan, false));
+        Assertions.assertEquals(ImmutableSet.of(baseTable.getPartition("p1").getId()),
+                scannedPartitionIds(plan, true));
+        Assertions.assertEquals(ImmutableSet.of(baseTable.getPartition("p2").getId()),
+                scannedPartitionIds(plan, false));
+    }
+
+    @Test
+    public void testDupUserStreamReadsPartitionWithoutBaselineFromBaseTable() throws Exception {
+        // A duplicate-key stream is read APPEND_ONLY and has no before image, so the base table answers its
+        // partition without a consumption baseline just as it answers a historical one.
+        OlapTable baseTable = (OlapTable) ((Database) Env.getCurrentInternalCatalog()
+                .getDbOrMetaException("test_stream")).getTableOrMetaException("tbl_dup_unconsumed");
+        Plan plan = normalizeStreamRead("select * from test_stream.s_dup_unconsumed",
+                TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis()), Optional.empty());
+
+        Assertions.assertEquals(ImmutableSet.of(baseTable.getPartition("p1").getId()),
+                scannedPartitionIds(plan, true));
+        Assertions.assertEquals(ImmutableSet.of(baseTable.getPartition("p2").getId()),
+                scannedPartitionIds(plan, false));
+    }
+
+    @Test
+    public void testAppendOnlyAndDetailStreamsKeepChangelogForPartitionWithoutBaseline() throws Exception {
+        // APPEND_ONLY / DETAIL reads of a merge-on-write table cannot take the base snapshot without forging
+        // the change type or before image, so their partition without a consumption baseline keeps reading the
+        // changelog it retains.
+        OlapTable baseTable = (OlapTable) ((Database) Env.getCurrentInternalCatalog()
+                .getDbOrMetaException("test_stream")).getTableOrMetaException("tbl_stream_unconsumed");
+        for (String stream : ImmutableSet.of("test_stream.s_unconsumed_append_only",
+                "test_stream.s_unconsumed_detail")) {
+            Plan plan = normalizeStreamRead("select * from " + stream,
+                    TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis()), Optional.empty());
+            Assertions.assertEquals(ImmutableSet.of(baseTable.getPartition("p1").getId(),
+                    baseTable.getPartition("p2").getId()), scannedPartitionIds(plan, true), stream);
+            Assertions.assertEquals(ImmutableSet.of(), scannedPartitionIds(plan, false), stream);
+        }
     }
 
     @Test
