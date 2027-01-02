@@ -37,11 +37,15 @@ suite('test_flexible_partial_update_upgrade', 'p0,restart_fe') {
     for (def use_row_store : [false, true]) {
         logger.info("current params: use_row_store: ${use_row_store}")
         def tableName = "test_f_upgrade_${use_row_store}"
-        // -w skips load.groovy. Only a completed mutation stage has inserted key 30.
+        // Only a completed mutation stage has inserted key 30.
         // A load-only source still needs every target-version write and its golden checks.
-        if (context.config.withOutLoadData && !sql("select k from ${tableName} where k = 30").isEmpty()) {
+        if (!sql("select k from ${tableName} where k = 30").isEmpty()) {
             verifyPersisted(tableName)
-            continue
+            if (context.config.withOutLoadData) {
+                continue
+            }
+            // load.groovy prepared a fresh table for the full write sequence.
+            tableName = "${tableName}_replay"
         }
         sql """alter table ${tableName} enable feature "UPDATE_FLEXIBLE_COLUMNS"; """
         def show_res = sql "show create table ${tableName}"

@@ -22,19 +22,12 @@ suite('test_flexible_partial_update_downgrade_base_data', 'p0,restart_fe') {
         def tableName = "test_f_downgrade_${use_row_store}"
         
         sql "use ${db};"
-        def tbls = sql "show tables;"
-        boolean shouldSkip = false
-        for (def tbl : tbls) {
-            if (tbl[0] == tableName) {
-                logger.info("skip to create table ${tableName};")
-                shouldSkip = true
-                break;
-            }
+        // Preserve the original table for cross-version checks. A full rerun
+        // needs the same initial data, including the original feature settings.
+        if (sql("show tables").any { it[0] == tableName }) {
+            tableName = "${tableName}_replay"
         }
-        if (shouldSkip) {
-            continue
-        }
-        
+
         sql """ DROP TABLE IF EXISTS ${tableName} """
         sql """ CREATE TABLE ${tableName} (
             `k` int(11) NULL, 
