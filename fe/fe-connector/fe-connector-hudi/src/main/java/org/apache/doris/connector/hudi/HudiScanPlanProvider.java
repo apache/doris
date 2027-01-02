@@ -54,6 +54,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.internal.schema.InternalSchema;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
+import org.apache.hudi.metadata.NativeTableMetadataFactory;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -411,7 +412,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
             // latest-snapshot partition scan below (legacy HudiScanNode.getSplits:470), reading the latest instant.
         }
 
-        // Build file system view via FileSystemViewManager (Hudi 1.0.2 API)
+        // Build file system view via FileSystemViewManager (Hudi 1.1.0 API)
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
                 .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))
                 .build();
@@ -896,7 +897,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      *
      * <p>This ONE shared helper is byte-parity with legacy COW/MOR incremental {@code latestTime} for BOTH table
      * types, because {@code metaClient.getCommitsAndCompactionTimeline()} resolves per table type to exactly the
-     * timeline legacy uses per type (verified against hudi-common 1.0.2 bytecode):
+     * timeline legacy uses per type (verified against hudi-common 1.1.0 bytecode):
      * <ul>
      *   <li>COW &rarr; {@code getActiveTimeline().getCommitAndReplaceTimeline()} = {@code {commit, replacecommit,
      *       clustering}} &mdash; identical to what legacy COW's {@code metaClient.getCommitTimeline()} returns
@@ -997,14 +998,14 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
     /**
      * Lists ALL partition relative paths from the Hudi metadata table (COW/MOR agnostic). Byte-faithful port of
      * legacy {@code HudiPartitionUtils.getAllPartitionNames}; extracted so both {@link #resolvePartitions} and
-     * the metadata partition-listing path share one copy of the {@code HoodieTableMetadata.create(...)} dance.
+     * the metadata partition-listing path share one copy of the metadata-factory call.
      */
     static List<String> listAllPartitionPaths(HoodieTableMetaClient metaClient) throws Exception {
         HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
                 .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))
                 .build();
         HoodieLocalEngineContext engineCtx = new HoodieLocalEngineContext(metaClient.getStorageConf());
-        HoodieTableMetadata tableMetadata = HoodieTableMetadata.create(
+        HoodieTableMetadata tableMetadata = NativeTableMetadataFactory.getInstance().create(
                 engineCtx, metaClient.getStorage(), metadataConfig,
                 metaClient.getBasePath().toString(), true);
         return listAllPartitionPaths(tableMetadata::getAllPartitionPaths, tableMetadata);

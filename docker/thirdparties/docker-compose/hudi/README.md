@@ -49,12 +49,12 @@ This directory contains the Docker Compose configuration for setting up a Hudi t
 
 ### Version Compatibility
 ⚠️ **Important**: Hadoop versions must match Spark's built-in Hadoop version
-- **Spark Version**: 3.5.7 (uses Hadoop 3.3.4) - default build for Hudi 1.0.2
+- **Spark Version**: 3.5.7 (uses Hadoop 3.3.4) - default build for Hudi 1.1.0
 - **Hadoop AWS Version**: 3.3.4 (matching Spark's Hadoop)
-- **Hudi Bundle Version**: 1.0.2 Spark 3.5 bundle (default build, matches Spark 3.5.7, matches Doris's Hudi version to avoid versionCode compatibility issues)
+- **Hudi Bundle Version**: 1.1.0 Spark 3.5 bundle (default build, matches Spark 3.5.7, matches Doris's Hudi version to avoid versionCode compatibility issues)
 - **AWS SDK v1 Version**: 1.12.262 (required for Hadoop 3.3.4 S3A support, 1.12.x series)
 - **PostgreSQL JDBC Version**: 42.7.1 (compatible with Hive Metastore)
-- **Hudi 1.0.x Compatibility**: Supports Spark 3.5.x (default), 3.4.x, and 3.3.x
+- **Hudi 1.1.x Compatibility**: Supports Spark 3.5.x (default), 3.4.x, and 3.3.x
 
 ### JAR Dependencies (`hudi.env.tpl`)
 All JAR file versions and URLs are configurable:

@@ -121,7 +121,15 @@ DUPLICATE_ALLOWLIST = {
     # by an exemption whose reason no longer exists.
     "iceberg": [("prefix", "com/obs/", _OBS), ("prefix", "com/oef/", _OBS)],
     "paimon": [("prefix", "com/obs/", _OBS), ("prefix", "com/oef/", _OBS)],
-    "hudi": [("prefix", "com/obs/", _OBS), ("prefix", "com/oef/", _OBS)],
+    "hudi": [
+        ("prefix", "com/obs/", _OBS),
+        ("prefix", "com/oef/", _OBS),
+        ("prefix", "org/apache/parquet/conf/ParquetConfiguration.class",
+         "Hudi 1.1's hudi-hadoop-common embeds a copy of Parquet's ParquetConfiguration interface "
+         "compiled for Java 8 (class-file major 52) beside parquet-common's Java 11 copy (major "
+         "55). Their method descriptors, generic signatures and superinterfaces are identical, so "
+         "either copy links the same callers; only the class-file version differs."),
+    ],
 }
 
 # Classes that Doris's own code in a plugin references but that the plugin deliberately does not

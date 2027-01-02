@@ -23,6 +23,7 @@ import org.apache.hadoop.hive.common.type.Timestamp;
 import org.apache.hadoop.hive.serde2.io.TimestampWritableV2;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.PrimitiveObjectInspectorFactory;
 import org.apache.hadoop.io.LongWritable;
+import org.apache.hadoop.io.NullWritable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -121,6 +122,16 @@ public class HadoopHudiColumnValueTest {
                 column.close();
             }
         }
+    }
+
+    @Test
+    public void testNullWritableFromEvolvedColumnIsNull() {
+        HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneId.of("UTC"));
+        value.setField(ColumnType.parseType("age", "int"),
+                PrimitiveObjectInspectorFactory.writableIntObjectInspector);
+        // Hudi 1.1 supplies NullWritable for a column absent from an older Parquet file.
+        value.setRow(NullWritable.get());
+        Assertions.assertTrue(value.isNull());
     }
 
 }

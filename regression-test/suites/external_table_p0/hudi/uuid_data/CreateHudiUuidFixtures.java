@@ -458,6 +458,10 @@ public class CreateHudiUuidFixtures {
         FileSplit baseSplit = new FileSplit(base, 0, base.getFileSystem(conf).getFileStatus(base).getLen(),
                 (String[]) null);
         JobConf job = new JobConf(conf);
+        // Hudi 1.1's file group reader mis-projects UUID FIXED fields when the file and Hive
+        // schemas give the same FIXED type different leaf names; the legacy reader verifies the
+        // fixture snapshot without that rewrite.
+        job.setBoolean("hoodie.file.group.reader.enabled", false);
         List<String> names = new ArrayList<>(META);
         names.addAll(Arrays.asList("id", "u", "ids", "by_name", "payload", "plain", "ts"));
         String carrier = fixed ? "binary" : "string";

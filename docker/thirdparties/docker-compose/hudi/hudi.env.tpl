@@ -30,9 +30,9 @@ MINIO_ROOT_PASSWORD=minio123
 HUDI_BUCKET=datalake
 
 # Hudi bundle
-# Hudi 1.0.2 supports Spark 3.5.x (default), 3.4.x, and 3.3.x
+# Hudi 1.1.0 supports Spark 3.5.x (default), 3.4.x, and 3.3.x
 # Using Spark 3.5 bundle to match Spark 3.5.7 image (default build)
-HUDI_BUNDLE_VERSION=1.0.2
+HUDI_BUNDLE_VERSION=1.1.0
 HUDI_BUNDLE_URL=${HUDI_BUNDLE_URL}
 
 # Hadoop AWS S3A filesystem (required for S3A support)

@@ -256,7 +256,7 @@ under the License.
              override the relocated classes inside parquet-jackson. -->
         <parquet.version>1.18.2</parquet.version>
         <spark.version>3.4.3</spark.version>
-        <hudi.version>1.0.2</hudi.version>
+        <hudi.version>1.1.0</hudi.version>
         <obs.dependency.scope>compile</obs.dependency.scope>
         <cos.dependency.scope>compile</cos.dependency.scope>
         <qcloud-java-sdk.version>2.0.1</qcloud-java-sdk.version>

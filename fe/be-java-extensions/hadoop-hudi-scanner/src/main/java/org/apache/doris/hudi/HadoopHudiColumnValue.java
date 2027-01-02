@@ -32,6 +32,7 @@ import org.apache.hadoop.hive.serde2.objectinspector.primitive.DateObjectInspect
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.TimestampObjectInspector;
 import org.apache.hadoop.io.BytesWritable;
 import org.apache.hadoop.io.LongWritable;
+import org.apache.hadoop.io.NullWritable;
 import org.apache.hadoop.io.Text;
 
 import java.math.BigDecimal;
@@ -244,7 +245,8 @@ public class HadoopHudiColumnValue implements ColumnValue {
 
     @Override
     public boolean isNull() {
-        return fieldData == null || (dorisType.getType() == ColumnType.Type.UUID && getUuid() == null);
+        return fieldData == null || fieldData instanceof NullWritable
+                || (dorisType.getType() == ColumnType.Type.UUID && getUuid() == null);
     }
 
     @Override

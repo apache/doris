@@ -36,9 +36,11 @@ import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.PartitionPathEncodeUtils;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -78,6 +80,26 @@ public class HudiConnectorPartitionListingTest {
     private static final List<String> YEAR_MONTH = Arrays.asList("year", "month");
 
     // ── item 1: instant string → long (pure) ──────────────────────────────────────────────────────────
+
+    @Test
+    public void metadataFactoryListsFileSystemPartitions(@TempDir Path warehouse) throws Exception {
+        String basePath = warehouse.resolve("t").toUri().toString();
+        HoodieTableMetaClient.TableBuilder builder = HoodieTableMetaClient.newTableBuilder()
+                .setTableType(HoodieTableType.COPY_ON_WRITE).setTableName("t")
+                .setPartitionFields("dt");
+        builder.initTable(new HadoopStorageConfiguration(new Configuration()), basePath);
+        HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
+                .setConf(new HadoopStorageConfiguration(new Configuration()))
+                .setBasePath(basePath)
+                .build();
+        String partition = "dt=2024-01-01";
+        StoragePath partitionPath = new StoragePath(basePath, partition);
+        metaClient.getStorage().createDirectory(partitionPath);
+        new HoodiePartitionMetadata(metaClient.getStorage(), partitionPath).trySave();
+
+        Assertions.assertEquals(Collections.singletonList(partition),
+                HudiScanPlanProvider.listAllPartitionPaths(metaClient));
+    }
 
     @Test
     public void sparkSqlTimestampPartitionsDecodeWithoutChangingStringPartitions() {
@@ -259,7 +281,7 @@ public class HudiConnectorPartitionListingTest {
     @Test
     public void legacySecondPrecisionInstantConverts() {
         // 14-digit (second-precision) instants predate the millis format. Hudi back-fills them with
-        // ".999" (verified against hudi-common 1.0.2's fixInstantTimeCompatibility / DEFAULT_MILLIS_EXT),
+        // ".999" (verified against hudi-common 1.1.0's fixInstantTimeCompatibility / DEFAULT_MILLIS_EXT),
         // which is also what keeps the mapping order-preserving.
         Assertions.assertEquals(1704110400999L,
                 HudiScanPlanProvider.instantToEpochMillis(20240101120000L, ZoneOffset.UTC));
