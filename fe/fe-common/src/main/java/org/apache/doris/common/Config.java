@@ -440,6 +440,18 @@ public class Config extends ConfigBase {
     @ConfField(description = "The key store alias of FE https service")
     public static String key_store_alias = "doris_ssl_certificate";
 
+    @ConfField(mutable = true, description = "Path to custom CA certificate file (PEM) or truststore for external "
+            + "SQL converter service. Empty means using default JVM truststore.")
+    public static String sql_converter_ca_cert_path = "";
+
+    @ConfField(mutable = true, sensitive = true, description = "Password for custom truststore of external "
+            + "SQL converter service.")
+    public static String sql_converter_trust_store_password = "";
+
+    @ConfField(mutable = true, description = "Type of custom truststore for external SQL converter service "
+            + "(e.g. JKS, PKCS12). Empty means auto-detect.")
+    public static String sql_converter_trust_store_type = "";
+
     @ConfField(description = "Whether to enable https, if enabled, http port will not be available",
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_https = false;

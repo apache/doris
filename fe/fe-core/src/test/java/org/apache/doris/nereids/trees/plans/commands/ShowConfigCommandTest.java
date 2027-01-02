@@ -49,7 +49,8 @@ public class ShowConfigCommandTest extends TestWithFeService {
             "key_store_password",
             "tls_private_key_password",
             "initial_root_password",
-            "mysql_ssl_default_ca_certificate_password");
+            "mysql_ssl_default_ca_certificate_password",
+            "sql_converter_trust_store_password");
 
     /**
      * Expected value shown by {@code SHOW FRONTEND CONFIG} for a config: ConfigBase masks a
