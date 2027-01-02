@@ -38,14 +38,11 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
-import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableKeyMeta;
 import org.apache.doris.catalog.TableProperty;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
@@ -76,8 +73,6 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.metacache.MetaCacheEntryStats;
-import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -286,6 +281,9 @@ public class MetadataGenerator {
                 break;
             case PARTITION_VALUES:
                 result = partitionValuesMetadataResult(params);
+                break;
+            case CONNECTOR_TABLE_FUNCTION:
+                result = PluginMetadataTableValuedFunction.fetchRows(params);
                 break;
             default:
                 return errorResult("Metadata table params is not set.");
@@ -1467,43 +1465,20 @@ public class MetadataGenerator {
             try {
                 Collection<Partition> allPartitions = olapTable.getAllPartitions();
                 PartitionInfo partitionInfo = olapTable.getPartitionInfo();
-                for (Partition partition : allPartitions) {
-                    TRow trow = new TRow();
-                    long partitionId = partition.getId();
-                    trow.addToColumnValue(new TCell().setStringVal(catalog.getName())); // TABLE_CATALOG
-                    trow.addToColumnValue(new TCell().setStringVal(database.getFullName())); // TABLE_SCHEMA
-                    trow.addToColumnValue(new TCell().setStringVal(table.getName())); // TABLE_NAME
-                    trow.addToColumnValue(
-                        new TCell().setStringVal(olapTable.getKeysType().toMetadata())); // TABLE_MODEL
-                    trow.addToColumnValue(
-                        new TCell().setStringVal(olapTable.getKeyColAsString())); // key columTyp
-
-                    DistributionInfo distributionInfo = olapTable.getDefaultDistributionInfo();
-                    if (distributionInfo.getType() == DistributionInfoType.HASH) {
-                        HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) distributionInfo;
-                        List<Column> distributionColumns = hashDistributionInfo.getDistributionColumns();
-                        StringBuilder distributeKey = new StringBuilder();
-                        for (Column c : distributionColumns) {
-                            if (distributeKey.length() != 0) {
-                                distributeKey.append(",");
-                            }
-                            distributeKey.append(c.getName());
-                        }
-                        if (distributeKey.length() == 0) {
-                            trow.addToColumnValue(new TCell().setStringVal(""));
-                        } else {
-                            trow.addToColumnValue(
-                                new TCell().setStringVal(distributeKey.toString()));
-                        }
-                        trow.addToColumnValue(new TCell().setStringVal("HASH")); // DISTRIBUTE_TYPE
-                    } else {
-                        trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_KEY
-                        trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_TYPE
-                    }
-                    trow.addToColumnValue(new TCell().setIntVal(distributionInfo.getBucketNum())); // BUCKETS_NUM
-                    trow.addToColumnValue(new TCell().setIntVal(olapTable.getPartitionNum())); // PARTITION_NUM
+                if (allPartitions.isEmpty()) {
+                    // A RANGE or LIST table has no partition until one is added, for example an
+                    // AUTO PARTITION table before its first load. It still gets one row, so that
+                    // every OLAP table is listed.
+                    TRow trow = newTableOptionsRow(catalog, database, olapTable, partitionInfo);
                     trow.addToColumnValue(new TCell().setStringVal(
-                            partitionInfo.getType().toString())); // PARTITION_METHOD
+                            partitionInfo.getDisplayPartitionColumns())); // PARTITION_EXPRESSION
+                    trow.addToColumnValue(new TCell().setStringVal("")); // PARTITION_KEY
+                    trow.addToColumnValue(new TCell().setStringVal("")); // RANGE
+                    dataBatch.add(trow);
+                }
+                for (Partition partition : allPartitions) {
+                    TRow trow = newTableOptionsRow(catalog, database, olapTable, partitionInfo);
+                    long partitionId = partition.getId();
                     PartitionItem item = partitionInfo.getItem(partitionId);
                     if ((partitionInfo.getType() == PartitionType.UNPARTITIONED) || (item == null)) {
                         trow.addToColumnValue(new TCell().setStringVal("NULL")); // PARTITION_EXPRESSION
@@ -1526,6 +1501,50 @@ public class MetadataGenerator {
                 olapTable.readUnlock();
             }
         }
+    }
+
+    /**
+     * Starts a table_options row with the columns that describe the whole table, TABLE_CATALOG
+     * through PARTITION_METHOD. The caller appends PARTITION_EXPRESSION, PARTITION_KEY and RANGE.
+     */
+    private static TRow newTableOptionsRow(CatalogIf catalog, DatabaseIf database, OlapTable olapTable,
+            PartitionInfo partitionInfo) {
+        TRow trow = new TRow();
+        trow.addToColumnValue(new TCell().setStringVal(catalog.getName())); // TABLE_CATALOG
+        trow.addToColumnValue(new TCell().setStringVal(database.getFullName())); // TABLE_SCHEMA
+        trow.addToColumnValue(new TCell().setStringVal(olapTable.getName())); // TABLE_NAME
+        trow.addToColumnValue(
+                new TCell().setStringVal(olapTable.getKeysType().toMetadata())); // TABLE_MODEL
+        trow.addToColumnValue(
+                new TCell().setStringVal(olapTable.getKeyColAsString())); // TABLE_MODEL_KEY
+
+        DistributionInfo distributionInfo = olapTable.getDefaultDistributionInfo();
+        if (distributionInfo.getType() == DistributionInfoType.HASH) {
+            HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) distributionInfo;
+            List<Column> distributionColumns = hashDistributionInfo.getDistributionColumns();
+            StringBuilder distributeKey = new StringBuilder();
+            for (Column c : distributionColumns) {
+                if (distributeKey.length() != 0) {
+                    distributeKey.append(",");
+                }
+                distributeKey.append(c.getName());
+            }
+            if (distributeKey.length() == 0) {
+                trow.addToColumnValue(new TCell().setStringVal(""));
+            } else {
+                trow.addToColumnValue(
+                        new TCell().setStringVal(distributeKey.toString()));
+            }
+            trow.addToColumnValue(new TCell().setStringVal("HASH")); // DISTRIBUTE_TYPE
+        } else {
+            trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_KEY
+            trow.addToColumnValue(new TCell().setStringVal("RANDOM")); // DISTRIBUTE_TYPE
+        }
+        trow.addToColumnValue(new TCell().setIntVal(distributionInfo.getBucketNum())); // BUCKETS_NUM
+        trow.addToColumnValue(new TCell().setIntVal(olapTable.getPartitionNum())); // PARTITION_NUM
+        trow.addToColumnValue(new TCell().setStringVal(
+                partitionInfo.getType().toString())); // PARTITION_METHOD
+        return trow;
     }
 
     private static void tableOptionsForExternalCatalog(UserIdentity currentUserIdentity,
@@ -2234,16 +2253,9 @@ public class MetadataGenerator {
         String tblName = metaParams.getTable();
         List<TRow> dataBatch;
         try {
-            TableIf table = PartitionValuesTableValuedFunction.analyzeAndGetTable(ctlName, dbName, tblName, false);
-            TableType tableType = table.getType();
-            switch (tableType) {
-                case PLUGIN_EXTERNAL_TABLE:
-                    dataBatch = partitionValuesMetadataResultForPluginTable((PluginDrivenExternalTable) table,
-                            params.getColumnsName());
-                    break;
-                default:
-                    return errorResult("not support table type " + tableType.name());
-            }
+            PluginDrivenExternalTable table = PartitionValuesTableValuedFunction.analyzeAndGetTable(
+                    ctlName, dbName, tblName, false);
+            dataBatch = partitionValuesMetadataResultForPluginTable(table, params);
             TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
             result.setDataBatch(dataBatch);
             result.setStatus(new TStatus(TStatusCode.OK));
@@ -2254,89 +2266,20 @@ public class MetadataGenerator {
         }
     }
 
-    // A flipped hms table (and paimon/iceberg) is a PluginDrivenExternalTable, not an HMSExternalTable; the
-    // partition values come from the connector's listPartitions via the generic SPI, then feed the same row
-    // builder as the HMS path (identical typed-TCell rendering, including the canonical NULL partition name -> NULL).
-    private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable tbl,
-            List<String> colNames) throws AnalysisException {
-        Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(tbl);
-        Map<String, List<String>> valuesMap = tbl.getNameToPartitionValues(snapshot);
-        return partitionValuesRows(tbl.getPartitionColumns(snapshot), colNames, valuesMap, tbl.getName());
-    }
-
-    private static List<TRow> partitionValuesRows(List<Column> partitionCols, List<String> colNames,
-            Map<String, List<String>> valuesMap, String tableName) throws AnalysisException {
-        List<Integer> colIdxs = Lists.newArrayList();
-        List<Type> types = Lists.newArrayList();
-        for (String colName : colNames) {
-            for (int i = 0; i < partitionCols.size(); ++i) {
-                if (partitionCols.get(i).getName().equalsIgnoreCase(colName)) {
-                    colIdxs.add(i);
-                    types.add(partitionCols.get(i).getType());
-                }
-            }
-        }
-        if (colIdxs.size() != colNames.size()) {
-            throw new AnalysisException(
-                    "column " + colNames + " does not match partition columns of table " + tableName);
-        }
-
+    private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable table,
+            TMetadataTableRequestParams params) {
+        Pair<List<Column>, Map<String, List<String>>> partitions = table.getPartitionValues(
+                Optional.ofNullable(params.getPartitionValuesMetadataParams().getSnapshot()));
+        List<PartitionValueProjection> projected = PartitionValueProjection.bind(params, partitions.first);
         List<TRow> dataBatch = Lists.newArrayList();
-        for (Map.Entry<String, List<String>> entry : valuesMap.entrySet()) {
-            TRow trow = new TRow();
-            List<String> values = entry.getValue();
-            if (values.size() != partitionCols.size()) {
-                continue;
+        for (List<String> values : partitions.second.values()) {
+            TRow row = new TRow();
+            for (PartitionValueProjection column : projected) {
+                String value = values.get(column.index);
+                row.addToColumnValue(column.encode(ConnectorPartitionValues.NULL_PARTITION_NAME.equals(value)
+                        ? null : value));
             }
-
-            for (int i = 0; i < colIdxs.size(); ++i) {
-                int idx = colIdxs.get(i);
-                String partitionValue = values.get(idx);
-                if (partitionValue == null || partitionValue.equals(ConnectorPartitionValues.NULL_PARTITION_NAME)) {
-                    trow.addToColumnValue(new TCell().setIsNull(true));
-                } else {
-                    Type type = types.get(i);
-                    switch (type.getPrimitiveType()) {
-                        case BOOLEAN:
-                            trow.addToColumnValue(new TCell().setBoolVal(Boolean.valueOf(partitionValue)));
-                            break;
-                        case TINYINT:
-                        case SMALLINT:
-                        case INT:
-                            trow.addToColumnValue(new TCell().setIntVal(Integer.valueOf(partitionValue)));
-                            break;
-                        case BIGINT:
-                            trow.addToColumnValue(new TCell().setLongVal(Long.valueOf(partitionValue)));
-                            break;
-                        case FLOAT:
-                            trow.addToColumnValue(new TCell().setDoubleVal(Float.valueOf(partitionValue)));
-                            break;
-                        case DOUBLE:
-                            trow.addToColumnValue(new TCell().setDoubleVal(Double.valueOf(partitionValue)));
-                            break;
-                        case VARCHAR:
-                        case CHAR:
-                        case STRING:
-                            trow.addToColumnValue(new TCell().setStringVal(partitionValue));
-                            break;
-                        case DATE:
-                        case DATEV2:
-                            trow.addToColumnValue(
-                                    new TCell().setLongVal(TimeUtils.convertStringToDateV2(partitionValue)));
-                            break;
-                        case DATETIME:
-                        case DATETIMEV2:
-                            trow.addToColumnValue(
-                                    new TCell().setLongVal(TimeUtils.convertStringToDateTimeV2(partitionValue,
-                                            ((ScalarType) type).getScalarScale())));
-                            break;
-                        default:
-                            throw new AnalysisException(
-                                    "Unsupported partition column type for $partitions sys table " + type);
-                    }
-                }
-            }
-            dataBatch.add(trow);
+            dataBatch.add(row);
         }
         return dataBatch;
     }

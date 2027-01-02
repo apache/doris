@@ -53,9 +53,10 @@ WrapperType create_map_wrapper(const CastOptions& options, const DataTypePtr& fr
                                         from_kv_types[1]->equals(*to_kv_types[1])};
     return [kv_wrappers, from_kv_types, to_kv_types, unchanged_kv](
                    RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                   ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/,
-                   const NullMap::value_type* parent_null_map = nullptr) -> Status {
-        const auto* from_col_map = check_and_get_column<ColumnMap>(source_column.column.get());
+                   ColumnWithTypeAndName& target_column, size_t /*input_rows_count*/) -> Status {
+        const auto* nullable = check_and_get_column<ColumnNullable>(source_column.column.get());
+        const auto* from_col_map = check_and_get_column<ColumnMap>(
+                nullable ? &nullable->get_nested_column() : source_column.column.get());
         if (!from_col_map) {
             return Status::RuntimeError("Illegal column {} for function CAST AS MAP",
                                         source_column.column->get_name());
@@ -68,10 +69,8 @@ WrapperType create_map_wrapper(const CastOptions& options, const DataTypePtr& fr
 
         const auto& offsets = from_col_map->get_offsets();
         // Keys and values share the rows of their parent, so the parent mask is scanned once.
-        const NullMap::value_type* effective_parent_null_map =
-                (parent_null_map != nullptr && has_masked_row(parent_null_map, offsets.size()))
-                        ? parent_null_map
-                        : nullptr;
+        const ColumnPtr outer_null_map =
+                (nullable && nullable->has_null()) ? nullable->get_null_map_column_ptr() : nullptr;
         for (size_t i = 0; i < 2; ++i) {
             if (unchanged_kv[i]) {
                 converted_columns[i] = columnsWithTypeAndName[i].column;
@@ -79,12 +78,14 @@ WrapperType create_map_wrapper(const CastOptions& options, const DataTypePtr& fr
             }
             /// Keys and values are flattened, so the NULL of a map row has to be inherited by the
             /// entries that belong to it before they are cast.
-            auto child_mask = build_child_null_mask(effective_parent_null_map, &offsets,
-                                                    columnsWithTypeAndName[i].column);
-            ColumnWithTypeAndName child_column {child_mask.column, from_kv_types[i], ""};
+            ColumnPtr child_col = merge_parent_null_map_to_child(outer_null_map, &offsets,
+                                                                 columnsWithTypeAndName[i].column);
+            const DataTypePtr child_type = is_column_nullable(*child_col)
+                                                   ? make_nullable(from_kv_types[i])
+                                                   : from_kv_types[i];
+            ColumnWithTypeAndName child_column {child_col, child_type, ""};
             ColumnWithTypeAndName element_result {nullptr, to_kv_types[i], ""};
-            RETURN_IF_ERROR(kv_wrappers[i](state, child_column, element_result,
-                                           child_mask.column->size(), child_mask.null_map));
+            RETURN_IF_ERROR(kv_wrappers[i](state, child_column, element_result, child_col->size()));
             converted_columns[i] = std::move(element_result.column);
         }
 

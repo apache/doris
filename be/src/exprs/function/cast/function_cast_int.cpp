@@ -47,10 +47,8 @@ WrapperType create_int_wrapper(const CastOptions& options, const DataTypePtr& fr
     }
 
     return [cast_impl](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                       ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                       const NullMap::value_type* null_map = nullptr) {
-        return cast_impl->execute_impl(state, source_column, target_column, input_rows_count,
-                                       null_map);
+                       ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+        return cast_impl->execute_impl(state, source_column, target_column, input_rows_count);
     };
 }
 

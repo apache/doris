@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Opaque table handle for a Hive table, carrying the database and table
@@ -60,6 +61,8 @@ public class HiveTableHandle implements ConnectorTableHandle {
     // already loaded there). Reproduces legacy HMSExternalTable.firstColumnIsString, consulted ONLY for the
     // OpenX-JSON read_hive_json_in_one_column read-format branch (see HiveFileFormat.detect).
     private final boolean firstColumnIsString;
+    // Preserve source CHAR/VARCHAR semantics before generic string types erase their length.
+    private final Set<String> avroStringCoercionColumns;
 
     // Set after applyFilter for partition pruning
     private final List<HmsPartitionInfo> prunedPartitions;
@@ -90,6 +93,7 @@ public class HiveTableHandle implements ConnectorTableHandle {
                 ? Collections.unmodifiableMap(builder.tableParameters)
                 : Collections.emptyMap();
         this.firstColumnIsString = builder.firstColumnIsString;
+        this.avroStringCoercionColumns = Set.copyOf(builder.avroStringCoercionColumns);
         this.prunedPartitions = builder.prunedPartitions;
         this.prunedPartitionsByName = builder.prunedPartitionsByName != null
                 ? Collections.unmodifiableMap(new HashMap<>(builder.prunedPartitionsByName))
@@ -144,6 +148,10 @@ public class HiveTableHandle implements ConnectorTableHandle {
 
     public Map<String, String> getTableParameters() {
         return tableParameters;
+    }
+
+    public Set<String> getAvroStringCoercionColumns() {
+        return avroStringCoercionColumns;
     }
 
     /**
@@ -213,6 +221,7 @@ public class HiveTableHandle implements ConnectorTableHandle {
         b.sdParameters = this.sdParameters;
         b.tableParameters = this.tableParameters;
         b.firstColumnIsString = this.firstColumnIsString;
+        b.avroStringCoercionColumns = this.avroStringCoercionColumns;
         b.prunedPartitions = this.prunedPartitions;
         b.prunedPartitionsByName = this.prunedPartitionsByName;
         b.pruningBatchStats = this.pruningBatchStats;
@@ -240,6 +249,7 @@ public class HiveTableHandle implements ConnectorTableHandle {
         private Map<String, String> sdParameters;
         private Map<String, String> tableParameters;
         private boolean firstColumnIsString;
+        private Set<String> avroStringCoercionColumns = Collections.emptySet();
         private List<HmsPartitionInfo> prunedPartitions;
         private Map<String, HmsPartitionInfo> prunedPartitionsByName;
         private HmsPartitionBatchStats pruningBatchStats;
@@ -287,6 +297,11 @@ public class HiveTableHandle implements ConnectorTableHandle {
 
         public Builder tableParameters(Map<String, String> val) {
             this.tableParameters = val;
+            return this;
+        }
+
+        public Builder avroStringCoercionColumns(Set<String> val) {
+            this.avroStringCoercionColumns = val;
             return this;
         }
 

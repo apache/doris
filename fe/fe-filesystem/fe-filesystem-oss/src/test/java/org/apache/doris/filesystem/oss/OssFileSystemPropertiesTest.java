@@ -76,18 +76,20 @@ class OssFileSystemPropertiesTest {
         Assertions.assertFalse(rendered.contains("oss-token-plain"), rendered);
         Assertions.assertTrue(rendered.contains("secretKey=***"), rendered);
         Assertions.assertTrue(rendered.contains("sessionToken=***"), rendered);
-        Assertions.assertTrue(rendered.contains("accessKey=oss-ak-plain"), rendered);
+        Assertions.assertFalse(rendered.contains("oss-ak-plain"), rendered);
+        Assertions.assertTrue(rendered.contains("accessKey=***"), rendered);
+        Assertions.assertEquals("oss-ak-plain", properties.getAccessKey());
         Assertions.assertTrue(rendered.contains("https://oss-cn-hangzhou.aliyuncs.com"), rendered);
     }
 
     @Test
-    void provider_sensitivePropertyKeysCoverSecretsButNotAccessKey() {
+    void provider_sensitivePropertyKeysCoverAllCredentials() {
         Set<String> keys = new OssFileSystemProvider().sensitivePropertyKeys();
 
         Assertions.assertTrue(keys.contains("oss.secret_key"), keys.toString());
         Assertions.assertTrue(keys.contains("OSS_SECRET_KEY"), keys.toString());
-        Assertions.assertFalse(keys.contains("OSS_ACCESS_KEY"), keys.toString());
-        Assertions.assertFalse(keys.contains("oss.access_key"), keys.toString());
+        Assertions.assertTrue(keys.contains("OSS_ACCESS_KEY"), keys.toString());
+        Assertions.assertTrue(keys.contains("oss.access_key"), keys.toString());
     }
 
     @Test
@@ -103,6 +105,35 @@ class OssFileSystemPropertiesTest {
         Assertions.assertEquals("aws-ak", properties.getAccessKey());
         Assertions.assertEquals("aws-sk", properties.getSecretKey());
         Assertions.assertEquals("legacy-bucket", properties.getBucket());
+    }
+
+    @Test
+    void bind_preservesExplicitStorageGateway() {
+        String gateway = "https://oss-gateway.example.com:8443";
+        OssFileSystemProperties props = OssFileSystemProperties.of(Map.of(
+                "s3.endpoint", gateway, "s3.region", "cn-beijing"));
+        Assertions.assertEquals(gateway, props.getEndpoint());
+        Assertions.assertEquals(gateway, props.toHadoopConfigurationMap().get("fs.s3a.endpoint"));
+        Assertions.assertEquals(gateway, props.toMap().get("AWS_ENDPOINT"));
+    }
+
+    @Test
+    void bind_usesDlfRegionForExplicitGateway() {
+        String gateway = "https://oss-gateway.example.com:8443";
+        OssFileSystemProperties props = OssFileSystemProperties.of(Map.of(
+                "fs.oss.endpoint", gateway, "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
+        Assertions.assertEquals(gateway, props.getEndpoint());
+        Assertions.assertEquals("cn-beijing", props.getRegion());
+    }
+
+    @Test
+    void bind_preservesExplicitAliyunS3Endpoint() {
+        String endpoint = "s3.cn-beijing.aliyuncs.com";
+        OssFileSystemProperties props = OssFileSystemProperties.of(Map.of(
+                "s3.endpoint", endpoint, "s3.region", "cn-beijing"));
+        Assertions.assertEquals(endpoint, props.getEndpoint());
+        Assertions.assertEquals(endpoint, props.toHadoopConfigurationMap().get("fs.s3a.endpoint"));
+        Assertions.assertEquals(endpoint, props.toMap().get("AWS_ENDPOINT"));
     }
 
     @Test
@@ -156,18 +187,23 @@ class OssFileSystemPropertiesTest {
                 "oss.access_key", "oss-ak",
                 "oss.secret_key", "oss-sk",
                 "OSS_BUCKET", "oss-bucket",
-                "OSS_ROLE_ARN", "oss-role"));
+                "OSS_ROLE_ARN", "oss-role",
+                "AWS_EXTERNAL_ID", "oss-external-id"));
 
         BackendStorageProperties backend = properties.toBackendProperties().orElseThrow();
         Map<String, String> backendMap = backend.toMap();
 
         Assertions.assertEquals(BackendStorageKind.S3_COMPATIBLE, backend.backendKind());
+        Assertions.assertEquals("OSS", backendMap.get("provider"));
         Assertions.assertEquals("https://oss-cn-hangzhou.aliyuncs.com", backendMap.get("AWS_ENDPOINT"));
         Assertions.assertEquals("cn-hangzhou", backendMap.get("AWS_REGION"));
         Assertions.assertEquals("oss-ak", backendMap.get("AWS_ACCESS_KEY"));
         Assertions.assertEquals("oss-sk", backendMap.get("AWS_SECRET_KEY"));
         Assertions.assertEquals("oss-bucket", backendMap.get("AWS_BUCKET"));
-        Assertions.assertEquals("oss-role", backendMap.get("AWS_ROLE_ARN"));
+        Assertions.assertEquals("oss-role", properties.getRoleArn());
+        Assertions.assertEquals("oss-external-id", properties.getExternalId());
+        Assertions.assertFalse(backendMap.containsKey("AWS_ROLE_ARN"));
+        Assertions.assertFalse(backendMap.containsKey("AWS_EXTERNAL_ID"));
         Assertions.assertFalse(backendMap.keySet().stream().anyMatch(key -> key.startsWith("OSS_")));
         // Parity with fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
         // when static credentials are present the type is omitted (BE uses SimpleAWSCredentialsProvider).
@@ -175,15 +211,33 @@ class OssFileSystemPropertiesTest {
     }
 
     @Test
-    void toBackendProperties_emitsAnonymousProviderTypeWhenNoStaticCredentials() {
+    void toBackendProperties_omitsOrphanSessionTokenAndRoleMetadataWithoutStaticKeys() {
+        Map<String, String> defaultKeyless = Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "s3.session_token", "leftover-token",
+                "OSS_ROLE_ARN", "oss-role",
+                "AWS_EXTERNAL_ID", "leftover-external-id");
+        Map<String, String> defaultMap = OssFileSystemProperties.of(defaultKeyless)
+                .toBackendProperties().orElseThrow().toMap();
+        Assertions.assertEquals("OSS", defaultMap.get("provider"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_TOKEN"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_ROLE_ARN"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_EXTERNAL_ID"));
+        Assertions.assertFalse(defaultMap.containsKey("AWS_CREDENTIALS_PROVIDER_TYPE"));
+    }
+
+    @Test
+    void toBackendProperties_emitsOssProviderWithoutForcingAnonymousWhenNoStaticCredentials() {
         OssFileSystemProperties properties = OssFileSystemProperties.of(Map.of(
                 "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com"));
 
         Map<String, String> backendMap = properties.toBackendProperties().orElseThrow().toMap();
 
-        // Parity with fe-core AbstractS3CompatibleProperties#getAwsCredentialsProviderTypeForBackend:
-        // both access key and secret key blank => anonymous access.
-        Assertions.assertEquals("ANONYMOUS", backendMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertEquals("OSS", backendMap.get("provider"));
+        Assertions.assertNull(backendMap.get("AWS_CREDENTIALS_PROVIDER_TYPE"));
+        Assertions.assertNull(backendMap.get("AWS_ACCESS_KEY"));
+        Assertions.assertNull(backendMap.get("AWS_SECRET_KEY"));
+        Assertions.assertNull(backendMap.get("AWS_TOKEN"));
     }
 
     @Test
@@ -292,6 +346,16 @@ class OssFileSystemPropertiesTest {
         raw.put("oss.secret_key", "sk");
 
         OssFileSystemProperties properties = OssFileSystemProperties.of(raw);
+
+        Assertions.assertEquals("oss-cn-hangzhou.aliyuncs.com", properties.getEndpoint());
+        Assertions.assertEquals("cn-hangzhou", properties.getRegion());
+    }
+
+    @Test
+    void uriPlusDlfEndpoint_usesStorageHostAndRegionFromUri() {
+        OssFileSystemProperties properties = OssFileSystemProperties.of(Map.of(
+                "uri", "https://mybucket.oss-cn-hangzhou.aliyuncs.com/data/file.csv",
+                "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
 
         Assertions.assertEquals("oss-cn-hangzhou.aliyuncs.com", properties.getEndpoint());
         Assertions.assertEquals("cn-hangzhou", properties.getRegion());

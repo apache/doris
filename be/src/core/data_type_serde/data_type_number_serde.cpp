@@ -32,6 +32,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
@@ -606,6 +607,12 @@ public:
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
         _logical_values.clear();
         _conversion_nulls.clear();
+        if (can_forward_plain_values()) {
+            // The decoder has already expanded bit-packed PLAIN booleans. All supported
+            // matching carriers reach the predicate in the Doris value representation.
+            DORIS_CHECK_EQ(value_width, sizeof(DorisCppType));
+            return _consumer.consume(values, num_values, value_width, nullptr);
+        }
         _conversion_nulls.resize_fill(num_values, 0);
         ParquetMaterializationState state;
         state.enable_strict_mode = _enable_strict_mode;
@@ -618,6 +625,31 @@ public:
     }
 
 private:
+    bool can_forward_plain_values() const {
+        if (_context.encoding != ParquetValueEncoding::PLAIN) {
+            return false;
+        }
+        if constexpr (DorisType == TYPE_INT || DorisType == TYPE_BIGINT) {
+            constexpr auto physical_type =
+                    DorisType == TYPE_INT ? ParquetPhysicalType::INT32 : ParquetPhysicalType::INT64;
+            constexpr int32_t bit_width = sizeof(DorisCppType) * 8;
+            return _context.physical_type == physical_type &&
+                   (_context.logical_type == ParquetLogicalType::NONE ||
+                    _context.logical_type == ParquetLogicalType::INTEGER) &&
+                   (_context.logical_integer_bit_width <= 0 ||
+                    (_context.logical_integer_is_signed &&
+                     _context.logical_integer_bit_width == bit_width));
+        } else if constexpr (DorisType == TYPE_BOOLEAN || DorisType == TYPE_FLOAT ||
+                             DorisType == TYPE_DOUBLE) {
+            constexpr auto physical_type = DorisType == TYPE_BOOLEAN ? ParquetPhysicalType::BOOLEAN
+                                           : DorisType == TYPE_FLOAT ? ParquetPhysicalType::FLOAT
+                                                                     : ParquetPhysicalType::DOUBLE;
+            return _context.physical_type == physical_type &&
+                   _context.logical_type == ParquetLogicalType::NONE && !_context.logical_float16;
+        }
+        return false;
+    }
+
     const ParquetDecodeContext& _context;
     bool _enable_strict_mode;
     ParquetLogicalValueConsumer& _consumer;
@@ -1291,6 +1323,7 @@ Status DataTypeNumberSerDe<T>::deserialize_column_from_jsonb_vector(
             auto* jsonb_value = handle_jsonb_value(val);
             if (!jsonb_value) {
                 null_map[i] = true;
+                data[i] = {};
                 continue;
             }
 
@@ -1316,6 +1349,7 @@ Status DataTypeNumberSerDe<T>::deserialize_column_from_jsonb_vector(
                     return JsonbCast::report_error(jsonb_value, T);
                 } else {
                     null_map[i] = true;
+                    data[i] = {};
                     continue;
                 }
             }
@@ -1672,37 +1706,37 @@ Status DataTypeNumberSerDe<T>::from_string_strict_mode(StringRef& str, IColumn& 
 }
 
 template <PrimitiveType T>
-Status DataTypeNumberSerDe<T>::from_string_batch(const ColumnString& str, ColumnNullable& column,
+Status DataTypeNumberSerDe<T>::from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                                  const FormatOptions& options) const {
-    const auto size = str.size();
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column.get_nested_column());
     auto& vec_to = column_to.get_data();
     auto& null_map = column.get_null_map_data();
 
-    size_t current_offset = 0;
-    const ColumnString::Chars* chars = &str.get_chars();
-    const IColumn::Offsets* offsets = &str.get_offsets();
-
     CastParameters params;
     params.is_strict = false;
     for (size_t i = 0; i < size; ++i) {
-        size_t next_offset = (*offsets)[i];
-        size_t string_size = next_offset - current_offset;
-
-        StringRef str_ref(&(*chars)[current_offset], string_size);
-        null_map[i] = !try_parse_impl<T, false>(vec_to[i], str_ref, params);
-        current_offset = next_offset;
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = ColumnType::default_value();
+            null_map[i] = 1;
+            continue;
+        }
+        auto val = ColumnType::default_value();
+        const bool ok = try_parse_impl<T, false>(val, str_view.value_at(i), params);
+        vec_to[i] = ok ? val : ColumnType::default_value();
+        null_map[i] = !ok;
     }
     return Status::OK();
 }
 
 template <PrimitiveType T>
-Status DataTypeNumberSerDe<T>::from_string_strict_mode_batch(
-        const ColumnString& str, IColumn& column, const FormatOptions& options,
-        const NullMap::value_type* null_map) const {
-    const auto size = str.size();
+Status DataTypeNumberSerDe<T>::from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                             const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column);
@@ -1710,10 +1744,11 @@ Status DataTypeNumberSerDe<T>::from_string_strict_mode_batch(
     CastParameters params;
     params.is_strict = true;
     for (size_t i = 0; i < size; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            vec_to[i] = ColumnType::default_value();
             continue;
         }
-        const auto str_ref = str.get_data_at(i);
+        const auto str_ref = str_view.value_at(i);
         if (!try_parse_impl<T, true>(vec_to[i], str_ref, params)) {
             return Status::InvalidArgument("parse number fail, string: '{}'", str_ref.to_string());
         }

@@ -33,8 +33,6 @@ def http_post(String addr, String url, String data = null, String user = null, S
         def authString = user + ":" + password
         def authEncoded = Base64.getEncoder().encodeToString(authString.getBytes())
         conn.setRequestProperty('Authorization', "Basic ${authEncoded}")
-    } else {
-        conn.setRequestProperty("Authorization", "Basic cm9vdDo=")
     }
     if (data) {
         conn.doOutput = true
@@ -42,6 +40,10 @@ def http_post(String addr, String url, String data = null, String user = null, S
         writer.write(data)
         writer.flush()
         writer.close()
+    }
+    if (conn.responseCode >= 400) {
+        // The request URL can include the Meta Service token.
+        throw new IOException("HTTP ${conn.responseCode}")
     }
     return conn.content.text
 }
@@ -86,7 +88,7 @@ suite('test_overdue') {
     println("the be unique id is " + beUniqueIdList);
 
     for (unique_id : beUniqueIdList) {
-        resp = get_cluster.call(unique_id);
+        def resp = get_cluster.call(unique_id);
         for (cluster : resp) {
             if (cluster.type == "COMPUTE") {
                 drop_cluster.call(cluster.cluster_name, cluster.cluster_id);
@@ -133,20 +135,11 @@ suite('test_overdue') {
     sql """ create user ${test_user} """
     sql """ GRANT SELECT_PRIV ON *.*.* TO ${test_user}@'%'; """
 
-    // set wrarehouse to normal
+    def statusPath = "/MetaService/http/set_instance_status?token=${context.config.metaServiceToken}" +
+            "&instance_id=${URLEncoder.encode(instance_id, 'UTF-8')}"
+    // withRestoredMultiClusterState has already checked the instance is NORMAL.
     try {
-        try {
-            def alter_request = JsonOutput.toJson(new AlterRequest(instance_id: instance_id, op: "SET_NORMAL"))
-            result = this.http_post(context.config.metaServiceHttpAddress, "/MetaService/http/set_instance_status?token=greedisgood9999", alter_request, null, null)
-            def obj = new JsonSlurper().parseText(result)
-            logger.info("try to set warehouse normal, the result is {}", obj)
-            sleep(40000)
-        }
-        catch (Exception e) {
-            logger.info("the error msg is {}", e.getMessage())
-        }
-
-        // when warehouse is noraml
+        // when warehouse is normal
         result = sql """ show databases """
         logger.info("when warehouse is normal the result of sql from root is {}", result)
         def user
@@ -157,7 +150,7 @@ suite('test_overdue') {
         }
         logger.info("when warehouse is normal the result of sql from user is {}", result)
 
-        result = this.http_post(context.config.feHttpAddress, url0, stmt_json, null, null)
+        result = this.http_post(context.config.feHttpAddress, url0, stmt_json, context.config.feHttpUser, context.config.feHttpPassword)
         def obj = new JsonSlurper().parseText(result)
         logger.info("when warehouse is normal the result of http from root is {}", obj)
         assertEquals(obj.code, 0)
@@ -170,7 +163,7 @@ suite('test_overdue') {
         // when warehouse is overdue
         try {
             def alter_request = JsonOutput.toJson(new AlterRequest(instance_id: instance_id, op: "SET_OVERDUE"))
-            result = this.http_post(context.config.metaServiceHttpAddress, "/MetaService/http/set_instance_status?token=greedisgood9999", alter_request, null, null)
+            result = this.http_post(context.config.metaServiceHttpAddress, statusPath, alter_request, null, null)
             obj = new JsonSlurper().parseText(result)
             logger.info("try to set warehouse overdue, the result is {}", obj)
             sleep(40000)
@@ -188,7 +181,7 @@ suite('test_overdue') {
                 logger.info("when warehouse is overdue the exception of sql from user is {}", e.getMessage())
             }
 
-            result = this.http_post(context.config.feHttpAddress, url0, stmt_json)
+            result = this.http_post(context.config.feHttpAddress, url0, stmt_json, context.config.feHttpUser, context.config.feHttpPassword)
             obj = new JsonSlurper().parseText(result)
             logger.info("when warehouse is overdue the result of http from root is {}", obj)
             assertEquals(obj.code, 0)
@@ -199,7 +192,7 @@ suite('test_overdue') {
             assertEquals(obj.code, 1)
         } catch (Exception e) {
             def alter_request = JsonOutput.toJson(new AlterRequest(instance_id: instance_id, op: "SET_NORMAL"))
-            result = this.http_post(context.config.metaServiceHttpAddress, "/MetaService/http/set_instance_status?token=greedisgood9999", alter_request, null, null)
+            result = this.http_post(context.config.metaServiceHttpAddress, statusPath, alter_request, null, null)
             obj = new JsonSlurper().parseText(result)
             logger.info("try to set warehouse normal, the result is {}", obj)
             throw e
@@ -207,7 +200,7 @@ suite('test_overdue') {
 
         // when warehouse transforms to normal
         def alter_request = JsonOutput.toJson(new AlterRequest(instance_id: instance_id, op: "SET_NORMAL"))
-        result = this.http_post(context.config.metaServiceHttpAddress, "/MetaService/http/set_instance_status?token=greedisgood9999", alter_request, null, null)
+        result = this.http_post(context.config.metaServiceHttpAddress, statusPath, alter_request, null, null)
         obj = new JsonSlurper().parseText(result)
         logger.info("try to set warehouse normal, the result is {}", obj)
         sleep(40000)
@@ -220,7 +213,7 @@ suite('test_overdue') {
         }
         logger.info("when warehouse transforms to normal the result of sql from user is {}", result)
 
-        result = this.http_post(context.config.feHttpAddress, url0, stmt_json)
+        result = this.http_post(context.config.feHttpAddress, url0, stmt_json, context.config.feHttpUser, context.config.feHttpPassword)
         obj = new JsonSlurper().parseText(result)
         logger.info("when warehouse transforms to normal the result of http from root is {}", obj)
         assertEquals(obj.code, 0)
@@ -233,7 +226,7 @@ suite('test_overdue') {
         // test the case when op parametr is not set
         try {
             alter_request = JsonOutput.toJson(new AlterRequestWithoutOp(instance_id: instance_id))
-            result = this.http_post(context.config.metaServiceHttpAddress, "/MetaService/http/set_instance_status?token=greedisgood9999", alter_request, null, null)
+            result = this.http_post(context.config.metaServiceHttpAddress, statusPath, alter_request, null, null)
             obj = new JsonSlurper().parseText(result) 
             logger.info("the result is {}", obj)
             assertTrue(false, "it's not a vlid request")

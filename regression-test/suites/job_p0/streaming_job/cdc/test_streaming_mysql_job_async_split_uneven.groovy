@@ -48,6 +48,7 @@ suite("test_streaming_mysql_job_async_split_uneven",
         String bucket = getS3BucketName()
         String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
+        def sourceKeys
         connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
             sql """CREATE DATABASE IF NOT EXISTS ${mysqlDb}"""
             sql """DROP TABLE IF EXISTS ${mysqlDb}.${table1}"""
@@ -62,9 +63,12 @@ suite("test_streaming_mysql_job_async_split_uneven",
             for (int i = 1; i <= totalRows; i++) {
                 if (i > 1) sb.append(", ")
                 String key = "k_" + String.format("%05d", i)
-                sb.append("('${key}', 'name_${i}', ${i})")
+                // Keep the two binlog test keys unchanged and put special characters in the split boundaries.
+                String id = i <= 2 ? "'${key}'" : "CONCAT('${key}', CHAR(39, 92), '\${job_id}')"
+                sb.append("(${id}, 'name_${i}', ${i})")
             }
             sql sb.toString()
+            sourceKeys = (sql """SELECT id FROM ${mysqlDb}.${table1} ORDER BY id""").collect { it[0] }
         }
 
         sql """CREATE JOB ${jobName}
@@ -144,9 +148,13 @@ suite("test_streaming_mysql_job_async_split_uneven",
                 "MySQL uneven splitting should produce chunk_list in batches (>=3 distinct lengths)," +
                 " saw only ${lengthsSeen.toSorted()} — implies one-shot splitting"
 
-        def doneDistinct = sql """SELECT COUNT(DISTINCT id) FROM ${currentDb}.${table1}"""
-        assert doneDistinct.get(0).get(0) == totalRows :
-                "DISTINCT pk count ${doneDistinct.get(0).get(0)} != ${totalRows} — chunks may have re-cut"
+        def targetKeys = (sql """SELECT id FROM ${currentDb}.${table1} ORDER BY id""").collect { it[0] }
+        assert targetKeys == sourceKeys
+
+        def chunks = parseJson((sql """SELECT CAST(chunk_list AS STRING)
+                FROM internal.__internal_schema.streaming_job_meta WHERE job_id='${jobId}'""")[0][0])
+        def boundaries = chunks.drop(1).collect { it.splitStart[0] }
+        assert !boundaries.isEmpty() && sourceKeys.containsAll(boundaries)
 
         def loadStat0 = parseJson(sql("""
             select loadStatistic from jobs("type"="insert") where Name='${jobName}'

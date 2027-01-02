@@ -30,11 +30,13 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -47,6 +49,7 @@
 #include "common/metrics/metrics.h"
 #include "common/status.h"
 #include "common/utils.h"
+#include "cpp/sync_point.h"
 #include "io/fs/stream_load_pipe.h"
 #include "load/group_commit/group_commit_mgr.h"
 #include "load/load_path_mgr.h"
@@ -66,6 +69,7 @@
 #include "storage/storage_engine.h"
 #include "util/byte_buffer.h"
 #include "util/client_cache.h"
+#include "util/debug_points.h"
 #include "util/load_util.h"
 #include "util/string_util.h"
 #include "util/thrift_rpc_helper.h"
@@ -125,8 +129,9 @@ void StreamLoadAction::handle(HttpRequest* req) {
 
     // status already set to fail
     if (ctx->status.ok()) {
-        ctx->status = _handle(ctx, req);
-        if (!ctx->status.ok() && !ctx->status.is<PUBLISH_TIMEOUT>()) {
+        // finish() can trigger the completion callback before _handle returns OK.
+        ctx->status.update(_handle(ctx, req));
+        if (!ctx->status.ok() && !ctx->status.status().is<PUBLISH_TIMEOUT>()) {
             _send_reply(ctx, req);
         }
     }
@@ -154,19 +159,19 @@ Status StreamLoadAction::_handle(std::shared_ptr<StreamLoadContext> ctx, HttpReq
 }
 
 void StreamLoadAction::_on_finish(std::shared_ptr<StreamLoadContext> ctx, HttpRequest* req) {
-    ctx->status = ctx->load_status_future.get();
+    ctx->status.update(ctx->load_status_future.get());
     if (ctx->status.ok()) {
         if (ctx->group_commit) {
             LOG(INFO) << "skip commit because this is group commit, pipe_id="
                       << ctx->id.to_string();
         } else if (ctx->two_phase_commit) {
             int64_t pre_commit_start_time = MonotonicNanos();
-            ctx->status = _exec_env->stream_load_executor()->pre_commit_txn(ctx.get());
+            ctx->status.update(_exec_env->stream_load_executor()->pre_commit_txn(ctx.get()));
             ctx->pre_commit_txn_cost_nanos = MonotonicNanos() - pre_commit_start_time;
         } else {
             // If put file success we need commit this load
             int64_t commit_and_publish_start_time = MonotonicNanos();
-            ctx->status = _exec_env->stream_load_executor()->commit_txn(ctx.get());
+            ctx->status.update(_exec_env->stream_load_executor()->commit_txn(ctx.get()));
             ctx->commit_and_publish_txn_cost_nanos =
                     MonotonicNanos() - commit_and_publish_start_time;
             g_stream_load_commit_and_publish_latency_ms
@@ -193,15 +198,15 @@ void StreamLoadAction::_send_reply(std::shared_ptr<StreamLoadContext> ctx, HttpR
     ctx->_can_send_reply_cv.notify_all();
     ctx->load_cost_millis = UnixMillis() - ctx->start_millis;
 
-    if (!ctx->status.ok() && !ctx->status.is<PUBLISH_TIMEOUT>()) {
+    if (!ctx->status.ok() && !ctx->status.status().is<PUBLISH_TIMEOUT>()) {
         LOG(WARNING) << "handle streaming load failed, id=" << ctx->id
-                     << ", errmsg=" << ctx->status;
+                     << ", errmsg=" << ctx->status.status();
         if (ctx->need_rollback) {
             _exec_env->stream_load_executor()->rollback_txn(ctx.get());
             ctx->need_rollback = false;
         }
         if (ctx->body_sink != nullptr) {
-            ctx->body_sink->cancel(ctx->status.to_string());
+            ctx->body_sink->cancel(ctx->status.status().to_string());
         }
     }
 
@@ -283,7 +288,7 @@ int StreamLoadAction::on_header(HttpRequest* req) {
         LOG(INFO) << "finished to handle HTTP header, " << ctx->brief();
     }
     if (!st.ok()) {
-        ctx->status = std::move(st);
+        ctx->status.update(st);
         {
             std::unique_lock<std::mutex> lock1(ctx->_send_reply_lock);
             ctx->_can_send_reply = true;
@@ -419,7 +424,7 @@ void StreamLoadAction::on_chunk_data(HttpRequest* req) {
         ByteBufferPtr bb;
         Status st = ByteBuffer::allocate(128 * 1024, &bb);
         if (!st.ok()) {
-            ctx->status = st;
+            ctx->status.update(st);
             return;
         }
         auto remove_bytes = evbuffer_remove(evbuf, bb->ptr, bb->capacity);
@@ -428,7 +433,7 @@ void StreamLoadAction::on_chunk_data(HttpRequest* req) {
         st = ctx->body_sink->append(bb);
         if (!st.ok()) {
             LOG(WARNING) << "append body content failed. errmsg=" << st << ", " << ctx->brief();
-            ctx->status = st;
+            ctx->status.update(st);
             return;
         }
         ctx->receive_bytes += remove_bytes;
@@ -456,6 +461,26 @@ void StreamLoadAction::free_handler_ctx(std::shared_ptr<void> param) {
     // remove stream load context from stream load manager and the resource will be released
     ctx->exec_env()->new_load_stream_mgr()->remove(ctx->id);
     streaming_load_current_processing->increment(-1);
+}
+
+TNetworkAddress StreamLoadAction::_select_group_commit_planner(
+        const TNetworkAddress& master) const {
+    const auto mode = config::get_group_commit_stream_load_plan_mode();
+    if (mode == config::GroupCommitPlanMode::MASTER) {
+        return master;
+    }
+    const bool non_master_only = mode == config::GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN;
+    auto fes = _exec_env->get_frontends();
+    std::erase_if(fes, [&](const TFrontendInfo& fe) {
+        return fe.process_uuid == 0 || fe.coordinator_address.port <= 0 ||
+               (non_master_only && fe.coordinator_address == master);
+    });
+    if (fes.empty()) {
+        return master;
+    }
+    // get_frontends() snapshots the address-ordered map. Share the cursor across requests on this BE.
+    static std::atomic<uint64_t> next {0};
+    return fes[next.fetch_add(1, std::memory_order_relaxed) % fes.size()].coordinator_address;
 }
 
 Status StreamLoadAction::_process_put(HttpRequest* http_req,
@@ -494,7 +519,9 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req,
         RETURN_IF_ERROR(file_sink->open());
         request.__isset.path = true;
         request.fileType = TFileType::FILE_LOCAL;
-        request.__set_file_size(ctx->body_bytes);
+        // Chunked uploads have no final length while planning. Both the file and scan range
+        // must remain unknown until the seekable reader opens the completed local spool.
+        request.__set_file_size(ctx->is_chunked_transfer ? -1 : ctx->body_bytes);
         ctx->body_sink = file_sink;
         ctx->data_saved_path = request.path;
     }
@@ -820,13 +847,20 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req,
         }
     }
 
+    TEST_SYNC_POINT_CALLBACK("StreamLoadAction::_process_put::request", &request);
 #ifndef BE_TEST
     // plan this load
-    TNetworkAddress master_addr = _exec_env->cluster_info()->master_fe_addr;
     int64_t stream_load_put_start_time = MonotonicNanos();
+    const auto master = _exec_env->cluster_info()->master_fe_addr;
+    const auto planner = ctx->group_commit ? _select_group_commit_planner(master) : master;
+    DBUG_EXECUTE_IF("StreamLoadAction.require_direct_group_commit_plan", {
+        if (ctx->group_commit && planner == master) {
+            return Status::InternalError(
+                    "Expected direct group commit planning on a non-master FE");
+        }
+    });
     RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
-            master_addr.hostname, master_addr.port,
-            [&request, ctx](FrontendServiceConnection& client) {
+            planner.hostname, planner.port, [&request, ctx](FrontendServiceConnection& client) {
                 client->streamLoadPut(ctx->put_result, request);
             }));
     ctx->stream_load_put_cost_nanos = MonotonicNanos() - stream_load_put_start_time;
@@ -1004,7 +1038,7 @@ Status StreamLoadAction::_handle_group_commit(HttpRequest* req,
         ctx->group_commit = false;
     } else {
         if (!group_commit_header.empty()) {
-            ctx->group_commit_mode = group_commit_header;
+            ctx->group_commit_mode = to_lower(group_commit_header);
             ctx->group_commit = true;
         } else {
             // use table property to decide group commit or not

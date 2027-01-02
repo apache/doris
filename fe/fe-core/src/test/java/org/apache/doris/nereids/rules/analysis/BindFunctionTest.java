@@ -27,6 +27,8 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
@@ -140,6 +142,56 @@ public class BindFunctionTest extends TestWithFeService implements MemoPatternMa
     }
 
     @Test
+    void testArraySortLambdaAcceptsUuid() {
+        String array = "ARRAY(CAST('00000000-0000-0000-0000-000000000002' AS UUID),"
+                + " CAST('00000000-0000-0000-0000-000000000001' AS UUID))";
+        for (String sql : List.of(
+                "SELECT array_sort(" + array + ")",
+                "SELECT array_sortby(x -> x, " + array + ")",
+                "SELECT array_sort((a, b) -> CASE WHEN a < b THEN -1 WHEN a > b THEN 1 ELSE 0 END, "
+                        + array + ")")) {
+            Plan plan = PlanChecker.from(connectContext).analyze(sql).getPlan();
+            Assertions.assertEquals(ArrayType.of(UuidType.INSTANCE), plan.getOutput().get(0).getDataType(), sql);
+        }
+    }
+
+    @Test
+    void testRejectNonScalarFunctionsInLambda() {
+        assertLambdaRejected("Window functions are not supported in lambda expressions",
+                "SELECT array_map(x -> sum(x) OVER (), arr2) FROM t_arr",
+                "SELECT array_filter(x -> row_number() OVER (ORDER BY x) > 0, arr2) FROM t_arr",
+                "SELECT array_sort((x, y) -> row_number() OVER (ORDER BY x) - y, arr2) FROM t_arr");
+        assertLambdaRejected("Aggregate functions are not supported in lambda expressions",
+                "SELECT array_map(x -> abs(sum(x)), arr2) FROM t_arr",
+                "SELECT array_exists(x -> count(*) > 0, arr2) FROM t_arr",
+                "SELECT array_filter(x -> FALSE AND sum(x) > 0, arr2) FROM t_arr",
+                "SELECT array_map(x -> max(id), arr2) FROM t_arr",
+                "SELECT array_map(x -> array_map(y -> y + sum(x), [1]), arr2) FROM t_arr",
+                "SELECT array_map(x -> array_map(y -> y, array_agg(x)), arr2) FROM t_arr");
+        assertLambdaRejected("Aggregate functions are not supported in lambda expressions",
+                "SELECT map_filter((k, v) -> sum(v) > k, map(1, 2))");
+        assertLambdaRejected("Function unnest is not supported in lambda expressions",
+                "SELECT array_map(x -> unnest([1, 2]), arr2) FROM t_arr");
+        assertLambdaRejected("Function Grouping is not supported in lambda expressions",
+                "SELECT array_map(x -> grouping(x), arr2) FROM t_arr");
+    }
+
+    private void assertLambdaRejected(String message, String... sqls) {
+        for (String sql : sqls) {
+            AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                    () -> PlanChecker.from(connectContext).analyze(sql), sql);
+            Assertions.assertEquals(message, exception.getMessage(), sql);
+        }
+    }
+
+    @Test
+    void testNonScalarInputsOutsideLambdaBody() {
+        PlanChecker.from(connectContext).analyze("SELECT array_map(x -> abs(x), array_agg(col2)) FROM t1").rewrite();
+        PlanChecker.from(connectContext).analyze(
+                "SELECT array_map(x -> x + 1, array_agg(col2) OVER ()) FROM t1").rewrite();
+    }
+
+    @Test
     void testArraySortComparatorMustReturnInteger() {
         // The comparator returns -1, 0 or 1 for less than, equal to or greater than.
         String sql = "SELECT array_sort((x, y) -> x < y, arr2) FROM t_arr";
@@ -150,6 +202,74 @@ public class BindFunctionTest extends TestWithFeService implements MemoPatternMa
 
         // Any integer type passes analysis. BE checks that the value is -1, 0 or 1.
         PlanChecker.from(connectContext).analyze("SELECT array_sort((x, y) -> x - y, arr2) FROM t_arr");
+    }
+
+    @Test
+    void testRejectDependentSubqueriesInLambda() {
+        List<String> correlated = ImmutableList.of(
+                "SELECT array_map(x -> (SELECT x), arr2) FROM t_arr",
+                "SELECT array_exists(x -> EXISTS (SELECT 1 FROM t1 WHERE col2 = x), arr2) FROM t_arr",
+                "SELECT array_exists(x -> NOT EXISTS (SELECT 1 FROM t1 WHERE col2 = x), arr2) FROM t_arr",
+                "SELECT array_exists(x -> EXISTS (SELECT count(*) FROM t1 WHERE col2 = x), arr2) FROM t_arr",
+                "SELECT array_map(x -> (SELECT max(col2) FROM t1 WHERE col2 = x), arr2) FROM t_arr",
+                "SELECT array_map(x -> (SELECT max(col2) FROM t1 WHERE col2 > t_arr.id), arr2) FROM t_arr",
+                "SELECT array_map(x -> array_map(y -> (SELECT x), [1]), [1])",
+                "SELECT array_filter(x -> 1 IN (SELECT x), [1, 2])",
+                "SELECT array_sort((x, y) -> (SELECT x - y), [1, 2])",
+                "SELECT map_filter((k, v) -> EXISTS (SELECT 1 WHERE k = v), map(1, 2))"
+        );
+        for (String sql : correlated) {
+            AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                    () -> PlanChecker.from(connectContext).analyze(sql), sql);
+            Assertions.assertEquals("Correlated subqueries are not supported in lambda expressions",
+                    exception.getMessage(), sql);
+        }
+
+        List<String> dependentIn = ImmutableList.of(
+                "SELECT array_exists(x -> x IN (SELECT col2 FROM t1), arr2) FROM t_arr",
+                "SELECT array_exists(x -> x NOT IN (SELECT col2 FROM t1), arr2) FROM t_arr",
+                "SELECT array_filter(x -> abs(x) IN (SELECT col2 FROM t1), [1, 2])",
+                "SELECT array_map(x -> array_map(y -> x IN (SELECT 1), [1]), [1])",
+                "SELECT * FROM t_arr WHERE array_exists(x -> x IN (SELECT col2 FROM t1), arr2)"
+        );
+        for (String sql : dependentIn) {
+            AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                    () -> PlanChecker.from(connectContext).analyze(sql), sql);
+            Assertions.assertEquals("IN subqueries cannot compare lambda arguments", exception.getMessage(), sql);
+        }
+    }
+
+    @Test
+    void testIndependentSubqueriesInLambda() {
+        List<String> sqls = ImmutableList.of(
+                "SELECT array_map(x -> (SELECT 1), [1, 2])",
+                "SELECT array_exists(x -> EXISTS (SELECT 1 FROM t1), arr2) FROM t_arr",
+                "SELECT array_exists(x -> EXISTS (SELECT count(*) FROM t1), arr2) FROM t_arr",
+                "SELECT array_map(x -> x + (SELECT max(col2) FROM t1), arr2) FROM t_arr",
+                "SELECT array_map(x -> (SELECT x FROM (SELECT 3 AS x) t), [1, 2])",
+                "SELECT array_filter(x -> 1 IN (SELECT 1), [1, 2])",
+                "SELECT array_map(x -> if(false, (SELECT 1), x), [1, 2])",
+                "SELECT array_map(x -> array_map(y -> y + (SELECT 1), [1]), [1])",
+                "SELECT array_map(x -> array_map(y -> y, (SELECT [1])), [1])",
+                "SELECT map_filter((k, v) -> EXISTS (SELECT 1), map(1, 2))",
+                "SELECT array_sort((x, y) -> (SELECT 1), [1, 2])"
+        );
+        for (String sql : sqls) {
+            PlanChecker.from(connectContext).analyze(sql).rewrite();
+        }
+    }
+
+    @Test
+    void testSubqueriesOutsideLambdaBody() {
+        List<String> sqls = ImmutableList.of(
+                "SELECT array_map(x -> x + 1, (SELECT array_agg(col2) FROM t1))",
+                "SELECT array_filter(x -> x IN (1, 2), (SELECT array_agg(col2) FROM t1))",
+                "SELECT (SELECT array_map(x -> x + 1, [1, 2]))",
+                "SELECT array_map(x -> array_map(y -> x + y, [1]), [1])"
+        );
+        for (String sql : sqls) {
+            PlanChecker.from(connectContext).analyze(sql).rewrite();
+        }
     }
 
     private static Lambda innermostLambda(Plan plan) {

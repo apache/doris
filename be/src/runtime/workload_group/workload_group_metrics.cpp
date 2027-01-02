@@ -22,6 +22,7 @@
 #include "io/fs/local_file_reader.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_management/io_throttle.h"
+#include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
 #include "util/time.h"
 

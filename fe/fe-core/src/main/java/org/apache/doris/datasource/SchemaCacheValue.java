@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -35,6 +36,11 @@ public class SchemaCacheValue {
 
     public SchemaCacheValue(List<Column> schema) {
         this.schema = schema;
+    }
+
+    /** A mixed catalog can discover the owning connector's schema TTL only after loading a table. */
+    public OptionalLong schemaCacheTtlSecondOverride() {
+        return OptionalLong.empty();
     }
 
     public List<Column> getSchema() {

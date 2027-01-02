@@ -31,10 +31,10 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        return static_cast_no_overflow<FromDataType, ToDataType>(
-                state, source_column, target_column, input_rows_count, parent_null_map);
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        return static_cast_no_overflow<FromDataType, ToDataType>(state, source_column,
+                                                                 target_column, input_rows_count);
     }
 };
 
@@ -44,17 +44,20 @@ template <CastModeType CastMode, typename FromDataType, typename ToDataType>
 class CastToImpl<CastMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* /*state*/, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        const NullMap::value_type* null_map = nullptr;
+        const IColumn& unwrapped_col = peel_nullable(*source_column.column, 0, &null_map);
         const ColumnWithTypeAndName& named_from = source_column;
         const auto* col_from =
-                check_and_get_column<typename FromDataType::ColumnType>(named_from.column.get());
+                check_and_get_column<typename FromDataType::ColumnType>(&unwrapped_col);
         if (!col_from) {
             return Status::InternalError(fmt::format("Column type mismatch: expected {}, got {}",
                                                      type_to_string(FromDataType::PType),
-                                                     named_from.column->get_name()));
+                                                     unwrapped_col.get_name()));
         }
-        const auto& from_decimal_type = assert_cast<const FromDataType&>(*named_from.type);
+        const auto from_type = remove_nullable(named_from.type);
+        const auto& from_decimal_type = assert_cast<const FromDataType&>(*from_type);
         UInt32 from_scale = from_decimal_type.get_scale();
 
         auto col_to = ToDataType::ColumnType::create(input_rows_count);
@@ -67,7 +70,8 @@ public:
         params.is_strict = (CastMode == CastModeType::StrictMode);
         size_t size = vec_from.size();
         for (size_t i = 0; i < size; ++i) {
-            if (parent_null_map != nullptr && parent_null_map[i] != 0) {
+            if (null_map != nullptr && null_map[i] != 0) {
+                vec_to_data[i] = ToDataType::ColumnType::default_value();
                 continue;
             }
             CastToFloat::from_decimal(vec_from_data[i], from_scale, vec_to_data[i], params);
@@ -88,10 +92,10 @@ template <typename FromDataType, typename ToDataType>
 class CastToImpl<CastModeType::NonStrictMode, FromDataType, ToDataType> : public CastToBase {
 public:
     Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                        ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                        const NullMap::value_type* parent_null_map = nullptr) const override {
-        return static_cast_no_overflow<FromDataType, ToDataType>(
-                state, source_column, target_column, input_rows_count, parent_null_map);
+                        ColumnWithTypeAndName& target_column,
+                        size_t input_rows_count) const override {
+        return static_cast_no_overflow<FromDataType, ToDataType>(state, source_column,
+                                                                 target_column, input_rows_count);
     }
 };
 } // namespace doris

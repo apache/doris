@@ -24,12 +24,14 @@
 #include <arrow/ipc/api.h>
 #include <arrow/util/compression.h>
 #include <gtest/gtest.h>
+#include <parquet/api/writer.h>
 #include <parquet/arrow/writer.h>
 #include <unistd.h>
 
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
@@ -54,7 +56,9 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "format/arrow/arrow_block_convertor.h"
 #include "format/arrow/arrow_row_batch.h"
+#include "format_v2/arrow/arrow_stream_reader.h"
 #include "format_v2/schema_reader.h"
+#include "io/file_factory.h"
 #include "io/fs/kafka_consumer_pipe.h"
 #include "load/delta_writer/push_handler.h"
 #include "load/stream_load/new_load_stream_mgr.h"
@@ -85,6 +89,7 @@ struct SourceReader {
     bool missing_first = false;
     bool omit_first_column = false;
     bool eof_with_rows = false;
+    std::optional<bool> last_track_missing_fields;
     int opens = 0;
     int closes = 0;
 };
@@ -110,6 +115,7 @@ public:
     Status open(std::shared_ptr<FileScanRequest> request) override {
         EXPECT_TRUE(request->reject_invalid_rows);
         EXPECT_TRUE(request->conjuncts.empty());
+        _source.last_track_missing_fields = request->track_missing_fields;
         ++_source.opens;
         return FileReader::open(std::move(request));
     }
@@ -187,6 +193,8 @@ private:
 
 class LoadReaderTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"load_reader_test"};
+
     void SetUp() override {
         TTupleDescriptor tuple;
         tuple.__set_id(0);
@@ -350,6 +358,43 @@ protected:
         params.required_slots.push_back(required);
         params.__set_num_of_columns_from_file(2);
     }
+    void add_second_int_destination_column(bool nullable) {
+        add_anchor_source_column();
+        const DataTypePtr type = nullable ? make_nullable(std::make_shared<DataTypeInt32>())
+                                          : DataTypePtr(std::make_shared<DataTypeInt32>());
+        TSlotDescriptor slot;
+        slot.__set_id(22);
+        slot.__set_parent(1);
+        slot.__set_slotType(scalar_type(type));
+        slot.__set_columnPos(1);
+        slot.__set_slotIdx(1);
+        slot.__set_byteOffset(0);
+        slot.__set_nullIndicatorByte(0);
+        slot.__set_nullIndicatorBit(nullable ? 1 : -1);
+        slot.__set_isMaterialized(true);
+        slot.__set_colName("second");
+        second_destination_slot = std::make_unique<SlotDescriptor>(slot);
+        destination->add_slot(second_destination_slot.get());
+
+        TExprNode cast;
+        cast.__set_node_type(TExprNodeType::CAST_EXPR);
+        cast.__set_type(scalar_type(make_nullable(std::make_shared<DataTypeInt32>())));
+        cast.__set_is_nullable(true);
+        cast.__set_num_children(1);
+        TExprNode ref_node;
+        ref_node.__set_node_type(TExprNodeType::SLOT_REF);
+        ref_node.__set_type(scalar_type(anchor_slot->type()));
+        ref_node.__set_num_children(0);
+        ref_node.__set_is_nullable(true);
+        TSlotRef ref;
+        ref.__set_slot_id(12);
+        ref.__set_tuple_id(0);
+        ref_node.__set_slot_ref(ref);
+        TExpr expr;
+        expr.__set_nodes({cast, ref_node});
+        params.expr_of_dest_slot.emplace(22, std::move(expr));
+        params.dest_sid_to_src_sid_without_trans.emplace(22, 12);
+    }
     void TearDown() override {
         if (!input_path.empty()) {
             std::filesystem::remove(input_path);
@@ -360,6 +405,7 @@ protected:
     TSlotDescriptor source_definition, bitmap_definition, anchor_definition;
     std::unique_ptr<SlotDescriptor> anchor_slot;
     std::unique_ptr<SlotDescriptor> source_bitmap, destination_bitmap, destination_sequence;
+    std::unique_ptr<SlotDescriptor> second_destination_slot;
     RuntimeState state;
     RuntimeProfile profile {"load"};
     std::shared_ptr<io::IOContext> io = std::make_shared<io::IOContext>();
@@ -780,7 +826,7 @@ protected:
     void check_count_state(bool variable_binary, int width = 8) {
         set_column_type(make_nullable(std::make_shared<DataTypeAggState>(
                 DataTypes {std::make_shared<DataTypeInt32>()}, false, "count",
-                BeExecVersionManager::get_newest_version())));
+                BeExecVersionManager::get_newest_version(), std::make_shared<DataTypeInt64>())));
         std::unique_ptr<arrow::ArrayBuilder> builder;
         const auto wire_type = variable_binary ? arrow::binary() : arrow::fixed_size_binary(width);
         ASSERT_TRUE(arrow::MakeBuilder(arrow::default_memory_pool(), wire_type, &builder).ok());
@@ -1258,6 +1304,43 @@ TEST_F(LoadArrowPipeTest, Date64RetainsDorisRangeValidation) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST_F(LoadArrowPipeTest, RejectsInvalidDate64InNullList) {
+    set_column_type(make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeDateV2>()))));
+
+    // Full Arrow validation checks the DATE64 child before Doris masks the NULL list.
+    arrow::Date64Builder dates;
+    ASSERT_TRUE(dates.AppendValues({1, 86400000}).ok());
+    auto values = dates.Finish();
+    ASSERT_TRUE(values.ok());
+    arrow::Int32Builder offsets;
+    ASSERT_TRUE(offsets.AppendValues({0, 1, 2}).ok());
+    auto positions = offsets.Finish();
+    ASSERT_TRUE(positions.ok());
+    arrow::BooleanBuilder validity;
+    ASSERT_TRUE(validity.AppendValues(std::vector<bool> {false, true}).ok());
+    auto valid = validity.Finish();
+    ASSERT_TRUE(valid.ok());
+    auto lists = arrow::ListArray::FromArrays(**positions, **values, arrow::default_memory_pool(),
+                                              (*valid)->data()->buffers[1], 1);
+    ASSERT_TRUE(lists.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", (*lists)->type())}), 2, {*lists}));
+    ASSERT_TRUE(_pipe->finish().ok());
+
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("does not represent a whole number of days"),
+              std::string::npos)
+            << status;
+    EXPECT_EQ(output.rows(), 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(LoadArrowPipeTest, UInt32Ipv4PreservesTheUnsignedAddressBits) {
     set_column_type(make_nullable(std::make_shared<DataTypeIPv4>()));
     arrow::UInt32Builder builder;
@@ -1278,6 +1361,58 @@ TEST_F(LoadArrowPipeTest, UInt32Ipv4PreservesTheUnsignedAddressBits) {
     EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), "127.255.255.255");
     EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 1), "128.0.0.0");
     EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 2), "255.255.255.255");
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, ProjectsSecondStructChildFromIpcBeforeReturningBlock) {
+    auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    set_column_type(make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number, number},
+                                                                   Strings {"ignored", "kept"})));
+    arrow::Int32Builder ignored;
+    arrow::Int32Builder kept;
+    arrow::BooleanBuilder validity;
+    ASSERT_TRUE(ignored.AppendValues({11, 12}).ok());
+    ASSERT_TRUE(kept.AppendValues({21, 22}).ok());
+    ASSERT_TRUE(validity.AppendValues(std::vector<bool> {false, true}).ok());
+    auto valid = validity.Finish().ValueOrDie();
+    auto structs =
+            arrow::StructArray::Make({ignored.Finish().ValueOrDie(), kept.Finish().ValueOrDie()},
+                                     arrow::FieldVector {arrow::field("ignored", arrow::int32()),
+                                                         arrow::field("kept", arrow::int32())},
+                                     valid->data()->buffers[1], 1);
+    ASSERT_TRUE(structs.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", (*structs)->type())}), 2, {*structs}));
+    ASSERT_TRUE(_pipe->finish().ok());
+
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_STREAM;
+    auto description = std::make_unique<io::FileDescription>();
+    arrow_stream::ArrowStreamReader reader(properties, description, io, &profile,
+                                           {source_slot.get()}, _context->id.to_thrift());
+    ASSERT_TRUE(reader.init(&state).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto projection = LocalColumnIndex::partial_local(0);
+    projection.children.push_back(LocalColumnIndex::local(1));
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(projection).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+    Block block;
+    block.insert(
+            {make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"kept"})),
+             "raw_value"});
+    size_t rows = 0;
+    bool eof = false;
+    auto status = reader.get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 2);
+    const auto& parent = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    EXPECT_TRUE(parent.is_null_at(0));
+    EXPECT_FALSE(parent.is_null_at(1));
+    const auto& fields = assert_cast<const ColumnStruct&>(parent.get_nested_column());
+    ASSERT_EQ(fields.tuple_size(), 1);
+    EXPECT_EQ(
+            assert_cast<const ColumnNullable&>(fields.get_column(0)).get_nested_column().get_int(1),
+            22);
     ASSERT_TRUE(reader.close().ok());
 }
 
@@ -1643,6 +1778,75 @@ arrow::Status write_push_parquet(const std::string& path, bool numeric) {
     ARROW_RETURN_NOT_OK(
             ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 3));
     return output->Close();
+}
+
+void write_broker_parquet_wkb(const std::string& path, bool annotated, const std::string& wkb) {
+    auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    auto field = ::parquet::schema::PrimitiveNode::Make(
+            "raw_value", ::parquet::Repetition::OPTIONAL,
+            annotated ? ::parquet::LogicalType::Geometry("OGC:CRS84")
+                      : ::parquet::LogicalType::None(),
+            ::parquet::Type::BYTE_ARRAY);
+    auto schema =
+            ::parquet::schema::GroupNode::Make("schema", ::parquet::Repetition::REQUIRED, {field});
+    auto writer = ::parquet::ParquetFileWriter::Open(
+            out, std::static_pointer_cast<::parquet::schema::GroupNode>(schema));
+    auto* group = writer->AppendRowGroup();
+    auto* column = static_cast<::parquet::ByteArrayWriter*>(group->NextColumn());
+    const int16_t levels[] = {1, 0};
+    const ::parquet::ByteArray value(wkb);
+    ASSERT_EQ(column->WriteBatch(2, levels, nullptr, &value), 1);
+    column->Close();
+    group->Close();
+    writer->Close();
+    ASSERT_TRUE(out->Close().ok());
+}
+
+void expect_broker_parquet_wkb(LoadTableReader& reader, const TupleDescriptor& destination,
+                               const std::string& path, const std::string& wkb) {
+    SplitReadOptions split;
+    split.current_split_format = FileFormat::PARQUET;
+    split.current_range.__set_path(path);
+    split.current_range.__set_start_offset(0);
+    split.current_range.__set_size(std::filesystem::file_size(path));
+    split.current_range.__set_file_size(split.current_range.size);
+    split.current_range.__set_file_type(TFileType::FILE_LOCAL);
+    split.current_range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block output(destination.slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 2);
+    const auto& column = *output.get_by_position(0).column;
+    EXPECT_EQ(column.get_data_at(0), StringRef(wkb));
+    EXPECT_TRUE(column.is_null_at(1));
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    EXPECT_TRUE(eos);
+}
+
+TEST_F(LoadReaderTest, BrokerParquetLoadKeepsSpatialAnnotationsAsBytes) {
+    // ISO WKB TRIANGLE ((0 0, 1 0, 0 1, 0 0)) is outside the native spatial subset.
+    const std::string wkb(
+            "\x01\x11\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            77);
+    doris::test::ScopedTempDirectory temp("broker_parquet_wkb");
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(init(reader, FileFormat::PARQUET).ok());
+    for (const bool annotated : {false, true}) {
+        SCOPED_TRACE(annotated);
+        const auto path =
+                (temp.path() / (annotated ? "annotated.parquet" : "raw.parquet")).string();
+        ASSERT_NO_FATAL_FAILURE(write_broker_parquet_wkb(path, annotated, wkb));
+        expect_broker_parquet_wkb(reader, *destination, path, wkb);
+    }
+    EXPECT_TRUE(reader.close().ok());
 }
 
 TEST_F(LoadReaderTest, PushLoadsUseSourceConversionsAcrossParquetRanges) {
@@ -2067,7 +2271,8 @@ TEST_F(LoadReaderTest, MissingDefaultDoesNotReplaceExplicitNull) {
     expression.__set_nodes({literal});
     params.__set_default_value_of_src_slot({{10, expression}});
     auto child = std::make_unique<SourceReader>();
-    child->missing_first = true;
+    auto* input = child.get();
+    input->missing_first = true;
     TestLoadTableReader reader(std::move(child), source.get(), destination.get());
     const auto init_status = init(reader);
     ASSERT_TRUE(init_status.ok()) << init_status;
@@ -2075,6 +2280,8 @@ TEST_F(LoadReaderTest, MissingDefaultDoesNotReplaceExplicitNull) {
     Block output(destination->slots(), 0);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    EXPECT_EQ(input->opens, 1);
+    EXPECT_EQ(input->last_track_missing_fields, std::optional<bool>(true));
     ASSERT_EQ(output.rows(), 2);
     EXPECT_EQ(output.get_by_position(0).column->get_data_at(0).to_string(), "fallback");
     EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
@@ -2133,7 +2340,8 @@ TEST_F(LoadReaderTest, FullyRejectedBatchIsNotEofAndNextSplitStillReads) {
 TEST_F(LoadReaderTest, FlexibleUpdatePreservesOmittedValueAndSequenceMarks) {
     add_partial_update_columns(false);
     auto child = std::make_unique<SourceReader>();
-    child->missing_first = true;
+    auto* input = child.get();
+    input->missing_first = true;
     TestLoadTableReader reader(std::move(child), source.get(), destination.get());
     const auto init_status = init(reader);
     ASSERT_TRUE(init_status.ok()) << init_status;
@@ -2142,6 +2350,8 @@ TEST_F(LoadReaderTest, FlexibleUpdatePreservesOmittedValueAndSequenceMarks) {
     bool eos = false;
     auto status = reader.get_block(&output, &eos);
     ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(input->opens, 1);
+    EXPECT_EQ(input->last_track_missing_fields, std::optional<bool>(true));
     ASSERT_EQ(output.rows(), 2);
     const auto& nullable = assert_cast<const ColumnNullable&>(*output.get_by_position(1).column);
     const auto& bitmaps = assert_cast<const ColumnBitmap&>(nullable.get_nested_column()).get_data();
@@ -2186,8 +2396,7 @@ TEST_F(LoadReaderTest, NativeReadersPreserveValidRowsAroundMalformedRecords) {
         SCOPED_TRACE(json ? "JSON" : "CSV");
         params.__set_format_type(json ? TFileFormatType::FORMAT_JSON
                                       : TFileFormatType::FORMAT_CSV_PLAIN);
-        input_path = std::filesystem::temp_directory_path() /
-                     ("v2_load_reader_" + std::to_string(getpid()));
+        input_path = scoped_temp_dir_.path() / "input";
         {
             std::ofstream file(input_path);
             file << (json ? "{\"raw_value\":1}\n{\"raw_value\":\"bad\"}\nnot-json\n"
@@ -2257,8 +2466,7 @@ TEST_F(LoadReaderTest, NativeJsonMissingFieldUsesDefaultButExplicitNullDoesNot) 
     TExpr expression;
     expression.__set_nodes({literal});
     params.__set_default_value_of_src_slot({{10, expression}});
-    input_path = std::filesystem::temp_directory_path() /
-                 ("v2_load_defaults_" + std::to_string(getpid()));
+    input_path = scoped_temp_dir_.path() / "input";
     {
         std::ofstream file(input_path);
         file << "{\"anchor\":\"a\"}\n{\"anchor\":\"b\",\"raw_value\":null}\n";
@@ -2284,6 +2492,186 @@ TEST_F(LoadReaderTest, NativeJsonMissingFieldUsesDefaultButExplicitNullDoesNot) 
     EXPECT_EQ(output.get_by_position(0).column->get_data_at(0).to_string(), "fallback");
     EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
     EXPECT_EQ(io->load_filtered_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadReaderTest, StrictCastAllNullNullableSourceSkipsRowRejection) {
+    cast_destination_to_int();
+    params.__set_strict_mode(true);
+    auto input = std::make_unique<SourceReader>();
+    input->all_null = true;
+    TestLoadTableReader reader(std::move(input), source.get(), destination.get());
+    const auto init_status = init(reader);
+    ASSERT_TRUE(init_status.ok()) << init_status;
+    ASSERT_TRUE(reader.prepare_split({}).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    auto status = reader.get_block(&output, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_FALSE(eos);
+    ASSERT_EQ(output.rows(), 2);
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(0));
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
+    EXPECT_EQ(io->load_filtered_rows, 0);
+    EXPECT_EQ(io->load_unselected_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadReaderTest, NullLiteralDefaultSkipsSourceDefaultsAndMissingTracking) {
+    TExprNode null_node;
+    null_node.__set_node_type(TExprNodeType::NULL_LITERAL);
+    null_node.__set_type(scalar_type(source_slot->type()));
+    null_node.__set_num_children(0);
+    null_node.__set_is_nullable(true);
+    TExpr null_expr;
+    null_expr.__set_nodes({null_node});
+    params.__set_default_value_of_src_slot({{10, null_expr}});
+
+    auto child = std::make_unique<SourceReader>();
+    auto* input = child.get();
+    input->all_null = true;
+    input->missing_first = true;
+    TestLoadTableReader reader(std::move(child), source.get(), destination.get());
+    ASSERT_TRUE(init(reader).ok());
+    ASSERT_TRUE(reader.prepare_split({}).ok());
+
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    EXPECT_EQ(input->opens, 1);
+    ASSERT_TRUE(input->last_track_missing_fields.has_value());
+    EXPECT_FALSE(*input->last_track_missing_fields);
+    ASSERT_EQ(output.rows(), 2);
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(0));
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
+    EXPECT_EQ(io->load_filtered_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadReaderTest, StrictCastAllNullNonNullableDestinationRejectsAllRows) {
+    cast_destination_to_int();
+    set_destination_type(std::make_shared<DataTypeInt32>());
+    params.__set_strict_mode(true);
+    auto input = std::make_unique<SourceReader>();
+    input->all_null = true;
+    TestLoadTableReader reader(std::move(input), source.get(), destination.get());
+    const auto init_status = init(reader);
+    ASSERT_TRUE(init_status.ok()) << init_status;
+    ASSERT_TRUE(reader.prepare_split({}).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    auto status = reader.get_block(&output, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_FALSE(eos);
+    EXPECT_EQ(output.rows(), 0);
+    EXPECT_EQ(io->load_filtered_rows, 2);
+    EXPECT_EQ(io->load_unselected_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadReaderTest, MissingPhysicalSourceAcceptsSingleNodeNullLiteralDefault) {
+    add_anchor_source_column();
+    params.__set_strict_mode(true);
+    TExprNode null_node;
+    null_node.__set_node_type(TExprNodeType::NULL_LITERAL);
+    null_node.__set_type(scalar_type(source_slot->type()));
+    null_node.__set_num_children(0);
+    null_node.__set_is_nullable(true);
+    TExpr null_expr;
+    null_expr.__set_nodes({null_node});
+    params.__set_default_value_of_src_slot({{10, null_expr}});
+
+    auto child = std::make_unique<SourceReader>();
+    auto* input = child.get();
+    input->omit_first_column = true;
+    TestLoadTableReader reader(std::move(child), source.get(), destination.get());
+    ASSERT_TRUE(init(reader).ok());
+    ASSERT_TRUE(reader.prepare_split({}).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    EXPECT_EQ(input->opens, 1);
+    ASSERT_TRUE(input->last_track_missing_fields.has_value());
+    EXPECT_FALSE(*input->last_track_missing_fields);
+    ASSERT_EQ(output.rows(), 2);
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(0));
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
+    EXPECT_EQ(io->load_filtered_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadJsonPipeTest, StrictCastSparseValidNullableSourcePreservesRows) {
+    cast_destination_to_int();
+    params.__set_strict_mode(true);
+    params.file_attributes.__set_strip_outer_array(true);
+    append(R"([{"raw_value":"42"},{"raw_value":null},{"raw_value":"7"}])");
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    EXPECT_FALSE(eos);
+    ASSERT_EQ(output.rows(), 3);
+    const auto& nullable = assert_cast<const ColumnNullable&>(*output.get_by_position(0).column);
+    const auto& values = assert_cast<const ColumnInt32&>(nullable.get_nested_column());
+    EXPECT_FALSE(nullable.is_null_at(0));
+    EXPECT_EQ(values.get_element(0), 42);
+    EXPECT_TRUE(nullable.is_null_at(1));
+    EXPECT_FALSE(nullable.is_null_at(2));
+    EXPECT_EQ(values.get_element(2), 7);
+    EXPECT_EQ(io->load_filtered_rows, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadJsonPipeTest, MultiColumnLateColumnRejectionFiltersEarlierColumns) {
+    cast_destination_to_int();
+    add_second_int_destination_column(/*nullable=*/true);
+    params.__set_strict_mode(true);
+    params.file_attributes.__set_strip_outer_array(true);
+    append(R"([{"raw_value":"10","anchor":"1"},)"
+           R"({"raw_value":"20","anchor":"bad"},)"
+           R"({"raw_value":"30","anchor":null}])");
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    ASSERT_EQ(output.rows(), 2);
+    const auto& col0 = assert_cast<const ColumnNullable&>(*output.get_by_position(0).column);
+    const auto& vals0 = assert_cast<const ColumnInt32&>(col0.get_nested_column());
+    EXPECT_EQ(vals0.get_element(0), 10);
+    EXPECT_EQ(vals0.get_element(1), 30);
+    const auto& col1 = assert_cast<const ColumnNullable&>(*output.get_by_position(1).column);
+    const auto& vals1 = assert_cast<const ColumnInt32&>(col1.get_nested_column());
+    EXPECT_EQ(vals1.get_element(0), 1);
+    EXPECT_TRUE(col1.is_null_at(1));
+    EXPECT_EQ(io->load_filtered_rows, 1);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadJsonPipeTest, MultiColumnDuplicateRowRejectionCountedOnce) {
+    cast_destination_to_int();
+    add_second_int_destination_column(/*nullable=*/false);
+    params.__set_strict_mode(true);
+    params.file_attributes.__set_strip_outer_array(true);
+    append(R"([{"raw_value":"10","anchor":"1"},)"
+           R"({"raw_value":"bad","anchor":"bad"},)"
+           R"({"raw_value":"30","anchor":null}])");
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    ASSERT_EQ(output.rows(), 1);
+    const auto& col0 = assert_cast<const ColumnNullable&>(*output.get_by_position(0).column);
+    const auto& vals0 = assert_cast<const ColumnInt32&>(col0.get_nested_column());
+    EXPECT_EQ(vals0.get_element(0), 10);
+    const auto& col1 = assert_cast<const ColumnInt32&>(*output.get_by_position(1).column);
+    EXPECT_EQ(col1.get_element(0), 1);
+    EXPECT_EQ(io->load_filtered_rows, 2);
     ASSERT_TRUE(reader.close().ok());
 }
 

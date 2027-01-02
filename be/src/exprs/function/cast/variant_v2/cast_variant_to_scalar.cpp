@@ -164,15 +164,14 @@ void append_decimal(ScalarGroups& groups, size_t row, VariantDecimal value) {
 }
 
 void append_date(ScalarGroups& groups, size_t row, int32_t days_since_epoch) {
-    const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + days_since_epoch;
-    if (civil.year() < 1 || civil.year() > 9999) {
+    const int64_t daynr = epoch_days_to_daynr(days_since_epoch);
+    if (daynr == 0) {
+        // A Gregorian DATE such as 0000-02-29 cannot be represented by Doris DATEV2.
         append_invalid(groups, row);
         return;
     }
     DateV2Value<DateV2ValueType> value;
-    value.unchecked_set_time(static_cast<uint16_t>(civil.year()),
-                             static_cast<uint8_t>(civil.month()), static_cast<uint8_t>(civil.day()),
-                             0, 0, 0);
+    DORIS_CHECK(value.get_date_from_daynr(daynr));
     auto& group =
             initialize_group(groups, DATE_GROUP, [] { return std::make_shared<DataTypeDateV2>(); });
     assert_cast<ColumnDateV2&>(*group.values).insert_value(value);
@@ -358,7 +357,7 @@ Status execute_non_strict_scalar_cast(RuntimeState* state, const ColumnPtr& sour
     ColumnWithTypeAndName target_column {nullable_target->create_column(), nullable_target,
                                          "variant-v2-result"};
     WrapperType wrapper = bind_cast_executor(CastOptions {}, source_type, nullable_target);
-    Status status = wrapper(state, source_column, target_column, rows, nullptr);
+    Status status = wrapper(state, source_column, target_column, rows);
     if (!status.ok()) {
         if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
             *output = make_all_null_column(target_type, rows);
@@ -506,6 +505,14 @@ Status cast_typed_variant_to_scalar(RuntimeState* state, const ColumnVariantV2& 
                                     ForcedNulls forced_nulls, ColumnPtr* output) {
     if (!source.is_typed() || source.size() != rows) {
         return Status::InternalError("Expected a typed Variant V2 source with {} rows", rows);
+    }
+    if (source.typed_type()->equals(*target_type)) {
+        const auto& typed = assert_cast<const ColumnNullable&>(source.typed_column());
+        if (forced_nulls.empty() || std::ranges::equal(typed.get_null_map_data(), forced_nulls)) {
+            *output = typed.get_ptr();
+            return Status::OK();
+        }
+        return apply_forced_nulls(typed.get_ptr(), forced_nulls, output);
     }
     ColumnPtr converted;
     RETURN_IF_ERROR(execute_typed_cast(state, source.typed_column().get_ptr(), source.typed_type(),

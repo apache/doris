@@ -41,7 +41,11 @@ namespace doris {
 static std::string get_key_signature(const std::string& origin) {
     SHA256Digest digest;
     digest.reset(origin.data(), origin.length());
-    return std::string {digest.digest().data(), digest.digest().length()};
+    const auto signature = digest.digest();
+    if (signature.empty()) {
+        LOG_EVERY_N(WARNING, 1000) << "SHA256 failed, bypassing tablet schema cache";
+    }
+    return std::string(signature);
 }
 
 template <typename T>
@@ -57,19 +61,22 @@ static void append_cache_key_string(std::string* key, const std::string& value) 
 
 std::pair<Cache::Handle*, TabletSchemaSPtr> TabletSchemaCache::insert(const std::string& key) {
     std::string key_signature = get_key_signature(key);
-    auto* lru_handle = lookup(key_signature);
+    auto* lru_handle = key_signature.empty() ? nullptr : lookup(key_signature);
     TabletSchemaSPtr tablet_schema_ptr;
     if (lru_handle) {
         auto* value = (CacheValue*)LRUCachePolicy::value(lru_handle);
         tablet_schema_ptr = value->tablet_schema;
         g_tablet_schema_cache_hit_count << 1;
     } else {
-        auto* value = new CacheValue;
         tablet_schema_ptr = std::make_shared<TabletSchema>();
         TabletSchemaPB pb;
         pb.ParseFromString(key);
         // We should reuse the memory of the same TabletColumn/TabletIndex object, set reuse_cached_column to true
         tablet_schema_ptr->init_from_pb(pb, false, true);
+        if (key_signature.empty()) {
+            return {nullptr, tablet_schema_ptr};
+        }
+        auto* value = new CacheValue;
         value->tablet_schema = tablet_schema_ptr;
         lru_handle = LRUCachePolicy::insert(key_signature, value, tablet_schema_ptr->num_columns(),
                                             tablet_schema_ptr->mem_size(), CachePriority::NORMAL);
@@ -82,6 +89,9 @@ std::pair<Cache::Handle*, TabletSchemaSPtr> TabletSchemaCache::insert(const std:
 
 std::pair<Cache::Handle*, TabletSchemaSPtr> TabletSchemaCache::insert(
         const std::string& key, TabletSchemaSPtr tablet_schema) {
+    if (key.empty()) {
+        return {nullptr, std::move(tablet_schema)};
+    }
     auto* lru_handle = lookup(key);
     TabletSchemaSPtr tablet_schema_ptr;
     if (lru_handle) {
@@ -104,6 +114,9 @@ std::pair<Cache::Handle*, TabletSchemaSPtr> TabletSchemaCache::insert(
 
 std::pair<Cache::Handle*, TabletSchemaSPtr> TabletSchemaCache::lookup_schema(
         const std::string& key) {
+    if (key.empty()) {
+        return {nullptr, nullptr};
+    }
     auto* lru_handle = lookup(key);
     if (lru_handle == nullptr) {
         return {nullptr, nullptr};
@@ -153,7 +166,9 @@ std::string TabletSchemaCache::build_load_schema_cache_key(
 }
 
 void TabletSchemaCache::release(Cache::Handle* lru_handle) {
-    LRUCachePolicy::release(lru_handle);
+    if (lru_handle) {
+        LRUCachePolicy::release(lru_handle);
+    }
 }
 
 TabletSchemaCache::CacheValue::~CacheValue() {

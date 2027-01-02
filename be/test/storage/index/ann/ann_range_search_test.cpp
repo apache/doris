@@ -98,6 +98,12 @@ TEST_F(VectorSearchTest, TestPrepareAnnRangeSearch) {
     doris::segment_v2::AnnRangeSearchParams ann_range_search_runtime =
             range_search_ctx->_ann_range_search_runtime.to_range_search_params();
     EXPECT_EQ(ann_range_search_runtime.radius, 10.0f);
+    EXPECT_TRUE(ann_range_search_runtime.include_boundary);
+    const auto copied = range_search_ctx->_ann_range_search_runtime;
+    EXPECT_TRUE(copied.include_boundary);
+    segment_v2::AnnRangeSearchRuntime assigned;
+    assigned = copied;
+    EXPECT_TRUE(assigned.to_range_search_params().include_boundary);
     std::vector<int> query_array_groud_truth = {1, 2, 3, 4, 5, 6, 7, 20};
     std::vector<int> query_array_f32;
     const auto& query_value = range_search_ctx->_ann_range_search_runtime.query_value;
@@ -125,6 +131,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch) {
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.user_params, user_params);
     ASSERT_TRUE(range_search_ctx->_ann_range_search_runtime.is_ann_range_search == true);
@@ -149,7 +156,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch) {
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
     properties["dim"] = "8"; // match query vector size from thrift
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     mock_ann_index_iter->_ann_reader = pair.second;
 
     // Explain:
@@ -220,6 +227,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch2) {
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
     ASSERT_TRUE(range_search_ctx->_ann_range_search_runtime.is_ann_range_search == true);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.is_le_or_lt, true);
@@ -241,7 +249,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch2) {
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
     properties["dim"] = "8"; // match query vector size from thrift
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 100);
     mock_ann_index_iter->_ann_reader = pair.second;
 
     // Explain:
@@ -288,11 +296,13 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch2) {
             dynamic_cast<doris::segment_v2::VirtualColumnIterator*>(column_iterators[3].get());
 
     IColumn::Ptr column = virtual_column_iter->get_materialized_column();
-    const ColumnFloat32* nullable_column = check_and_get_column<const ColumnFloat32>(column.get());
+    const auto* nullable_column = check_and_get_column<ColumnNullable>(column.get());
     const ColumnNothing* nothing_column = check_and_get_column<const ColumnNothing>(column.get());
     ASSERT_NE(nullable_column, nullptr);
     ASSERT_EQ(nothing_column, nullptr);
     EXPECT_EQ(nullable_column->size(), 10);
+    ASSERT_NE(check_and_get_column<ColumnFloat32>(nullable_column->get_nested_column()), nullptr);
+    EXPECT_EQ(nullable_column->get_null_map_data(), NullMap(10, 0));
     EXPECT_EQ(row_bitmap.cardinality(), 10);
 
     const auto& get_row_id_to_idx = virtual_column_iter->get_row_id_to_idx();
@@ -315,6 +325,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearchStateDoesNotLeakAcrossClones)
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
 
     VExprContextSPtr segment_with_ann_ctx;
@@ -331,7 +342,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearchStateDoesNotLeakAcrossClones)
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
     properties["dim"] = "8";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     mock_ann_index_iter->_ann_reader = pair.second;
 
     std::vector<std::unique_ptr<segment_v2::ColumnIterator>> ann_column_iterators(4);
@@ -414,6 +425,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearchUsesSourceColumnIndexForSlotM
     ASSERT_TRUE(range_search_ctx->prepare(state.get(), row_desc).ok());
     ASSERT_TRUE(range_search_ctx->open(state.get()).ok());
     doris::VectorSearchUserParams user_params;
+    user_params.ann_index_max_distance_computations = 0;
     range_search_ctx->prepare_ann_range_search(user_params);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.src_col_idx, 1);
     ASSERT_EQ(range_search_ctx->_ann_range_search_runtime.dst_col_idx, 3);
@@ -426,7 +438,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearchUsesSourceColumnIndexForSlotM
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
     properties["dim"] = "8";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     mock_ann_index_iter->_ann_reader = pair.second;
 
     std::vector<std::unique_ptr<segment_v2::ColumnIterator>> column_iterators(4);
@@ -553,7 +565,7 @@ TEST_F(VectorSearchTest, TestAnnIndexIteratorErrorCases) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
 
     doris::segment_v2::AnnIndexIterator ann_iterator(pair.second);
 
@@ -583,7 +595,7 @@ TEST_F(VectorSearchTest, TestAnnIndexIteratorSuccessCases) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
 
     // Create iterator with valid reader
     auto mock_iterator = std::make_unique<doris::vector_search_utils::MockAnnIndexIterator>();
@@ -628,7 +640,7 @@ TEST_F(VectorSearchTest, TestAnnIndexReaderNewIterator) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     auto reader = pair.second;
 
     std::unique_ptr<doris::segment_v2::IndexIterator> iterator;
@@ -647,7 +659,7 @@ TEST_F(VectorSearchTest, TestAnnIndexReaderQueryMethod) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 4);
     auto reader = pair.second;
 
     // Set up _vector_index to avoid nullptr check failure
@@ -702,7 +714,7 @@ TEST_F(VectorSearchTest, TestAnnIndexReaderRangeSearchEdgeCases) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 2);
     auto reader = pair.second;
 
     // Set up _vector_index to avoid nullptr check failure
@@ -773,7 +785,7 @@ TEST_F(VectorSearchTest, TestAnnIndexReaderConstructor) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     auto reader = pair.second;
 
     // Verify that the constructor properly parsed the properties
@@ -783,7 +795,7 @@ TEST_F(VectorSearchTest, TestAnnIndexReaderConstructor) {
     std::map<std::string, std::string> ip_properties;
     ip_properties["index_type"] = "hnsw";
     ip_properties["metric_type"] = "inner_product";
-    auto ip_pair = vector_search_utils::create_tmp_ann_index_reader(ip_properties);
+    auto ip_pair = vector_search_utils::create_tmp_ann_index_reader(ip_properties, 0);
     auto ip_reader = ip_pair.second;
 
     EXPECT_EQ(ip_reader->get_metric_type(), doris::segment_v2::AnnIndexMetric::IP);
@@ -794,7 +806,7 @@ TEST_F(VectorSearchTest, TestAnnIndexReader_NewIterator) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     auto reader = pair.second;
 
     std::unique_ptr<doris::segment_v2::IndexIterator> iterator;
@@ -836,7 +848,7 @@ TEST_F(VectorSearchTest, TestEvaluateAnnRangeSearch_DimensionMismatch) {
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
     properties["dim"] = "4"; // mismatch
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     mock_iter->_ann_reader = pair.second;
     index_iterators[1] = std::move(mock_iter);
 
@@ -860,7 +872,7 @@ TEST_F(VectorSearchTest, TestAnnIndexIterator_ReadFromIndex_NullParam) {
     std::map<std::string, std::string> properties;
     properties["index_type"] = "hnsw";
     properties["metric_type"] = "l2_distance";
-    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties);
+    auto pair = vector_search_utils::create_tmp_ann_index_reader(properties, 0);
     auto reader = pair.second;
 
     doris::segment_v2::AnnIndexIterator iterator(reader);

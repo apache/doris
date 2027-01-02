@@ -29,7 +29,8 @@ public class LogicalTVFRelationToPhysicalTVFRelation extends OneImplementationRu
     public Rule build() {
         return logicalTVFRelation()
                 .then(relation -> new PhysicalTVFRelation(relation.getRelationId(),
-                        relation.getFunction(), relation.getOperativeSlots(), relation.getLogicalProperties()))
+                        relation.getFunction(), relation.getOperativeSlots(), relation.getLogicalProperties(),
+                        relation.getSearchPrefilter()))
                 .toRule(RuleType.LOGICAL_TVF_RELATION_TO_PHYSICAL_TVF_RELATION);
     }
 }

@@ -26,7 +26,9 @@
 
 #include "common/config.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/data_type_serde/arrow_validation.h"
+#include "core/data_type_serde/bson_value_view.h"
 #include "core/data_type_serde/orc_serde_utils.h"
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "core/value/uuid_value.h"
@@ -71,6 +73,22 @@ Status validate_parquet_uuid(const ParquetDecodeContext& context) {
 }
 
 } // namespace
+
+Status DataTypeUUIDSerDe::decode_bson_value(IColumn& column, const BsonValueView& value,
+                                            const BsonDecodeContext& context) const {
+    RETURN_IF_ERROR(context.validate(value));
+    const auto& bson = value.value;
+    // Legacy subtype 3 may reorder bytes according to its originating driver. Only subtype 4
+    // establishes the canonical network byte order used by Doris UUID.
+    if (value.missing || bson.value_type != BSON_TYPE_BINARY ||
+        bson.value.v_binary.subtype != BSON_SUBTYPE_UUID ||
+        bson.value.v_binary.data_len != UUIDValue::BINARY_LENGTH) {
+        return Status::InvalidArgument("BSON UUID requires binary subtype 4 with exactly 16 bytes");
+    }
+    assert_cast<ColumnUUID&>(column).insert_value(
+            UUIDValue::from_big_endian(bson.value.v_binary.data));
+    return Status::OK();
+}
 
 Status DataTypeUUIDSerDe::read_parquet_dictionary(IColumn& column, ParquetDecodeSource& source,
                                                   const ParquetDecodeContext& context) const {
@@ -299,30 +317,40 @@ Status DataTypeUUIDSerDe::read_column_from_orc(IColumn& column,
     return Status::OK();
 }
 
-Status DataTypeUUIDSerDe::from_string_batch(const ColumnString& str, ColumnNullable& column,
+Status DataTypeUUIDSerDe::from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                             const FormatOptions& options) const {
-    const auto size = str.size();
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
     auto& values = assert_cast<ColumnUUID&>(column.get_nested_column()).get_data();
     auto& null_map = column.get_null_map_data();
     for (size_t i = 0; i < size; ++i) {
-        const auto input = str.get_data_at(i);
-        null_map[i] = !UUIDValue::from_string(values[i], input.data, input.size);
+        if (str_view.is_null_at(i)) {
+            values[i] = ColumnUUID::default_value();
+            null_map[i] = 1;
+            continue;
+        }
+        const auto input = str_view.value_at(i);
+        auto val = ColumnUUID::default_value();
+        const bool ok = UUIDValue::from_string(val, input.data, input.size);
+        values[i] = ok ? val : ColumnUUID::default_value();
+        null_map[i] = !ok;
     }
     return Status::OK();
 }
 
-Status DataTypeUUIDSerDe::from_string_strict_mode_batch(const ColumnString& str, IColumn& column,
-                                                        const FormatOptions& options,
-                                                        const NullMap::value_type* null_map) const {
-    const auto size = str.size();
+Status DataTypeUUIDSerDe::from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                        const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(str);
+    const auto size = str_view.size();
     column.resize(size);
     auto& values = assert_cast<ColumnUUID&>(column).get_data();
     for (size_t i = 0; i < size; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            values[i] = ColumnUUID::default_value();
             continue;
         }
-        const auto input = str.get_data_at(i);
+        const auto input = str_view.value_at(i);
         if (!UUIDValue::from_string(values[i], input.data, input.size)) {
             return Status::InvalidArgument("parse uuid failed, string: '{}'", input.to_string());
         }

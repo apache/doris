@@ -38,12 +38,14 @@ import org.apache.doris.common.util.SmallFileMgr.SmallFile;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
+import org.apache.doris.datasource.jdbc.client.JdbcMySQLClient;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.streaming.PostgresResourceValidator;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
+import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -54,8 +56,12 @@ import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.repository.ResultRow;
+import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BeSelectionPolicy;
 import org.apache.doris.system.SystemInfoService;
@@ -195,16 +201,17 @@ public class StreamingJobUtils {
         Map<String, String> params = new HashMap<>();
         params.put("id", String.valueOf(id));
         params.put("job_id", String.valueOf(jobId));
-        params.put("table_name", tableName);
-        params.put("chunk_list", objectMapper.writeValueAsString(chunks));
+        params.put("table_name", StatisticsUtil.escapeSQL(tableName));
+        params.put("chunk_list", StatisticsUtil.escapeSQL(objectMapper.writeValueAsString(chunks)));
         StringSubstitutor sub = new StringSubstitutor(params);
+        sub.setDisableSubstitutionInValues(true);
         String sql = sub.replace(INSERT_INTO_META_TABLE_TEMPLATE);
         batchInsert(Collections.singletonList(sql));
     }
 
     /** Returns id of the row matching (jobId, tableName), or null if no such row exists. */
     private static Integer querySingleTableId(Long jobId, String tableName) throws JobException {
-        String sql = String.format(SELECT_TABLE_ID_TEMPLATE, jobId, tableName);
+        String sql = String.format(SELECT_TABLE_ID_TEMPLATE, jobId, StatisticsUtil.escapeSQL(tableName));
         try (AutoCloseConnectContext ctx = new AutoCloseConnectContext(buildConnectContext())) {
             StmtExecutor stmtExecutor = new StmtExecutor(ctx.connectContext, sql);
             List<ResultRow> rows = stmtExecutor.executeInternalQuery();
@@ -251,6 +258,10 @@ public class StreamingJobUtils {
                 = new AutoCloseConnectContext(buildConnectContext())) {
             StmtExecutor stmtExecutor = new StmtExecutor(context.connectContext, sql);
             stmtExecutor.execute();
+            QueryState state = context.connectContext.getState();
+            if (state.getStateType() == QueryState.MysqlStateType.ERR) {
+                throw new JobException(state.getErrorMessage());
+            }
         }
     }
 
@@ -258,10 +269,12 @@ public class StreamingJobUtils {
         ConnectContext ctx = new ConnectContext();
         ctx.setEnv(Env.getCurrentEnv());
         ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        // escapeSQL doubles backslashes, so internal statements must parse backslash escapes.
+        SessionVariable session = ctx.getSessionVariable();
+        session.setSqlMode(session.getSqlMode() & ~SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
         ctx.getState().reset();
         ctx.getState().setInternal(true);
         ctx.getState().setNereids(true);
-        ctx.setThreadLocalInfo();
         UUID uuid = UUID.randomUUID();
         TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
         ctx.setQueryId(queryId);
@@ -284,8 +297,17 @@ public class StreamingJobUtils {
         config.setPassword(properties.get(DataSourceConfigKeys.PASSWORD));
         config.setDriverClass(properties.get(DataSourceConfigKeys.DRIVER_CLASS));
         config.setDriverUrl(properties.get(DataSourceConfigKeys.DRIVER_URL));
-        config.setJdbcUrl(properties.get(DataSourceConfigKeys.JDBC_URL));
-        return JdbcClient.createJdbcClient(config);
+        String jdbcUrl = properties.get(DataSourceConfigKeys.JDBC_URL);
+        if (sourceType == DataSourceType.MYSQL) {
+            // Discover native types such as VECTOR without changing the CDC reader's JDBC URL.
+            jdbcUrl = StreamingJdbcUrlNormalizer.appendDefaultParam(jdbcUrl, "useInformationSchema", "true");
+        }
+        config.setJdbcUrl(jdbcUrl);
+        JdbcClient jdbcClient = JdbcClient.createJdbcClient(config);
+        if (sourceType == DataSourceType.MYSQL) {
+            ((JdbcMySQLClient) jdbcClient).enableVectorMapping();
+        }
+        return jdbcClient;
     }
 
     public static Backend selectBackend(String cloudCluster) throws JobException {
@@ -494,7 +516,7 @@ public class StreamingJobUtils {
                 createtblCmds.put(table, Optional.of(createtblCmd));
             }
             if (createtblCmds.isEmpty()) {
-                throw new JobException("Can not found match table in database " + database);
+                throw new JobException("No matching tables found in %s '%s'.", sourceLocation, database);
             }
 
             if (!noPrimaryKeyTables.isEmpty()) {
@@ -505,6 +527,24 @@ public class StreamingJobUtils {
             return createtblCmds;
         } finally {
             jdbcClient.closeClient();
+        }
+    }
+
+    public static void validateAndCreateTables(String targetDb, DataSourceType sourceType,
+            Map<String, String> properties, Map<String, String> targetProperties,
+            List<String> updatedTables, List<String> addedTables) throws Exception {
+        Map<String, Optional<CreateTableCommand>> commands = generateCreateTableCmds(
+                targetDb, sourceType, properties, targetProperties);
+        for (String table : updatedTables) {
+            if (!commands.containsKey(table)) {
+                throw new JobException("Source table does not exist: " + table);
+            }
+        }
+        for (String table : addedTables) {
+            Optional<CreateTableCommand> command = commands.get(table);
+            if (command.isPresent()) {
+                command.get().run(ConnectContext.get(), null);
+            }
         }
     }
 

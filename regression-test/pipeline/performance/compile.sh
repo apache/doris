@@ -120,9 +120,18 @@ fi
 rm -f custom_env.sh
 cp "${teamcity_build_checkoutDir}"/regression-test/pipeline/performance/conf/custom_env.sh .
 if [[ "${target_branch}" == "master" ]]; then
-    echo "export JAVA_HOME=/usr/lib/jvm/jdk-17.0.2" >>custom_env.sh
+    echo "export JAVA_HOME=/usr/lib/jvm/jdk-21" >>custom_env.sh
 fi
 rm -rf "${teamcity_build_checkoutDir}"/output
+jdk_mount=()
+if [[ "${target_branch}" == "master" ]]; then
+    jdk_dir="${teamcity_build_checkoutDir}/output/.jdk21"
+    mkdir -p "${jdk_dir}"
+    sudo docker run --rm --entrypoint tar \
+        amazoncorretto:21-al2-jdk@sha256:f90180d37ee84e303aae2dab7a5227a29a7a8dabc6c0f6e023c05e1a35985c92 \
+        -C /usr/lib/jvm/java-21-amazon-corretto -cf - . | tar -xf - -C "${jdk_dir}" || exit 1
+    jdk_mount=(-v "${jdk_dir}:/usr/lib/jvm/jdk-21:ro")
+fi
 USE_CUSTOM_LDB="wget -c -t3 -q https://doris-regression-hk.oss-cn-hongkong-internal.aliyuncs.com/tools/ldb-toolchain/v0.26/ldb_toolchain_gen.sh && rm -rf /usr/local/ldb-toolchain-v0.26 && bash ldb_toolchain_gen.sh /usr/local/ldb-toolchain-v0.26 && export PATH=/usr/local/ldb-toolchain-v0.26/bin:\$PATH"
 set -x
 # shellcheck disable=SC2086
@@ -131,6 +140,7 @@ sudo docker run -i --rm \
     --network=host \
     -e TZ=Asia/Shanghai \
     ${mount_swapfile} \
+    "${jdk_mount[@]}" \
     -v /etc/localtime:/etc/localtime:ro \
     -v "${HOME}"/.m2:/root/.m2 \
     -v "${HOME}"/.npm:/root/.npm \

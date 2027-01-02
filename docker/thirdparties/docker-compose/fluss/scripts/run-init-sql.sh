@@ -160,6 +160,29 @@ wait_for_jobmanager() {
 
 wait_for_jobmanager
 
+# Count wall time across retries. The readable probe includes the ZooKeeper
+# request, which is subtracted when reporting the two separate stages.
+services_ready_s=0
+if (( ${FLUSS_SERVICES_START_EPOCH:-0} > 0 )); then
+    services_ready_s=$(( $(date +%s) - FLUSS_SERVICES_START_EPOCH ))
+fi
+tiering_submit_s=0 init_sql_s=0 lake_rows_s=0 zk_snapshot_s=0
+lake_readable_s=0 tiering_cancel_s=0 tail_sql_s=0 kv_wait_s=0
+
+time_stage() {
+    local counter=$1 start=$SECONDS rc=0
+    shift
+    "$@" || rc=$?
+    printf -v "$counter" '%d' "$(( ${!counter} + SECONDS - start ))"
+    return "$rc"
+}
+
+print_timing() {
+    echo "FLUSS_TIMING services_ready_s=$services_ready_s tiering_submit_s=$tiering_submit_s init_sql_s=$init_sql_s" \
+        "lake_rows_s=$lake_rows_s zk_snapshot_s=$zk_snapshot_s lake_readable_s=$((lake_readable_s - zk_snapshot_s))" \
+        "tiering_cancel_s=$tiering_cancel_s tail_sql_s=$tail_sql_s kv_wait_s=$kv_wait_s attempts=$attempt"
+}
+
 # The bootstrap address and the warehouse path are only known at compose time,
 # and the Flink SQL client does not expand environment variables inside SQL
 # files.
@@ -195,8 +218,11 @@ start_tiering_job() {
     # particular cannot be picked up from the servers even in principle -- fluss
     # strips them out of anything it hands to a client.
     command_timeout="$(bounded_command_timeout "${INIT_DEADLINE_EPOCH}")" || return 1
+    # A table with no new splits can defer the next request for an entire
+    # poll interval. Poll the queue more often without changing table freshness.
     timeout "${command_timeout}" "${FLINK_BIN}" run -d "${jar}" \
         --fluss.bootstrap.servers "${FLUSS_BOOTSTRAP_SERVERS}" \
+        --fluss.tiering.poll.table.interval 2s \
         --datalake.format paimon \
         --datalake.paimon.metastore filesystem \
         --datalake.paimon.warehouse "${FLUSS_PAIMON_WAREHOUSE}" \
@@ -221,7 +247,7 @@ wait_for_lake_rows() {
         missing=""
         if run_sql_probe "${MARKER_DIR}/lake-row-counts.sql" "${log}" "${deadline}"; then
             for expected in "${LAKE_EXPECTED_ROWS[@]}"; do
-                grep -qF "LAKEROWS:${expected}" "${log}" || missing="${missing} ${expected}"
+                has_count_marker "LAKEROWS:${expected}" "${log}" || missing="${missing} ${expected}"
             done
             if [[ -z "${missing}" ]]; then
                 echo "Tiered to paimon:${LAKE_EXPECTED_ROWS[*]}"
@@ -264,7 +290,7 @@ request_readable_snapshot_ids() {
 
     while :; do
         if [[ -f "${snapshot_file}" ]]; then
-            if grep -qF "generation=${request_id}" "${snapshot_file}"; then
+            if grep -qxF "generation=${request_id}" "${snapshot_file}"; then
                 printf '%s\n' "${snapshot_file}"
                 return 0
             fi
@@ -313,17 +339,19 @@ build_readable_count_sql() {
 # an older readable snapshot plus a log tail cannot satisfy this count, while a
 # latest-but-not-readable Paimon snapshot is never selected in the first place.
 wait_for_readable_lake_snapshots() {
-    local deadline snapshots
+    local deadline snapshots zk_start
     deadline="$(stage_deadline "${LAKE_READABLE_WAIT_SECONDS}")"
     local sql_log="${MARKER_DIR}/lake-readable-counts.log"
     local expected missing
     while :; do
         missing=""
-        if snapshots="$(request_readable_snapshot_ids "${deadline}")" \
-            && build_readable_count_sql "${snapshots}" \
+        zk_start=$SECONDS
+        snapshots=$(request_readable_snapshot_ids "$deadline") || snapshots=""
+        zk_snapshot_s=$((zk_snapshot_s + SECONDS - zk_start))
+        if [[ -n $snapshots ]] && build_readable_count_sql "${snapshots}" \
             && run_sql_probe "${MARKER_DIR}/lake-readable-counts.sql" "${sql_log}" "${deadline}"; then
             for expected in "${LAKE_EXPECTED_ROWS[@]}"; do
-                grep -qF "READABLE:${expected}" "${sql_log}" || missing="${missing} ${expected}"
+                has_count_marker "READABLE:${expected}" "${sql_log}" || missing="${missing} ${expected}"
             done
         else
             missing=" (exact readable-snapshot query failed)"
@@ -464,21 +492,21 @@ run_attempt() {
 
     # A previous attempt's tiering job would still be consuming the database
     # init.sql is about to drop.
-    cancel_all_jobs || return 1
+    time_stage tiering_cancel_s cancel_all_jobs || return 1
     drop_lake_warehouse || return 1
-    start_tiering_job || return 1
+    time_stage tiering_submit_s start_tiering_job || return 1
 
-    run_sql "${MARKER_DIR}/init.sql" "${MARKER_DIR}/init-attempt-${attempt}.log" || return 1
+    time_stage init_sql_s run_sql "${MARKER_DIR}/init.sql" "${MARKER_DIR}/init-attempt-${attempt}.log" || return 1
 
     echo "Fluss init SQL finished; waiting for the tiering service to commit"
-    wait_for_lake_rows || return 1
-    wait_for_readable_lake_snapshots || return 1
+    time_stage lake_rows_s wait_for_lake_rows || return 1
+    time_stage lake_readable_s wait_for_readable_lake_snapshots || return 1
 
     # Everything meant for the lake is both committed and published as readable.
     # Stop tiering BEFORE writing the tail, so the tail stays in the fluss log.
-    cancel_all_jobs || return 1
+    time_stage tiering_cancel_s cancel_all_jobs || return 1
 
-    run_sql "${MARKER_DIR}/init-lake-tail.sql" \
+    time_stage tail_sql_s run_sql "${MARKER_DIR}/init-lake-tail.sql" \
         "${MARKER_DIR}/init-lake-tail-attempt-${attempt}.log" || return 1
     return 0
 }
@@ -494,13 +522,15 @@ for ((attempt = 1; attempt <= ATTEMPTS; attempt++)); do
     echo "Running fluss init SQL (attempt ${attempt}/${ATTEMPTS})"
     if run_attempt "${attempt}"; then
         echo "Fluss fixtures written; waiting for kv snapshots"
-        if ! wait_for_kv_snapshots; then
+        if ! time_stage kv_wait_s wait_for_kv_snapshots; then
             exit 1
         fi
+        print_timing
         touch "${MARKER_DIR}/SUCCESS"
         echo "Fluss environment ready"
         exec tail -f /dev/null
     fi
+    print_timing
     echo "Fluss init SQL failed on attempt ${attempt}" >&2
     if ((attempt < ATTEMPTS)); then
         sleep_before 10 "${INIT_DEADLINE_EPOCH}" || break

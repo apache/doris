@@ -17,12 +17,15 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer.SpatialMergeBranchCast;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
@@ -39,6 +42,7 @@ import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference.ArrayItemSlot;
 import org.apache.doris.nereids.trees.expressions.Between;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.BitNot;
@@ -53,6 +57,7 @@ import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
@@ -82,7 +87,10 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -213,7 +221,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         expr = super.visit(expr, context);
 
         expr = expr.prepareBeforeTypeCoercion();
-        expr.checkLegalityBeforeTypeCoercion();
+        // An unbound Flight parameter carries a type but has no value to validate during Prepare.
+        if (!FlightSqlPlaceholder.hasUnboundValue(expr)) {
+            expr.checkLegalityBeforeTypeCoercion();
+        }
         // this cannot be removed, because some function already construct in parser.
         if (expr instanceof ImplicitCastInputTypes) {
             List<DataType> expectedInputTypes = ((ImplicitCastInputTypes) expr).expectedInputTypes();
@@ -312,6 +323,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         List<? extends Expression> bounded = ImmutableList.of();
         boolean foundInThisScope = false;
         boolean canBindOuterScope = bindSlotInOuterScope && outerScope.isPresent();
+        boolean isLambdaSubquery = outerScope.orElse(null) instanceof LambdaSubqueryScope;
         boolean relationQualifierOccupied = false;
 
         // A multipart name can be either a relation-qualified column (t.col) or a nested field
@@ -326,7 +338,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             foundInThisScope = !bounded.isEmpty();
             if (!foundInThisScope && canBindOuterScope) {
                 relationQualifierOccupied = localRelationBinding.isRelationQualifierOccupied();
-                if (!relationQualifierOccupied) {
+                // A lambda subquery uses outer names only to diagnose captures after local field lookup.
+                if (!relationQualifierOccupied && !isLambdaSubquery) {
                     bounded = bindSlotsByRelationQualifier(unboundSlot, outerScope.get());
                 }
             }
@@ -339,6 +352,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         // Currently only looking for symbols on the previous level.
         if (canBindOuterScope && bounded.isEmpty() && !relationQualifierOccupied) {
             bounded = bindSlotByScope(unboundSlot, outerScope.get());
+        }
+        // ArrayItemSlot is excluded from getInputSlots(). Reject captures at name resolution,
+        // before the subquery can be folded or rewritten into a join outside the lambda.
+        if (isLambdaSubquery && !foundInThisScope && !bounded.isEmpty()) {
+            throw new AnalysisException("Correlated subqueries are not supported in lambda expressions");
         }
         // it is heavy to deduplicate slots in scope. So we deduplicates bounded here
         if (bounded.size() > 1) {
@@ -480,6 +498,33 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         ExpressionAnalyzer lambdaAnalyzer = new ExpressionAnalyzer(currentPlan, new Scope(Optional.of(getScope()),
                 boundedSlots), context == null ? null : context.cascadesContext,
                 true, true) {
+            // Check each call before its parent can simplify it away, e.g. FALSE AND sum(x) > 0.
+            @Override
+            public Expression visitUnboundFunction(UnboundFunction function, ExpressionRewriteContext context) {
+                Expression bound = super.visitUnboundFunction(function, context);
+                if (bound instanceof BoundFunction) {
+                    checkScalarFunction((BoundFunction) bound);
+                }
+                return bound;
+            }
+
+            @Override
+            public Expression visitBoundFunction(BoundFunction function, ExpressionRewriteContext context) {
+                // The parser already binds some calls, such as count(*).
+                checkScalarFunction(function);
+                return super.visitBoundFunction(function, context);
+            }
+
+            private void checkScalarFunction(BoundFunction function) {
+                if (function instanceof AggregateFunction) {
+                    throw new AnalysisException("Aggregate functions are not supported in lambda expressions");
+                }
+                if (!(function instanceof ScalarFunction) || function instanceof GroupingScalarFunction) {
+                    throw new AnalysisException("Function " + function.getName()
+                            + " is not supported in lambda expressions");
+                }
+            }
+
             @Override
             public Expression visitUnboundSlot(UnboundSlot unboundSlot, ExpressionRewriteContext context) {
                 // The lambda arguments are the nearest lexical scope. Every other name is resolved by the
@@ -498,8 +543,53 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 // enclosing scope has the same name: array_map(x -> x.value, x.items) from t x
                 return false;
             }
+
+            @Override
+            protected Scope newSubqueryScope() {
+                return new LambdaSubqueryScope(getScope());
+            }
+
+            @Override
+            public Expression visitInSubquery(InSubquery expr, ExpressionRewriteContext context) {
+                InSubquery bound = (InSubquery) super.visitInSubquery(expr, context);
+                // IN also moves its left operand into the join, even when the query is independent.
+                Expression operand = bound.getCompareExpr();
+                if (operand.containsType(ArrayItemSlot.class)
+                        && operand.anyMatch(e -> e instanceof ArrayItemSlot && isLambdaArgument((Slot) e))) {
+                    throw new AnalysisException("IN subqueries cannot compare lambda arguments");
+                }
+                return bound;
+            }
+
+            private boolean isLambdaArgument(Slot slot) {
+                for (Scope scope = getScope(); scope != null; scope = scope.getOuterScope().orElse(null)) {
+                    if (scope.getSlots().contains(slot)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
         };
+        if (lambdaFunction.containsType(WindowExpression.class)) {
+            throw new AnalysisException("Window functions are not supported in lambda expressions");
+        }
         return lambdaAnalyzer.analyze(lambdaFunction, context);
+    }
+
+    // Local columns in the subquery take precedence. Expose enclosing names only to diagnose
+    // correlation, including references to an enclosing lambda or to the original query.
+    private static class LambdaSubqueryScope extends Scope {
+        LambdaSubqueryScope(Scope scope) {
+            super(enclosingSlots(scope));
+        }
+
+        private static List<Slot> enclosingSlots(Scope scope) {
+            ImmutableList.Builder<Slot> slots = ImmutableList.builder();
+            for (; scope != null; scope = scope.getOuterScope().orElse(null)) {
+                slots.addAll(scope.getSlots());
+            }
+            return slots.build();
+        }
     }
 
     /** Whether relation-qualified columns should be resolved across scopes before nested fields. */
@@ -677,7 +767,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
         if (wantToParseSqlFromSqlCache
-                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg)) {
+                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg
+                        || function instanceof IvmPlanSignatureFunc)) {
             getCascadesContext().getStatementContext().getSqlCacheContext()
                     .ifPresent(cache -> cache.setCannotProcessExpression(true));
         }
@@ -843,7 +934,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     private void registerPlaceholderIdToSlot(ComparisonPredicate cp,
                     ExpressionRewriteContext context, Expression left, Expression right) {
         if (ConnectContext.get() != null
-                    && ConnectContext.get().getCommand() == MysqlCommand.COM_STMT_EXECUTE) {
+                && (ConnectContext.get().getCommand() == MysqlCommand.COM_STMT_EXECUTE
+                || isFlightParameterAnalysis(context))) {
             // Used to replace expression in ShortCircuit plan
             if (cp.right() instanceof Placeholder && left instanceof SlotReference) {
                 PlaceholderId id = ((Placeholder) cp.right()).getPlaceholderId();
@@ -852,6 +944,21 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 PlaceholderId id = ((Placeholder) cp.left()).getPlaceholderId();
                 context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(id, (SlotReference) right);
             }
+        }
+    }
+
+    private boolean isFlightParameterAnalysis(ExpressionRewriteContext context) {
+        return context != null && ConnectContext.get() != null
+                && ConnectContext.get().getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
+                && !context.cascadesContext.getStatementContext().getPlaceholders().isEmpty();
+    }
+
+    private void registerFlightPredicateOperand(Expression operand, Expression compared,
+            ExpressionRewriteContext context) {
+        if (operand instanceof Placeholder && compared instanceof SlotReference) {
+            // Record the native comparison type while the placeholder is still distinguishable.
+            context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(
+                    ((Placeholder) operand).getPlaceholderId(), (SlotReference) compared);
         }
     }
 
@@ -927,10 +1034,37 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         return whenClause.withChildren(TypeCoercionUtils.castIfNotSameType(operand, BooleanType.INSTANCE), result);
     }
 
+    private void registerFlightPredicateTypes(Expression predicate, List<Expression> resolved,
+            ExpressionRewriteContext context) {
+        Expression compared = resolved.get(0);
+        if (predicate.child(0) instanceof Placeholder) {
+            // Use only known columns. A value bound to another marker must not change the
+            // inferred type between Prepare and execution, nor should the order of mixed columns.
+            compared = null;
+            for (int i = 1; i < resolved.size(); i++) {
+                Expression peer = resolved.get(i);
+                if (predicate.child(i) instanceof Placeholder || peer.getDataType().isNullType()) {
+                    continue;
+                }
+                if (!(peer instanceof SlotReference)
+                        || (compared != null && !compared.getDataType().equals(peer.getDataType()))) {
+                    return;
+                }
+                compared = peer;
+            }
+        }
+        for (Expression operand : predicate.children()) {
+            registerFlightPredicateOperand(operand, compared, context);
+        }
+    }
+
     @Override
     public Expression visitInPredicate(InPredicate inPredicate, ExpressionRewriteContext context) {
         List<Expression> rewrittenChildren = inPredicate.children().stream()
                 .map(e -> e.accept(this, context)).collect(Collectors.toList());
+        if (isFlightParameterAnalysis(context)) {
+            registerFlightPredicateTypes(inPredicate, rewrittenChildren, context);
+        }
         InPredicate newInPredicate = inPredicate.withChildren(rewrittenChildren);
         return TypeCoercionUtils.processInPredicate(newInPredicate);
     }
@@ -940,6 +1074,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         Expression compareExpr = between.getCompareExpr().accept(this, context);
         Expression lowerBound = between.getLowerBound().accept(this, context);
         Expression upperBound = between.getUpperBound().accept(this, context);
+        if (isFlightParameterAnalysis(context)) {
+            registerFlightPredicateTypes(between, List.of(compareExpr, lowerBound, upperBound), context);
+        }
         if (lowerBound.equals(upperBound)) {
             // rewrite `x between a and a` to `x = a`
             return TypeCoercionUtils.processComparisonPredicate(new EqualTo(compareExpr, lowerBound));
@@ -970,7 +1107,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitInSubquery(InSubquery inSubquery, ExpressionRewriteContext context) {
-        // analyze subquery
+        // Analysis replaces a marker with its literal. Keep the original operand so Flight
+        // can track the subquery column before comparison coercion widens its type.
+        Expression operand = inSubquery.getCompareExpr();
         inSubquery = (InSubquery) super.visitInSubquery(inSubquery, context);
 
         // compareExpr already analyze when invoke super.visitInSubquery
@@ -984,6 +1123,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 newCompareExpr = new Cast(newCompareExpr, BigIntType.INSTANCE);
             }
         } else {
+            if (isFlightParameterAnalysis(context)) {
+                registerFlightPredicateOperand(operand, inSubquery.getQueryPlan().getOutput().get(0), context);
+            }
             ComparisonPredicate afterTypeCoercion = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
                     new EqualTo(newCompareExpr, inSubquery.getSubqueryOutput()));
             newCompareExpr = afterTypeCoercion.left();
@@ -1031,14 +1173,32 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         }
 
         if (left.getDataType().isVariantType()) {
-            left = new Cast(left, right.getDataType());
+            if (Match.hasVariantValuesIndex(left)) {
+                if (match.op() != Operator.MATCH_ANY && match.op() != Operator.MATCH_ALL) {
+                    throw new AnalysisException("VARIANT root column supports only MATCH, MATCH_ANY, and MATCH_ALL. "
+                            + "Please query a subcolumn for " + match);
+                }
+                if (!right.isConstant()) {
+                    throw new AnalysisException("VARIANT root MATCH requires a constant query expression: "
+                            + right.toSql());
+                }
+            } else {
+                left = new Cast(left, right.getDataType());
+            }
         }
+
         return match.withChildren(left, right);
     }
 
     @Override
     public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
         cast = (Cast) super.visitCast(cast, context);
+        if (cast instanceof SpatialMergeBranchCast) {
+            Expression value = ConnectorSpatialWriteNormalizer.normalizeBoundSpatialNulls(
+                    cast.child(), cast.getDataType());
+            return TypeCoercionUtils.castIfNotSameType(value, cast.getDataType());
+        }
+        cast = cast.withTargetType(TypeCoercionUtils.resolveAggStateDeclarations(cast.getDataType()));
 
         // NOTICE: just for compatibility with legacy planner.
         if (cast.child().getDataType().isComplexType() || cast.getDataType().isComplexType()) {

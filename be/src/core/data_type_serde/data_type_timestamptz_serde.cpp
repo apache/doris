@@ -21,6 +21,7 @@
 #include <cctz/time_zone.h>
 
 #include "common/config.h"
+#include "core/column/column_execute_util.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/arrow_validation.h"
 #include "core/data_type_serde/decoded_column_view.h"
@@ -249,17 +250,23 @@ Status DataTypeTimeStampTzSerDe::from_olap_string(const std::string& str, Field&
     return Status::OK();
 }
 
-Status DataTypeTimeStampTzSerDe::from_string_batch(const ColumnString& col_str,
+Status DataTypeTimeStampTzSerDe::from_string_batch(const ColumnPtr& col_str,
                                                    ColumnNullable& col_res,
                                                    const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(col_str);
     auto& col_data = assert_cast<ColumnTimeStampTz&>(col_res.get_nested_column());
     auto& col_nullmap = col_res.get_null_map_column();
-    size_t row = col_str.size();
+    size_t row = str_view.size();
     col_res.resize(row);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
     for (size_t i = 0; i < row; ++i) {
-        auto str = col_str.get_data_at(i);
+        if (str_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnTimeStampTz::default_value();
+            continue;
+        }
+        auto str = str_view.value_at(i);
         TimestampTzValue res;
         if (!CastToTimestampTz::from_string(str, res, params, options.timezone, _scale))
                 [[unlikely]] {
@@ -291,19 +298,21 @@ Status DataTypeTimeStampTzSerDe::from_string_strict_mode(StringRef& str, IColumn
     return Status::OK();
 }
 
-Status DataTypeTimeStampTzSerDe::from_string_strict_mode_batch(
-        const ColumnString& col_str, IColumn& col_res, const FormatOptions& options,
-        const NullMap::value_type* null_map) const {
-    size_t row = col_str.size();
+Status DataTypeTimeStampTzSerDe::from_string_strict_mode_batch(const ColumnPtr& col_str,
+                                                               IColumn& col_res,
+                                                               const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(col_str);
+    size_t row = str_view.size();
     col_res.resize(row);
     auto& col_data = assert_cast<ColumnTimeStampTz&>(col_res);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
     for (size_t i = 0; i < row; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnTimeStampTz::default_value();
             continue;
         }
-        auto str = col_str.get_data_at(i);
+        auto str = str_view.value_at(i);
         TimestampTzValue res;
         CastToTimestampTz::from_string(str, res, params, options.timezone, _scale);
         // only after we called something with `IS_STRICT = true`, params.status will be set

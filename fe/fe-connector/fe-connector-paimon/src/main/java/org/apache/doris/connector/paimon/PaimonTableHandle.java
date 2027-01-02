@@ -34,7 +34,7 @@ import java.util.Objects;
  *
  * <p>A handle may also represent a <b>system table</b> (e.g. {@code mytable$snapshots}). For a
  * system handle {@link #sysTableName} is the bare sys-table name (no {@code "$"}) and
- * {@link #isSystemTable()} returns true; {@link #forceJni} carries the name-forced JNI hint
+ * {@link #isSystemTable()} returns true; {@link #forceJni} records the logical reader requirement
  * computed by {@link PaimonConnectorMetadata#getSysTableHandle}. This class is Java
  * {@link java.io.Serializable} only (there is no GSON registration for it): {@link #sysTableName},
  * {@link #forceJni}, {@link #scanOptions} and {@link #branchName} are non-transient so they survive
@@ -73,8 +73,7 @@ public class PaimonTableHandle implements ConnectorTableHandle {
     private final String branchName;
 
     /**
-     * Name-forced JNI hint for system tables (legacy parity: true only for {@code binlog} /
-     * {@code audit_log}). Always {@code false} for a normal handle. Serializable.
+     * Keep the serialized field name for compatibility with existing handles.
      */
     private final boolean forceJni;
 
@@ -126,21 +125,21 @@ public class PaimonTableHandle implements ConnectorTableHandle {
      */
     public PaimonTableHandle(String databaseName, String tableName,
             List<String> partitionKeys, List<String> primaryKeys,
-            String sysTableName, boolean forceJni) {
-        this(databaseName, tableName, partitionKeys, primaryKeys, sysTableName, forceJni,
+            String sysTableName, boolean requiresPaimonSdkReader) {
+        this(databaseName, tableName, partitionKeys, primaryKeys, sysTableName, requiresPaimonSdkReader,
                 Collections.emptyMap(), null);
     }
 
     private PaimonTableHandle(String databaseName, String tableName,
             List<String> partitionKeys, List<String> primaryKeys,
-            String sysTableName, boolean forceJni, Map<String, String> scanOptions,
+            String sysTableName, boolean requiresPaimonSdkReader, Map<String, String> scanOptions,
             String branchName) {
         this.databaseName = Objects.requireNonNull(databaseName, "databaseName");
         this.tableName = Objects.requireNonNull(tableName, "tableName");
         this.partitionKeys = partitionKeys;
         this.primaryKeys = primaryKeys;
         this.sysTableName = sysTableName;
-        this.forceJni = forceJni;
+        this.forceJni = requiresPaimonSdkReader;
         this.branchName = branchName;
         // Defensive immutable copy (codebase convention, cf. ConnectorPartitionInfo /
         // ConnectorMvccSnapshot): the HashMap-backed unmodifiable map stays Serializable so the
@@ -156,9 +155,9 @@ public class PaimonTableHandle implements ConnectorTableHandle {
      * base table.
      */
     public static PaimonTableHandle forSystemTable(String databaseName, String tableName,
-            String sysTableName, boolean forceJni) {
+            String sysTableName, boolean requiresPaimonSdkReader) {
         return new PaimonTableHandle(databaseName, tableName,
-                Collections.emptyList(), Collections.emptyList(), sysTableName, forceJni);
+                Collections.emptyList(), Collections.emptyList(), sysTableName, requiresPaimonSdkReader);
     }
 
     public String getDatabaseName() {
@@ -192,8 +191,8 @@ public class PaimonTableHandle implements ConnectorTableHandle {
         return branchName;
     }
 
-    /** Name-forced JNI hint (true only for {@code binlog} / {@code audit_log} sys tables). */
-    public boolean isForceJni() {
+    /** Whether system-table rows require the Paimon Rust or Java SDK instead of direct file reads. */
+    public boolean requiresPaimonSdkReader() {
         return forceJni;
     }
 

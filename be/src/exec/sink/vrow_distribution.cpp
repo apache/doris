@@ -17,6 +17,7 @@
 
 #include "exec/sink/vrow_distribution.h"
 
+#include <cctz/time_zone.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Status_types.h>
@@ -32,6 +33,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_dispatcher.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
@@ -136,13 +138,16 @@ Status VRowDistribution::automatic_create_partition() {
         } else {
             master_addr = _vpartition->get_master_address();
         }
+        // Remote partition callbacks must use the same external policy as their write channels.
         int time_out = _state->execution_timeout() * 1000;
         RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
                 master_addr->hostname, master_addr->port,
                 [&request, &result](FrontendServiceConnection& client) {
                     client->createPartition(result, request);
                 },
-                time_out));
+                time_out,
+                _remote_endpoint ? ExecEnv::GetInstance()->remote_frontend_client_cache()
+                                 : nullptr));
     }
 
     Status status(Status::create(result.status));
@@ -177,7 +182,7 @@ static TCreatePartitionResult cast_as_create_result(const TReplacePartitionResul
 }
 
 // use _partitions and replace them
-Status VRowDistribution::_replace_overwriting_partition() {
+Status VRowDistribution::_replace_overwriting_partition(const char* filter_map) {
     SCOPED_TIMER(_add_partition_request_timer); // also for replace_partition
     TReplacePartitionRequest request;
     TReplacePartitionResult result;
@@ -188,7 +193,14 @@ Status VRowDistribution::_replace_overwriting_partition() {
 
     // only request for partitions not recorded for replacement
     std::set<int64_t> id_deduper;
-    for (const auto* part : _partitions) {
+    for (size_t i = 0; i < _partitions.size(); ++i) {
+        // Skip only rows rejected by OlapTableBlockConvertor rather than checking _skip:
+        // find_tablets() also marks valid rows with no matching origin partition in _skip,
+        // and those rows must still reach the missing-origin error or auto-create path below.
+        if (filter_map != nullptr && filter_map[i] != 0) {
+            continue;
+        }
+        const auto* part = _partitions[i];
         if (part != nullptr) {
             if (_new_partition_ids.contains(part->id)) {
                 // this is a new partition. dont replace again.
@@ -238,13 +250,16 @@ Status VRowDistribution::_replace_overwriting_partition() {
         } else {
             master_addr = _vpartition->get_master_address();
         }
+        // Remote partition callbacks must use the same external policy as their write channels.
         int time_out = _state->execution_timeout() * 1000;
         RETURN_IF_ERROR(ThriftRpcHelper::rpc<FrontendServiceClient>(
                 master_addr->hostname, master_addr->port,
                 [&request, &result](FrontendServiceConnection& client) {
                     client->replacePartition(result, request);
                 },
-                time_out));
+                time_out,
+                _remote_endpoint ? ExecEnv::GetInstance()->remote_frontend_client_cache()
+                                 : nullptr));
     }
 
     Status status(Status::create(result.status));
@@ -304,50 +319,27 @@ void VRowDistribution::_filter_block_by_skip(Block* block, RowPartTabletIds& row
 
 Status VRowDistribution::_filter_block_by_skip_and_where_clause(
         Block* block, const VExprContextSPtr& where_clause, RowPartTabletIds& row_part_tablet_id) {
-    // TODO
-    //SCOPED_RAW_TIMER(&_stat.where_clause_ns);
     ColumnPtr filter_column;
     RETURN_IF_ERROR(where_clause->execute(block, filter_column));
 
-    auto& row_ids = row_part_tablet_id.row_ids;
-    auto& partition_ids = row_part_tablet_id.partition_ids;
-    auto& tablet_ids = row_part_tablet_id.tablet_ids;
-    if (const auto* nullable_column = check_and_get_column<ColumnNullable>(*filter_column)) {
-        auto rows = block->rows();
-        // row count of a block should not exceed UINT32_MAX
-        auto rows_uint32 = cast_set<uint32_t>(rows);
-        for (uint32_t i = 0; i < rows_uint32; i++) {
-            if (nullable_column->get_bool_inline(i) && !_skip[i]) {
-                row_ids.emplace_back(i);
-                partition_ids.emplace_back(_partitions[i]->id);
-                if (!_tablet_finder->is_adaptive_random_bucket()) {
-                    tablet_ids.emplace_back(_tablet_ids[i]);
+    ColumnDispatcher::dispatch_column<TYPE_BOOLEAN>(filter_column, [&]<typename View>(View filter) {
+        if constexpr (View::is_const) {
+            if (filter.size() != 0 && !filter.is_null_at(0) && filter.value_at(0)) {
+                _filter_block_by_skip(block, row_part_tablet_id);
+            }
+        } else {
+            const auto rows = cast_set<uint32_t>(block->rows());
+            for (uint32_t i = 0; i < rows; ++i) {
+                if (!filter.is_null_at(i) && filter.value_at(i) && !_skip[i]) {
+                    row_part_tablet_id.row_ids.emplace_back(i);
+                    row_part_tablet_id.partition_ids.emplace_back(_partitions[i]->id);
+                    if (!_tablet_finder->is_adaptive_random_bucket()) {
+                        row_part_tablet_id.tablet_ids.emplace_back(_tablet_ids[i]);
+                    }
                 }
             }
         }
-    } else if (const auto* const_column = check_and_get_column<ColumnConst>(*filter_column)) {
-        bool ret = const_column->get_bool(0);
-        if (!ret) {
-            return Status::OK();
-        }
-        // should we optimize?
-        _filter_block_by_skip(block, row_part_tablet_id);
-    } else {
-        const auto& filter = assert_cast<const ColumnUInt8&>(*filter_column).get_data();
-        auto rows = block->rows();
-        // row count of a block should not exceed UINT32_MAX
-        auto rows_uint32 = cast_set<uint32_t>(rows);
-        for (uint32_t i = 0; i < rows_uint32; i++) {
-            if (filter[i] != 0 && !_skip[i]) {
-                row_ids.emplace_back(i);
-                partition_ids.emplace_back(_partitions[i]->id);
-                if (!_tablet_finder->is_adaptive_random_bucket()) {
-                    tablet_ids.emplace_back(_tablet_ids[i]);
-                }
-            }
-        }
-    }
-
+    });
     return Status::OK();
 }
 
@@ -369,16 +361,11 @@ Status VRowDistribution::_filter_block(Block* block,
 }
 
 Status VRowDistribution::_generate_rows_distribution_for_non_auto_partition(
-        Block* block, bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids) {
+        Block* block, const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids) {
     int num_rows = cast_set<int>(block->rows());
 
     RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                 _tablet_indexes, _skip));
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
-    }
+                                                 _tablet_indexes, _skip, nullptr, filter_map));
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
     return Status::OK();
 }
@@ -396,7 +383,10 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     col_null_maps.reserve(part_col_num);
 
     auto format_options = DataTypeSerDe::get_default_format_options();
-    format_options.timezone = &_state->timezone_obj();
+    // Equal TIMESTAMPTZ instants must generate the same LIST name and RANGE bounds
+    // in every session, e.g. 00:00+00:00 and 08:00+08:00.
+    const auto utc = cctz::utc_time_zone();
+    format_options.timezone = &utc;
 
     for (int i = 0; i < part_col_num; ++i) {
         auto return_type = part_exprs[i]->data_type();
@@ -435,7 +425,7 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
 
 Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
         const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-        bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+        const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids,
         int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
     std::vector<uint16_t> partition_keys = _vpartition->get_partition_keys();
@@ -445,14 +435,8 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
     _missing_map.reserve(partition_col.column->size());
 
     RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                 _tablet_indexes, _skip, &_missing_map));
-
-    // the missing vals for auto partition are also skipped.
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
-    }
+                                                 _tablet_indexes, _skip, &_missing_map,
+                                                 filter_map));
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
 
     if (!_missing_map.empty()) {
@@ -464,7 +448,7 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
 
 Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-        bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+        const char* filter_map, std::vector<RowPartTabletIds>& row_part_tablet_ids,
         int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
 
@@ -482,7 +466,8 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         _missing_map.reserve(partition_col.column->size());
 
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip, &_missing_map));
+                                                     _tablet_indexes, _skip, &_missing_map,
+                                                     filter_map));
 
         // allow and really need to create during auto-detect-overwriting.
         if (!_missing_map.empty()) {
@@ -491,9 +476,9 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         }
     } else {
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip));
+                                                     _tablet_indexes, _skip, nullptr, filter_map));
     }
-    RETURN_IF_ERROR(_replace_overwriting_partition());
+    RETURN_IF_ERROR(_replace_overwriting_partition(filter_map));
 
     // regenerate locations for new partitions & tablets
     _reset_find_tablets(num_rows);
@@ -501,7 +486,8 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         _state->query_options().enable_auto_create_when_overwrite) {
         // here _missing_map is just a placeholder
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip, &_missing_map));
+                                                     _tablet_indexes, _skip, &_missing_map,
+                                                     filter_map));
         if (VLOG_TRACE_IS_ON) {
             std::string tmp;
             for (auto v : _missing_map) {
@@ -511,12 +497,7 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         }
     } else {
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
-                                                     _tablet_indexes, _skip));
-    }
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
+                                                     _tablet_indexes, _skip, nullptr, filter_map));
     }
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
     return Status::OK();
@@ -566,6 +547,7 @@ Status VRowDistribution::generate_rows_distribution(
     auto [part_ctxs, part_funcs] = _get_partition_function();
     std::vector<uint16_t> partition_cols_idx;
     if (_vpartition->is_projection_partition()) {
+        auto partition_routing_cols_idx = _vpartition->get_partition_keys();
         // calc the start value of missing partition ranges.
         auto func_size = part_funcs.size();
         for (int i = 0; i < func_size; ++i) {
@@ -577,24 +559,31 @@ Status VRowDistribution::generate_rows_distribution(
             DCHECK(result_idx != -1);
 
             partition_cols_idx.push_back(cast_set<uint16_t>(result_idx));
+            // Route TIMESTAMPTZ by the original instant: 20:00Z and its UTC day floor
+            // (00:00Z) belong to different explicit ranges when a boundary is at 16:00Z.
+            // Keep the projection for missing-partition requests, and preserve the
+            // existing projected routing for other types.
+            if (part_funcs[i]->data_type()->get_primitive_type() != TYPE_TIMESTAMPTZ) {
+                partition_routing_cols_idx[i] = cast_set<uint16_t>(result_idx);
+            }
         }
 
-        // change the column to compare to transformed.
-        _vpartition->set_transformed_slots(partition_cols_idx);
+        _vpartition->set_transformed_slots(partition_routing_cols_idx);
     }
 
+    const char* filter_map = has_filtered_rows ? _block_convertor->filter_map() : nullptr;
     Status st = Status::OK();
     if (_vpartition->is_auto_detect_overwrite() && !_deal_batched) {
         // when overwrite, no auto create partition allowed.
         st = _generate_rows_distribution_for_auto_overwrite(input_block, block.get(),
-                                                            partition_cols_idx, has_filtered_rows,
+                                                            partition_cols_idx, filter_map,
                                                             row_part_tablet_ids, rows_stat_val);
     } else if (_vpartition->is_auto_partition() && !_deal_batched) {
         st = _generate_rows_distribution_for_auto_partition(input_block, block.get(),
-                                                            partition_cols_idx, has_filtered_rows,
+                                                            partition_cols_idx, filter_map,
                                                             row_part_tablet_ids, rows_stat_val);
     } else { // not auto partition
-        st = _generate_rows_distribution_for_non_auto_partition(block.get(), has_filtered_rows,
+        st = _generate_rows_distribution_for_non_auto_partition(block.get(), filter_map,
                                                                 row_part_tablet_ids);
     }
 

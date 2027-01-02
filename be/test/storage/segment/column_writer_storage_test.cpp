@@ -39,6 +39,8 @@
 #include "storage/segment/column_writer.h"
 #include "storage/segment/frame_of_reference_page.h"
 #include "storage/segment/plain_page.h"
+#include "testutil/datetime_ut_util.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2 {
@@ -285,8 +287,7 @@ TEST(ColumnWriterStorageTest, FixedArrayWritesElementsBeforeIndexingWholeDocumen
 TEST(ColumnWriterStorageTest, NullableV1ArrayPreservesScalarPagesAndIndexValues) {
     auto dates = ColumnDate::create();
     auto nulls = ColumnUInt8::create();
-    VecDateTimeValue date;
-    ASSERT_TRUE(date.from_date_int64(20200101));
+    const auto date = make_date_v1(2020, 1, 1);
     for (size_t i = 0; i < 4005; ++i) {
         dates->insert_value(date);
         nulls->insert_value(i == 2502);
@@ -399,9 +400,7 @@ TEST(ColumnWriterStorageTest, ArrayStringAdmissionRejectsTheWholeSelection) {
     writer._inverted_index_writer = std::make_unique<ArrayIndexRecorder>(
             FieldType::OLAP_FIELD_TYPE_STRING, *actual.scalar, 1501);
     const auto& index = static_cast<const ArrayIndexRecorder&>(*writer._inverted_index_writer);
-    const auto old_limit = config::string_type_length_soft_limit_bytes;
-    config::string_type_length_soft_limit_bytes = 7;
-    Defer restore([&] { config::string_type_length_soft_limit_bytes = old_limit; });
+    test::set_config(config::string_type_length_soft_limit_bytes, 7);
     writer._opts.need_inverted_index = true;
     EXPECT_FALSE(writer.append(*input, 0, 2).ok());
     EXPECT_EQ(actual.scalar->get_next_rowid(), 0);

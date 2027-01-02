@@ -390,6 +390,9 @@ struct TGroupCommitInfo{
     // set by followers that understand selection errors carried in TMasterOpResult
     // statusCode/errMessage; masters must keep throwing for callers without it
     10: optional bool supportsSelectionErrorResult
+    15: optional string tableName
+    // Ask the master whether Group Commit is blocked for tableName.
+    16: optional bool checkTableBlocked
 }
 
 struct TMasterOpRequest {
@@ -435,6 +438,8 @@ struct TMasterOpRequest {
     34: optional set<string> reserved_field_34
     35: optional bool reserved_field_35
     36: optional string connectingFeLocalResourceGroup
+    // Original login name for audit attribution.
+    37: optional string audit_login_user
 
     // selectdb cloud
     1000: optional string cloud_cluster
@@ -486,7 +491,7 @@ struct TMasterOpResult {
     9: optional TTxnLoadInfo txnLoadInfo;
     10: optional i64 groupCommitLoadBeId;
     11: optional i64 affectedRows;
-    // Lets the forwarding FE wait for the final statistics of external write fragments.
+    // Lets the forwarding FE wait for the final statistics of dispatched fragments.
     12: optional list<i64> auditStatisticsBackendIds;
     // Confirms that the executing FE serialized raw MySQL packets with CLIENT_DEPRECATE_EOF.
     13: optional bool clientDeprecatedEofApplied;
@@ -523,6 +528,8 @@ struct TLoadTxnBeginRequest {
     16: optional TCertBasedAuth cert_based_auth
     // If set to true: use table group_commit_mode property
     17: optional bool use_table_group_commit_mode
+    // Explicit transactional VALUES: validate this schema before preparing the writer snapshot.
+    18: optional map<i64, i32> txn_insert_schema_versions
 }
 
 struct TLoadTxnBeginResult {
@@ -973,6 +980,7 @@ struct TMetadataTableRequestParams {
   // wire-compatible across maintained branches. Do not reuse this id.
   15: optional set<string> reserved_field_15
   16: optional PlanNodes.TLanceIndexMetadataParams lance_index_metadata_params
+  17: optional PlanNodes.TConnectorTableFunctionParams connector_table_function_params
 }
 
 struct TSchemaTableRequestParams {
@@ -1671,6 +1679,8 @@ struct TSyncQueryColumns {
 struct TFetchSplitBatchRequest {
     1: optional i64 split_source_id
     2: optional i32 max_num_splits
+    // 3 is reserved for branch-4.2's optional bool close_source.
+    4: optional i64 fe_process_uuid
 }
 
 struct TFetchSplitBatchResult {
@@ -2156,4 +2166,7 @@ service FrontendService {
     TRecordFinishedLoadJobResult recordFinishedLoadJobRequest(1: TRecordFinishedLoadJobRequest request)
 
     Status.TStatus syncCloudTabletStats(1: TSyncCloudTabletStatsRequest request)
+
+    // Result buffers can outlive their local fragments; abort through the owning FE's query-level route.
+    Status.TStatus cancelFlightQuery(1: Types.TUniqueId result_id)
 }

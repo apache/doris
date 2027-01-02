@@ -89,42 +89,13 @@ suite("oss_hdfs_catalog_test", "p2,external") {
         assert dropResult.size() == 0
     }
     
-    def testQuery = { String catalog_name,String catalogProperties,String queryTable,String expectedCount, boolean force_jni_scanner = false ->
-        
-        sql """
-            DROP CATALOG IF EXISTS ${catalog_name};
-        """
-        if (force_jni_scanner) {
-            sql """ set force_jni_scanner=true; """
-        }else {
-            sql """ set force_jni_scanner=false; """
-        }
-        sql """
-            CREATE CATALOG IF NOT EXISTS ${catalog_name} PROPERTIES (
-                ${catalogProperties}
-            );
-        """
-        sql """
-            switch ${catalog_name};
-        """
-
-        def queryResult = sql """
-            SELECT count(1) FROM ${queryTable};
-        """
-        assert queryResult[0][0] == expectedCount.toInteger()
-
-        sql """
-            DROP CATALOG IF EXISTS ${catalog_name};
-        """
-    }
-
     /****************OSS_HDFS*******************/
-    String oss_hdfs_ak = context.config.otherConfigs.get("ossHdfsAk")
-    String oss_hdfs_sk = context.config.otherConfigs.get("ossHdfsSk")
-    String oss_hdfs_endpoint = context.config.otherConfigs.get("ossHdfsEndpoint")
-    String oss_hdfs_bucket = context.config.otherConfigs.get("ossHdfsBucket")
+    String oss_hdfs_ak = requireConf("ossHdfsAccessKey")
+    String oss_hdfs_sk = requireConf("ossHdfsSecretKey")
+    String oss_hdfs_endpoint = requireConf("ossHdfsEndpoint")
+    String oss_hdfs_bucket = requireConf("ossHdfsBucket")
     String oss_hdfs_parent_path = "${oss_hdfs_bucket}/refactor-test"
-    String oss_hdfs_region = context.config.otherConfigs.get("ossHdfsRegion")
+    String oss_hdfs_region = requireConf("ossHdfsRegion")
     
 
     String old_oss_hdfs_storage_properties = """
@@ -144,36 +115,59 @@ suite("oss_hdfs_catalog_test", "p2,external") {
               'oss.hdfs.endpoint' = '${oss_hdfs_endpoint}',
               'oss.hdfs.region'='${oss_hdfs_region}'
     """
-    //**************** Paimon DLF ON OSS_HDFS *******************/
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    String originalScanner = sql("SHOW VARIABLES LIKE 'force_jni_scanner'")[0][1]
 
-    String query_table_paimon_dlf = context.config.otherConfigs.get("paimonDlfWarehouseOnOssHdfsQueryTable")
-    String query_count_paimon_dlf = context.config.otherConfigs.get("paimonDlfWarehouseOnOssHdfsQueryCount")
-    String paimon_dlf_old_catalog_properties = context.config.otherConfigs.get("paimonDlfOnOssHdfsCatalogOldProperties")
-    String paimon_dlf_new_catalog_properties1 = context.config.otherConfigs.get("paimonDlfOnOssHdfsCatalogNewProperties1")
-    String paimon_dlf_new_catalog_properties2 = context.config.otherConfigs.get("paimonDlfOnOssHdfsCatalogNewProperties2")
+    // DLF shares a database namespace across runs. Filesystem catalogs have a private warehouse.
+    def checkPaimon = { String kind, String db, String dbProperties, String writerProperties, Map readers ->
+        String writer = "paimon_oss_hdfs_${kind}_writer_${runId}"
+        String table = "${db}.external_test_table"
+        withPaimonFixtures { onCleanup ->
+            sql "CREATE CATALOG ${writer} PROPERTIES (${writerProperties})"
+            onCleanup "DROP CATALOG ${writer}"
+            sql "CREATE DATABASE ${writer}.${db} ${dbProperties}"
+            onCleanup "DROP DATABASE IF EXISTS ${writer}.${db}"
+            sql """
+                CREATE TABLE ${writer}.${table} (id INT, label STRING)
+                ENGINE=paimon PROPERTIES ("bucket" = "-1")
+            """
+            onCleanup "DROP TABLE IF EXISTS ${writer}.${table}"
+            sql "INSERT INTO ${writer}.${table} VALUES (1, 'oss-hdfs')"
+            onCleanup "SET force_jni_scanner=${originalScanner}"
 
-    testQuery("paimon_dlf_oss_hdfs_old_catalog",paimon_dlf_old_catalog_properties ,query_table_paimon_dlf,query_count_paimon_dlf,true)
-    testQuery("paimon_dlf_oss_hdfs_old_catalog",paimon_dlf_old_catalog_properties ,query_table_paimon_dlf,query_count_paimon_dlf,false)
-    testQuery("paimon_dlf_oss_hdfs_new_catalog1",paimon_dlf_new_catalog_properties1 ,query_table_paimon_dlf,query_count_paimon_dlf,true)
-    testQuery("paimon_dlf_oss_hdfs_new_catalog1",paimon_dlf_new_catalog_properties1 ,query_table_paimon_dlf,query_count_paimon_dlf,false)
-    testQuery("paimon_dlf_oss_hdfs_new_catalog2",paimon_dlf_new_catalog_properties2 ,query_table_paimon_dlf,query_count_paimon_dlf,true)
-    testQuery("paimon_dlf_oss_hdfs_new_catalog2",paimon_dlf_new_catalog_properties2 ,query_table_paimon_dlf,query_count_paimon_dlf,false)
+            readers.each { variant, properties ->
+                String reader = "paimon_oss_hdfs_${kind}_${variant}_${runId}"
+                sql "CREATE CATALOG ${reader} PROPERTIES (${properties})"
+                onCleanup "DROP CATALOG ${reader}"
+                for (boolean forceJni : [true, false]) {
+                    sql "SET force_jni_scanner=${forceJni}"
+                    // Read the payload so a metadata-only count cannot satisfy the check.
+                    "order_qt_${kind}_${variant}_jni_${forceJni}" "SELECT id, label FROM ${reader}.${table}"
+                }
+            }
+        }
+    }
 
-    //**************** Paimon FILESYSTEM ON OSS_HDFS *******************/
-    String paimon_fs_warehouse = context.config.otherConfigs.get("paimonFsWarehouseOnOssHdfs")
-    String query_table_paimon_fs = context.config.otherConfigs.get("paimonFsWarehouseOnOssHdfsQueryTable")
-    String query_count_paimon_fs = context.config.otherConfigs.get("paimonFsWarehouseOnOssHdfsQueryCount")
-    String paimon_file_system_catalog_properties = """
-     'type'='paimon',
-     'paimon.catalog.type'='filesystem',
-     'warehouse'='${paimon_fs_warehouse}',
+    def dlfReaders = [
+        legacy: requireConf("paimonDlfOnOssHdfsCatalogOldProperties"),
+        enabled: requireConf("paimonDlfOnOssHdfsCatalogNewProperties1"),
+        explicit: requireConf("paimonDlfOnOssHdfsCatalogNewProperties2"),
+    ]
+    String dlfLocation = "oss://${oss_hdfs_bucket}/ci/paimon-dlf-oss-hdfs/${runId}"
+    checkPaimon("dlf", "paimon_dlf_${runId}", "PROPERTIES ('location' = '${dlfLocation}')",
+            dlfReaders.explicit, dlfReaders)
+
+    String filesystemProperties = """
+        'type' = 'paimon',
+        'paimon.catalog.type' = 'filesystem',
+        'warehouse' = 'oss://${oss_hdfs_bucket}/ci/paimon-oss-hdfs/${runId}',
     """
-    testQuery("paimon_fs_oss_hdfs_catalog",paimon_file_system_catalog_properties + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,true)
-    testQuery("paimon_fs_oss_hdfs_catalog",paimon_file_system_catalog_properties + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,false)
-    testQuery("paimon_fs_oss_hdfs_region_catalog",paimon_file_system_catalog_properties + usingOSSHDFSProps + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,true)
-    testQuery("paimon_fs_oss_hdfs_region_catalog",paimon_file_system_catalog_properties + usingOSSHDFSProps + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,false)
-    testQuery("paimon_fs_oss_hdfs_new_catalog",paimon_file_system_catalog_properties + new_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,true)
-    testQuery("paimon_fs_oss_hdfs_new_catalog",paimon_file_system_catalog_properties + new_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,false)
+    def filesystemReaders = [
+        legacy: filesystemProperties + old_oss_hdfs_storage_properties,
+        enabled: filesystemProperties + usingOSSHDFSProps + old_oss_hdfs_storage_properties,
+        explicit: filesystemProperties + new_oss_hdfs_storage_properties,
+    ]
+    checkPaimon("fs", "paimon_oss_hdfs", "", filesystemReaders.explicit, filesystemReaders)
 
     //**************** ICEBERG FILESYSTEM ON OSS_HDFS *******************/
     String iceberg_file_system_catalog_properties = """
@@ -196,9 +190,9 @@ suite("oss_hdfs_catalog_test", "p2,external") {
     }
 
     /*HMS props*/
-    String hms_props = context.config.otherConfigs.get("emrHmsProps")
-    String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String hmsuri ="thrift://${externalEnvIp}:9083"
+    String hms_props = requireConf("emrHmsProps")
+    String externalEnvIp = requireConf("externalEnvIp")
+    String hmsuri ="thrift://${externalEnvIp}:${requireConf("hive2HmsPort")}"
     String hms_properties = """
         "type"="hms",
         ${hms_props},
@@ -227,7 +221,7 @@ suite("oss_hdfs_catalog_test", "p2,external") {
                   'warehouse' = 'oss://${oss_hdfs_parent_path}/iceberg-hms-oss-hdfs-warehouse/',
     """
     testQueryAndInsert(iceberg_hms_type_prop  + warehouse + old_oss_hdfs_storage_properties, "iceberg_hms_on_oss_hdfs_old",null)
-    testQueryAndInsert(iceberg_hms_type_prop  + oss_hdfs_endpoint + warehouse + old_oss_hdfs_storage_properties, "iceberg_hms_on_oss_hdfs_old",null)
+    testQueryAndInsert(iceberg_hms_type_prop + usingOSSHDFSProps + warehouse + old_oss_hdfs_storage_properties, "iceberg_hms_on_oss_hdfs_old",null)
 
     testQueryAndInsert(iceberg_hms_type_prop  + warehouse + new_oss_hdfs_storage_properties , "iceberg_hms_on_oss_hdfs_new",null)
     

@@ -29,11 +29,11 @@
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/value/variant/variant_assembler.h"
 #include "io/io_common.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/variant/nested_group_path.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
 #include "util/json/path_in_data.h"
 
@@ -49,7 +49,7 @@ Status HierarchicalDataIterator::create(ColumnIteratorUPtr* reader, int32_t col_
                                         std::unique_ptr<SubstreamIterator>&& root_column_reader,
                                         ColumnReaderCache* column_reader_cache,
                                         OlapReaderStatistics* stats, ReadType read_type,
-                                        const io::IOContext* io_ctx) {
+                                        const io::IOContext* io_ctx, uint32_t path_encoding) {
     if (read_type == ReadType::ROOT_ONLY) {
         DORIS_CHECK(root_column_reader != nullptr);
         DORIS_CHECK(binary_column_reader == nullptr);
@@ -84,6 +84,7 @@ Status HierarchicalDataIterator::create(ColumnIteratorUPtr* reader, int32_t col_
     stream_iter->_stats = stats;
 
     variant_v2::VariantAssemblerOptions assembler_options;
+    assembler_options.path_encoding = path_encoding;
     assembler_options.requested_path = path;
     if (stream_iter->_binary_column_reader) {
         assembler_options.storage_map_kind = read_type == ReadType::SUBCOLUMNS_AND_SPARSE
@@ -92,8 +93,11 @@ Status HierarchicalDataIterator::create(ColumnIteratorUPtr* reader, int32_t col_
     }
     assembler_options.has_root = stream_iter->_root_reader != nullptr;
     RETURN_IF_ERROR(stream_iter->tranverse([&](SubstreamReaderTree::Node& stream) {
+        // Nullable array streams use the outer null map for missing paths.
         assembler_options.materialized_paths.push_back(
-                {.path = stream.path, .type = stream.data.type});
+                {.path = stream.path,
+                 .type = stream.data.type,
+                 .preserve_empty_array = stream.data.type->is_nullable()});
         return Status::OK();
     }));
     stream_iter->_variant_v2_assembler =
@@ -228,8 +232,8 @@ Status HierarchicalDataIterator::add_stream(int32_t col_uid,
     CHECK(node);
     ColumnIteratorUPtr it;
     std::shared_ptr<ColumnReader> column_reader;
-    RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(col_uid, node->path, &column_reader,
-                                                                stats, node, io_ctx));
+    RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(
+            col_uid, node->path, &column_reader, stats, node->data.footer_ordinal, io_ctx));
     RETURN_IF_ERROR(column_reader->new_iterator(&it, nullptr));
     SubstreamIterator reader(node->data.file_column_type->create_column(), std::move(it),
                              node->data.file_column_type);

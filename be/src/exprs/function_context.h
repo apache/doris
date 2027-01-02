@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -31,6 +29,7 @@
 namespace doris {
 
 class ConstantExprResult;
+class TDictFunction;
 struct StringRef;
 class RuntimeState;
 
@@ -77,9 +76,9 @@ public:
 
     RuntimeState* state() { return _state; }
 
-    void set_dict_function(const TDictFunction& dict_function) { _dict_function = dict_function; }
+    void set_dict_function(const TDictFunction& dict_function);
 
-    std::optional<TDictFunction>& dict_function() { return _dict_function; };
+    const std::shared_ptr<const TDictFunction>& dict_function() const { return _dict_function; }
     bool check_overflow_for_decimal() const { return _check_overflow_for_decimal; }
 
     bool enable_strict_mode() const { return _enable_strict_mode; }
@@ -211,7 +210,7 @@ private:
 
     Arena arena;
 
-    std::optional<TDictFunction> _dict_function;
+    std::shared_ptr<const TDictFunction> _dict_function;
 };
 
 using doris::FunctionContext;

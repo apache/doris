@@ -22,11 +22,13 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
+import org.apache.doris.common.Config;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ReflectiveObjectSizeEstimator;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheKey;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -41,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -193,6 +196,76 @@ public class ExternalCatalogMetaCacheTest {
             Assertions.assertTrue(cache.isCatalogInitialized(1L));
         } finally {
             refreshExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void delegatedSchemaCanDeclineRetentionWithoutDisablingOtherTables() {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            TestExternalMetaCache cache = new TestExternalMetaCache(executor);
+            cache.initCatalog(1L, Collections.emptyMap());
+            MetaCache<SchemaCacheKey, SchemaCacheValue> entry = cache.entry(
+                    1L, "schema", SchemaCacheKey.class, SchemaCacheValue.class);
+            SchemaCacheKey ordinary = new SchemaCacheKey(NameMapping.createForTest(1L, "db", "plain"));
+            SchemaCacheKey delegated = new SchemaCacheKey(NameMapping.createForTest(1L, "db", "delegated"));
+            SchemaCacheValue plain = new SchemaCacheValue(List.of());
+            entry.put(ordinary, plain);
+            for (long ttl : new long[] {0, -1, 60, -2}) {
+                SchemaCacheValue schema = new PluginDrivenSchemaCacheValue(List.of(), List.of(), List.of(),
+                        Map.of(), Collections.emptySet(), null, List.of(),
+                        new ConnectorTableSchema.Delegation("sibling", OptionalLong.of(ttl)));
+                entry.put(delegated, schema);
+                // 0 declines retention, and so does -2, which only a catalog created before DDL rejected such values
+                // can carry; -1 keeps the schema without expiry, like a positive TTL keeps it. MUTATION: retaining
+                // every TTL but 0 -> at -2 the schema stays until REFRESH -> red.
+                Assertions.assertSame(ttl == -1 || ttl == 60 ? schema : null, entry.getIfPresent(delegated),
+                        "ttl " + ttl);
+                Assertions.assertSame(plain, entry.getIfPresent(ordinary));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void noExpirationSchemaTtlTurnsTheRefreshOff() {
+        // An explicit ttl-second of -1 means no expiry and no refresh; a positive one keeps the refresh. Without an
+        // explicit TTL each value carries its own (a delegated -1 included), so the entry keeps the refresh and the
+        // cache skips those values one by one. MUTATION: ignoring the TTL -> the -1 catalog refreshes -> red.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            TestExternalMetaCache cache = new TestExternalMetaCache(executor);
+            Map<Long, Boolean> expected = Map.of(1L, false, 2L, true, 3L, true);
+            cache.initCatalog(1L, Maps.newHashMap(Map.of("meta.cache.test_engine.schema.ttl-second", "-1")));
+            cache.initCatalog(2L, Maps.newHashMap(Map.of("meta.cache.test_engine.schema.ttl-second", "60")));
+            cache.initCatalog(3L, Maps.newHashMap());
+            expected.forEach((catalogId, refreshed) -> Assertions.assertEquals(refreshed, cache.entry(
+                    catalogId, "schema", SchemaCacheKey.class, SchemaCacheValue.class).isAutoRefresh(),
+                    "catalog " + catalogId));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void entriesAreBuiltWithAnyRefreshInterval() {
+        // 200,000,000 minutes fit a Duration but not its nanoseconds. MUTATION: Duration.ofMinutes(minutes) -> "long
+        // overflow", and the catalog cannot be initialized -> red.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        long originalMinutes = Config.external_cache_refresh_time_minutes;
+        try {
+            for (long minutes : new long[] {-Long.MAX_VALUE, 0L, 200_000_000L, Long.MAX_VALUE}) {
+                Config.external_cache_refresh_time_minutes = minutes;
+                TestExternalMetaCache cache = new TestExternalMetaCache(executor);
+                cache.initCatalog(1L, Maps.newHashMap());
+                Assertions.assertEquals(minutes > 0, cache.entry(
+                        1L, "schema", SchemaCacheKey.class, SchemaCacheValue.class).isAutoRefresh(),
+                        "minutes=" + minutes);
+            }
+        } finally {
+            Config.external_cache_refresh_time_minutes = originalMinutes;
+            executor.shutdownNow();
         }
     }
 

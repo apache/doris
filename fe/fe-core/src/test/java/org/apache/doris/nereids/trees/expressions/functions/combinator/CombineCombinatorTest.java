@@ -23,6 +23,7 @@ import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.rules.analysis.AdjustAggregateNullableForEmptySet;
 import org.apache.doris.nereids.rules.analysis.WindowFunctionChecker;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -38,11 +39,13 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.OrthogonalBitmap
 import org.apache.doris.nereids.trees.expressions.functions.agg.OrthogonalBitmapIntersect;
 import org.apache.doris.nereids.trees.expressions.functions.agg.OrthogonalBitmapIntersectCount;
 import org.apache.doris.nereids.trees.expressions.functions.agg.OrthogonalBitmapUnionCount;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -62,7 +65,7 @@ class CombineCombinatorTest {
         Avg avg = (Avg) combine.getNestedFunction();
 
         Assertions.assertEquals("avg_combine", combine.getName());
-        Assertions.assertFalse(combine.nullable());
+        Assertions.assertTrue(combine.nullable());
         Assertions.assertEquals(avg.getIntermediateTypes(), combine.getIntermediateTypes());
 
         AggStateType stateType = (AggStateType) combine.getDataType();
@@ -77,11 +80,29 @@ class CombineCombinatorTest {
                 combine, new PlanTranslatorContext());
         Assertions.assertEquals("avg_combine", translated.getFn().getFunctionName().getFunction());
         Assertions.assertEquals(Function.BinaryType.AGG_STATE, translated.getFn().getBinaryType());
-        Assertions.assertEquals(Function.NullableMode.ALWAYS_NOT_NULLABLE,
+        Assertions.assertEquals(Function.NullableMode.ALWAYS_NULLABLE,
                 translated.getFn().getNullableMode());
         Assertions.assertEquals(stateType.toCatalogDataType(), translated.getFn().getReturnType());
         Assertions.assertEquals(avg.getIntermediateTypes().toCatalogDataType(),
                 ((org.apache.doris.catalog.AggregateFunction) translated.getFn()).getIntermediateType());
+    }
+
+    @Test
+    void testCombineNullabilityFollowsGroupingWithoutChangingStateType() {
+        SlotReference value = new SlotReference("v", IntegerType.INSTANCE, false);
+        CombineCombinator grouped = new CombineCombinator(ImmutableList.of(value), new Sum(value));
+        CombineCombinator global = (CombineCombinator) AdjustAggregateNullableForEmptySet
+                .replaceExpression(grouped, true);
+        Assertions.assertFalse(grouped.nullable());
+        Assertions.assertTrue(global.nullable());
+        Assertions.assertNotEquals(grouped, global);
+        Assertions.assertEquals(grouped.getDataType(), global.getDataType());
+        Assertions.assertTrue(global.withChildren(global.children()).nullable());
+        Assertions.assertEquals(grouped, AdjustAggregateNullableForEmptySet.replaceExpression(global, false));
+
+        SlotReference nullable = new SlotReference("n", IntegerType.INSTANCE, true);
+        CombineCombinator count = new CombineCombinator(ImmutableList.of(nullable), new Count(nullable));
+        Assertions.assertFalse(AdjustAggregateNullableForEmptySet.replaceExpression(count, true).nullable());
     }
 
     @Test
@@ -141,22 +162,22 @@ class CombineCombinatorTest {
                 ImmutableList.of(argument), new Avg(argument));
         AggStateType exactType = (AggStateType) combine.getDataType();
         AggStateType differentSubtype = new AggStateType("avg",
-                ImmutableList.of(BigIntType.INSTANCE), ImmutableList.of(false), true);
+                ImmutableList.of(BigIntType.INSTANCE), ImmutableList.of(false), true, DoubleType.INSTANCE);
         AggStateType differentNullability = new AggStateType("avg",
-                ImmutableList.of(IntegerType.INSTANCE), ImmutableList.of(true), true);
+                ImmutableList.of(IntegerType.INSTANCE), ImmutableList.of(true), true, DoubleType.INSTANCE);
 
         Assertions.assertTrue(CheckCast.checkWithLooseAggState(exactType, exactType, false));
-        Assertions.assertFalse(CheckCast.checkWithLooseAggState(exactType, differentSubtype, false));
-        Assertions.assertFalse(CheckCast.checkWithLooseAggState(exactType, differentNullability, false));
-        Assertions.assertTrue(CheckCast.checkWithLooseAggState(
-                StateCombinator.create(new Avg(argument)).getDataType(), differentSubtype, false));
+        Assertions.assertTrue(CheckCast.checkWithLooseAggState(exactType, differentSubtype, false));
+        Assertions.assertTrue(CheckCast.checkWithLooseAggState(exactType, differentNullability, false));
+        Assertions.assertTrue(CheckCast.check(exactType, exactType, false));
+        Assertions.assertFalse(CheckCast.check(exactType, differentSubtype, false));
+        Assertions.assertFalse(CheckCast.check(exactType, differentNullability, false));
 
-        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
-                () -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                        .analyze("select cast(avg_combine(cast(1 as int)) "
-                                + "as agg_state<avg(bigint not null)>)"));
+        PlanChecker checker = PlanChecker.from(MemoTestUtils.createConnectContext())
+                .analyze("select cast(avg_combine(cast(1 as int)) as agg_state<avg(bigint not null)>)");
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class, checker::rewrite);
         Assertions.assertTrue(exception.getMessage().contains(
-                "Aggregate combine state requires an exact AggState type match"));
+                "cannot cast agg_state<avg("));
     }
 
     @Test

@@ -30,12 +30,17 @@
 #include "storage/index/inverted/clucene/searcher_cache_value.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris::segment_v2 {
 
 using namespace doris;
 
 class IndexFileWriterTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     class TrackingFileWriter final : public io::FileWriter {
     public:
@@ -92,7 +97,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
@@ -212,7 +217,7 @@ TEST_F(IndexFileWriterTest, CollectionClosesOnlyOpenWriters) {
 TEST_F(IndexFileWriterTest, OpenWithoutRamDirTest) {
     // This test verifies that when _can_use_ram_dir is set to false,
     // the directory created by IndexFileWriter::open is not a RAM directory
-    config::inverted_index_ram_dir_enable_when_base_compaction = false;
+    test::set_config(config::inverted_index_ram_dir_enable_when_base_compaction, false);
     IndexFileWriter writer(_fs, _index_path_prefix, _rowset_id, _seg_id,
                            InvertedIndexStorageFormatPB::V2, nullptr, false);
 
@@ -242,7 +247,7 @@ TEST_F(IndexFileWriterTest, OpenWithRamDirTest) {
     // This test verifies the behavior when _can_use_ram_dir is set to true
     // Note: In a test environment, whether a RAM directory is actually used depends on
     // various factors like available memory, file size, etc.
-    config::inverted_index_ram_dir_enable_when_base_compaction = true;
+    test::set_config(config::inverted_index_ram_dir_enable_when_base_compaction, true);
     IndexFileWriter writer(_fs, _index_path_prefix, _rowset_id, _seg_id,
                            InvertedIndexStorageFormatPB::V2, nullptr, true);
 
@@ -293,7 +298,7 @@ TEST_F(IndexFileWriterTest, DeleteIndexTest) {
 }
 
 TEST_F(IndexFileWriterTest, WriteV1Test) {
-    config::enable_write_index_searcher_cache = false;
+    test::set_config(config::enable_write_index_searcher_cache, false);
     IndexFileWriter writer(_fs, _index_path_prefix, _rowset_id, _seg_id,
                            InvertedIndexStorageFormatPB::V1);
 
@@ -1033,7 +1038,7 @@ public:
 };
 
 TEST_F(IndexFileWriterTest, AddIntoSearcherCacheTest) {
-    config::enable_write_index_searcher_cache = true;
+    test::set_config(config::enable_write_index_searcher_cache, true);
     io::FileWriterPtr file_writer;
     std::string index_path = InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix);
     io::FileWriterOptions opts;
@@ -1084,11 +1089,10 @@ TEST_F(IndexFileWriterTest, AddIntoSearcherCacheTest) {
     auto searcher_variant =
             static_cast<CluceneSearcherCacheValue*>(cache_value_use_cache)->searcher;
     EXPECT_TRUE(std::holds_alternative<BKDIndexSearcherPtr>(searcher_variant));
-    config::enable_write_index_searcher_cache = false;
 }
 
 TEST_F(IndexFileWriterTest, CacheEvictionTest) {
-    config::enable_write_index_searcher_cache = true;
+    test::set_config(config::enable_write_index_searcher_cache, true);
     io::FileWriterPtr file_writer1, file_writer2, file_writer3;
     std::string index_path1 =
             InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix + "_1");
@@ -1229,12 +1233,10 @@ TEST_F(IndexFileWriterTest, CacheEvictionTest) {
     auto searcher_variant3 =
             static_cast<CluceneSearcherCacheValue*>(cache_value_use_cache3)->searcher;
     EXPECT_TRUE(std::holds_alternative<BKDIndexSearcherPtr>(searcher_variant3));
-
-    config::enable_write_index_searcher_cache = false;
 }
 
 TEST_F(IndexFileWriterTest, CacheUpdateTest) {
-    config::enable_write_index_searcher_cache = true;
+    test::set_config(config::enable_write_index_searcher_cache, true);
     io::FileWriterPtr file_writer;
     std::string index_path =
             InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix + "_update");
@@ -1320,12 +1322,10 @@ TEST_F(IndexFileWriterTest, CacheUpdateTest) {
     ASSERT_TRUE(found_new);
     EXPECT_NE(cache_handle.get<CluceneSearcherCacheValue>()->searcher,
               cache_handle_new.get<CluceneSearcherCacheValue>()->searcher);
-
-    config::enable_write_index_searcher_cache = false;
 }
 
 TEST_F(IndexFileWriterTest, AddIntoSearcherCacheV1Test) {
-    config::enable_write_index_searcher_cache = true;
+    test::set_config(config::enable_write_index_searcher_cache, true);
     io::FileWriterPtr file_writer;
     std::string index_suffix = "suffix_v1";
     std::string index_path = InvertedIndexDescriptor::get_index_file_path_v1(
@@ -1374,7 +1374,6 @@ TEST_F(IndexFileWriterTest, AddIntoSearcherCacheV1Test) {
     auto searcher_variant =
             static_cast<CluceneSearcherCacheValue*>(cache_value_use_cache)->searcher;
     EXPECT_TRUE(std::holds_alternative<BKDIndexSearcherPtr>(searcher_variant));
-    config::enable_write_index_searcher_cache = false;
 }
 
 // Mock RowsetWriter class that implements the necessary methods for testing
@@ -1432,7 +1431,7 @@ private:
 // Test case for rowset writer's create_inverted_index_file_writer with RAM directory disabled
 TEST_F(IndexFileWriterTest, RowsetWriterCreateIndexFileWriterWithoutRamDir) {
     // Set config flag to disable RAM directory
-    config::inverted_index_ram_dir_enable_when_base_compaction = false;
+    test::set_config(config::inverted_index_ram_dir_enable_when_base_compaction, false);
 
     // Create a valid TabletSchema for testing
     TabletSchemaPB tablet_schema_pb;
@@ -1483,7 +1482,7 @@ TEST_F(IndexFileWriterTest, RowsetWriterCreateIndexFileWriterWithoutRamDir) {
 // Test case for rowset writer's create_inverted_index_file_writer with RAM directory enabled
 TEST_F(IndexFileWriterTest, RowsetWriterCreateIndexFileWriterWithRamDir) {
     // Set config flag to enable RAM directory
-    config::inverted_index_ram_dir_enable_when_base_compaction = true;
+    test::set_config(config::inverted_index_ram_dir_enable_when_base_compaction, true);
 
     // Create a valid TabletSchema for testing
     TabletSchemaPB tablet_schema_pb;
@@ -1534,7 +1533,7 @@ TEST_F(IndexFileWriterTest, RowsetWriterCreateIndexFileWriterWithRamDir) {
 // Test case for rowset writer's create_inverted_index_file_writer with non-base compaction (should always use RAM)
 TEST_F(IndexFileWriterTest, RowsetWriterCreateIndexFileWriterNonBaseCompaction) {
     // Set config flag to disable RAM directory for base compaction
-    config::inverted_index_ram_dir_enable_when_base_compaction = false;
+    test::set_config(config::inverted_index_ram_dir_enable_when_base_compaction, false);
 
     // Create a valid TabletSchema for testing
     TabletSchemaPB tablet_schema_pb;
@@ -1814,11 +1813,10 @@ TEST_F(IndexFileWriterTest, AddIntoSearcherCacheStreamSinkNullTest) {
     ASSERT_TRUE(st.ok());
 
     // Test when _idv_v2_writer is nullptr (StreamSinkFileWriter not found)
-    config::enable_write_index_searcher_cache = true;
+    test::set_config(config::enable_write_index_searcher_cache, true);
     Status cache_status = writer.add_into_searcher_cache();
     // The function should return an error when trying to init without a proper file writer
     ASSERT_FALSE(cache_status.ok());
-    config::enable_write_index_searcher_cache = false;
 }
 
 // Test copyFile with various exception scenarios

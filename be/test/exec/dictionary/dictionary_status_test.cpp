@@ -18,14 +18,71 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 
+#include "common/config.h"
 #include "core/block/columns_with_type_and_name.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
+#include "exec/operator/dict_sink_operator.h"
 #include "exprs/function/complex_hash_map_dictionary.h"
 #include "exprs/function/dictionary.h"
 #include "exprs/function/dictionary_factory.h"
+#include "runtime/thread_context.h"
+#include "testutil/mock/mock_descriptors.h"
+#include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
+
+DORIS_TEST_CONFIG(DictSinkTest, CancelDropsBufferedInputUnderDictTracker) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(DictSinkTest, CancelDropsBufferedInputUnderDictTracker) {
+    DictionaryFactory factory;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous = env->dict_factory();
+    env->_dict_factory = &factory;
+    Defer restore {[&] { env->_dict_factory = previous; }};
+    auto tracker = factory.mem_tracker();
+    const auto baseline = tracker->consumption();
+    auto producer = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "dict-input");
+    ObjectPool pool;
+    auto type = std::make_shared<DataTypeString>();
+    MockRowDescriptor desc({type}, &pool);
+    RuntimeProfile profile("dict-sink");
+    const std::vector<TExpr> expressions;
+    DictSinkOperatorX sink(0, desc, expressions, TDictionarySink {});
+    auto shared = sink.create_shared_state();
+    MockRuntimeState state;
+    LocalSinkStateInfo info {.task_idx = 0,
+                             .parent_profile = &profile,
+                             .sender_id = 0,
+                             .shared_state = shared.get(),
+                             .shared_state_map = {},
+                             .tsink = TDataSink {}};
+    ASSERT_TRUE(sink.setup_local_state(&state, info).ok());
+    auto& local = sink.get_local_state(&state);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(producer);
+        auto column = ColumnString::create();
+        const std::string payload(65536, 'a');
+        column->insert_data(payload.data(), payload.size());
+        column->insert_data(payload.data(), payload.size());
+        Block block;
+        block.insert({std::move(column), type, "s"});
+        ASSERT_TRUE(sink.sink_impl(&state, &block, false).ok());
+        ASSERT_EQ(2, local._dict_input_block.rows());
+    }
+    EXPECT_EQ(0, producer->consumption());
+    EXPECT_GT(tracker->consumption(), baseline);
+    ASSERT_TRUE(local.close(&state, Status::Cancelled("cancel dictionary refresh")).ok());
+    EXPECT_EQ(0, local._dict_input_block.columns());
+    EXPECT_EQ(baseline, tracker->consumption());
+}
 
 TEST(DictionaryStatusTest, test) {
     auto dict_factory = std::make_shared<DictionaryFactory>();

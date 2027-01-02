@@ -35,7 +35,6 @@ under the License.
         <mongodb.driver.version>5.14.0</mongodb.driver.version>
         <!-- Override the older FE-wide pin to reject oversized Snappy allocations and fix stream handling. -->
         <mongodb.snappy-java.version>1.1.10.10</mongodb.snappy-java.version>
-        <mongodb.zstd-jni.version>1.5.7-25</mongodb.zstd-jni.version>
     </properties>
     <dependencyManagement>
         <dependencies>
@@ -67,6 +66,11 @@ under the License.
             <scope>provided</scope>
         </dependency>
         <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <scope>test</scope>
@@ -85,7 +89,6 @@ under the License.
         <dependency>
             <groupId>com.github.luben</groupId>
             <artifactId>zstd-jni</artifactId>
-            <version>${mongodb.zstd-jni.version}</version>
             <scope>runtime</scope>
         </dependency>
     </dependencies>

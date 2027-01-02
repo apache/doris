@@ -17,11 +17,15 @@
 
 package org.apache.doris.paimon;
 
+import org.apache.doris.jni.spi.utils.OffHeap;
 import org.apache.doris.jni.spi.vec.ColumnType;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.BufferFileReader;
 import org.apache.paimon.disk.BufferFileWriter;
@@ -30,12 +34,17 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.ChainGroupReadTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.system.SystemTableLoader;
@@ -90,6 +99,113 @@ public class PaimonJniScannerTest {
     @AfterEach
     public void clearTableCache() {
         PaimonTableCache.clearForTest();
+    }
+
+    @Test
+    public void tolerantFallbackReadsPayloadByBranchIdWithoutTimestampRepair() throws Exception {
+        OffHeap.setTesting();
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(temporaryFolder.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("pt", DataTypes.INT()).column("id", DataTypes.INT())
+                    .column("payload", DataTypes.INT()).partitionKeys("pt").option("file.format", "parquet")
+                    .build(), false);
+            ((FileStoreTable) catalog.getTable(id)).createBranch("archive");
+            catalog.alterTable(id, Collections.singletonList(SchemaChange.dropColumn("payload")), false);
+            catalog.alterTable(id, Collections.singletonList(
+                    SchemaChange.addColumn("payload", DataTypes.INT())), false);
+            FileStoreTable main = (FileStoreTable) catalog.getTable(id);
+            FileStoreTable archive = main.switchToBranch("archive");
+            archive.schemaManager().commitChanges(Collections.singletonList(
+                    SchemaChange.setOption("write-only", "true")));
+            archive.schemaManager().commitChanges(Collections.singletonList(
+                    SchemaChange.setOption("scan.ignore-lost-files", "true")));
+            archive = main.switchToBranch("archive");
+            Assertions.assertEquals(main.schema().id(), archive.schema().id());
+            Assertions.assertNotEquals(main.rowType().getField("payload").id(),
+                    archive.rowType().getField("payload").id());
+            BatchWriteBuilder builder = archive.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(7, 10, 42));
+                commit.commit(write.prepareCommit());
+            }
+            Table pair = new FallbackReadFileStoreTable(main, archive, true);
+            Map<String, String> params = createBaseParams();
+            params.put("required_fields", "id,payload");
+            params.put("columns_types", "int#int");
+            params.put("time_zone", "UTC");
+            params.put(SERIALIZED_TABLE, encodePaimonObject(pair));
+            params.put("paimon_split", encodePaimonObject(pair.newReadBuilder().newScan().plan().splits().get(0)));
+            params.put("paimon_predicate", encodePaimonObject(Collections.emptyList()));
+            PaimonJniScanner scanner = new PaimonJniScanner(16, params);
+            try {
+                scanner.open();
+                Assertions.assertNotEquals(0, scanner.getNextBatchMeta());
+                Assertions.assertEquals(1, scanner.getTable().getNumRows());
+                Assertions.assertEquals(10, scanner.getTable().getColumn(0).getObjectColumn(0, 1)[0]);
+                Assertions.assertEquals(42, scanner.getTable().getColumn(1).getObjectColumn(0, 1)[0]);
+            } finally {
+                scanner.close();
+            }
+        }
+    }
+
+    @Test
+    public void avroPrimaryKeyFilesUseSdkMergingAndNullableProjection() throws Exception {
+        org.apache.doris.jni.spi.utils.OffHeap.setTesting();
+        try (org.apache.paimon.catalog.Catalog catalog = new org.apache.paimon.catalog.FileSystemCatalog(
+                LocalFileIO.create(), new org.apache.paimon.fs.Path(temporaryFolder.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "avro_merge");
+            catalog.createTable(id, org.apache.paimon.schema.Schema.newBuilder()
+                    .column("id", DataTypes.INT().notNull()).column("v", DataTypes.STRING())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "avro")
+                    .build(), false);
+            Table table = catalog.getTable(id);
+            for (int batch = 0; batch < 2; batch++) {
+                org.apache.paimon.table.sink.BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (org.apache.paimon.table.sink.BatchTableWrite write = builder.newWrite()) {
+                    write.write(org.apache.paimon.data.GenericRow.of(1,
+                            org.apache.paimon.data.BinaryString.fromString(batch == 0 ? "old" : "updated")));
+                    write.write(org.apache.paimon.data.GenericRow.of(2, batch == 0
+                            ? org.apache.paimon.data.BinaryString.fromString("old") : null));
+                    try (org.apache.paimon.table.sink.BatchTableCommit commit = builder.newCommit()) {
+                        commit.commit(write.prepareCommit());
+                    }
+                }
+            }
+            Map<Integer, Object> rows = new HashMap<>();
+            for (org.apache.paimon.table.source.Split split : table.newReadBuilder().newScan().plan().splits()) {
+                Map<String, String> params = createBaseParams();
+                params.put("required_fields", "v,id");
+                params.put("columns_types", "string#int");
+                params.put("time_zone", "UTC");
+                params.put(SERIALIZED_TABLE, encodePaimonObject(table));
+                params.put("paimon_split", encodePaimonObject(split));
+                params.put("paimon_predicate", encodePaimonObject(Collections.emptyList()));
+                PaimonJniScanner scanner = new PaimonJniScanner(1, params);
+                try {
+                    scanner.open();
+                    while (scanner.getNextBatchMeta() != 0) {
+                        int count = scanner.getTable().getNumRows();
+                        Object[] values = scanner.getTable().getColumn(0).getObjectColumn(0, count);
+                        Object[] ids = scanner.getTable().getColumn(1).getObjectColumn(0, count);
+                        for (int row = 0; row < count; row++) {
+                            Assertions.assertFalse(rows.containsKey((Integer) ids[row]));
+                            rows.put((Integer) ids[row], values[row]);
+                        }
+                        scanner.releaseTable();
+                    }
+                } finally {
+                    scanner.close();
+                }
+            }
+            Assertions.assertEquals(2, rows.size());
+            Assertions.assertEquals("updated", rows.get(1));
+            Assertions.assertTrue(rows.containsKey(2));
+            Assertions.assertNull(rows.get(2));
+        }
     }
 
     @Test
@@ -930,6 +1046,9 @@ public class PaimonJniScannerTest {
                     if ("rowType".equals(method.getName())) {
                         return tableType;
                     }
+                    if ("options".equals(method.getName())) {
+                        return Collections.emptyMap();
+                    }
                     if ("newReadBuilder".equals(method.getName())) {
                         return readBuilder;
                     }
@@ -1226,6 +1345,64 @@ public class PaimonJniScannerTest {
         Assertions.assertEquals(2, readerCloseCalls.get());
         Assertions.assertEquals(2, ioManager.closeCalls.get());
         Assertions.assertEquals(0, PaimonTableCache.size());
+    }
+
+    @Test
+    public void readFailureRemainsPrimaryWhenCleanupAlsoFails() throws Exception {
+        for (String mode : Arrays.asList("checked", "unchecked", "same")) {
+            PaimonJniScanner scanner = new PaimonJniScanner(1, createBaseParams());
+            IOException readFailure = new IOException("injected batch read failure");
+            AtomicInteger closes = new AtomicInteger();
+            RecordReader<InternalRow> reader = new RecordReader<InternalRow>() {
+                @Override
+                public RecordIterator<InternalRow> readBatch() throws IOException {
+                    throw readFailure;
+                }
+
+                @Override
+                public void close() throws IOException {
+                    if (closes.incrementAndGet() == 1) {
+                        if ("same".equals(mode)) {
+                            throw readFailure;
+                        }
+                        if ("unchecked".equals(mode)) {
+                            throw new IllegalStateException("unchecked close failure");
+                        }
+                        throw new IOException("checked close failure");
+                    }
+                }
+            };
+            RetryableIOManager ioManager = new RetryableIOManager();
+            Field readerField = PaimonJniScanner.class.getDeclaredField("reader");
+            readerField.setAccessible(true);
+            readerField.set(scanner, reader);
+            Field ioManagerField = PaimonJniScanner.class.getDeclaredField("ioManager");
+            ioManagerField.setAccessible(true);
+            ioManagerField.set(scanner, ioManager);
+
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class, scanner::getNext);
+            Throwable root = failure;
+            while (root.getCause() != null) {
+                root = root.getCause();
+            }
+            Assertions.assertSame(readFailure, root);
+            Assertions.assertEquals(1, root.getSuppressed().length);
+            Throwable cleanup = root.getSuppressed()[0];
+            if ("same".equals(mode)) {
+                // Only the spill cleanup failure is distinct from the original exception.
+                Assertions.assertEquals("injected IO manager close failure", cleanup.getMessage());
+            } else {
+                Assertions.assertTrue(cleanup.toString().contains("close failure"));
+                Assertions.assertEquals(1, cleanup.getSuppressed().length);
+            }
+            Assertions.assertEquals(1, ioManager.closeCalls.get());
+            scanner.close();
+            scanner.close();
+            Assertions.assertEquals(2, closes.get());
+            Assertions.assertEquals(2, ioManager.closeCalls.get());
+            Assertions.assertNull(readerField.get(scanner));
+            Assertions.assertNull(ioManagerField.get(scanner));
+        }
     }
 
     private Map<String, String> createBaseParams() {

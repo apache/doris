@@ -56,4 +56,22 @@ TEST_F(LoadStreamMapPoolTest, test) {
     EXPECT_EQ(0, pool.size());
 }
 
+TEST_F(LoadStreamMapPoolTest, LoadStreamStubDefaultInitialized) {
+    PUniqueId load_id;
+    load_id.set_hi(11);
+    load_id.set_lo(22);
+    auto stub = std::make_shared<LoadStreamStub>(load_id, /*src_id=*/100,
+                                                 std::make_shared<IndexToTabletSchema>(),
+                                                 std::make_shared<IndexToEnableMoW>());
+
+    EXPECT_EQ(brpc::INVALID_STREAM_ID, stub->stream_id());
+    EXPECT_FALSE(stub->is_open());
+    EXPECT_FALSE(stub->is_closing());
+    EXPECT_TRUE(stub->check_cancel().ok());
+    EXPECT_FALSE(stub->to_string().empty());
+
+    stub->cancel(Status::Cancelled("cancelled before open"));
+    EXPECT_FALSE(stub->check_cancel().ok());
+}
+
 } // namespace doris

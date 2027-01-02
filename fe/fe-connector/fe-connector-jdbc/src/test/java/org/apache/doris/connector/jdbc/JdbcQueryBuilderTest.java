@@ -36,10 +36,12 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Unit tests for {@link JdbcQueryBuilder}, focusing on LIMIT pushdown
@@ -53,6 +55,9 @@ class JdbcQueryBuilderTest {
 
     private static final String DB = "testdb";
     private static final String TABLE = "testtbl";
+    private static final Pattern POSTGRESQL_DOUBLE_CAST = Pattern.compile(
+            "CAST\\('([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)' AS DOUBLE PRECISION\\)");
+    private static final String DOUBLE_CAST_PLACEHOLDER = "CAST('<double>' AS DOUBLE PRECISION)";
 
     private JdbcQueryBuilder mysqlBuilder() {
         return new JdbcQueryBuilder(JdbcDbType.MYSQL);
@@ -200,6 +205,29 @@ class JdbcQueryBuilderTest {
     }
 
     @Test
+    void testUserDefinedFunctionsRemainLocalWithoutLimit() {
+        JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL, config, Collections.emptyMap());
+        List<ConnectorExpression> args = Collections.singletonList(new ConnectorColumnRef("id", INT_TYPE));
+        // A UDF named like MySQL's abs, and a pre-rendered fragment that calls a UDF.
+        for (ConnectorExpression udf : Arrays.asList(new ConnectorFunctionCall("abs", INT_TYPE, args, false),
+                new ConnectorFunctionCall("CASE WHEN my_udf(`id`) THEN 1 END", INT_TYPE,
+                        Collections.emptyList(), false))) {
+            ConnectorExpression predicate = new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ, udf, ConnectorLiteral.ofInt(1));
+            Assertions.assertEquals("SELECT * FROM `testdb`.`testtbl`",
+                    builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(predicate), 1));
+            Assertions.assertEquals("SELECT * FROM `testdb`.`testtbl` WHERE (`id` = 1)",
+                    builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
+                            new ConnectorAnd(Arrays.asList(predicate, simpleComparison("id", 1)))), 1));
+        }
+        Assertions.assertEquals("SELECT * FROM `testdb`.`testtbl` WHERE ((abs(`id`)) = 1) LIMIT 1",
+                builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(new ConnectorComparison(
+                        ConnectorComparison.Operator.EQ, new ConnectorFunctionCall("abs", INT_TYPE, args),
+                        ConnectorLiteral.ofInt(1))), 1));
+    }
+
+    @Test
     void testEmptyInRemainsLocalWithoutLimit() {
         ConnectorColumnRef column = new ConnectorColumnRef("id", INT_TYPE);
         for (boolean negated : Arrays.asList(false, true)) {
@@ -259,30 +287,46 @@ class JdbcQueryBuilderTest {
         JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.POSTGRESQL);
         ConnectorColumnRef id = new ConnectorColumnRef("id", ConnectorType.of("BIGINT"));
         // A stripped CAST(id AS DOUBLE) must not turn this into a BIGINT/NUMERIC comparison.
-        // The exponent text as NUMERIC is 9223372036854774800, not the original 9223372036854774784.
-        ConnectorLiteral literal = ConnectorLiteral.ofDouble(0x1.fffffffffffffp62);
-        String typed = "CAST('9.2233720368547748E18' AS DOUBLE PRECISION)";
+        double value = 0x1.fffffffffffffp62;
+        ConnectorLiteral literal = ConnectorLiteral.ofDouble(value);
+        String typed = DOUBLE_CAST_PLACEHOLDER;
         for (ConnectorComparison.Operator op : Arrays.asList(ConnectorComparison.Operator.EQ,
                 ConnectorComparison.Operator.LT, ConnectorComparison.Operator.GT)) {
-            Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" "
+            assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" "
                             + op.getSymbol() + " " + typed + ")",
                     builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                            new ConnectorComparison(op, id, literal)), -1));
-            Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (" + typed
+                            new ConnectorComparison(op, id, literal)), -1), value);
+            assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (" + typed
                             + " " + op.getSymbol() + " \"id\")",
                     builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                            new ConnectorComparison(op, literal, id)), -1));
+                            new ConnectorComparison(op, literal, id)), -1), value);
         }
         for (boolean negated : Arrays.asList(false, true)) {
-            Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\""
+            assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\""
                             + (negated ? " NOT IN (" : " IN (") + typed + "))",
                     builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                            new ConnectorIn(id, Collections.singletonList(literal), negated)), -1));
+                            new ConnectorIn(id, Collections.singletonList(literal), negated)), -1), value);
         }
-        Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" BETWEEN "
+        assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" BETWEEN "
                         + typed + " AND " + typed + ")",
                 builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                        new ConnectorBetween(id, literal, literal)), -1));
+                        new ConnectorBetween(id, literal, literal)), -1), value);
+    }
+
+    @Test
+    void testPostgresqlDoubleAssertionRejectsJavaSuffix() {
+        Assertions.assertThrows(AssertionError.class, () -> assertPostgresqlDoubleQuery(
+                "SELECT " + DOUBLE_CAST_PLACEHOLDER, "SELECT CAST('9.2233720368547748E18D' AS DOUBLE PRECISION)",
+                9223372036854774784.0));
+    }
+
+    private static void assertPostgresqlDoubleQuery(String expected, String actual, double value) {
+        String normalized = POSTGRESQL_DOUBLE_CAST.matcher(actual).replaceAll(match -> {
+            double parsed = Double.parseDouble(match.group(1));
+            Assertions.assertEquals(Double.doubleToRawLongBits(value), Double.doubleToRawLongBits(parsed), actual);
+            return DOUBLE_CAST_PLACEHOLDER;
+        });
+        Assertions.assertEquals(expected, normalized, actual);
     }
 
     @Test
@@ -367,6 +411,55 @@ class JdbcQueryBuilderTest {
                 Assertions.assertFalse(sql.contains("NaN") || sql.contains("Infinity"), sql);
                 Assertions.assertFalse(sql.contains("LIMIT") || sql.contains("TOP") || sql.contains("ROWNUM"), sql);
             }
+        }
+    }
+
+    @Test
+    void testBackslashTextStaysLocalBeforeLimit() {
+        ConnectorColumnRef name = new ConnectorColumnRef("name", STRING_TYPE);
+        ConnectorLiteral path = ConnectorLiteral.ofString("docs\\notes");
+        ConnectorExpression eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, name, path);
+        ConnectorExpression id = simpleComparison("id", 1);
+        for (JdbcDbType db : Arrays.asList(JdbcDbType.MYSQL, JdbcDbType.CLICKHOUSE, JdbcDbType.POSTGRESQL)) {
+            JdbcQueryBuilder builder = new JdbcQueryBuilder(db);
+            for (ConnectorExpression filter : Arrays.asList(eq, new ConnectorNot(eq),
+                    new ConnectorIn(name, Arrays.asList(ConnectorLiteral.ofString("docs"), path), false),
+                    new ConnectorOr(Arrays.asList(id, eq)))) {
+                Assertions.assertEquals(builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.empty(), -1),
+                        builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(filter), 1));
+            }
+            ConnectorExpression mixed = new ConnectorAnd(Arrays.asList(id, eq));
+            Assertions.assertEquals(builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(id), -1),
+                    builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(mixed), 1));
+        }
+        assertMysqlPredicate(new ConnectorComparison(ConnectorComparison.Operator.EQ, name,
+                ConnectorLiteral.ofString("O'Brien")), "`name` = 'O''Brien'");
+    }
+
+    @Test
+    void testArrayLiteralsRemainLocalWithoutLimit() {
+        ConnectorType stringArray = ConnectorType.arrayOf(STRING_TYPE);
+        ConnectorColumnRef tags = new ConnectorColumnRef("tags", stringArray);
+        // Rendered as text, these elements would reach the remote SQL unquoted.
+        ConnectorLiteral array = new ConnectorLiteral(stringArray, Arrays.asList("a, b", "x') OR ('1'='1"));
+        ConnectorExpression comparison = new ConnectorComparison(ConnectorComparison.Operator.EQ, tags, array);
+        ConnectorExpression overlap = new ConnectorFunctionCall("arrays_overlap", BOOLEAN_TYPE,
+                Arrays.asList(tags, array));
+        // MySQL pushes any function not on its deny list, arrays_overlap included.
+        JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
+        for (JdbcQueryBuilder builder : Arrays.asList(new JdbcQueryBuilder(JdbcDbType.MYSQL, config,
+                        Collections.emptyMap()), new JdbcQueryBuilder(JdbcDbType.POSTGRESQL),
+                new JdbcQueryBuilder(JdbcDbType.CLICKHOUSE), new JdbcQueryBuilder(JdbcDbType.TRINO))) {
+            for (ConnectorExpression filter : Arrays.asList(comparison, overlap, new ConnectorNot(comparison))) {
+                String sql = builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(filter), 1);
+                Assertions.assertFalse(sql.contains(" WHERE "), sql);
+                Assertions.assertFalse(sql.contains("LIMIT"), sql);
+            }
+            String sql = builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
+                    new ConnectorAnd(Arrays.asList(comparison, simpleComparison("id", 1)))), 1);
+            Assertions.assertTrue(sql.contains(" WHERE "), sql);
+            Assertions.assertFalse(sql.contains("a, b") || sql.contains("'1'='1"), sql);
+            Assertions.assertFalse(sql.contains("LIMIT"), sql);
         }
     }
 
@@ -899,6 +992,119 @@ class JdbcQueryBuilderTest {
                 ConnectorComparison.Operator.NE)) {
             sql = builder.buildQuery(DB, TABLE, columns("u"),
                     Optional.of(new ConnectorComparison(op, column, literal)), 1);
+            Assertions.assertTrue(sql.contains(" WHERE "), sql);
+            Assertions.assertTrue(sql.contains(" LIMIT 1"), sql);
+        }
+    }
+
+    @Test
+    void testMySqlUuidRangesRemainLocalWithoutRemoteLimit() {
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL);
+        ConnectorType uuidType = ConnectorType.of("UUID");
+        ConnectorColumnRef column = new ConnectorColumnRef("u", uuidType);
+        ConnectorLiteral literal = new ConnectorLiteral(uuidType, "80000000-0000-0000-0000-000000000000");
+        for (ConnectorComparison.Operator op : Arrays.asList(ConnectorComparison.Operator.LT,
+                ConnectorComparison.Operator.LE, ConnectorComparison.Operator.GT, ConnectorComparison.Operator.GE)) {
+            for (ConnectorExpression right : Arrays.asList(literal, new ConnectorColumnRef("v", uuidType))) {
+                ConnectorExpression range = new ConnectorComparison(op, column, right);
+                for (ConnectorExpression filter : Arrays.asList(range, new ConnectorNot(range),
+                        new ConnectorOr(Arrays.asList(range, simpleComparison("id", 1))),
+                        new ConnectorComparison(op, right, column))) {
+                    String sql = builder.buildQuery(DB, TABLE, columns("id", "u", "v"), Optional.of(filter), 1);
+                    Assertions.assertFalse(sql.contains(" WHERE "), sql);
+                    Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+                }
+                String sql = builder.buildQuery(DB, TABLE, columns("id", "u", "v"),
+                        Optional.of(new ConnectorAnd(Arrays.asList(range, simpleComparison("id", 1)))), 1);
+                Assertions.assertTrue(sql.contains(" WHERE "), sql);
+                Assertions.assertFalse(sql.contains(op.getSymbol()), sql);
+                Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+            }
+        }
+        ConnectorExpression between = new ConnectorBetween(column, literal, literal);
+        String sql = builder.buildQuery(DB, TABLE, columns("u"), Optional.of(between), 1);
+        Assertions.assertFalse(sql.contains(" WHERE "), sql);
+        Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+        for (ConnectorComparison.Operator op : Arrays.asList(ConnectorComparison.Operator.EQ,
+                ConnectorComparison.Operator.NE)) {
+            sql = builder.buildQuery(DB, TABLE, columns("u"),
+                    Optional.of(new ConnectorComparison(op, column, literal)), 1);
+            Assertions.assertTrue(sql.contains(" WHERE "), sql);
+            Assertions.assertTrue(sql.contains(" LIMIT 1"), sql);
+        }
+    }
+
+    @Test
+    void mysqlUuidVersionIsEvaluatedBeforeLimitInDoris() {
+        JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL, config, Collections.emptyMap());
+        ConnectorType tinyint = ConnectorType.of("TINYINT");
+        ConnectorColumnRef uuid = new ConnectorColumnRef("u", ConnectorType.of("UUID"));
+        ConnectorFunctionCall version = new ConnectorFunctionCall("UUID_VERSION", tinyint,
+                Collections.singletonList(uuid));
+        ConnectorComparison versionOne = new ConnectorComparison(ConnectorComparison.Operator.EQ, version,
+                new ConnectorLiteral(tinyint, 1));
+        String sql = builder.buildQuery(DB, TABLE, columns("id", "u"), Optional.of(
+                new ConnectorAnd(Arrays.asList(versionOne, simpleComparison("id", 1)))), 1);
+        Assertions.assertFalse(sql.toLowerCase(java.util.Locale.ROOT).contains("uuid_version"), sql);
+        Assertions.assertTrue(sql.contains(" WHERE "), sql);
+        Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+    }
+
+    @Test
+    void mysqlUuidMinMaxCannotFilterOrLimitRemotely() {
+        JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL, config, Collections.emptyMap());
+        for (ConnectorType type : Arrays.asList(ConnectorType.of("UUID"), INT_TYPE)) {
+            ConnectorColumnRef u = new ConnectorColumnRef("u", type);
+            ConnectorColumnRef v = new ConnectorColumnRef("v", type);
+            for (String name : Arrays.asList("least", "greatest")) {
+                ConnectorFunctionCall call = new ConnectorFunctionCall(name, type, Arrays.asList(u, v));
+                ConnectorComparison eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, call, v);
+                String sql = builder.buildQuery(DB, TABLE, columns("id", "u", "v"),
+                        Optional.of(new ConnectorAnd(Arrays.asList(eq, simpleComparison("id", 1)))), 1);
+                Assertions.assertTrue(sql.contains(" WHERE "), sql);
+                Assertions.assertEquals(type == INT_TYPE, sql.toLowerCase(java.util.Locale.ROOT).contains(name), sql);
+                Assertions.assertEquals(type == INT_TYPE, sql.contains(" LIMIT "), sql);
+            }
+        }
+    }
+
+    @Test
+    void mariaDbRejectsUnrepresentableUuidLiteralsBeforeFilteringOrLimit() {
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL);
+        ConnectorType type = ConnectorType.of("UUID");
+        ConnectorColumnRef column = new ConnectorColumnRef("u", type);
+        for (String value : Arrays.asList("00000000-0000-8000-0100-000000000000",
+                "00000000-0000-8000-8000-000000000000", "00000000-0000-f000-7f00-000000000000")) {
+            ConnectorLiteral literal = new ConnectorLiteral(type, value);
+            List<ConnectorExpression> predicates = new ArrayList<>();
+            for (ConnectorComparison.Operator operator : Arrays.asList(ConnectorComparison.Operator.EQ,
+                    ConnectorComparison.Operator.NE, ConnectorComparison.Operator.EQ_FOR_NULL)) {
+                predicates.add(new ConnectorComparison(operator, column, literal));
+                predicates.add(new ConnectorComparison(operator, literal, column));
+            }
+            predicates.add(new ConnectorIn(column, Arrays.asList(literal), false));
+            predicates.add(new ConnectorIn(column, Arrays.asList(literal), true));
+            for (ConnectorExpression predicate : predicates) {
+                for (ConnectorExpression filter : Arrays.asList(predicate, new ConnectorNot(predicate),
+                        new ConnectorOr(Arrays.asList(predicate, simpleComparison("id", 1))))) {
+                    String sql = builder.buildQuery(DB, TABLE, columns("u"), Optional.of(filter), 1);
+                    Assertions.assertFalse(sql.contains(" WHERE "), sql);
+                    Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+                }
+                String sql = builder.buildQuery(DB, TABLE, columns("id", "u"),
+                        Optional.of(new ConnectorAnd(Arrays.asList(predicate, simpleComparison("id", 1)))), 1);
+                Assertions.assertTrue(sql.contains(" WHERE "), sql);
+                Assertions.assertFalse(sql.contains(value), sql);
+                Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+            }
+        }
+        // The boundary differs at byte 8 == 0 and byte 8 == 0x80; preserve valid-domain pushdown.
+        for (String value : Arrays.asList("00000000-0000-7000-0100-000000000000",
+                "00000000-0000-8000-0000-000000000000", "00000000-0000-8000-8100-000000000000")) {
+            String sql = builder.buildQuery(DB, TABLE, columns("u"), Optional.of(new ConnectorComparison(
+                    ConnectorComparison.Operator.NE, column, new ConnectorLiteral(type, value))), 1);
             Assertions.assertTrue(sql.contains(" WHERE "), sql);
             Assertions.assertTrue(sql.contains(" LIMIT 1"), sql);
         }

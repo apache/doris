@@ -26,7 +26,7 @@
 // column NULL-filled.
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_reader_schema_evolution", "p0,external,paimon") {
+suite("test_paimon_rust_reader_schema_evolution", "p0,external,paimon,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
@@ -64,7 +64,7 @@ suite("test_paimon_rust_reader_schema_evolution", "p0,external,paimon") {
     def originalV2 = sql("select @@enable_file_scanner_v2")[0][0]
     def originalEnableProfile = sql("select @@enable_profile")[0][0]
 
-    try {
+    try (def point = paimonRustReaderPoint(catalogName)) {
         sql "set enable_profile=true"
         def profileAction = new ProfileAction(context)
         def profileTextOf = { String query ->

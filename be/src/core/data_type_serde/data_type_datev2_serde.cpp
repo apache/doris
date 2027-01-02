@@ -22,10 +22,12 @@
 #include <fmt/core.h>
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "common/config.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/define_primitive_type.h"
@@ -41,12 +43,7 @@
 
 namespace doris {
 
-// This number represents the number of days from 0000-01-01 to 1970-01-01.
-static constexpr int32_t date_threshold = 719528;
-
 namespace {
-
-constexpr int32_t DORIS_DATE_EPOCH_DAYNR = 719528;
 
 Status decode_date_orc_values(const DataTypeSerDe& serde, IColumn& column,
                               const OrcDecodedColumnView& orc_view) {
@@ -64,22 +61,44 @@ Status decode_date_orc_values(const DataTypeSerDe& serde, IColumn& column,
             orc_serde_utils::orc_decode_row_count(orc_view.rows, orc_view.selected_rows);
     std::vector<int32_t> date_values;
     date_values.resize(output_rows);
-    auto& date_dict = date_day_offset_dict::get();
     for (size_t row = 0; row < output_rows; ++row) {
         const auto source_row = orc_serde_utils::orc_source_row_at(row, orc_view.selected_rows);
-        const auto date = date_dict[cast_set<int>(orc_batch->data[source_row])];
-        date_values[row] = cast_set<int32_t>(date.daynr() - DORIS_DATE_EPOCH_DAYNR);
+        // The payload of a null slot is undefined, so it is zeroed rather than range-checked;
+        // `read_column_from_decoded_values` never decodes it.
+        if (view.null_map != nullptr && view.null_map[row] != 0) {
+            date_values[row] = 0;
+            continue;
+        }
+        // ORC DATE is days since 1970-01-01 in the proleptic Gregorian calendar, the same encoding
+        // `decode_epoch_days()` expects, but ORC hands it over in an int64 batch. Reject a value
+        // that does not fit the int32 view here, while the real file value is still available for
+        // the message, instead of narrowing it blindly.
+        const int64_t file_days = orc_batch->data[source_row];
+        if (file_days < std::numeric_limits<int32_t>::min() ||
+            file_days > std::numeric_limits<int32_t>::max()) {
+            return Status::DataQualityError(
+                    "DATE value {} is outside the Doris DATE range (0000-01-01..9999-12-31, "
+                    "0000-02-29 excluded)",
+                    file_days);
+        }
+        date_values[row] = static_cast<int32_t>(file_days);
     }
     view.values = reinterpret_cast<const uint8_t*>(date_values.data());
     RETURN_IF_ERROR(orc_serde_utils::read_decoded_values(serde, column, &view));
     return Status::OK();
 }
 
-Status decode_parquet_date(int32_t encoded_date, DateV2Value<DateV2ValueType>* value) {
+// Shared by every "days since 1970-01-01" source: Parquet, ORC and Arrow date32/date64. The
+// message must therefore not name one format, and it carries the value so a broken file can be
+// identified without re-reading it.
+Status decode_epoch_days(int64_t encoded_date, DateV2Value<DateV2ValueType>* value) {
     DORIS_CHECK(value != nullptr);
-    const int64_t day_number = static_cast<int64_t>(encoded_date) + date_threshold;
-    if (day_number < 0 || !value->get_date_from_daynr(static_cast<uint64_t>(day_number))) {
-        return Status::DataQualityError("Parquet DATE value is out of range");
+    const int64_t day_number = epoch_days_to_daynr(encoded_date);
+    if (day_number == 0 || !value->get_date_from_daynr(static_cast<uint64_t>(day_number))) {
+        return Status::DataQualityError(
+                "DATE value {} is outside the Doris DATE range (0000-01-01..9999-12-31, "
+                "0000-02-29 excluded)",
+                encoded_date);
     }
     return Status::OK();
 }
@@ -99,7 +118,7 @@ public:
         _data.resize(old_size + num_values);
         for (size_t row = 0; row < num_values; ++row) {
             DateV2Value<DateV2ValueType> value;
-            const auto status = decode_parquet_date(
+            const auto status = decode_epoch_days(
                     unaligned_load<int32_t>(values + row * sizeof(int32_t)), &value);
             if (!status.ok()) {
                 if (_state != nullptr && _state->mark_conversion_failure(old_size + row)) {
@@ -216,13 +235,12 @@ Status DataTypeDateV2SerDe::write_column_to_arrow(const IColumn& column, const N
     const auto& col_data = static_cast<const ColumnDateV2&>(column).get_data();
     auto& date32_builder = assert_cast<arrow::Date32Builder&>(*array_builder);
     for (size_t i = start; i < end; ++i) {
-        auto daynr = col_data[i].daynr() - date_threshold;
         if (null_map && (*null_map)[i]) {
             RETURN_IF_ERROR(checkArrowStatus(date32_builder.AppendNull(), column, *array_builder));
         } else {
-            RETURN_IF_ERROR(
-                    checkArrowStatus(date32_builder.Append(cast_set<int, int64_t, false>(daynr)),
-                                     column, *array_builder));
+            RETURN_IF_ERROR(checkArrowStatus(
+                    date32_builder.Append(daynr_to_epoch_days(col_data[i].daynr())), column,
+                    *array_builder));
         }
     }
     return Status::OK();
@@ -257,10 +275,9 @@ Status DataTypeDateV2SerDe::read_column_from_arrow(IColumn& column, const arrow:
                         "Arrow Date64 value must contain whole days: row={}, milliseconds={}",
                         value_i, milliseconds);
             }
-            const int64_t daynr = milliseconds / MILLISECONDS_PER_DAY + date_threshold;
             DateV2Value<DateV2ValueType> value;
-            if (daynr <= 0 || daynr > DATE_MAX_DAYNR ||
-                !value.get_date_from_daynr(static_cast<uint64_t>(daynr))) {
+            if (const auto status = decode_epoch_days(milliseconds / MILLISECONDS_PER_DAY, &value);
+                !status.ok()) {
                 return Status::InvalidArgument(
                         "Arrow Date64 value is outside the Doris DATE range: "
                         "row={}, milliseconds={}",
@@ -285,15 +302,10 @@ Status DataTypeDateV2SerDe::read_column_from_arrow(IColumn& column, const arrow:
             const uint8_t* raw_byte_ptr = base_ptr + value_i * element_size;
             auto date_value = unaligned_load<int32_t>(raw_byte_ptr);
 
-            // Arrow allows any int32 day, Doris DATE only day numbers 1..DATE_MAX_DAYNR
-            // (0000-01-01..9999-12-31). For example, 2932897 is 10000-01-01: its day number
-            // 3652425 makes get_date_from_daynr() fail, and ignoring that result used to append
-            // a non-null 0000-00-00. Add in 64 bits so INT32_MAX cannot overflow, and reject
-            // the value like the DATE64 branch above.
-            const int64_t daynr = static_cast<int64_t>(date_value) + date_threshold;
             DateV2Value<DateV2ValueType> v;
-            if (daynr <= 0 || daynr > DATE_MAX_DAYNR ||
-                !v.get_date_from_daynr(static_cast<uint64_t>(daynr))) {
+            // Gregorian year zero has a leap day Doris cannot represent; ordinary day-number
+            // addition would also shift January and February by one day.
+            if (const auto status = decode_epoch_days(date_value, &v); !status.ok()) {
                 return Status::InvalidArgument(
                         "Arrow Date32 value is outside the Doris DATE range: row={}, days={}",
                         value_i, date_value);
@@ -325,7 +337,7 @@ Status DataTypeDateV2SerDe::read_column_from_decoded_values(IColumn& column,
             continue;
         }
         DateV2Value<DateV2ValueType> date_v2;
-        const auto status = decode_parquet_date(values[row], &date_v2);
+        const auto status = decode_epoch_days(values[row], &date_v2);
         if (!status.ok()) {
             // Decoded values back both metadata conversion and native materialization. Preserve
             // strict errors while allowing nullable non-strict scans to mark only the bad row.
@@ -417,7 +429,7 @@ Status DataTypeDateV2SerDe::write_column_to_orc(const std::string& timezone, con
         if (cur_batch->notNull[row_id] == 0) {
             continue;
         }
-        cur_batch->data[row_id] = col_data[row_id].daynr() - date_threshold;
+        cur_batch->data[row_id] = daynr_to_epoch_days(col_data[row_id].daynr());
     }
     cur_batch->numElements = end - start;
     return Status::OK();
@@ -468,16 +480,22 @@ void DataTypeDateV2SerDe::write_one_cell_to_binary(const IColumn& src_column,
 
 // NOLINTBEGIN(readability-function-size)
 // NOLINTBEGIN(readability-function-cognitive-complexity)
-Status DataTypeDateV2SerDe::from_string_batch(const ColumnString& col_str, ColumnNullable& col_res,
+Status DataTypeDateV2SerDe::from_string_batch(const ColumnPtr& col_str, ColumnNullable& col_res,
                                               const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(col_str);
     auto& col_data = assert_cast<ColumnDateV2&>(col_res.get_nested_column());
     auto& col_nullmap = col_res.get_null_map_column();
-    size_t row = col_str.size();
+    size_t row = str_view.size();
     col_res.resize(row);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
     for (size_t i = 0; i < row; ++i) {
-        auto str = col_str.get_data_at(i);
+        if (str_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnDateV2::default_value();
+            continue;
+        }
+        auto str = str_view.value_at(i);
         DateV2Value<DateV2ValueType> res;
         // set false to `is_strict`, it will not set error code cuz we dont need then speed up the process.
         // then we rely on return value to check success.
@@ -526,19 +544,21 @@ Status DataTypeDateV2SerDe::from_olap_string(const std::string& str, Field& fiel
     return Status::OK();
 }
 
-Status DataTypeDateV2SerDe::from_string_strict_mode_batch(
-        const ColumnString& col_str, IColumn& col_res, const FormatOptions& options,
-        const NullMap::value_type* null_map) const {
-    size_t row = col_str.size();
+Status DataTypeDateV2SerDe::from_string_strict_mode_batch(const ColumnPtr& col_str,
+                                                          IColumn& col_res,
+                                                          const FormatOptions& options) const {
+    const auto str_view = ColumnView<TYPE_STRING>::create(col_str);
+    size_t row = str_view.size();
     col_res.resize(row);
     auto& col_data = assert_cast<ColumnDateV2&>(col_res);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
     for (size_t i = 0; i < row; ++i) {
-        if (null_map && null_map[i]) {
+        if (str_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnDateV2::default_value();
             continue;
         }
-        auto str = col_str.get_data_at(i);
+        auto str = str_view.value_at(i);
         DateV2Value<DateV2ValueType> res;
         CastToDateV2::from_string_strict_mode<DatelikeParseMode::STRICT>(str, res, options.timezone,
                                                                          params);
@@ -592,17 +612,24 @@ Status DataTypeDateV2SerDe::from_string_strict_mode(StringRef& str, IColumn& col
 }
 
 template <typename IntDataType>
-Status DataTypeDateV2SerDe::from_int_batch(const typename IntDataType::ColumnType& int_col,
+Status DataTypeDateV2SerDe::from_int_batch(const ColumnPtr& int_col,
                                            ColumnNullable& target_col) const {
+    auto int_view = ColumnView<IntDataType::PType>::create(int_col);
     auto& col_data = assert_cast<ColumnDateV2&>(target_col.get_nested_column());
     auto& col_nullmap = target_col.get_null_map_column();
-    col_data.resize(int_col.size());
-    col_nullmap.resize(int_col.size());
+    const size_t rows = int_view.size();
+    col_data.resize(rows);
+    col_nullmap.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
-    for (size_t i = 0; i < int_col.size(); ++i) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (int_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnDateV2::default_value();
+            continue;
+        }
         DateV2Value<DateV2ValueType> val;
-        if (CastToDateV2::from_integer<DatelikeParseMode::NON_STRICT>(int_col.get_element(i), val,
+        if (CastToDateV2::from_integer<DatelikeParseMode::NON_STRICT>(int_view.value_at(i), val,
                                                                       params)) [[likely]] {
             col_data.get_data()[i] = val;
             col_nullmap.get_data()[i] = false;
@@ -615,21 +642,24 @@ Status DataTypeDateV2SerDe::from_int_batch(const typename IntDataType::ColumnTyp
 }
 
 template <typename IntDataType>
-Status DataTypeDateV2SerDe::from_int_strict_mode_batch(
-        const typename IntDataType::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const {
+Status DataTypeDateV2SerDe::from_int_strict_mode_batch(const ColumnPtr& int_col,
+                                                       IColumn& target_col) const {
+    auto int_view = ColumnView<IntDataType::PType>::create(int_col);
     auto& col_data = assert_cast<ColumnDateV2&>(target_col);
-    col_data.resize(int_col.size());
+    const size_t rows = int_view.size();
+    col_data.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
-    for (size_t i = 0; i < int_col.size(); ++i) {
-        if (null_map && null_map[i]) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (int_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnDateV2::default_value();
             continue;
         }
+        const auto elem = int_view.value_at(i);
         DateV2Value<DateV2ValueType> val;
-        CastToDateV2::from_integer<DatelikeParseMode::STRICT>(int_col.get_element(i), val, params);
+        CastToDateV2::from_integer<DatelikeParseMode::STRICT>(elem, val, params);
         if (!params.status.ok()) [[unlikely]] {
-            params.status.prepend(fmt::format("parse {} to date failed: ", int_col.get_element(i)));
+            params.status.prepend(fmt::format("parse {} to date failed: ", elem));
             return params.status;
         }
 
@@ -639,17 +669,24 @@ Status DataTypeDateV2SerDe::from_int_strict_mode_batch(
 }
 
 template <typename FloatDataType>
-Status DataTypeDateV2SerDe::from_float_batch(const typename FloatDataType::ColumnType& float_col,
+Status DataTypeDateV2SerDe::from_float_batch(const ColumnPtr& float_col,
                                              ColumnNullable& target_col) const {
+    auto float_view = ColumnView<FloatDataType::PType>::create(float_col);
     auto& col_data = assert_cast<ColumnDateV2&>(target_col.get_nested_column());
     auto& col_nullmap = target_col.get_null_map_column();
-    col_data.resize(float_col.size());
-    col_nullmap.resize(float_col.size());
+    const size_t rows = float_view.size();
+    col_data.resize(rows);
+    col_nullmap.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
-    for (size_t i = 0; i < float_col.size(); ++i) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (float_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnDateV2::default_value();
+            continue;
+        }
         DateV2Value<DateV2ValueType> val;
-        if (CastToDateV2::from_float<DatelikeParseMode::NON_STRICT>(float_col.get_data()[i], val,
+        if (CastToDateV2::from_float<DatelikeParseMode::NON_STRICT>(float_view.value_at(i), val,
                                                                     params)) [[likely]] {
             col_data.get_data()[i] = val;
             col_nullmap.get_data()[i] = false;
@@ -662,22 +699,24 @@ Status DataTypeDateV2SerDe::from_float_batch(const typename FloatDataType::Colum
 }
 
 template <typename FloatDataType>
-Status DataTypeDateV2SerDe::from_float_strict_mode_batch(
-        const typename FloatDataType::ColumnType& float_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const {
+Status DataTypeDateV2SerDe::from_float_strict_mode_batch(const ColumnPtr& float_col,
+                                                         IColumn& target_col) const {
+    auto float_view = ColumnView<FloatDataType::PType>::create(float_col);
     auto& col_data = assert_cast<ColumnDateV2&>(target_col);
-    col_data.resize(float_col.size());
+    const size_t rows = float_view.size();
+    col_data.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
-    for (size_t i = 0; i < float_col.size(); ++i) {
-        if (null_map && null_map[i]) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (float_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnDateV2::default_value();
             continue;
         }
+        const auto elem = float_view.value_at(i);
         DateV2Value<DateV2ValueType> val;
-        CastToDateV2::from_float<DatelikeParseMode::STRICT>(float_col.get_data()[i], val, params);
+        CastToDateV2::from_float<DatelikeParseMode::STRICT>(elem, val, params);
         if (!params.status.ok()) [[unlikely]] {
-            params.status.prepend(
-                    fmt::format("parse {} to date failed: ", float_col.get_data()[i]));
+            params.status.prepend(fmt::format("parse {} to date failed: ", elem));
             return params.status;
         }
 
@@ -687,19 +726,37 @@ Status DataTypeDateV2SerDe::from_float_strict_mode_batch(
 }
 
 template <typename DecimalDataType>
-Status DataTypeDateV2SerDe::from_decimal_batch(
-        const typename DecimalDataType::ColumnType& decimal_col, ColumnNullable& target_col) const {
+Status DataTypeDateV2SerDe::from_decimal_batch(const ColumnPtr& decimal_col,
+                                               ColumnNullable& target_col) const {
+    auto decimal_view = ColumnView<DecimalDataType::PType>::create(decimal_col);
+    const auto unwrapped = remove_nullable(unpack_if_const(decimal_col).first);
+    const UInt32 scale =
+            assert_cast<const typename DecimalDataType::ColumnType&>(*unwrapped).get_scale();
+    const auto scale_multiplier = DecimalDataType::get_scale_multiplier(scale);
     auto& col_data = assert_cast<ColumnDateV2&>(target_col.get_nested_column());
     auto& col_nullmap = target_col.get_null_map_column();
-    col_data.resize(decimal_col.size());
-    col_nullmap.resize(decimal_col.size());
+    const size_t rows = decimal_view.size();
+    col_data.resize(rows);
+    col_nullmap.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
-    for (size_t i = 0; i < decimal_col.size(); ++i) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (decimal_view.is_null_at(i)) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = ColumnDateV2::default_value();
+            continue;
+        }
+        const auto elem = decimal_view.value_at(i);
+        const auto raw = [&]() {
+            if constexpr (DecimalDataType::PType == TYPE_DECIMALV2) {
+                return elem.value();
+            } else {
+                return elem.value;
+            }
+        }();
         DateV2Value<DateV2ValueType> val;
-        if (CastToDateV2::from_decimal<DatelikeParseMode::NON_STRICT>(
-                    decimal_col.get_intergral_part(i), decimal_col.get_scale(), val, params))
-                [[likely]] {
+        if (CastToDateV2::from_decimal<DatelikeParseMode::NON_STRICT>(raw / scale_multiplier, scale,
+                                                                      val, params)) [[likely]] {
             col_data.get_data()[i] = val;
             col_nullmap.get_data()[i] = false;
         } else {
@@ -711,24 +768,37 @@ Status DataTypeDateV2SerDe::from_decimal_batch(
 }
 
 template <typename DecimalDataType>
-Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch(
-        const typename DecimalDataType::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const {
+Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch(const ColumnPtr& decimal_col,
+                                                           IColumn& target_col) const {
+    auto decimal_view = ColumnView<DecimalDataType::PType>::create(decimal_col);
+    const auto unwrapped = remove_nullable(unpack_if_const(decimal_col).first);
+    const UInt32 scale =
+            assert_cast<const typename DecimalDataType::ColumnType&>(*unwrapped).get_scale();
+    const auto scale_multiplier = DecimalDataType::get_scale_multiplier(scale);
     auto& col_data = assert_cast<ColumnDateV2&>(target_col);
-    col_data.resize(decimal_col.size());
+    const size_t rows = decimal_view.size();
+    col_data.resize(rows);
 
     CastParameters params {.status = Status::OK(), .is_strict = true};
-    for (size_t i = 0; i < decimal_col.size(); ++i) {
-        if (null_map && null_map[i]) {
+    for (size_t i = 0; i < rows; ++i) {
+        if (decimal_view.is_null_at(i)) {
+            col_data.get_data()[i] = ColumnDateV2::default_value();
             continue;
         }
+        const auto elem = decimal_view.value_at(i);
+        const auto raw = [&]() {
+            if constexpr (DecimalDataType::PType == TYPE_DECIMALV2) {
+                return elem.value();
+            } else {
+                return elem.value;
+            }
+        }();
+        const auto int_part = raw / scale_multiplier;
         DateV2Value<DateV2ValueType> val;
-        CastToDateV2::from_decimal<DatelikeParseMode::STRICT>(decimal_col.get_intergral_part(i),
-                                                              decimal_col.get_scale(), val, params);
+        CastToDateV2::from_decimal<DatelikeParseMode::STRICT>(int_part, scale, val, params);
         if (!params.status.ok()) [[unlikely]] {
             params.status.prepend(
-                    fmt::format("parse {}.{} to date failed: ", decimal_col.get_intergral_part(i),
-                                decimal_col.get_fractional_part(i)));
+                    fmt::format("parse {}.{} to date failed: ", int_part, raw % scale_multiplier));
             return params.status;
         }
 
@@ -749,66 +819,54 @@ std::string DataTypeDateV2SerDe::to_olap_string(const Field& field) const {
 // NOLINTEND(readability-function-size)
 
 // instantiation of template functions
-template Status DataTypeDateV2SerDe::from_int_batch<DataTypeInt8>(
-        const DataTypeInt8::ColumnType& int_col, ColumnNullable& target_col) const;
+template Status DataTypeDateV2SerDe::from_int_batch<DataTypeInt8>(const ColumnPtr& int_col,
+                                                                  ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_batch<DataTypeInt16>(
-        const DataTypeInt16::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_batch<DataTypeInt32>(
-        const DataTypeInt32::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_batch<DataTypeInt64>(
-        const DataTypeInt64::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_batch<DataTypeInt128>(
-        const DataTypeInt128::ColumnType& int_col, ColumnNullable& target_col) const;
+        const ColumnPtr& int_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_strict_mode_batch<DataTypeInt8>(
-        const DataTypeInt8::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_strict_mode_batch<DataTypeInt16>(
-        const DataTypeInt16::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_strict_mode_batch<DataTypeInt32>(
-        const DataTypeInt32::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_strict_mode_batch<DataTypeInt64>(
-        const DataTypeInt64::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_int_strict_mode_batch<DataTypeInt128>(
-        const DataTypeInt128::ColumnType& int_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& int_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_float_batch<DataTypeFloat32>(
-        const DataTypeFloat32::ColumnType& float_col, ColumnNullable& target_col) const;
+        const ColumnPtr& float_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_float_batch<DataTypeFloat64>(
-        const DataTypeFloat64::ColumnType& float_col, ColumnNullable& target_col) const;
+        const ColumnPtr& float_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_float_strict_mode_batch<DataTypeFloat32>(
-        const DataTypeFloat32::ColumnType& float_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& float_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_float_strict_mode_batch<DataTypeFloat64>(
-        const DataTypeFloat64::ColumnType& float_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& float_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_batch<DataTypeDecimal32>(
-        const DataTypeDecimal32::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_batch<DataTypeDecimal64>(
-        const DataTypeDecimal64::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_batch<DataTypeDecimalV2>(
-        const DataTypeDecimalV2::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_batch<DataTypeDecimal128>(
-        const DataTypeDecimal128::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_batch<DataTypeDecimal256>(
-        const DataTypeDecimal256::ColumnType& decimal_col, ColumnNullable& target_col) const;
+        const ColumnPtr& decimal_col, ColumnNullable& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal32>(
-        const DataTypeDecimal32::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal64>(
-        const DataTypeDecimal64::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimalV2>(
-        const DataTypeDecimalV2::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal128>(
-        const DataTypeDecimal128::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 template Status DataTypeDateV2SerDe::from_decimal_strict_mode_batch<DataTypeDecimal256>(
-        const DataTypeDecimal256::ColumnType& decimal_col, IColumn& target_col,
-        const NullMap::value_type* null_map) const;
+        const ColumnPtr& decimal_col, IColumn& target_col) const;
 
 Status DataTypeDateV2SerDe::read_column_from_orc(IColumn& column,
                                                  const OrcDecodedColumnView& view) const {

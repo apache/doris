@@ -17,7 +17,14 @@
 
 // the implement of BitPacking is from impala
 
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+#include <algorithm>
+#include <array>
 #include <boost/preprocessor/repetition/repeat_from_to.hpp>
+#include <type_traits>
 
 #include "util/bit_packing.h"
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -259,6 +266,42 @@ const uint8_t* BitPacking::Unpack32Values(const uint8_t* __restrict__ in, int64_
     DCHECK_LE(BIT_WIDTH, sizeof(OutType) * CHAR_BIT) << "BIT_WIDTH too high for output";
     constexpr int BYTES_TO_READ = BitUtil::RoundUpNumBytes(32 * BIT_WIDTH);
     DCHECK_GE(in_bytes, BYTES_TO_READ);
+
+#ifdef __AVX2__
+    if constexpr (std::is_same_v<OutType, uint32_t> && BIT_WIDTH >= 4 && BIT_WIDTH <= 24 &&
+                  BIT_WIDTH != 8 && BIT_WIDTH != 16) {
+        // Four packed values fit in a 16-byte lane. Clamp the last loads to this
+        // batch, shuffle each value into a word, then discard the adjacent bits.
+        constexpr auto start = [](int row) {
+            return std::min(row * BIT_WIDTH / 8, BYTES_TO_READ - 16);
+        };
+        static constexpr auto shuffle = [=] {
+            std::array<uint8_t, 128> bytes {};
+            for (int row = 0; row < 32; ++row) {
+                const int first = row * BIT_WIDTH / 8 - start(row / 4 * 4);
+                for (int j = 0; j < 4; ++j) {
+                    bytes[4 * row + j] = static_cast<uint8_t>(first + j < 16 ? first + j : 0x80);
+                }
+            }
+            return bytes;
+        }();
+        const auto shifts =
+                _mm256_and_si256(_mm256_mullo_epi32(_mm256_set1_epi32(BIT_WIDTH),
+                                                    _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)),
+                                 _mm256_set1_epi32(7));
+        const auto mask = _mm256_set1_epi32((1 << BIT_WIDTH) - 1);
+        for (int i = 0; i < 32; i += 8) {
+            const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + start(i)));
+            const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + start(i + 4)));
+            const auto indices =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(shuffle.data() + 4 * i));
+            const auto words = _mm256_shuffle_epi8(_mm256_set_m128i(hi, lo), indices);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i),
+                                _mm256_and_si256(_mm256_srlv_epi32(words, shifts), mask));
+        }
+        return in + BYTES_TO_READ;
+    }
+#endif
 
     // Call UnpackValue for 0 <= i < 32.
 #pragma push_macro("UNPACK_VALUE_CALL")

@@ -25,9 +25,15 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
+import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Substring;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -36,7 +42,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
@@ -48,8 +57,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -79,6 +90,37 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testInnerJoinSwapsSnapshotsWhenRightSideIsLarger() {
+        LogicalOlapScan smallLeft = buildScanForTable(791, "dup_swap_small_left");
+        LogicalOlapScan largeRight = buildScanForTable(792, "dup_swap_large_right");
+        OlapTable leftTable = (OlapTable) smallLeft.getTable();
+        OlapTable rightTable = (OlapTable) largeRight.getTable();
+        leftTable.getPartitions().forEach(p -> p.getIndex(leftTable.getBaseIndexId()).setRowCount(10L));
+        rightTable.getPartitions().forEach(p -> p.getIndex(rightTable.getBaseIndexId()).setRowCount(10_000L));
+        Plan query = buildInnerJoin(smallLeft, largeRight);
+        MTMV mtmv = dupMtmvWithPendingRows(query, 791_001L, ImmutableList.of(leftTable, rightTable));
+        setStreamOffset(leftTable, getRegisteredStream(leftTable, mtmv.getId()), 1L);
+        setStreamOffset(rightTable, getRegisteredStream(rightTable, mtmv.getId()), 1L);
+
+        Plan delta = generateDelta(query, mtmv);
+        List<LogicalUnion> unions = collect(delta, LogicalUnion.class);
+        Assertions.assertEquals(1, unions.size());
+        LogicalUnion union = unions.get(0);
+        Assertions.assertEquals(2, union.children().size());
+        // Branch 0: preSnapshot(dup_swap_small_left) JOIN delta(dup_swap_large_right)
+        Assertions.assertTrue(collect(union.child(0), LogicalOlapTableStreamScan.class).stream()
+                .anyMatch(s -> s.isSnapshot()
+                        && "dup_swap_small_left".equals(s.getTable().getBaseTable().getName())));
+        // Branch 1: delta(dup_swap_small_left) JOIN postSnapshot(dup_swap_large_right)
+        Assertions.assertTrue(collect(union.child(1), LogicalOlapScan.class).stream()
+                .filter(s -> !(s instanceof LogicalOlapTableStreamScan))
+                .anyMatch(s -> "dup_swap_large_right".equals(s.getTable().getName())));
+        Assertions.assertFalse(collect(union.child(1), LogicalOlapTableStreamScan.class).stream()
+                .anyMatch(s -> s.isSnapshot()
+                        && "dup_swap_large_right".equals(s.getTable().getBaseTable().getName())));
+    }
+
+    @Test
     void testInnerJoinContributesOneArmPerSideThatAppended() {
         LogicalOlapScan leftScan = buildScanForTable(702, "dup_left");
         LogicalOlapScan rightScan = buildScanForTable(703, "dup_right");
@@ -95,6 +137,10 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
         List<LogicalUnion> unions = collect(delta, LogicalUnion.class);
         Assertions.assertEquals(1, unions.size());
         Assertions.assertEquals(2, unions.get(0).children().size());
+        for (LogicalJoin<?, ?> join : collect(delta, LogicalJoin.class)) {
+            Assertions.assertTrue(incrementalScans(join.left()).isEmpty());
+            Assertions.assertEquals(1, incrementalScans(join.right()).size());
+        }
         assertNoDeltaMetadataSlots(delta);
         Assertions.assertEquals(mtmv.getInsertedColumnNames(), outputNames(delta));
     }
@@ -186,12 +232,96 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
         Assertions.assertThrows(IvmException.class, () -> generateDelta(buildMarkJoin(scan, scan), mtmv));
     }
 
+    @Test
+    void testDetailDryRunAlignsLongUnnamedLabelAndAppliesTargetTruncation() {
+        LogicalOlapScan scan = buildScanForTable(713, "dup_dry_run_trunc");
+        Slot id = scan.getOutput().get(0);
+        Slot name = scan.getOutput().get(1);
+        String longLabel = "concat(name, '" + "a".repeat(270) + "')";
+        Alias longExpr = new Alias(new Cast(name, StringType.INSTANCE), longLabel, true);
+        LogicalProject<LogicalOlapScan> queryProject = new LogicalProject<>(
+                ImmutableList.of(id, longExpr), scan);
+        LogicalResultSink<Plan> resultSink = new LogicalResultSink<>(
+                ImmutableList.copyOf(queryProject.getOutput()), queryProject);
+
+        Slot truncatedTarget = new SlotReference(
+                longExpr.getExprId(), "__concat_1", VarcharType.createVarcharType(10), true, ImmutableList.of());
+        MTMV mtmv = buildDupMtmvFromPlan(ImmutableList.of(id, truncatedTarget));
+        mtmv.setId(713_001L);
+        registerTestStream(scan.getTable(), mtmv.getId());
+        bumpBaseTableTso(scan.getTable(), 20);
+        setStreamOffset(scan.getTable(), getRegisteredStream(scan.getTable(), mtmv.getId()), 10);
+
+        Plan normalized = new IvmNormalizeDupKeysMTMV().normalize(resultSink, ImmutableSet.of(), mtmv);
+        LogicalResultSink<?> alignedSink = (LogicalResultSink<?>) normalized;
+        Assertions.assertEquals(ImmutableList.of("id", "__concat_1"), outputNames(alignedSink));
+
+        Map<String, Expression> externalMapping = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        externalMapping.put("id", queryProject.getOutput().get(0));
+        externalMapping.put("__concat_1", queryProject.getOutput().get(1));
+
+        Plan dryRun = generateDryRunDelta(alignedSink.child(), mtmv, externalMapping);
+        assertNoDeltaMetadataSlots(dryRun);
+        Assertions.assertEquals(ImmutableList.of("id", "__concat_1"), outputNames(dryRun));
+        LogicalProject<?> finalProject = (LogicalProject<?>) dryRun;
+        NamedExpression concatOut = finalProject.getProjects().get(1);
+        Assertions.assertInstanceOf(Alias.class, concatOut);
+        Assertions.assertInstanceOf(Substring.class, ((Alias) concatOut).child());
+        Substring substring = (Substring) ((Alias) concatOut).child();
+        Assertions.assertEquals(Optional.of(Literal.of(10)), substring.getLength());
+
+        // Exhaust stream and verify empty detail dry run keeps aligned schema without unique-key hidden columns.
+        advanceStreamToTable(scan.getTable(), mtmv);
+        Plan emptyDryRun = generateDryRunDelta(alignedSink.child(), mtmv, externalMapping);
+        Assertions.assertInstanceOf(LogicalEmptyRelation.class, emptyDryRun);
+        assertNoDeltaMetadataSlots(emptyDryRun);
+        Assertions.assertEquals(ImmutableList.of("id", "__concat_1"), outputNames(emptyDryRun));
+    }
+
+    @Test
+    void testDetailDryRunTwoSidedJoinPreservesNormalizedOriginMetadata() {
+        LogicalOlapScan leftScan = buildScanForTable(714, "dup_join_meta_l");
+        LogicalOlapScan rightScan = buildScanForTable(715, "dup_join_meta_r");
+        Plan join = buildInnerJoin(leftScan, rightScan);
+        LogicalProject<Plan> query = new LogicalProject<>(ImmutableList.of(
+                join.getOutput().get(0),
+                new Alias(join.getOutput().get(3), "r_val")), join);
+        MTMV mtmv = dupMtmvWithPendingRows(query, 714_001L,
+                ImmutableList.of(leftScan.getTable(), rightScan.getTable()));
+
+        Map<String, Expression> externalMapping = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        externalMapping.put("l_id", query.getOutput().get(0));
+        externalMapping.put("r_val", query.getOutput().get(1));
+
+        Plan populatedDryRun = generateDryRunDelta(query, mtmv, externalMapping);
+        assertNoDeltaMetadataSlots(populatedDryRun);
+        SlotReference populatedLeftId = (SlotReference) populatedDryRun.getOutput().get(0);
+        Assertions.assertTrue(populatedLeftId.getOneLevelColumn().isPresent());
+        Assertions.assertTrue(populatedLeftId.getOneLevelTable().isPresent());
+
+        advanceStreamToTable(leftScan.getTable(), mtmv);
+        advanceStreamToTable(rightScan.getTable(), mtmv);
+        Plan emptyDryRun = generateDryRunDelta(query, mtmv, externalMapping);
+        Assertions.assertInstanceOf(LogicalEmptyRelation.class, emptyDryRun);
+        SlotReference emptyLeftId = (SlotReference) emptyDryRun.getOutput().get(0);
+        Assertions.assertEquals(populatedLeftId.getOneLevelColumn(), emptyLeftId.getOneLevelColumn());
+        Assertions.assertEquals(populatedLeftId.getOneLevelTable(), emptyLeftId.getOneLevelTable());
+    }
+
     private Plan generateDelta(Plan query, MTMV mtmv) {
         ConnectContext connectContext = newConnectContext();
         IvmRewriteResult rewriteResult = new IvmRewriteResult();
         rewriteResult.setKeysType(KeysType.DUP_KEYS);
         return new IvmDeltaRewriter().generateIncrRefreshPlan(query, rewriteResult,
                 IvmRewriteContext.incremental(mtmv), connectContext);
+    }
+
+    private Plan generateDryRunDelta(Plan query, MTMV mtmv, Map<String, Expression> externalMapping) {
+        ConnectContext connectContext = newConnectContext();
+        IvmRewriteResult rewriteResult = new IvmRewriteResult();
+        rewriteResult.setKeysType(KeysType.DUP_KEYS);
+        return new IvmDeltaRewriter().generateIncrRefreshPlan(query, rewriteResult,
+                IvmRewriteContext.incrementalDryRun(mtmv, Optional.empty()), connectContext, externalMapping);
     }
 
     /**

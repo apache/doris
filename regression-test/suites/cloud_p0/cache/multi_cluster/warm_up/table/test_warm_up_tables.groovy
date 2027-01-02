@@ -114,7 +114,7 @@ suite("test_warm_up_tables", "nonConcurrent") {
                             // Fetch metadata only; a target data query could populate the cache itself.
                             httpTest {
                                 endpoint "${be.ip}:${be.httpPort}"
-                                uri "/api/meta/header/${id}"
+                                opsUri "/api/meta/header/${id}"
                                 op "get"
                                 check { code, body ->
                                     if ((code as int) == 200) {
@@ -146,7 +146,7 @@ suite("test_warm_up_tables", "nonConcurrent") {
         members.each { be ->
             httpTest {
                 endpoint "${be.ip}:${be.httpPort}"
-                uri "/api/file_cache?op=clear&sync=true"
+                opsUri "/api/file_cache?op=clear&sync=true"
                 op "get"
                 check { code, body ->
                     assertTrue((code as int) == 200, "Clear cache failed on BE ${be.id}: ${code}, ${body}")

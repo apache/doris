@@ -36,18 +36,21 @@
 #include <istream>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "common/logging.h"
+#include "common/tls_protocol_config.h"
 #include "io/fs/broker_file_system.h"
 #include "io/fs/file_system.h"
 #include "io/fs/hdfs_file_system.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/obj_storage_file_system.h"
 #include "io/fs/path.h"
 #include "io/fs/remote_file_system.h"
-#include "io/fs/s3_file_system.h"
 #include "io/hdfs_builder.h"
+#include "io/object_storage/be_obj_storage_config_parser.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "service/http/http_client.h"
@@ -58,7 +61,6 @@
 #include "storage/tablet/tablet_manager.h"
 #include "util/client_cache.h"
 #include "util/s3_uri.h"
-#include "util/s3_util.h"
 #include "util/thrift_rpc_helper.h"
 
 namespace doris {
@@ -89,8 +91,9 @@ public:
         auto& remote_be_addr = remote_tablet_snapshot.remote_be_addr;
 
         // HEAD http://172.16.0.14:6781/api/_tablet/_download?token=e804dd27-86da-4072-af58-70724075d2a4&file=/home/ubuntu/doris_master/output/be/storage/snapshot/20230410102306.9.180/
-        _base_url = fmt::format("http://{}:{}/api/_tablet/_download?token={}&channel=ingest_binlog",
-                                remote_be_addr.hostname, remote_be_addr.port, token);
+        _base_url = fmt::format("{}{}:{}/api/_tablet/_download?token={}&channel=ingest_binlog",
+                                get_internal_http_scheme(), remote_be_addr.hostname,
+                                remote_be_addr.port, token);
     }
     ~SnapshotHttpDownloader() = default;
     SnapshotHttpDownloader(const SnapshotHttpDownloader&) = delete;
@@ -189,7 +192,7 @@ Status upload_with_checksum(io::RemoteFileSystem& fs, std::string_view local_pat
         RETURN_IF_ERROR(fs.rename(temp, full_remote_path));
         break;
     }
-    case io::FileSystemType::S3:
+    case io::FileSystemType::OBJECT_STORAGE:
         RETURN_IF_ERROR(fs.upload(local_path, full_remote_path));
         break;
     default:
@@ -216,7 +219,7 @@ Status SnapshotHttpDownloader::_get_http_file_stat(const std::string& remote_fil
             timeout_ms = config::download_binlog_meta_timeout_ms * 3;
             url = fmt::format("{}&acquire_md5=true", remote_file_url);
         }
-        RETURN_IF_ERROR(client->init(url));
+        RETURN_IF_ERROR(client->init_internal(url));
         client->set_timeout_ms(timeout_ms);
         RETURN_IF_ERROR(client->head());
         RETURN_IF_ERROR(client->get_content_length(&file_size));
@@ -256,7 +259,7 @@ Status SnapshotHttpDownloader::_download_http_file(DataDir* data_dir,
 
     auto download_cb = [&remote_file_url, &remote_file_md5, estimate_timeout, &local_file_path,
                         file_size](HttpClient* client) {
-        RETURN_IF_ERROR(client->init(remote_file_url));
+        RETURN_IF_ERROR(client->init_internal(remote_file_url));
         client->set_timeout_ms(estimate_timeout * 1000);
         RETURN_IF_ERROR(client->download(local_file_path));
 
@@ -350,7 +353,7 @@ Status SnapshotHttpDownloader::_list_remote_files() {
 
     std::string remote_file_list_str;
     auto list_files_cb = [&remote_url_prefix, &remote_file_list_str](HttpClient* client) {
-        RETURN_IF_ERROR(client->init(remote_url_prefix));
+        RETURN_IF_ERROR(client->init_internal(remote_url_prefix));
         client->set_timeout_ms(config::download_binlog_meta_timeout_ms);
         return client->execute(&remote_file_list_str);
     };
@@ -757,12 +760,11 @@ BaseSnapshotLoader::BaseSnapshotLoader(ExecEnv* env, int64_t job_id, int64_t tas
 
 Status BaseSnapshotLoader::init(TStorageBackendType::type type, const std::string& location) {
     if (TStorageBackendType::type::S3 == type || TStorageBackendType::type::AZURE == type) {
-        S3Conf s3_conf;
         S3URI s3_uri(location);
         RETURN_IF_ERROR(s3_uri.parse());
-        RETURN_IF_ERROR(S3ClientFactory::convert_properties_to_s3_conf(_prop, s3_uri, &s3_conf));
-        _remote_fs =
-                DORIS_TRY(io::S3FileSystem::create(std::move(s3_conf), io::FileSystem::TMP_FS_ID));
+        auto storage_config = DORIS_TRY(parse_be_obj_storage_config(_prop, s3_uri.get_bucket()));
+        _remote_fs = DORIS_TRY(io::ObjStorageFileSystem::create(std::move(storage_config),
+                                                                io::FileSystem::TMP_FS_ID));
     } else if (TStorageBackendType::type::HDFS == type) {
         THdfsParams hdfs_params = parse_properties(_prop);
         _remote_fs = DORIS_TRY(io::HdfsFileSystem::create(hdfs_params, hdfs_params.fs_name,

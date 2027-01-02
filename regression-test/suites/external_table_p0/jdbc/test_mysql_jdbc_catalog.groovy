@@ -21,20 +21,15 @@ suite("test_mysql_jdbc_catalog", "p0,external") {
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
-    // String driver_url = "mysql-connector-j-8.4.0.jar"
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return;
     }
 
-    for (String driver_class : ["com.mysql.cj.jdbc.Driver","com.mysql.jdbc.Driver" ]) {
-        if (driver_class.equals("com.mysql.jdbc.Driver")) {
-            driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-java-5.1.49.jar"
-        } else  {
-            driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
-        }
+    String driverBase = "${getS3Url('https')}/regression/jdbc_driver"
+    for (String driver_class : ["com.mysql.cj.jdbc.Driver", "com.mysql.jdbc.Driver"]) {
+        String driver_url = driver_class == "com.mysql.jdbc.Driver"
+                ? "${driverBase}/mysql-connector-java-5.1.49.jar"
+                : "${driverBase}/mysql-connector-j-8.4.0.jar"
         String user = "test_jdbc_user";
         String pwd = '123456';
         def tokens = context.config.jdbcUrl.split('/')
@@ -213,7 +208,7 @@ suite("test_mysql_jdbc_catalog", "p0,external") {
 
         // test insert
         String uuid1 = UUID.randomUUID().toString();
-        connect(user, "${pwd}", url) {
+        connectToDoris(user, "${pwd}", url) {
             test {
                 sql """ insert into ${catalog_name}.${ex_db_name}.${test_insert} values ('${uuid1}', 'doris1', 18) """
                 exception "denied"
@@ -222,7 +217,7 @@ suite("test_mysql_jdbc_catalog", "p0,external") {
 
         sql """GRANT LOAD_PRIV ON ${catalog_name}.${ex_db_name}.${test_insert} TO ${user}"""
 
-        connect(user, "${pwd}", url) {
+        connectToDoris(user, "${pwd}", url) {
             sql """ insert into ${catalog_name}.${ex_db_name}.${test_insert} values ('${uuid1}', 'doris1', 18) """
         }
 

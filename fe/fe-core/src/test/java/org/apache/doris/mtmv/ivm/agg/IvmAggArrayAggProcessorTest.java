@@ -18,6 +18,8 @@
 package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -31,8 +33,24 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BitmapType;
+import org.apache.doris.nereids.types.DateTimeType;
+import org.apache.doris.nereids.types.DateType;
+import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.HllType;
+import org.apache.doris.nereids.types.IPv4Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
+import org.apache.doris.nereids.types.UuidType;
+import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.collect.ImmutableList;
@@ -51,7 +69,7 @@ class IvmAggArrayAggProcessorTest extends IvmAggProcessorTestBase {
         IvmAggArrayAggProcessor processor = new IvmAggArrayAggProcessor();
         Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(value)));
         Assertions.assertEquals(IvmAggFunctionKind.ARRAY_AGG, processor.handledFunctionKind());
-        Assertions.assertTrue(processor.hiddenStateKeys(new ArrayAgg(value)).isEmpty());
+        Assertions.assertTrue(processor.hiddenStateKeys(new ArrayAgg(value), IvmUtil.DEFAULT_MINMAX_TOP_K).isEmpty());
 
         IvmAggTarget target = target(0, IvmAggFunctionKind.ARRAY_AGG, "arr", ArrayType.of(IntegerType.INSTANCE),
                 ImmutableMap.of(), valueArg());
@@ -101,20 +119,62 @@ class IvmAggArrayAggProcessorTest extends IvmAggProcessorTestBase {
     }
 
     @Test
-    void testArrayAggRejectsVariantAndJsonbElementsWithPreciseReason() {
+    void testArrayAggRejectsUnsupportedElementTypesWithPreciseReason() {
         IvmAggArrayAggProcessor processor = new IvmAggArrayAggProcessor();
-        Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(value)));
-        // struct(dml_factor, elem) cannot carry JSONB/VARIANT fields, so ARRAY_AGG over those
-        // element types must be rejected with the precise reason (and that reason must reach the
-        // user when CREATE MATERIALIZED VIEW analyzes the query) instead of returning false, which
-        // would only produce the registry's generic "unsupported aggregate" error.
-        for (Slot variantSlot : ImmutableList.of(
+        for (Slot supportedSlot : ImmutableList.of(
+                value,
+                new SlotReference("s", StringType.INSTANCE, true),
+                new SlotReference("d", DateV2Type.INSTANCE, true),
+                new SlotReference("dec3", DecimalV3Type.SYSTEM_DEFAULT, true),
+                new SlotReference("ip", IPv4Type.INSTANCE, true),
+                new SlotReference("u", UuidType.INSTANCE, true))) {
+            Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(supportedSlot)));
+        }
+
+        StructType structType = new StructType(ImmutableList.of(
+                new StructField("f1", IntegerType.INSTANCE, true, "")));
+        for (Slot unsupportedSlot : ImmutableList.of(
                 new SlotReference("jv", VariantType.INSTANCE, true),
-                new SlotReference("jb", JsonType.INSTANCE, true))) {
+                new SlotReference("jb", JsonType.INSTANCE, true),
+                new SlotReference("arr", ArrayType.of(IntegerType.INSTANCE), true),
+                new SlotReference("st", structType, true),
+                new SlotReference("mp", MapType.of(IntegerType.INSTANCE, StringType.INSTANCE), true),
+                new SlotReference("bm", BitmapType.INSTANCE, true),
+                new SlotReference("hll", HllType.INSTANCE, true),
+                new SlotReference("vb", VarBinaryType.INSTANCE, true),
+                new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("d1_nc", DateType.NOT_CONVERSION, true),
+                new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dt1_nc", DateTimeType.NOT_CONVERSION, true),
+                new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("dec2_nc", DecimalV2Type.CATALOG_DEFAULT_NOT_CONVERSION, true),
+                new SlotReference("nl", NullType.INSTANCE, true))) {
             IvmException ex = Assertions.assertThrows(IvmException.class,
-                    () -> processor.supportsOriginalFunction(new ArrayAgg(variantSlot)));
+                    () -> processor.supportsOriginalFunction(new ArrayAgg(unsupportedSlot)));
+            Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, ex.getFailureReason());
             Assertions.assertTrue(ex.getMessage().contains("not incrementally maintainable"),
                     "unexpected message: " + ex.getMessage());
+            Assertions.assertFalse(ex.getMessage().contains("COMPLETE refresh instead"),
+                    "diagnostic must not blindly recommend COMPLETE: " + ex.getMessage());
+        }
+
+        // During COMPLETE/PARTITIONS rebuilds of an existing IVM, legacy v1/v2 types rebound after
+        // a conversion config toggle are allowed so BindSink can coerce them to the stored v2/v3
+        // column type, while non-legacy unsupported types remain rejected.
+        for (Slot legacySlot : ImmutableList.of(
+                new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true))) {
+            Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(legacySlot), true));
+        }
+        for (Slot alwaysUnsupportedSlot : ImmutableList.of(
+                new SlotReference("jb", JsonType.INSTANCE, true),
+                new SlotReference("arr", ArrayType.of(IntegerType.INSTANCE), true),
+                new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("nl", NullType.INSTANCE, true))) {
+            Assertions.assertThrows(IvmException.class,
+                    () -> processor.supportsOriginalFunction(new ArrayAgg(alwaysUnsupportedSlot), true));
         }
     }
 }

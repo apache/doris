@@ -16,53 +16,12 @@
 // under the License.
 
 
-import org.apache.doris.regression.util.Http
 
 suite("test_compaction_update_big_delete_bitmap", "nonConcurrent") {
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string: [:]]
+    def originalParams = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
-
-    def set_be_param = { paramName, paramValue ->
-        // for eache be node, set paramName=paramValue
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
 
     def triggerCompaction = { be_host, be_http_port, compact_type, tablet_id ->
         if (compact_type == "cumulative") {
@@ -83,23 +42,7 @@ suite("test_compaction_update_big_delete_bitmap", "nonConcurrent") {
     def getTabletStatus = { be_host, be_http_port, tablet_id ->
         boolean running = true
         Thread.sleep(1000)
-        StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/show?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
+        def (code, out) = be_show_tablet_status(be_host, be_http_port, tablet_id.toString())
         logger.info("Get tablet status:  =" + code + ", out=" + out)
         assertEquals(code, 0)
         def tabletStatus = parseJson(out.trim())
@@ -110,23 +53,7 @@ suite("test_compaction_update_big_delete_bitmap", "nonConcurrent") {
         boolean running = true
         do {
             Thread.sleep(1000)
-            StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/run_status?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-            String command = sb.toString()
-            logger.info(command)
-            def process = command.execute()
-            def code = process.waitFor()
-            def out = process.getText()
+            def (code, out) = be_get_compaction_status(be_host, be_http_port, tablet_id.toString())
             logger.info("Get compaction status: code=" + code + ", out=" + out)
             assertEquals(code, 0)
             def compactionStatus = parseJson(out.trim())
@@ -136,8 +63,7 @@ suite("test_compaction_update_big_delete_bitmap", "nonConcurrent") {
     }
 
     def getMSDeleteBitmapStatus = { be_host, be_http_port, tablet_id ->
-        boolean running = true
-        return Http.GET("http://${be_host}:${be_http_port}/api/delete_bitmap/count_ms?tablet_id=${tablet_id}", true, false)
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "ms", false)
     }
 
     def testTable = "test_compaction_update_big_delete_bitmap"
@@ -164,9 +90,9 @@ suite("test_compaction_update_big_delete_bitmap", "nonConcurrent") {
 
     try {
         // store the original value
-        get_be_param("compaction_promotion_version_count")
-        get_be_param("cumulative_compaction_max_deltas")
-        get_be_param("cumulative_compaction_min_deltas")
+        originalParams["compaction_promotion_version_count"] = get_be_param("compaction_promotion_version_count")
+        originalParams["cumulative_compaction_max_deltas"] = get_be_param("cumulative_compaction_max_deltas")
+        originalParams["cumulative_compaction_min_deltas"] = get_be_param("cumulative_compaction_min_deltas")
         set_be_param("compaction_promotion_version_count", "5")
         set_be_param("cumulative_compaction_max_deltas", "3")
         set_be_param("cumulative_compaction_min_deltas", "2")
@@ -224,9 +150,9 @@ suite("test_compaction_update_big_delete_bitmap", "nonConcurrent") {
         }
 
     } finally {
-        reset_be_param("compaction_promotion_version_count")
-        reset_be_param("cumulative_compaction_max_deltas")
-        reset_be_param("cumulative_compaction_min_deltas")
+        set_original_be_param("compaction_promotion_version_count", originalParams["compaction_promotion_version_count"])
+        set_original_be_param("cumulative_compaction_max_deltas", originalParams["cumulative_compaction_max_deltas"])
+        set_original_be_param("cumulative_compaction_min_deltas", originalParams["cumulative_compaction_min_deltas"])
         GetDebugPoint().disableDebugPointForAllBEs("CloudMetaMgr::test_update_big_delete_bitmap")
     }
 

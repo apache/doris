@@ -21,7 +21,6 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.DdlException;
@@ -43,11 +42,15 @@ import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -156,7 +159,8 @@ public class MTMVJobManager implements MTMVHookService {
     public void refreshMTMV(RefreshMTMVInfo info) throws DdlException, MetaNotFoundException, JobException {
         MTMVJob job = getJobByTableNameInfo(info.getMvName());
         MTMVTaskContext mtmvTaskContext = MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, info.getPartitions(),
-                info.getRefreshMode(), info.allowFallback(), MTMVPlanUtil.getSessionComputeGroup());
+                info.getRefreshMode(), info.allowFallback(), MTMVPlanUtil.getSessionComputeGroup(),
+                info.getSessionVariables());
         Env.getCurrentEnv().getJobManager().triggerJob(job.getJobId(), mtmvTaskContext);
     }
 
@@ -166,8 +170,13 @@ public class MTMVJobManager implements MTMVHookService {
     }
 
     @Override
-    public void dropTable(Table table) {
+    public void dropTable(BaseTableInfo baseTableInfo) {
 
+    }
+
+    @Override
+    public List<EditLogItem> dropTablesAsync(Collection<BaseTableInfo> baseTableInfos) {
+        return Collections.emptyList();
     }
 
     @Override

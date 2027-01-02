@@ -59,14 +59,22 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 /**
  * Commit-state handling of {@link PaimonConnectorTransaction}, ported from the branch-4.x
@@ -99,6 +107,75 @@ public class PaimonConnectorTransactionTest {
                 Collections.singletonList(ID), Collections.emptyList(), Collections.emptyList(),
                 Collections.emptyMap(), ""));
         table = FileStoreTableFactory.create(fileIO, location);
+    }
+
+    @Test
+    public void concurrentObjectStoreAppendsKeepBothSnapshots() throws Exception {
+        NonAtomicFileIO io = new NonAtomicFileIO();
+        PaimonConnectorTransaction first = preparedAppend(io, 1);
+        PaimonConnectorTransaction second = preparedAppend(io, 2);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> a = pool.submit(first::commit);
+            Future<?> b = pool.submit(second::commit);
+            a.get(30, TimeUnit.SECONDS);
+            b.get(30, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        Snapshot latest = table.latestSnapshot().orElseThrow();
+        Assertions.assertEquals(2, latest.id());
+        Assertions.assertEquals(2, latest.totalRecordCount());
+        ReadBuilder scan = table.newReadBuilder();
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = scan.newRead().createReader(scan.newScan().plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        ids.sort(null);
+        Assertions.assertEquals(List.of(1, 2), ids);
+    }
+
+    private PaimonConnectorTransaction preparedAppend(LocalFileIO io, int id) throws Exception {
+        // Each statement resolves its own table instance for the same physical location.
+        FileStoreTable target = FileStoreTableFactory.create(io, table.location());
+        PaimonConnectorTransaction transaction = boundTransaction(target, TRANSACTION_ID + id);
+        try (BatchTableWrite write = target.newBatchWriteBuilder().newWrite()) {
+            write.write(GenericRow.of(id));
+            transaction.addCommitData(commitFragment(commitPayload(write.prepareCommit())));
+        }
+        return transaction;
+    }
+
+    private static final class NonAtomicFileIO extends LocalFileIO {
+        private final transient CountDownLatch publishers = new CountDownLatch(2);
+
+        @Override
+        public boolean isObjectStore() {
+            return true;
+        }
+
+        @Override
+        public boolean tryToWriteAtomic(org.apache.paimon.fs.Path path, String content) throws IOException {
+            if (!"snapshot-1".equals(path.getName())) {
+                return super.tryToWriteAtomic(path, content);
+            }
+            // Model S3A rename: two publishers can both see an absent key before copying over it.
+            if (exists(path)) {
+                return false;
+            }
+            publishers.countDown();
+            try {
+                publishers.await(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+            synchronized (this) {
+                writeFile(path, content, true);
+            }
+            return true;
+        }
     }
 
     @Test
@@ -140,7 +217,7 @@ public class PaimonConnectorTransactionTest {
     }
 
     @Test
-    public void preCommitFailureRemainsAbortable() throws Exception {
+    public void preCommitFailureCleansUpWithoutEngineRollback() throws Exception {
         ScriptedTable target = new ScriptedTable(table);
         target.newCommitFailures = 1;
         PaimonConnectorTransaction transaction = boundTransaction(target);
@@ -149,9 +226,73 @@ public class PaimonConnectorTransactionTest {
         Assertions.assertThrows(DorisConnectorException.class, transaction::commit);
 
         Assertions.assertEquals(0, target.commitAttempts, "a failed committer open must not be retried");
+        Assertions.assertEquals(1, target.aborts,
+                "commit must clean up before the engine closes and deregisters the transaction");
+        Assertions.assertEquals(1, target.abortedMessages.size());
+        Assertions.assertEquals("ABORTED", transaction.getProfileInfo().get("PaimonTransactionState"));
         transaction.rollback();
+        Assertions.assertEquals(1, target.aborts, "later rollback must not clean up twice");
+    }
+
+    @Test
+    public void preCommitFailureDeletesPreparedFiles() throws Exception {
+        ScriptedTable target = new ScriptedTable(table);
+        target.newCommitFailures = 1;
+        target.abortPreparedFiles = true;
+        PaimonConnectorTransaction transaction = boundTransaction(target);
+        transaction.addCommitData(preparedDataFragment());
+        Assertions.assertTrue(dataFileCount() > 0);
+
+        Assertions.assertThrows(DorisConnectorException.class, transaction::commit);
+
+        Assertions.assertEquals(0, dataFileCount(), "unpublished files must be removed without engine rollback");
+        Assertions.assertNull(table.snapshotManager().latestSnapshot());
+    }
+
+    @Test
+    public void unknownCommitOutcomePreservesPreparedFiles() throws Exception {
+        ScriptedTable target = new ScriptedTable(table);
+        target.failingAttempts = 2;
+        target.abortPreparedFiles = true;
+        PaimonConnectorTransaction transaction = boundTransaction(target);
+        transaction.addCommitData(preparedDataFragment());
+        long preparedFiles = dataFileCount();
+        Assertions.assertTrue(preparedFiles > 0);
+
+        Assertions.assertThrows(DorisConnectorException.class, transaction::commit);
+
+        Assertions.assertEquals(preparedFiles, dataFileCount(), "an uncertain publication must keep its files");
+        Assertions.assertEquals(0, target.aborts);
+        Assertions.assertEquals("OUTCOME_UNKNOWN", transaction.getProfileInfo().get("PaimonTransactionState"));
+    }
+
+    private byte[] preparedDataFragment() throws Exception {
+        try (BatchTableWrite write = table.newBatchWriteBuilder().newWrite()) {
+            write.write(GenericRow.of(1));
+            return commitFragment(commitPayload(write.prepareCommit()));
+        }
+    }
+
+    private long dataFileCount() throws Exception {
+        try (Stream<Path> files = Files.walk(warehouse)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(".parquet")).count();
+        }
+    }
+
+    @Test
+    public void reportAfterRollbackAbortsFilesWithoutReopeningTransaction() throws Exception {
+        ScriptedTable target = new ScriptedTable(table);
+        PaimonConnectorTransaction transaction = boundTransaction(target);
+        transaction.rollback();
+
+        transaction.addCommitData(commitFragment(commitPayload(0)));
+
         Assertions.assertEquals(1, target.aborts);
         Assertions.assertEquals(1, target.abortedMessages.size());
+        Assertions.assertEquals("ABORTED", transaction.getProfileInfo().get("PaimonTransactionState"));
+        Assertions.assertThrows(IllegalStateException.class, transaction::commit);
+        Assertions.assertEquals(0, target.commitAttempts);
     }
 
     @Test
@@ -242,8 +383,12 @@ public class PaimonConnectorTransactionTest {
     }
 
     private static PaimonConnectorTransaction boundTransaction(FileStoreTable target) {
+        return boundTransaction(target, TRANSACTION_ID);
+    }
+
+    private static PaimonConnectorTransaction boundTransaction(FileStoreTable target, long transactionId) {
         PaimonConnectorTransaction transaction =
-                new PaimonConnectorTransaction(TRANSACTION_ID, new RecordingConnectorContext());
+                new PaimonConnectorTransaction(transactionId, new RecordingConnectorContext());
         transaction.bind(PaimonWriteBinding.create(
                 new PaimonTableHandle("db", "tbl", Collections.emptyList(), Collections.emptyList()),
                 target, Collections.emptyMap(), plainInsert(), true));
@@ -346,9 +491,13 @@ public class PaimonConnectorTransactionTest {
     private static byte[] commitPayload(int bucket) throws Exception {
         CommitMessage message = new CommitMessageImpl(BinaryRow.EMPTY_ROW, bucket, 2,
                 DataIncrement.emptyIncrement(), CompactIncrement.emptyIncrement());
+        return commitPayload(Collections.singletonList(message));
+    }
+
+    private static byte[] commitPayload(List<CommitMessage> messages) throws Exception {
         CommitMessageSerializer serializer = new CommitMessageSerializer();
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        serializer.serializeList(Collections.singletonList(message), new DataOutputViewStreamWrapper(output));
+        serializer.serializeList(messages, new DataOutputViewStreamWrapper(output));
         byte[] serialized = output.toByteArray();
         ByteBuffer framed = ByteBuffer.allocate(12 + serialized.length);
         framed.put(new byte[] {'D', 'P', 'C', 'M'});
@@ -384,6 +533,7 @@ public class PaimonConnectorTransactionTest {
         transient int newCommitCalls;
         transient int commitAttempts;
         transient int aborts;
+        transient boolean abortPreparedFiles;
         transient List<CommitMessage> abortedMessages = new ArrayList<>();
         transient List<CommitMessage> committedMessages = new ArrayList<>();
 
@@ -464,6 +614,13 @@ public class PaimonConnectorTransactionTest {
         public void abort(List<CommitMessage> commitMessages) {
             target.aborts++;
             target.abortedMessages.addAll(commitMessages);
+            if (target.abortPreparedFiles) {
+                try (TableCommitImpl committer = target.wrapped().newCommit(commitUser)) {
+                    committer.abort(commitMessages);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            }
         }
 
         @Override

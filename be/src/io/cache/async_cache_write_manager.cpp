@@ -17,6 +17,8 @@
 
 #include "io/cache/async_cache_write_manager.h"
 
+#include <butil/iobuf.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -95,13 +97,17 @@ private:
 } // namespace
 
 CacheAdmissionContext CacheAdmissionContext::from_cache_context(const CacheContext& context,
-                                                                int64_t tablet_id) {
+                                                                BlockFileCache& cache) {
     return CacheAdmissionContext {
             .query_id = context.query_id,
             .cache_type = context.cache_type,
             .expiration_time = context.expiration_time,
-            .tablet_id = tablet_id,
+            .tablet_id = context.tablet_id,
             .is_warmup = context.is_warmup,
+            .remote_scan_cache_write_limiter = context.admit_cache_write_by_remote_scan_limiter
+                                                       ? context.remote_scan_cache_write_limiter
+                                                       : nullptr,
+            .query_file_cache_context = cache.capture_query_context(context.query_id),
     };
 }
 
@@ -114,6 +120,9 @@ CacheContext CacheAdmissionContext::to_cache_context(ReadStatistics* stats) cons
     context.tablet_id = tablet_id;
     context.is_warmup = is_warmup;
     context.stats = stats;
+    context.remote_scan_cache_write_limiter = remote_scan_cache_write_limiter;
+    context.query_file_cache_context = query_file_cache_context;
+    context.admit_cache_write_by_remote_scan_limiter = remote_scan_cache_write_limiter != nullptr;
     return context;
 }
 
@@ -341,10 +350,43 @@ AsyncCacheWriteBuffer::AsyncCacheWriteBuffer(size_t size,
     _data = reinterpret_cast<char*>(allocator.alloc(_size));
 }
 
+AsyncCacheWriteBuffer::AsyncCacheWriteBuffer(size_t capacity, butil::IOBuf&& payload,
+                                             std::shared_ptr<MemTrackerLimiter> tracker)
+        : _size(capacity),
+          _iobuf(std::make_unique<butil::IOBuf>(std::move(payload))),
+          _tracker(std::move(tracker)) {
+    DORIS_CHECK(!_iobuf->empty());
+    DORIS_CHECK(_iobuf->length() <= _size);
+    _tracker->consume(static_cast<int64_t>(_iobuf->length()));
+}
+
 AsyncCacheWriteBuffer::~AsyncCacheWriteBuffer() {
+    if (_iobuf != nullptr) {
+        _tracker->release(static_cast<int64_t>(_iobuf->length()));
+        return;
+    }
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_tracker);
     AsyncCacheWriteAllocator allocator;
     allocator.free(_data, _size);
+}
+
+void AsyncCacheWriteBuffer::copy_to(size_t pos, size_t n, char* dst) const {
+    if (_iobuf == nullptr) {
+        memcpy(dst, _data + pos, n);
+        return;
+    }
+    const size_t copied = _iobuf->copy_to(dst, n, pos);
+    DORIS_CHECK(copied == n);
+}
+
+Status AsyncCacheWriteBuffer::append_to(FileBlock& block, size_t pos, size_t n) const {
+    if (_iobuf == nullptr) {
+        return block.append(Slice(_data + pos, n));
+    }
+    butil::IOBuf slice;
+    const size_t sliced = _iobuf->append_to(&slice, n, pos); // shares blocks, no copy
+    DORIS_CHECK(sliced == n);
+    return block.append_iobuf(slice);
 }
 
 AsyncCacheWriteManager::AsyncCacheWriteManager(BlockFileCache* cache,
@@ -640,6 +682,11 @@ Status AsyncCacheWriteManager::allocate_tracked_buffer(size_t size,
     return status;
 }
 
+AsyncCacheWriteBufferPtr AsyncCacheWriteManager::wrap_iobuf(size_t capacity, butil::IOBuf payload) {
+    return AsyncCacheWriteBufferPtr(
+            new AsyncCacheWriteBuffer(capacity, std::move(payload), _mem_tracker));
+}
+
 void AsyncCacheWriteManager::_process_task(AsyncCacheWriteTask task) {
     Defer complete {[&]() { _complete_active_task(std::move(task)); }};
 
@@ -747,7 +794,7 @@ Status AsyncCacheWriteManager::_persist_task(const AsyncCacheWriteTask& task) {
             ScopedActiveCounter active_append(_active_append_count);
             TEST_SYNC_POINT_CALLBACK("AsyncCacheWriteManager::_persist_task:before_append", &task);
             const int64_t start_us = MonotonicMicros();
-            status = block->append(Slice(task.buffer->data() + buffer_offset, append_size));
+            status = task.buffer->append_to(*block, buffer_offset, append_size);
             _metrics->record_block_operation_latency(Metrics::BlockOperation::APPEND,
                                                      MonotonicMicros() - start_us);
         }

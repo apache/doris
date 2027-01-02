@@ -23,9 +23,11 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TPaimonCommitMessage;
 
 import com.google.common.base.Preconditions;
+import com.google.common.util.concurrent.Striped;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.io.DataInputDeserializer;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.InnerTableCommit;
@@ -42,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 
 /** Connector-SPI transaction for one Paimon write statement. */
 public class PaimonConnectorTransaction implements ConnectorTransaction {
@@ -50,11 +53,14 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
     private static final int COMMIT_HEADER_SIZE = 12;
     private static final byte[] COMMIT_MAGIC = new byte[] {'D', 'P', 'C', 'M'};
 
+    private static final Striped<Lock> SNAPSHOT_LOCKS = Striped.lazyWeakLock(4096);
+
     enum CommitState {
         PREPARED,
         COMMITTING,
         COMMITTED,
-        OUTCOME_UNKNOWN
+        OUTCOME_UNKNOWN,
+        ABORTED
     }
 
     private final long transactionId;
@@ -104,11 +110,16 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
         Preconditions.checkState(message.isSetPayload(), "Paimon commit message payload is missing");
         byte[] payload = message.getPayload();
         Preconditions.checkState(payload.length > 0, "Paimon commit message payload is empty");
+        List<byte[]> aborted = Collections.emptyList();
         synchronized (this) {
             if (commitPayloadSet.add(new CommitPayloadKey(payload))) {
                 commitPayloads.add(payload);
             }
+            if (state == CommitState.ABORTED) {
+                aborted = drainPayloads();
+            }
         }
+        abortPayloads(aborted);
     }
 
     @Override
@@ -121,24 +132,55 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
         }
         try {
             List<CommitMessage> messages = deserializePayloads(payloads);
-            doCommitWithReconciliation(writeBinding, messages);
+            FileStoreTable table = writeBinding.getTable();
+            if (table.fileIO().isObjectStore() && !table.catalogEnvironment().supportsVersionManagement()
+                    && table.catalogEnvironment().lockFactory() == null) {
+                // Object-store rename can overwrite a competing snapshot after both writers see
+                // the same free ID. Coordinate local publishers only. Other FEs need a catalog lock.
+                Lock lock = SNAPSHOT_LOCKS.get(table.location());
+                lock.lockInterruptibly();
+                try {
+                    doCommitWithReconciliation(writeBinding, messages);
+                } finally {
+                    lock.unlock();
+                }
+            } else {
+                doCommitWithReconciliation(writeBinding, messages);
+            }
         } catch (Exception e) {
+            // The engine deregisters this transaction before invoking commit(), so its
+            // later rollback cannot reach us. Clean up failures before publication here;
+            // rollback preserves COMMITTING/OUTCOME_UNKNOWN files that may be visible.
+            rollback();
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new DorisConnectorException("Failed to commit Paimon transaction on FE", e);
         }
     }
 
     @Override
     public void rollback() {
-        CommitState current = getState();
-        if (current == CommitState.COMMITTED) {
-            return;
+        List<byte[]> payloads;
+        synchronized (this) {
+            if (state != CommitState.PREPARED) {
+                return;
+            }
+            state = CommitState.ABORTED;
+            context.recordWriteEvent("paimon:aborted");
+            payloads = drainPayloads();
         }
-        if (current == CommitState.COMMITTING || current == CommitState.OUTCOME_UNKNOWN) {
-            LOG.warn("Skip rollback for Paimon transaction in state {}, txnId={}, table={}",
-                    current, transactionId, tableName());
-            return;
-        }
-        List<byte[]> payloads = snapshotPayloads();
+        abortPayloads(payloads);
+    }
+
+    private List<byte[]> drainPayloads() {
+        List<byte[]> payloads = new ArrayList<>(commitPayloads);
+        commitPayloads.clear();
+        commitPayloadSet.clear();
+        return payloads;
+    }
+
+    private void abortPayloads(List<byte[]> payloads) {
         if (payloads.isEmpty()) {
             return;
         }
@@ -152,9 +194,15 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
                 return null;
             });
         } catch (Exception e) {
+            context.recordWriteEvent("paimon:cleanup_failure");
             LOG.warn("Failed to rollback Paimon transaction, txnId={}, table={}",
                     transactionId, tableName(), e);
         }
+    }
+
+    @Override
+    public synchronized Map<String, String> getProfileInfo() {
+        return Collections.singletonMap("PaimonTransactionState", state.name());
     }
 
     @Override
@@ -177,12 +225,13 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
             if (getState() == CommitState.COMMITTED) {
                 return;
             }
-            if (getState() == CommitState.PREPARED) {
+            if (getState() != CommitState.COMMITTING) {
                 throw e;
             }
             firstFailure = e;
         }
 
+        context.recordWriteEvent("paimon:commit_retry");
         Exception retryFailure;
         try {
             doCommit(writeBinding, messages);
@@ -213,6 +262,9 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
     private void doCommit(PaimonWriteBinding writeBinding, List<CommitMessage> messages)
             throws Exception {
         context.executeAuthenticated(() -> {
+            if (context.isDebugPointEnabled("PaimonTransaction.commit.before")) {
+                throw new IOException("Injected Paimon failure before commit");
+            }
             try (InnerTableCommit committer = writeBinding.getTable().newCommit(commitUser)) {
                 if (writeBinding.isOverwrite()) {
                     committer.withOverwrite(writeBinding.getStaticPartition());
@@ -220,7 +272,13 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
                 Map<Long, List<CommitMessage>> commitMap = new HashMap<>();
                 commitMap.put(transactionId, messages);
                 markCommitting();
+                if (context.isDebugPointEnabled("PaimonTransaction.commit.unknown")) {
+                    throw new IOException("Injected Paimon commit failure with unknown outcome");
+                }
                 committer.filterAndCommit(commitMap);
+                if (context.isDebugPointEnabled("PaimonTransaction.commit.after")) {
+                    throw new IOException("Injected Paimon failure after snapshot publication");
+                }
                 markCommitted();
             }
             return null;
@@ -241,6 +299,7 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
         Preconditions.checkState(state == CommitState.PREPARED,
                 "Only a prepared Paimon transaction can complete without a commit");
         state = CommitState.COMMITTED;
+        context.recordWriteEvent("paimon:committed");
     }
 
     private synchronized void markCommitting() {
@@ -253,12 +312,14 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
         Preconditions.checkState(state == CommitState.COMMITTING,
                 "Only a committing Paimon transaction can be committed");
         state = CommitState.COMMITTED;
+        context.recordWriteEvent("paimon:committed");
     }
 
     private synchronized void markOutcomeUnknown() {
         Preconditions.checkState(state == CommitState.COMMITTING,
                 "Only a committing Paimon transaction can have an unknown outcome");
         state = CommitState.OUTCOME_UNKNOWN;
+        context.recordWriteEvent("paimon:outcome_unknown");
     }
 
     private synchronized List<byte[]> snapshotPayloads() {

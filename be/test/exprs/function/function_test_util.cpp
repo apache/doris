@@ -20,13 +20,20 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <optional>
 
 #include "common/status.h"
 #include "core/assert_cast.h"
+#include "core/block/block.h"
 #include "core/column/column.h"
+#include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_bitmap.h"
@@ -34,11 +41,13 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_hll.h"
 #include "core/data_type/data_type_ipv4.h"
 #include "core/data_type/data_type_ipv6.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
@@ -57,6 +66,8 @@
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
 #include "exprs/function/cast/cast_to_datev2_impl.hpp"
 #include "exprs/function/cast/cast_to_time_impl.hpp"
+#include "exprs/function/simple_function_factory.h"
+#include "exprs/function_context.h"
 #include "exprs/table_function/table_function.h"
 #include "runtime/runtime_state.h"
 
@@ -708,5 +719,236 @@ void check_vec_table_function(TableFunction* fn, const InputTypeSet& input_types
         }
     }
 }
+
+namespace function_test_detail {
+
+namespace {
+
+DataTypePtr get_return_type_descriptor(const std::type_info& type, int scale, int precision) {
+    if (type == typeid(DataTypeUInt8)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_BOOLEAN,
+                                                            false);
+    } else if (type == typeid(DataTypeInt8)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_TINYINT,
+                                                            false);
+    } else if (type == typeid(DataTypeInt32)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_INT, false);
+    } else if (type == typeid(DataTypeInt64)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_BIGINT,
+                                                            false);
+    } else if (type == typeid(DataTypeFloat64)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DOUBLE,
+                                                            false);
+    } else if (type == typeid(DataTypeTimeV2)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_TIMEV2,
+                                                            false, precision, scale);
+    } else if (type == typeid(DataTypeDateTime)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DATETIME,
+                                                            false);
+    } else if (type == typeid(DataTypeDateV2)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DATEV2,
+                                                            false);
+    } else if (type == typeid(DataTypeDateTimeV2)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DATETIMEV2,
+                                                            false, precision, scale);
+    } else if (type == typeid(DataTypeTimeStampNs)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_TIMESTAMP_NS,
+                                                            false);
+    } else if (type == typeid(DataTypeDecimalV2)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMALV2,
+                                                            false, precision, scale);
+    } else if (type == typeid(DataTypeDecimal32)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL32,
+                                                            false, precision, scale);
+    } else if (type == typeid(DataTypeDecimal64)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL64,
+                                                            false, precision, scale);
+    } else if (type == typeid(DataTypeDecimal128)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL128I,
+                                                            false, precision, scale);
+    } else if (type == typeid(DataTypeDecimal256)) {
+        return DataTypeFactory::instance().create_data_type(doris::PrimitiveType::TYPE_DECIMAL256,
+                                                            false, precision, scale);
+    } else {
+        return std::make_shared<DataTypeNothing>();
+    }
+}
+
+std::string debug_hex_string(const std::string& str) {
+    return ut_type::VARBINARY(str).dump_hex();
+}
+
+// Whether the Float64 result in `row` is at most `max_ulps` representable values away from the
+// expected one. Null or NaN on either side never matches here (compare_at() decides those).
+bool float64_within_ulps(const IColumn& actual, const IColumn& expected, size_t row, int max_ulps) {
+    auto value_at = [row](const IColumn& column) -> std::optional<double> {
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(&column)) {
+            if (nullable->is_null_at(row)) {
+                return std::nullopt;
+            }
+            return assert_cast<const ColumnFloat64&>(nullable->get_nested_column())
+                    .get_element(row);
+        }
+        return assert_cast<const ColumnFloat64&>(column).get_element(row);
+    };
+    const auto actual_value = value_at(actual);
+    const auto expected_value = value_at(expected);
+    if (!actual_value || !expected_value || std::isnan(*actual_value) ||
+        std::isnan(*expected_value)) {
+        return false;
+    }
+    double value = *expected_value;
+    for (int step = 0; step < max_ulps && value != *actual_value; ++step) {
+        value = std::nextafter(value, *actual_value);
+    }
+    return value == *actual_value;
+}
+
+} // namespace
+
+// NOLINTBEGIN(readability-function-size, readability-function-cognitive-complexity)
+Status check_function_impl(const std::string& func_name, const InputTypeSet& input_types,
+                           const DataSet& data_set, const std::type_info& result_cpp_type,
+                           DataTypePtr (*make_result_type)(int scale, int precision),
+                           int result_scale, int result_precision, bool expect_execute_fail,
+                           bool expect_result_ne, bool is_strict_mode,
+                           bool datetime_is_string_format, int max_ulps) {
+    TestCaseInfo::arg_size = static_cast<int>(input_types.size());
+    TestCaseInfo::func_call_index++;
+    // 1.0 create data type
+    ut_type::UTDataTypeDescs descs;
+    // desc get type's precision and scale here. FIXME: replace by DataTypePtr inputs directly.
+    EXPECT_TRUE(parse_ut_data_type(input_types, descs));
+
+    // 1.1 insert data and create block
+    auto row_size = data_set.size();
+    Block block;
+    for (size_t i = 0; i < descs.size(); ++i) {
+        auto& desc = descs[i];
+        auto column = desc.data_type->create_column();
+        column->reserve(row_size);
+
+        // for function cast, the second column is const but there's many rows in block. so we only insert one row
+        // for the second column.
+        for (size_t j = 0; j < ((func_name == "CAST" && i == 1) ? 1 : row_size); ++j) {
+            // null dealed in insert_cell
+            EXPECT_TRUE(insert_cell(column, desc.data_type, data_set[j].first[i],
+                                    datetime_is_string_format));
+        }
+
+        if (desc.is_const) {
+            column = ColumnConst::create(std::move(column), row_size);
+        }
+        block.insert({std::move(column), desc.data_type, desc.col_name});
+    }
+
+    // 1.2 prepare args for function call
+    ColumnNumbers arguments;
+    std::vector<DataTypePtr> arg_types;
+    std::vector<std::shared_ptr<ConstantExprResult>> constant_col_ptrs;
+    std::vector<std::shared_ptr<ConstantExprResult>> constant_cols;
+    for (size_t i = 0; i < descs.size(); ++i) {
+        auto& desc = descs[i];
+        arguments.push_back(static_cast<unsigned int>(i));
+        arg_types.push_back(desc.data_type);
+        if (desc.is_const) {
+            constant_col_ptrs.push_back(
+                    std::make_shared<ConstantExprResult>(block.get_by_position(i).column));
+            constant_cols.push_back(constant_col_ptrs.back());
+        } else {
+            constant_cols.push_back(nullptr);
+        }
+    }
+
+    // 2. execute function
+    auto return_type = make_result_type(result_scale, result_precision);
+    FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+            func_name, block.get_columns_with_type_and_name(), return_type);
+    assert(func.get() != nullptr);
+
+    // Preserve the context's legacy descriptor. For example, an array uses DataTypeNothing
+    // in the function context even though its result column has an array type.
+    auto fn_ctx_return = get_return_type_descriptor(result_cpp_type, std::max(0, result_scale),
+                                                    std::max(0, result_precision));
+
+    FunctionUtils fn_utils(fn_ctx_return, arg_types, is_strict_mode);
+    auto* fn_ctx = fn_utils.get_fn_ctx();
+    fn_ctx->set_constant_cols(constant_cols);
+    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+    RETURN_IF_ERROR(func->open(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
+
+    block.insert({nullptr, return_type, "result"});
+
+    auto result = block.columns() - 1;
+    auto st = func->execute(fn_ctx, block, arguments, result, row_size);
+    if (expect_execute_fail) {
+        EXPECT_NE(Status::OK(), st);
+        return st;
+    } else {
+        EXPECT_EQ(Status::OK(), st);
+        // avoid subsequent visit
+        if (st != Status::OK()) {
+            return st;
+        }
+    }
+
+    static_cast<void>(func->close(fn_ctx, FunctionContext::FunctionStateScope::THREAD_LOCAL));
+    static_cast<void>(func->close(fn_ctx, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+
+    // 3.0. create expected result column in block
+    auto result_type_ptr = make_result_type(result_scale, result_precision);
+    MutableColumnPtr expected_col_ptr = result_type_ptr->create_column();
+    for (size_t i = 0; i < row_size; ++i) {
+        EXPECT_TRUE(insert_cell(expected_col_ptr, result_type_ptr, data_set[i].second,
+                                datetime_is_string_format));
+    }
+
+    // 3.1. check the result of function
+    ColumnPtr column = block.get_columns()[result];
+    EXPECT_TRUE(column);
+    if (const auto* column_str = check_and_get_column<ColumnString>(column.get());
+        column_str && !expect_result_ne) {
+        column_str->sanity_check();
+    }
+
+    const bool compare_with_ulps = max_ulps > 0 && result_cpp_type == typeid(DataTypeFloat64);
+    const bool format_as_hex = result_cpp_type == typeid(DataTypeVarbinary);
+    for (size_t i = 0; i < row_size; ++i) {
+        TestCaseInfo::error_line_number = static_cast<int>(i);
+
+        if (expect_result_ne) {
+            EXPECT_NE(0, column->compare_at(i, i, *expected_col_ptr, 1))
+                    << ", function result: "
+                    << block.get_data_types()[result]->to_string(*column, i)
+                    << ", expected result: " << result_type_ptr->to_string(*expected_col_ptr, i);
+        } else {
+            auto comp_res = column->compare_at(i, i, *expected_col_ptr, 1);
+            if (comp_res != 0 && compare_with_ulps &&
+                float64_within_ulps(*column, *expected_col_ptr, i, max_ulps)) {
+                comp_res = 0;
+            }
+            if (format_as_hex) {
+                EXPECT_EQ(0, comp_res)
+                        << ", function " << func_name << ". input row:\n"
+                        << block.dump_data(i, 1) << "result: "
+                        << debug_hex_string(block.get_data_types()[result]->to_string(*column, i))
+                        << ", expected result: "
+                        << debug_hex_string(result_type_ptr->to_string(*expected_col_ptr, i));
+            } else {
+                EXPECT_EQ(0, comp_res)
+                        << ", function " << func_name << ". input row:\n"
+                        << block.dump_data(i, 1)
+                        << "result: " << block.get_data_types()[result]->to_string(*column, i)
+                        << ", expected result: "
+                        << result_type_ptr->to_string(*expected_col_ptr, i);
+            }
+        }
+    }
+
+    return Status::OK();
+}
+// NOLINTEND(readability-function-size, readability-function-cognitive-complexity)
+
+} // namespace function_test_detail
 
 } // namespace doris

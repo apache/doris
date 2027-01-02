@@ -31,10 +31,12 @@
 #include <thread>
 
 #include "common/config.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/stopwatch.hpp"
@@ -358,11 +360,58 @@ TEST_F(BufferedReaderTest, test_miss) {
     EXPECT_EQ(45, bytes_read);
 }
 
+class FailingPrefetchReader : public MockOffsetFileReader {
+public:
+    FailingPrefetchReader() : MockOffsetFileReader(1024) {}
+
+private:
+    Status read_at_impl(size_t, Slice, size_t* bytes_read, const io::IOContext*) override {
+        *bytes_read = 0;
+        return Status::IOError<false>("prefetch read failed");
+    }
+};
+
+TEST_F(BufferedReaderTest, PrefetchFailureBeforeSubmitReturnsIsPreserved) {
+    auto* pool = ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool();
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("PrefetchBuffer::after_submit", [pool](auto&&) { pool->wait(); });
+    sp->enable_processing();
+    Defer cleanup {[&] {
+        sp->disable_processing();
+        sp->clear_call_back("PrefetchBuffer::after_submit");
+    }};
+    auto buffer = std::make_shared<io::PrefetchBuffer>(
+            io::PrefetchRange(0, 1024), 1024, 1024, std::make_shared<FailingPrefetchReader>(),
+            std::make_shared<io::IOContext>(), [](auto&) {});
+    // Complete the worker's failed read before the submitting thread handles its OK result.
+    buffer->reset_offset(0);
+    char data[1];
+    size_t bytes_read = 0;
+    auto status = buffer->read_buffer(0, data, sizeof(data), &bytes_read);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_EQ(status.msg(), "prefetch read failed");
+    EXPECT_EQ(bytes_read, 0);
+    buffer->close();
+}
+
+TEST_F(BufferedReaderTest, PrefetchSubmissionFailureIsNotMaskedByTimeout) {
+    auto* pool = ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool();
+    pool->shutdown();
+    auto buffer = std::make_shared<io::PrefetchBuffer>(
+            io::PrefetchRange(0, 1024), 1024, 1024, std::make_shared<FailingPrefetchReader>(),
+            std::make_shared<io::IOContext>(), [](auto&) {});
+    buffer->reset_offset(0);
+    char data[1];
+    size_t bytes_read = 0;
+    auto status = buffer->read_buffer(0, data, sizeof(data), &bytes_read);
+    EXPECT_TRUE(status.is<ErrorCode::SERVICE_UNAVAILABLE>()) << status;
+    EXPECT_EQ(bytes_read, 0);
+    buffer->close();
+}
+
 // A read timeout must not let close/destruction release the scanner's borrowed state.
 TEST_F(BufferedReaderTest, prefetch_close_drains_timed_out_reads) {
-    const auto saved_timeout_ms = config::buffered_reader_read_timeout_ms;
-    Defer restore([&] { config::buffered_reader_read_timeout_ms = saved_timeout_ms; });
-    config::buffered_reader_read_timeout_ms = 20;
+    test::set_config(config::buffered_reader_read_timeout_ms, 20);
 
     for (bool explicit_close : {false, true}) {
         SCOPED_TRACE(explicit_close);
@@ -487,11 +536,9 @@ TEST_F(BufferedReaderTest, prefetch_normalizes_ring_capacity) {
     for (size_t i = 0; i < file_size; ++i) {
         expected[i] = i % UCHAR_MAX;
     }
-    const auto saved_buffer_mb = config::remote_storage_read_buffer_mb;
-    Defer restore([&] { config::remote_storage_read_buffer_mb = saved_buffer_mb; });
     // Includes less than one buffer, a non-multiple of 4 MiB, and a multi-slot ring.
     for (int capacity_mb : {0, 1, 6, 10, 16}) {
-        config::remote_storage_read_buffer_mb = capacity_mb;
+        test::set_config(config::remote_storage_read_buffer_mb, capacity_mb);
         for (size_t start : {size_t {0}, 4 * mb + 7}) {
             SCOPED_TRACE(capacity_mb);
             SCOPED_TRACE(start);

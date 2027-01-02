@@ -68,6 +68,7 @@
 #include "service/http/action/report_action.h"
 #include "service/http/action/reset_rpc_channel_action.h"
 #include "service/http/action/restore_tablet_action.h"
+#include "service/http/action/rotate_http_token_action.h"
 #include "service/http/action/show_hotspot_action.h"
 #include "service/http/action/show_nested_index_file_action.h"
 #include "service/http/action/shrink_mem_action.h"
@@ -135,8 +136,6 @@ Status HttpService::start() {
 
     // register load
     StreamLoadAction* streamload_action = _pool.add(new StreamLoadAction(_env));
-    _ev_http_server->register_handler(HttpMethod::PUT, "/api/{db}/{table}/_load",
-                                      streamload_action);
     _ev_http_server->register_handler(HttpMethod::PUT, "/api/{db}/{table}/_stream_load",
                                       streamload_action);
     StreamLoad2PCAction* streamload_2pc_action = _pool.add(new StreamLoad2PCAction(_env));
@@ -270,6 +269,10 @@ Status HttpService::start() {
     ConfigAction* show_config_action =
             _pool.add(new ConfigAction(ConfigActionType::SHOW_CONFIG, _env));
     _ev_http_server->register_handler(HttpMethod::GET, "/api/show_config", show_config_action);
+
+    RotateHttpTokenAction* rotate_http_token_action = _pool.add(new RotateHttpTokenAction());
+    _ev_http_server->register_handler(HttpMethod::POST, "/api/rotate_http_token",
+                                      rotate_http_token_action);
 
     // 3 check action
     CheckRPCChannelAction* check_rpc_channel_action = _pool.add(

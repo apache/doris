@@ -75,7 +75,8 @@ suite("test_cloud_mow_compaction_agg_bitmap_two_be", "docker") {
         def selector = "CloudSizeBasedCumulativeCompactionPolicy::pick_input_rowsets.set_input_rowsets"
         def barrier = "CumulativeCompaction.modify_rowsets.cloud_update_delete_bitmap_without_lock.block"
         def request = { be, method, path ->
-            def (code, out, err) = curl(method, "http://${be.host}:${be.httpPort}${path}")
+            def url = "http://${be.host}:${be.httpPort}${path}"
+            def (code, out, err) = method == "GET" ? opsGet(url) : opsPost(url)
             assertEquals(0, code, "${method} ${path}: ${err}")
             return out
         }

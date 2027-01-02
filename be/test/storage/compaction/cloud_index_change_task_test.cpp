@@ -25,6 +25,7 @@
 #include "json2pb/json_to_pb.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/task/engine_cloud_index_change_task.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -146,13 +147,13 @@ TEST_F(CloudIndexChangeTaskTest, task_execute_err_exit) {
     });
 
     {
-        config::cloud_index_change_task_timeout_second = -1;
+        test::set_config(config::cloud_index_change_task_timeout_second, -1);
         TAlterInvertedIndexReq request;
         EngineCloudIndexChangeTask task(*_engine, request);
         Status ret = task.execute();
         ASSERT_TRUE(!ret.ok());
         ASSERT_TRUE(contains_str(ret.to_string(), "timeout"));
-        config::cloud_index_change_task_timeout_second = 3600;
+        test::set_config(config::cloud_index_change_task_timeout_second, 3600);
     }
 
     // test get null rowset

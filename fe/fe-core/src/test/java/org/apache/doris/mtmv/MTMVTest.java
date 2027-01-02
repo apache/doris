@@ -28,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SinglePartitionInfo;
@@ -71,6 +72,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -80,13 +82,21 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class MTMVTest {
     @Test
+    public void testEngineAndMysqlType() {
+        // information_schema.tables and SHOW TABLE STATUS show these as ENGINE and TABLE_TYPE.
+        MTMV mtmv = new MTMV();
+        Assertions.assertEquals("MaterializedView", mtmv.getEngine());
+        Assertions.assertEquals("BASE TABLE", mtmv.getMysqlType());
+    }
+
+    @Test
     public void testToInfoString() {
         String expect
                 = "MTMV{refreshInfo=BUILD IMMEDIATE REFRESH COMPLETE ON SCHEDULE EVERY 2 SECOND STARTS \"ss\", "
                 + "querySql='select * from xxx;', "
                 + "status=MTMVStatus{state=INIT, schemaChangeDetail='null', refreshState=INIT}, "
                 + "jobInfo=MTMVJobInfo{jobName='job1', "
-                + "historyTasks=[MTMVTask{dbId=0, mtmvId=0, taskContext=null, "
+                + "historyTasks=[MTMVTask{dbId=0, mtmvId=1, taskContext=null, "
                 + "needRefreshPartitions=null, completedPartitions=null, refreshMode=null} "
                 + "AbstractTask{jobId=null, taskId=1, status=null, createTimeMs=null, startTimeMs=null, "
                 + "finishTimeMs=null, taskType=null, errMsg='null'}]}, mvProperties={}, "
@@ -549,6 +559,7 @@ public class MTMVTest {
         Assertions.assertEquals(5, journaled.size());
         IvmRefreshSummary summary = Deencapsulation.getField(master, "ivmRefreshSummary");
         Assertions.assertEquals(0, summary.getConsecutiveFailures());
+        Assertions.assertEquals(2L, summary.metricValues().failedTaskCount());
         Assertions.assertEquals(IvmRefreshFailureStage.EXECUTION_FAILED.name(), summary.getLastFailureReason());
         Assertions.assertEquals(IvmRefreshMethod.MIXED, summary.getLastRefreshMethod());
         Assertions.assertEquals(1L, summary.getFallbackCount());
@@ -556,6 +567,72 @@ public class MTMVTest {
         Assertions.assertTrue(master.hasSucceededIvmRefresh());
         IvmRefreshSummary replayed = Deencapsulation.getField(follower, "ivmRefreshSummary");
         Assertions.assertEquals(GsonUtils.GSON.toJson(summary), GsonUtils.GSON.toJson(replayed));
+    }
+
+    @Test
+    public void testIvmSummaryCountsOnlyNewResultsAcrossImageAndReplay() throws Exception {
+        MTMV master = buildSerializableMTMV();
+        master.getIvmInfo().setEnableIvm(true);
+        MTMVTask legacy = endedTask(master, TaskStatus.FAILED, IvmRefreshMethod.NONE, null, null);
+        withMockedEditLog(Lists.newArrayList(),
+                () -> Assertions.assertTrue(master.addTaskResult(taskResult(master, legacy), true)));
+        Assertions.assertEquals(new IvmRefreshSummary.MetricValues(1, 0, 0, true, 1000, 0, 0, 0),
+                master.getIvmRefreshMetricValues());
+
+        JsonObject oldImage = JsonParser.parseString(GsonUtils.GSON.toJson(master)).getAsJsonObject();
+        oldImage.getAsJsonObject("irs").remove("ftc");
+        oldImage.getAsJsonObject("irs").remove("lass");
+        oldImage.getAsJsonObject("irs").remove("tid");
+        oldImage.getAsJsonObject("irs").remove("trd");
+        oldImage.getAsJsonObject("irs").remove("trw");
+        MTMV follower = GsonUtils.GSON.fromJson(oldImage, MTMV.class);
+        Assertions.assertEquals(master.getIvmRefreshMetricValues(), follower.getIvmRefreshMetricValues());
+
+        MTMVTask failed = endedTask(master, TaskStatus.FAILED, IvmRefreshMethod.COMPLETE, null,
+                IvmFailureReason.CHANGELOG_BROKEN.name());
+        failed.setTaskId(99L);
+        Deencapsulation.setField(failed, "ivmIncrementalDurationMs", 40L);
+        Deencapsulation.setField(failed, "ivmRebuildDurationMs", 260L);
+        Deencapsulation.setField(failed, "ivmRefreshRows", 120L);
+        MTMVTask recovered = endedTask(master, TaskStatus.SUCCESS, IvmRefreshMethod.NONE, null, null);
+        recovered.setTaskId(3L);
+        recovered.setFinishTimeMs(1125L);
+        Deencapsulation.setField(recovered, "ivmIncrementalDurationMs", 15L);
+        Deencapsulation.setField(recovered, "ivmRebuildDurationMs", 0L);
+        Deencapsulation.setField(recovered, "ivmRefreshRows", 30L);
+        List<AlterMTMV> records = Lists.newArrayList();
+        int historyCount = Config.max_persistence_task_count;
+        try {
+            Config.max_persistence_task_count = 0;
+            withMockedEditLog(records, () -> {
+                Assertions.assertTrue(master.addTaskResult(taskResult(master, failed), false));
+                Assertions.assertTrue(master.addTaskResult(taskResult(master, recovered), false));
+                Assertions.assertTrue(master.addTaskResult(taskResult(master, failed), false));
+            });
+        } finally {
+            Config.max_persistence_task_count = historyCount;
+        }
+        IvmRefreshSummary.MetricValues expected = new IvmRefreshSummary.MetricValues(
+                0, 1, 1, true, 125, 55L, 260L, 150L);
+        Assertions.assertEquals(expected, master.getIvmRefreshMetricValues());
+        Assertions.assertEquals(1L, failed.getIvmSummarySeq());
+        Assertions.assertEquals(2L, recovered.getIvmSummarySeq());
+
+        withMockedEditLog(Lists.newArrayList(), () -> {
+            for (AlterMTMV record : records) {
+                AlterMTMV replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(record), AlterMTMV.class);
+                Assertions.assertTrue(follower.addTaskResult(replayed, true));
+            }
+        });
+        Assertions.assertEquals(expected, follower.getIvmRefreshMetricValues());
+
+        MTMV promoted = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(follower), MTMV.class);
+        Assertions.assertEquals(expected, promoted.getIvmRefreshMetricValues());
+        MTMVTask next = endedTask(promoted, TaskStatus.FAILED, IvmRefreshMethod.NONE, null, null);
+        withMockedEditLog(Lists.newArrayList(),
+                () -> Assertions.assertTrue(promoted.addTaskResult(taskResult(promoted, next), false)));
+        Assertions.assertEquals(3L, next.getIvmSummarySeq());
+        Assertions.assertEquals(2L, promoted.getIvmRefreshMetricValues().failedTaskCount());
     }
 
     /** An MV that is not an IVM MV records its task results without a refresh summary. */
@@ -1517,6 +1594,58 @@ public class MTMVTest {
         List<AlterMTMV> journaled = Lists.newArrayList();
         withMockedEditLog(journaled, () -> mtmv.alignPartitionStates());
         return journaled;
+    }
+
+    @Test
+    public void testSetNameRekeysUnpartitionedPartitionStates() {
+        MTMV mtmv = buildSerializableMTMV();
+        mtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(mtmv, "name", "mv_old");
+        Map<String, Long> indexNameToId = Deencapsulation.getField(mtmv, "indexNameToId");
+        indexNameToId.put("mv_old", 10L);
+        Deencapsulation.setField(mtmv, "partitionInfo", new SinglePartitionInfo());
+
+        MTMVPartitionState cleanState = new MTMVPartitionState(1L, 1L);
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_old", cleanState));
+
+        // Direct rename: mv_old -> mv_new
+        mtmv.setName("mv_new");
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_old"));
+        MTMVPartitionState renamedState = mtmv.getPartitionStates().get("mv_new");
+        Assertions.assertNotNull(renamedState);
+        Assertions.assertEquals(1L, renamedState.getRefreshEpoch());
+        Assertions.assertEquals(1L, renamedState.getLatestEpoch());
+        Assertions.assertFalse(renamedState.isDirty());
+
+        // Chained rename (simulating REPLACE swap via temporary name) with unequal dirty epochs:
+        // mv_new -> mv_tmp -> mv_swapped must preserve both refreshEpoch and latestEpoch (isDirty() == true).
+        MTMVPartitionState dirtyState = new MTMVPartitionState(2L, 5L);
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_new", dirtyState));
+        mtmv.setName("mv_tmp");
+        mtmv.setName("mv_swapped");
+        Assertions.assertEquals(1, mtmv.getPartitionStates().size());
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_new"));
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_tmp"));
+        MTMVPartitionState swappedState = mtmv.getPartitionStates().get("mv_swapped");
+        Assertions.assertNotNull(swappedState);
+        Assertions.assertEquals(2L, swappedState.getRefreshEpoch());
+        Assertions.assertEquals(5L, swappedState.getLatestEpoch());
+        Assertions.assertTrue(swappedState.isDirty());
+
+        // Partitioned MTMV must leave partitionStates unchanged on setName() even when a partition
+        // happens to share the old MV name.
+        MTMV partitionedMtmv = buildSerializableMTMV();
+        partitionedMtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(partitionedMtmv, "name", "part_mv_old");
+        Map<String, Long> partIndexNameToId = Deencapsulation.getField(partitionedMtmv, "indexNameToId");
+        partIndexNameToId.put("part_mv_old", 20L);
+        Deencapsulation.setField(partitionedMtmv, "partitionInfo",
+                new RangePartitionInfo(Collections.singletonList(new Column("k1", PrimitiveType.INT))));
+        partitionedMtmv.alterPartitionStates(Collections.singletonMap("part_mv_old", cleanState));
+        partitionedMtmv.setName("part_mv_new");
+        Assertions.assertEquals(1, partitionedMtmv.getPartitionStates().size());
+        Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("part_mv_old"));
+        Assertions.assertFalse(partitionedMtmv.getPartitionStates().containsKey("part_mv_new"));
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */

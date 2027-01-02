@@ -26,6 +26,7 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import org.apache.flink.cdc.debezium.utils.TemporalConversions;
 import org.apache.flink.table.data.TimestampData;
 import org.apache.kafka.connect.data.Decimal;
+import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -44,11 +45,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static io.debezium.connector.AbstractSourceInfo.TABLE_NAME_KEY;
 import static org.apache.doris.cdcclient.common.Constants.DORIS_DELETE_SIGN;
@@ -91,6 +95,9 @@ public class DebeziumJsonDeserializer
     protected Map<String, String> targetTableMappingsCache = new HashMap<>();
     // Parsed exclude-column sets per table, populated once in init() from config
     protected Map<String, Set<String>> excludeColumnsCache = new HashMap<>();
+
+    @Setter private transient Function<String, Set<String>> targetKeyProvider;
+    private final Set<String> warnedMissingKeyTables = new HashSet<>();
 
     public DebeziumJsonDeserializer() {}
 
@@ -143,12 +150,16 @@ public class DebeziumJsonDeserializer
         Envelope.Operation op = Envelope.operationFor(record);
         Struct value = (Struct) record.value();
         Schema valueSchema = record.valueSchema();
-        if (Envelope.Operation.DELETE.equals(op)) {
+        if (Envelope.Operation.DELETE.equals(op)
+                || (Envelope.Operation.UPDATE.equals(op)
+                        && shouldDeleteOnUpdate(
+                                value, record.keySchema(), tableName, excludeColumns))) {
             String deleteRow = extractBeforeRow(value, valueSchema, excludeColumns);
             if (StringUtils.isNotEmpty(deleteRow)) {
                 rows.add(deleteRow);
             }
-        } else if (Envelope.Operation.READ.equals(op)
+        }
+        if (Envelope.Operation.READ.equals(op)
                 || Envelope.Operation.CREATE.equals(op)
                 || Envelope.Operation.UPDATE.equals(op)) {
             String insertRow = extractAfterRow(value, valueSchema, excludeColumns);
@@ -157,6 +168,45 @@ public class DebeziumJsonDeserializer
             }
         }
         return rows;
+    }
+
+    private boolean shouldDeleteOnUpdate(
+            Struct value, Schema sourceKey, String table, Set<String> excludeColumns) {
+        if (targetKeyProvider == null || sourceKey == null || sourceKey.fields().isEmpty()) {
+            return false;
+        }
+        Struct before = value.getStruct(Envelope.FieldName.BEFORE);
+        Struct after = value.getStruct(Envelope.FieldName.AFTER);
+        if (before == null || after == null) {
+            return false;
+        }
+
+        Set<String> keys = targetKeyProvider.apply(resolveTargetTable(table));
+        // Without the full source key, deleting the old Doris key could remove another row.
+        for (Field field : sourceKey.fields()) {
+            if (!keys.contains(field.name())) {
+                return false;
+            }
+        }
+        boolean changed = false;
+        for (String key : keys) {
+            if (excludeColumns.contains(key)) {
+                return false;
+            }
+            if (before.schema().field(key) == null || after.schema().field(key) == null) {
+                if (warnedMissingKeyTables.add(table)) {
+                    LOG.warn(
+                            "Missing target key {} in {}, writing only the after image",
+                            key,
+                            table);
+                }
+                return false;
+            }
+            if (!Objects.deepEquals(before.getWithoutDefault(key), after.getWithoutDefault(key))) {
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     private String extractTableName(SourceRecord record) {
@@ -260,6 +310,8 @@ public class DebeziumJsonDeserializer
             }
         } else {
             switch (name) {
+                case "io.debezium.data.FloatVector":
+                    return convertToArray(fieldSchema, dbzObj);
                 case Time.SCHEMA_NAME:
                 case MicroTime.SCHEMA_NAME:
                 case NanoTime.SCHEMA_NAME:

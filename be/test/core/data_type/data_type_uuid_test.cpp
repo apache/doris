@@ -333,10 +333,10 @@ INSTANTIATE_TEST_SUITE_P(
                                              segment_v2::CompressionTypePB::ZSTD)));
 
 TEST_F(DataTypeUUIDTest, BatchParsingNullMapAndColumnReuse) {
-    auto strings = mixed_strings();
+    ColumnPtr strings = mixed_strings();
     auto output = ColumnNullable::create(type->create_column(), ColumnUInt8::create());
     for (int reuse = 0; reuse < 2; ++reuse) {
-        ASSERT_TRUE(serde->from_string_batch(*strings, *output, {}).ok());
+        ASSERT_TRUE(serde->from_string_batch(strings, *output, {}).ok());
         ASSERT_EQ(output->size(), 3);
         EXPECT_FALSE(output->is_null_at(0));
         EXPECT_TRUE(output->is_null_at(1));
@@ -349,11 +349,13 @@ TEST_F(DataTypeUUIDTest, BatchParsingNullMapAndColumnReuse) {
 }
 
 TEST_F(DataTypeUUIDTest, StrictBatchParsingSkipsOnlyNullInput) {
-    auto strings = mixed_strings();
+    ColumnPtr strings = mixed_strings();
     auto strict = type->create_column();
-    EXPECT_FALSE(serde->from_string_strict_mode_batch(*strings, *strict, {}, nullptr).ok());
-    const NullMap nulls {0, 1, 0};
-    ASSERT_TRUE(serde->from_string_strict_mode_batch(*strings, *strict, {}, nulls.data()).ok());
+    EXPECT_FALSE(serde->from_string_strict_mode_batch(strings, *strict, {}).ok());
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data() = {0, 1, 0};
+    ColumnPtr nullable_strings = ColumnNullable::create(strings, std::move(nulls));
+    ASSERT_TRUE(serde->from_string_strict_mode_batch(nullable_strings, *strict, {}).ok());
     EXPECT_EQ(type->to_string(*strict, 2), "ffffffff-ffff-ffff-ffff-ffffffffffff");
 }
 

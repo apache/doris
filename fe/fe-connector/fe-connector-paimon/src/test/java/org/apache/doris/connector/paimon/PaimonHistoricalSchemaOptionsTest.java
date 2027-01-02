@@ -30,6 +30,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
@@ -55,6 +56,78 @@ import java.util.List;
 import java.util.Map;
 
 public class PaimonHistoricalSchemaOptionsTest {
+    @Test
+    public void historicalAppendReadKeepsCompatibleBucketMode(@TempDir Path warehouse) throws Exception {
+        for (int bucket : new int[] {-1, 1, 2}) {
+            verifyHistoricalBuckets(warehouse, bucket, bucket == 1);
+        }
+        verifyHistoricalBuckets(warehouse, 2, true);
+    }
+
+    private void verifyHistoricalBuckets(Path warehouse, int bucket, boolean fullCompaction) throws Exception {
+        Path location = warehouse.resolve("buckets_" + bucket + "_" + fullCompaction);
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(location.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "append_history");
+            Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("value", DataTypes.INT()).option("bucket", Integer.toString(bucket))
+                    .option("file.format", "parquet");
+            if (bucket > 0) {
+                schema.option("bucket-key", "id");
+            }
+            catalog.createTable(id, schema.build(), false);
+            FileStoreTable original = (FileStoreTable) catalog.getTable(id);
+            List<String> expected = new ArrayList<>();
+            BatchWriteBuilder builder = original.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                for (int value = 1; value <= 16; value++) {
+                    write.write(GenericRow.of(value, value * 10));
+                    expected.add(value + ":" + value * 10);
+                }
+                commit.commit(write.prepareCommit());
+            }
+            Collections.sort(expected);
+            if (bucket > 1) {
+                Assertions.assertTrue(original.newReadBuilder().newScan().plan().splits().stream()
+                        .map(split -> ((org.apache.paimon.table.source.DataSplit) split).bucket())
+                        .distinct().count() > 1);
+            }
+            original.createTag("before_alter", 1L);
+            catalog.alterTable(id, Collections.singletonList(
+                    SchemaChange.addColumn("extra", DataTypes.INT())), false);
+            FileStoreTable latest = (FileStoreTable) catalog.getTable(id);
+            TableSchema historical = original.schemaManager().schema(original.schema().id());
+            Map<String, String> legacyOptions = new HashMap<>(historical.options());
+            // Older append schemas can advertise fixed buckets without an explicit bucket key.
+            legacyOptions.put("bucket", Integer.toString(bucket > 0 ? bucket : 1));
+            legacyOptions.remove("bucket-key");
+            if (fullCompaction) {
+                // Paimon 0.7 allowed fixed buckets without an explicit key.
+                legacyOptions.put("full-compaction.delta-commits", "2");
+                historical = new TableSchema(TableSchema.PAIMON_07_VERSION, historical.id(), historical.fields(),
+                        historical.highestFieldId(), historical.partitionKeys(), historical.primaryKeys(),
+                        legacyOptions, historical.comment(), historical.timeMillis());
+            } else if (bucket > 1) {
+                legacyOptions.put("bucket-key", "");
+            }
+            original.fileIO().overwriteFileUtf8(original.schemaManager().toSchemaPath(historical.id()),
+                    historical.copy(legacyOptions).toString());
+
+            Table selected = PaimonScanParams.applyOptions(latest,
+                    Collections.singletonMap("scan.snapshot-id", "1"));
+            Assertions.assertEquals(Arrays.asList("id", "value"), selected.rowType().getFieldNames());
+            String expectedBucket = bucket == 1 ? "1" : "-1";
+            Assertions.assertEquals(expectedBucket, selected.options().get("bucket"));
+            Assertions.assertEquals(expected, readRows(selected));
+            Table tagged = PaimonScanParams.applyOptions(latest,
+                    Collections.singletonMap("scan.tag-name", "before_alter"));
+            Assertions.assertEquals(expectedBucket, tagged.options().get("bucket"));
+            Assertions.assertEquals(expected, readRows(tagged));
+            Assertions.assertEquals(legacyOptions, original.schemaManager().schema(historical.id()).options());
+        }
+    }
+
     @Test
     public void snapshotReadDoesNotRestoreRemovedStartupMode(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -202,7 +275,7 @@ public class PaimonHistoricalSchemaOptionsTest {
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
             Assertions.assertEquals(Collections.singletonList("id=1"), metadata.listPartitionNames(null, pinned));
             Assertions.assertTrue(metadata.getTableStatistics(null, handle, snapshot).isPresent());
-            Table scan = new PaimonScanPlanProvider(catalogProperties, ops).resolveScanTable(pinned);
+            Table scan = new PaimonScanPlanProvider(catalogProperties, ops).tables.resolveScanTable(pinned);
             // Equal current/catalog values still carry an explicit override of the historical default.
             Assertions.assertEquals("32", scan.options().get("read.batch-size"));
             Assertions.assertEquals(Collections.singletonList("1:10"), readRows(scan));
@@ -326,13 +399,13 @@ public class PaimonHistoricalSchemaOptionsTest {
                     : metadata.resolveTimeTravel(null, handle, ConnectorTimeTravelSpec.snapshotId("1")).get();
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops);
-            FileStoreTable scan = (FileStoreTable) provider.resolveScanTable(pinned);
+            FileStoreTable scan = (FileStoreTable) provider.tables.resolveScanTable(pinned);
             String expectedName = current ? "renamed_value" : "value";
             Assertions.assertNotNull(scan.catalogEnvironment().catalogLoader());
             Assertions.assertEquals(Arrays.asList("id", expectedName), scan.rowType().getFieldNames());
             // A filesystem-only fixture skips loader removal; serialize the catalog-backed path too.
             FileStoreTable backend = InstantiationUtil.deserializeObject(
-                    InstantiationUtil.serializeObject(provider.tableForBackend(pinned, scan)),
+                    InstantiationUtil.serializeObject(provider.tables.tableForBackend(pinned, scan)),
                     getClass().getClassLoader());
             Assertions.assertNull(backend.catalogEnvironment().catalogLoader());
             Assertions.assertEquals(scan.schema(), backend.schema());
@@ -398,7 +471,7 @@ public class PaimonHistoricalSchemaOptionsTest {
                     metadata.getTableSchema(null, handle, snapshot).getColumns().get(1).getName());
             PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops);
-            Table scan = provider.resolveScanTable(pinned);
+            Table scan = provider.tables.resolveScanTable(pinned);
             String expectedName = current ? "renamed_value" : "value";
             String expectedRow = current ? latestRow : historicalRow;
             Assertions.assertEquals(Arrays.asList("id", expectedName), scan.rowType().getFieldNames());
@@ -410,7 +483,7 @@ public class PaimonHistoricalSchemaOptionsTest {
             List<String> expectedRows = "system".equals(selector)
                     ? systemBaseline : Collections.singletonList(expectedRow);
             Assertions.assertEquals(expectedRows, readRows(scan));
-            Assertions.assertEquals(expectedRows, readRows(provider.tableForBackend(pinned, scan)));
+            Assertions.assertEquals(expectedRows, readRows(provider.tables.tableForBackend(pinned, scan)));
         }
     }
 

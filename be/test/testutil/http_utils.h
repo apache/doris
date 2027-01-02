@@ -17,13 +17,15 @@
 
 #pragma once
 
+#include <string>
+
 #include "service/http/http_client.h"
 
 #define POST_HTTP_TO_TEST_SERVER(uri)                                                     \
     {                                                                                     \
         std::string response;                                                             \
         HttpClient client;                                                                \
-        std::string full_uri = global_test_http_host + uri;                               \
+        std::string full_uri = ::doris::test_http_server_url() + uri;                     \
         auto status = client.init(full_uri);                                              \
         ASSERT_TRUE(status.ok()) << "uri=" << full_uri << ", err=" << status.to_string(); \
         status = client.execute_post_request("{}", &response);                            \
@@ -32,6 +34,6 @@
 
 namespace doris {
 
-extern std::string global_test_http_host;
+const std::string& test_http_server_url();
 
 }

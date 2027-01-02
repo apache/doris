@@ -48,6 +48,8 @@ public:
     Status write_column_to_pb(const IColumn& column, PValues& result, int64_t start,
                               int64_t end) const override;
     Status read_column_from_pb(IColumn& column, const PValues& arg) const override;
+    Status decode_bson_value(IColumn& column, const BsonValueView& value,
+                             const BsonDecodeContext& context) const override;
     Status write_column_to_orc(const std::string& timezone, const IColumn& column,
                                const NullMap* null_map, orc::ColumnVectorBatch* orc_col_batch,
                                int64_t start, int64_t end, Arena& arena,
@@ -68,11 +70,10 @@ public:
                                  Arena& mem_pool, int unique_id, int64_t row_num,
                                  const FormatOptions& options) const override;
 
-    Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+    Status from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                              const FormatOptions& options) const override;
-    Status from_string_strict_mode_batch(
-            const ColumnString& str, IColumn& column, const FormatOptions& options,
-            const NullMap::value_type* null_map = nullptr) const override;
+    Status from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                         const FormatOptions& options) const override;
     Status from_string(StringRef& str, IColumn& column,
                        const FormatOptions& options) const override;
     Status from_string_strict_mode(StringRef& str, IColumn& column,

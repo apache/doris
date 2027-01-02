@@ -34,6 +34,7 @@
 #include "storage/index/inverted/snii/bkd/point_merger.h"
 #include "storage/index/inverted/snii/bkd/point_run.h"
 #include "storage/index/inverted/snii/bkd/point_sorter.h"
+#include "storage/index/inverted/snii/encoding/crc32c.h"
 #include "storage/index/inverted/snii/writer/temp_dir.h"
 #include "storage/types.h"
 
@@ -126,9 +127,11 @@ Status BkdBuilder::add(uint32_t doc_id, Slice sortable_value) {
     return Status::OK();
 }
 
-Status BkdBuilder::finish(io::FileWriter* data_out, ByteSink* index_out, BkdStats* stats) {
+Status BkdBuilder::finish(io::FileWriter* data_out, ByteSink* index_out, ByteSink* leaf_crc_out,
+                          BkdStats* stats) {
     DORIS_CHECK(data_out != nullptr);
     DORIS_CHECK(index_out != nullptr);
+    DORIS_CHECK(leaf_crc_out != nullptr);
     DORIS_CHECK(stats != nullptr);
     DORIS_CHECK(!finished_);
     finished_ = true;
@@ -141,7 +144,7 @@ Status BkdBuilder::finish(io::FileWriter* data_out, ByteSink* index_out, BkdStat
         // Scoped so the source -- which is nothing but a view into records_ -- is
         // gone before the buffer it views is.
         ResidentPointSource source(Slice(records_), record_size_);
-        status = write_index(&source, data_out, index_out, stats);
+        status = write_index(&source, data_out, index_out, leaf_crc_out, stats);
         release_records();
         return status;
     }
@@ -176,7 +179,7 @@ Status BkdBuilder::finish(io::FileWriter* data_out, ByteSink* index_out, BkdStat
                 // recomputed from what they were asked for.
                 stats->peak_merge_buffer_bytes = std::max<uint64_t>(
                         stats->peak_merge_buffer_bytes, source->resident_buffer_bytes());
-                status = write_index(source.get(), data_out, index_out, stats);
+                status = write_index(source.get(), data_out, index_out, leaf_crc_out, stats);
             }
         }
     }
@@ -342,7 +345,7 @@ Status BkdBuilder::reserve_points(size_t point_count) {
 }
 
 Status BkdBuilder::write_index(PointSource* source, io::FileWriter* data_out, ByteSink* index_out,
-                               BkdStats* stats) {
+                               ByteSink* leaf_crc_out, BkdStats* stats) {
     // bytes_written() is the offset truth (io/file_writer.h), so the leaf directory is
     // anchored to wherever this build's bkd_data begins inside the container.
     const uint64_t data_start = data_out->bytes_written();
@@ -384,7 +387,8 @@ Status BkdBuilder::write_index(PointSource* source, io::FileWriter* data_out, By
         leaf_block.clear();
         encode_leaf_block(block, options_.bytes_per_dim, &leaf_block);
         RETURN_IF_ERROR(data_out->append(leaf_block.view()));
-        leaves.push_back(LeafRef {.offset = leaf_offset, .count = count});
+        leaves.push_back(LeafRef {
+                .offset = leaf_offset, .count = count, .crc32c = crc32c(leaf_block.view())});
         leaf_offset += leaf_block.size();
         point_count += count;
     }
@@ -403,6 +407,7 @@ Status BkdBuilder::write_index(PointSource* source, io::FileWriter* data_out, By
     header.points_per_leaf = options_.points_per_leaf;
     encode_bkd_index_block(header, Slice(min_value), Slice(max_value), Slice(split_values), leaves,
                            index_out);
+    encode_bkd_leaf_crcs(leaves, leaf_crc_out);
 
     stats->point_count = point_count;
     stats->doc_count = doc_count_;

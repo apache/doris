@@ -21,7 +21,6 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.connector.spi.Connector;
-import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -132,11 +131,8 @@ public class ShowPartitionsCommandPluginDrivenTest {
         Mockito.when(catalog.buildCrossStatementSession()).thenReturn(session);
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         Mockito.when(connector.getMetadata(session)).thenReturn(metadata);
-        // The capability that flips SHOW PARTITIONS to the 5-column rich result (D-045). Stubbed on the
-        // CATALOG because that is the collaborator the command asks; the accessor's own null-safe
-        // derivation from the connector is pinned by PluginDrivenMvccTableFactoryTest.
-        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_PARTITION_STATS))
-                .thenReturn(true);
+        // A mixed catalog can expose rich statistics for just this table.
+        Mockito.when(table.supportsPartitionStats()).thenReturn(true);
         Mockito.when(table.resolveConnectorTableHandle(session, metadata)).thenReturn(Optional.of(handle));
         PluginDrivenExternalTable.MetadataRead read = Mockito.mock(PluginDrivenExternalTable.MetadataRead.class);
         Mockito.when(table.observeConnectorMetadata(session, metadata)).thenReturn(read);

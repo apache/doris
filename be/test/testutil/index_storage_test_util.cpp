@@ -60,6 +60,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/task/index_builder.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/variant/variant_test_utils.h"
 
@@ -153,6 +154,8 @@ void init_variant_column(ColumnPB* column_pb, const VariantColumnSpec& spec) {
     column_pb->set_is_nullable(spec.nullable);
     column_pb->set_is_bf_column(spec.is_bf_column);
     column_pb->set_variant_max_subcolumns_count(spec.max_subcolumns_count);
+    column_pb->set_variant_enable_typed_paths_to_sparse(spec.enable_typed_paths_to_sparse);
+    column_pb->set_variant_serialize_type(spec.serialize_type);
     column_pb->set_variant_max_sparse_column_statistics_size(
             spec.max_sparse_column_statistics_size);
     column_pb->set_variant_sparse_hash_shard_count(spec.sparse_hash_shard_count);
@@ -231,6 +234,8 @@ TQueryOptions make_read_query_options(const IndexReadOptions& options) {
     query_options.__set_enable_inverted_index_query(options.enable_inverted_index_query);
     query_options.__set_enable_fallback_on_missing_inverted_index(
             options.enable_fallback_on_missing_inverted_index);
+    query_options.__set_enable_match_without_inverted_index(
+            options.enable_match_without_inverted_index);
     query_options.__set_enable_no_need_read_data_opt(options.enable_no_need_read_data_opt);
     query_options.__set_enable_common_expr_pushdown(options.enable_common_expr_pushdown);
     query_options.__set_enable_inverted_index_query_cache(
@@ -512,6 +517,10 @@ Status fill_block(const TabletSchema& schema, const IndexTabletOptions& tablet_o
         columns[column_pos] = std::move(variant_column);
     }
 
+    if (schema.delete_sign_idx() >= 0) {
+        CHECK_EQ(column_pos, schema.delete_sign_idx());
+        columns[column_pos++]->insert_many_defaults(rows);
+    }
     CHECK_EQ(column_pos, schema.num_columns());
     block->set_columns(std::move(columns));
     return Status::OK();
@@ -832,7 +841,8 @@ bool IndexReadResult::inverted_index_used() const {
 
 TabletSchemaPB build_tablet_schema_pb(const IndexTabletOptions& options) {
     TabletSchemaPB schema_pb;
-    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    schema_pb.set_keys_type(options.enable_unique_key_merge_on_write ? KeysType::UNIQUE_KEYS
+                                                                     : KeysType::DUP_KEYS);
     schema_pb.set_num_short_key_columns(options.include_key_column ? 1 : 0);
     schema_pb.set_num_rows_per_row_block(1024);
     schema_pb.set_compress_kind(COMPRESS_NONE);
@@ -1044,7 +1054,7 @@ std::string dump_schema_paths(const TabletSchema& schema) {
 
 ScopedDebugPoint::ScopedDebugPoint(std::string name, std::map<std::string, std::string> params)
         : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     _debug_point = std::make_shared<DebugPoint>();
     _debug_point->params = std::move(params);
     _debug_point->execute_limit = std::numeric_limits<int64_t>::max();
@@ -1054,7 +1064,7 @@ ScopedDebugPoint::ScopedDebugPoint(std::string name, std::map<std::string, std::
 
 ScopedDebugPoint::~ScopedDebugPoint() {
     DebugPoints::instance()->remove(_name);
-    config::enable_debug_points = _enable_debug_points;
+    test::set_config(config::enable_debug_points, _enable_debug_points);
 }
 
 int64_t ScopedDebugPoint::execute_num() const {
@@ -1080,7 +1090,7 @@ void IndexStorageTestFixture::SetUp() {
     auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(tmp_paths);
     auto status = tmp_file_dirs->init();
     ASSERT_TRUE(status.ok()) << status.to_json();
-    ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+    _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
     EngineOptions options;
     auto engine = std::make_unique<StorageEngine>(options);
@@ -1118,7 +1128,11 @@ Status IndexStorageTestFixture::create_tablet(const IndexTabletOptions& options)
     _tablet_schema = build_tablet_schema(options);
 
     TabletMetaSharedPtr tablet_meta(new TabletMeta(_tablet_schema));
+    tablet_meta->set_enable_unique_key_merge_on_write(options.enable_unique_key_merge_on_write);
     tablet_meta->_tablet_id = options.tablet_id;
+    if (options.enable_unique_key_merge_on_write) {
+        tablet_meta->_delete_bitmap = std::make_shared<DeleteBitmap>(options.tablet_id);
+    }
     tablet_meta->set_tablet_uid(TabletUid(options.tablet_id, options.tablet_id + 1));
     _tablet = std::make_shared<Tablet>(*_engine_ref, tablet_meta, _data_dir.get());
     RETURN_IF_ERROR(_tablet->init());
@@ -1140,9 +1154,7 @@ Result<RowsetSharedPtr> IndexStorageTestFixture::write_rowset(const IndexRowsetS
     }
 
     RowsetWriterContext context;
-    RowsetId rowset_id;
-    rowset_id.init(spec.version + 1000);
-    context.rowset_id = rowset_id;
+    context.rowset_id = _engine_ref->next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = _data_dir.get();
     context.rowset_state = VISIBLE;
@@ -1155,6 +1167,7 @@ Result<RowsetSharedPtr> IndexStorageTestFixture::write_rowset(const IndexRowsetS
     context.segments_overlap = NONOVERLAPPING;
     context.max_rows_per_segment = spec.max_rows_per_segment;
     context.write_type = spec.write_type;
+    context.enable_unique_key_merge_on_write = _tablet->enable_unique_key_merge_on_write();
 
     auto writer_result = RowsetFactory::create_rowset_writer(*_engine_ref, context, false);
     if (!writer_result.has_value()) {
@@ -1309,8 +1322,7 @@ Result<IndexReadResult> IndexStorageTestFixture::read_rowsets(
         context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*_tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         context.predicates = &predicates;
         context.stats = &result.stats;
@@ -1462,13 +1474,16 @@ Result<std::vector<RowsetSharedPtr>> IndexStorageTestFixture::build_inverted_ind
     }
 
     auto input_rowsets = _tablet->pick_candidate_rowsets_to_build_inverted_index(index_ids, false);
-    if (input_rowsets.empty()) {
+    if (!input_rowsets.has_value()) {
+        return ResultError(input_rowsets.error());
+    }
+    if (input_rowsets->empty()) {
         return std::vector<RowsetSharedPtr> {};
     }
 
     std::vector<Version> versions;
-    versions.reserve(input_rowsets.size());
-    for (const auto& rowset : input_rowsets) {
+    versions.reserve(input_rowsets->size());
+    for (const auto& rowset : *input_rowsets) {
         versions.push_back(rowset->version());
     }
 
@@ -1510,13 +1525,16 @@ Result<std::vector<RowsetSharedPtr>> IndexStorageTestFixture::drop_inverted_inde
     }
 
     auto input_rowsets = _tablet->pick_candidate_rowsets_to_build_inverted_index(index_ids, true);
-    if (input_rowsets.empty()) {
+    if (!input_rowsets.has_value()) {
+        return ResultError(input_rowsets.error());
+    }
+    if (input_rowsets->empty()) {
         return std::vector<RowsetSharedPtr> {};
     }
 
     std::vector<Version> versions;
-    versions.reserve(input_rowsets.size());
-    for (const auto& rowset : input_rowsets) {
+    versions.reserve(input_rowsets->size());
+    for (const auto& rowset : *input_rowsets) {
         versions.push_back(rowset->version());
     }
 
@@ -1577,10 +1595,10 @@ Result<std::vector<RowsetSharedPtr>> IndexStorageTestFixture::rowsets_with_varia
 
     auto schema = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
             rowsets, rowsets.front()->tablet_schema());
-    if (schema == nullptr) {
-        return ResultError(Status::InternalError("failed to calculate variant extended schema"));
+    if (!schema.has_value()) {
+        return ResultError(std::move(schema).error());
     }
-    return inject_reader_schema_for_rowsets(rowsets, std::move(schema));
+    return inject_reader_schema_for_rowsets(rowsets, std::move(schema).value());
 }
 
 int32_t IndexStorageTestFixture::column_id_by_path(const std::string& path) const {

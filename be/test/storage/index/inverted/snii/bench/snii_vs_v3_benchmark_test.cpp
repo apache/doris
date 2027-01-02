@@ -102,7 +102,7 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/fs/local_file_system.h"
-#include "io/fs/s3_file_system.h"
+#include "io/fs/obj_storage_file_system.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
@@ -122,6 +122,8 @@
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/time.h"
@@ -168,7 +170,7 @@ const std::vector<QueryCase> kQueryCases = {
 };
 
 // Which storage the rowset lives on. Local is the fast iteration loop; RemoteS3 is the shape a
-// real deployment has -- S3FileSystem -> CachedRemoteFileReader -> BlockFileCache -> query -- and is
+// real deployment has -- ObjStorageFileSystem -> CachedRemoteFileReader -> BlockFileCache -> query -- and is
 // the only mode where the read-amplification counters mean anything.
 enum class IoMode { kLocal, kRemoteS3 };
 
@@ -396,6 +398,9 @@ struct PhaseResult {
 };
 
 class DISABLED_SniiVsV3BenchmarkTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     static constexpr int kDefaultQueryIterations = 30;
     // build_rowsets() asserts num_segments == num_rows / max_rows_per_segment, so this must divide
@@ -481,7 +486,7 @@ protected:
         paths.emplace_back(std::string(kTmpDir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -491,11 +496,10 @@ protected:
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
 
         // Match the existing index-compaction perf test so the two are comparable.
-        config::enable_segcompaction = false;
-        config::enable_ordered_data_compaction = false;
-        config::total_permits_for_compaction_score = 200000;
-        config::inverted_index_ram_dir_enable = true;
-        _origin_string_soft_limit = config::string_type_length_soft_limit_bytes;
+        test::set_config(config::enable_segcompaction, false);
+        test::set_config(config::enable_ordered_data_compaction, false);
+        test::set_config(config::total_permits_for_compaction_score, 200000);
+        test::set_config(config::inverted_index_ram_dir_enable, true);
 
         // The query path goes through InvertedIndexQueryCache::instance() unconditionally, and
         // ExecEnv hands out a null pointer unless something installs one. Own them here and put the
@@ -523,15 +527,8 @@ protected:
         _engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
 
-        config::enable_segcompaction = true;
-        config::enable_ordered_data_compaction = true;
-        config::total_permits_for_compaction_score = 1000000;
-        config::string_type_length_soft_limit_bytes = _origin_string_soft_limit;
         // do_compaction() raises this; the sibling DISABLED_IndexCompactionPerformanceTest
         // restores it the same way. Leaving it set changes later tests in the same binary.
-        config::compaction_batch_size = _origin_compaction_batch_size;
-        config::inverted_index_compaction_enable = _origin_index_compaction_enable;
-        config::inverted_index_ram_dir_enable = _origin_ram_dir_enable;
 
         ExecEnv::GetInstance()->set_inverted_index_searcher_cache(_previous_searcher_cache);
         ExecEnv::GetInstance()->set_inverted_index_query_cache(_previous_query_cache);
@@ -550,14 +547,14 @@ protected:
             ExecEnv::GetInstance()->_file_cache_factory = _origin_file_cache_factory;
             _origin_file_cache_factory_saved = false;
             // Deliberately leaked, never destroyed. FileWriter::init_cache_builder hands the S3
-            // write path a raw BlockFileCache* (file_writer.h), and S3FileWriter fills the cache
+            // write path a raw BlockFileCache* (file_writer.h), and ObjStorageFileWriter fills the cache
             // from its upload threads -- its own comment notes the writer may already be gone by
             // then. The cache's own GC/monitor threads are likewise only stopped by ~BlockFileCache.
             // In a real BE the factory is a process-lifetime singleton so none of that can dangle;
             // destroying it here frees the caches out from under those threads.
             static_cast<void>(_owned_file_cache_factory.release());
         }
-        config::enable_file_cache = _origin_enable_file_cache;
+        test::set_config(config::enable_file_cache, _origin_enable_file_cache);
     }
 
     // Process CPU time, which is what the verdict is based on; wall time is kept only to detect a
@@ -715,7 +712,7 @@ protected:
                 std::cout << "  reuse: RowsetMeta::init failed, re-importing" << std::endl;
                 return false;
             }
-            // The S3FileSystem object is rebuilt every run; the meta only carries a resource id,
+            // The ObjStorageFileSystem object is rebuilt every run; the meta only carries a resource id,
             // so rebind it or every read would go through a null filesystem.
             if (storage_resource.has_value()) {
                 meta->set_remote_storage_resource(*storage_resource);
@@ -848,7 +845,7 @@ protected:
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
     }
 
-    // Stand up the real deployment chain: S3FileSystem -> CachedRemoteFileReader -> BlockFileCache.
+    // Stand up the real deployment chain: ObjStorageFileSystem -> CachedRemoteFileReader -> BlockFileCache.
     // Credentials come from the environment so they never live in the source tree; the endpoint is
     // a real S3 service, so this measures genuine remote behaviour rather than a local stand-in.
     // Returns false (and skips) when the environment is not configured.
@@ -867,7 +864,7 @@ protected:
         }
 
         _origin_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = true;
+        test::set_config(config::enable_file_cache, true);
 
         // Disk-backed, not memory-backed: production caches to disk, and a cold query has to be
         // able to evict the cache's own backing pages as well.
@@ -876,6 +873,8 @@ protected:
         // enters disk resource limit mode: its background thread then evicts everything as fast as
         // the write path caches it, so the cache stays empty no matter what write_file_cache says.
         // The repo checkout sits on a 98%-full disk, which is what silently disabled caching here.
+        // doris_be_test now simulates a half-full disk for every cache (run_all_tests.cpp), so the
+        // mode no longer kicks in, but the cache files still need that space.
         const char* cache_root = std::getenv("SNII_BENCH_CACHE_DIR");
         _file_cache_dir = (cache_root != nullptr && *cache_root != '\0')
                                   ? std::string(cache_root) + "/" + kCacheDirPrefix +
@@ -957,7 +956,7 @@ protected:
             }
         }
 
-        if (ExecEnv::GetInstance()->s3_file_upload_thread_pool() == nullptr) {
+        if (ExecEnv::GetInstance()->obj_storage_upload_thread_pool() == nullptr) {
             std::unique_ptr<ThreadPool> pool;
             if (!ThreadPoolBuilder("snii_bench_s3_upload")
                          .set_min_threads(1)
@@ -966,22 +965,23 @@ protected:
                          .ok()) {
                 return false;
             }
-            ExecEnv::GetInstance()->_s3_file_upload_thread_pool = std::move(pool);
+            ExecEnv::GetInstance()->_obj_storage_upload_thread_pool = std::move(pool);
         }
 
-        S3Conf s3_conf;
-        s3_conf.client_conf.ak = ak;
-        s3_conf.client_conf.sk = sk;
-        s3_conf.client_conf.endpoint = endpoint;
-        s3_conf.client_conf.region = region;
-        s3_conf.bucket = bucket;
+        ObjStorageResourceConfig s3_conf {
+                .bucket = bucket,
+                .client = AwsObjStorageConfig {
+                        .connection = {.endpoint = endpoint},
+                        .auth = {.source = AccessKeyObjStorageAuth {.access_key = ak,
+                                                                    .secret_key = sk}},
+                        .region = region}};
         // A per-pid prefix cannot be reused across runs, so reuse mode pins a stable one. It is
         // also why teardown must not delete it -- see _teardown_remote.
         s3_conf.prefix = _reuse_rowsets() ? std::string(kS3Prefix) + "reuse"
                                           : kS3Prefix + std::to_string(::getpid());
         _reuse_bucket = bucket;
         _reuse_prefix = s3_conf.prefix;
-        auto fs = io::S3FileSystem::create(std::move(s3_conf), "snii-bench-s3-fs");
+        auto fs = io::ObjStorageFileSystem::create(std::move(s3_conf), "snii-bench-s3-fs");
         if (!fs.has_value()) {
             std::cout << "  S3FileSystem::create failed: " << fs.error() << std::endl;
             return false;
@@ -1160,11 +1160,12 @@ protected:
                 io_mode == IoMode::kRemoteS3 && policy == BenchCachePolicy::kWriteBack;
         const bool local_warm = io_mode == IoMode::kLocal;
         // Held for the whole run so load, compaction and query all see the same policy. With the
-        // cache off, S3FileSystem hands out a plain reader instead of a CachedRemoteFileReader, so
+        // cache off, ObjStorageFileSystem hands out a plain reader instead of a CachedRemoteFileReader, so
         // every read is a real GET.
         const bool saved_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = write_back;
-        Defer restore_cache_cfg {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+        test::set_config(config::enable_file_cache, write_back);
+        Defer restore_cache_cfg {
+                [&] { test::set_config(config::enable_file_cache, saved_enable_file_cache); }};
         _build_tablet(storage_format);
 
         // Both formats must start from the same cache state. _setup_remote() runs once per test and
@@ -1862,14 +1863,10 @@ protected:
     std::unique_ptr<segment_v2::InvertedIndexQueryCache> _query_cache;
     segment_v2::InvertedIndexSearcherCache* _previous_searcher_cache = nullptr;
     segment_v2::InvertedIndexQueryCache* _previous_query_cache = nullptr;
-    std::shared_ptr<io::S3FileSystem> _remote_fs;
+    std::shared_ptr<io::ObjStorageFileSystem> _remote_fs;
     std::unique_ptr<io::FileCacheFactory> _owned_file_cache_factory;
     io::FileCacheFactory* _origin_file_cache_factory = nullptr;
     bool _origin_file_cache_factory_saved = false;
-    int64_t _origin_compaction_batch_size = config::compaction_batch_size;
-    decltype(config::string_type_length_soft_limit_bytes) _origin_string_soft_limit = 0;
-    bool _origin_index_compaction_enable = config::inverted_index_compaction_enable;
-    bool _origin_ram_dir_enable = config::inverted_index_ram_dir_enable;
     std::string _file_cache_dir;
     bool _origin_enable_file_cache = false;
     std::vector<std::string> _corpus_files;

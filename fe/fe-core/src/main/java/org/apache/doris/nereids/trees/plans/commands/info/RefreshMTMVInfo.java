@@ -29,8 +29,10 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.MetaLockUtils;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
+import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -38,12 +40,14 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -68,17 +72,29 @@ public class RefreshMTMVInfo {
     // Manual refresh fallback is always explicit in the task request. MV default
     // policy is handled by scheduled/on-commit tasks, not by this command.
     private boolean allowFallback;
+    private final Map<String, String> sessionVariables;
 
     public RefreshMTMVInfo(TableNameInfo mvName, List<String> partitions, RefreshMode refreshMode) {
-        this(mvName, partitions, refreshMode, defaultAllowFallback(refreshMode));
+        this(mvName, partitions, refreshMode, defaultAllowFallback(refreshMode), ImmutableMap.of());
     }
 
     public RefreshMTMVInfo(TableNameInfo mvName, List<String> partitions, RefreshMode refreshMode,
             boolean allowFallback) {
+        this(mvName, partitions, refreshMode, allowFallback, ImmutableMap.of());
+    }
+
+    /**
+     * Construct refresh MTMV info with explicit SET_VAR session variables.
+     */
+    public RefreshMTMVInfo(TableNameInfo mvName, List<String> partitions, RefreshMode refreshMode,
+            boolean allowFallback, Map<String, String> sessionVariables) {
         this.mvName = Objects.requireNonNull(mvName, "require mvName object");
         this.partitions = Utils.copyRequiredList(partitions);
         this.refreshMode = Objects.requireNonNull(refreshMode, "require refreshMode object");
         this.allowFallback = allowFallback;
+        this.sessionVariables = sessionVariables == null || sessionVariables.isEmpty()
+                ? ImmutableMap.of()
+                : ImmutableMap.copyOf(sessionVariables);
     }
 
     /**
@@ -88,13 +104,19 @@ public class RefreshMTMVInfo {
      */
     public void analyze(ConnectContext ctx) {
         mvName.analyze(ctx.getNameSpaceContext());
-        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx, mvName.getCtl(), mvName.getDb(),
-                mvName.getTbl(), PrivPredicate.CREATE)) {
-            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("CREATE",
+        if (!InternalCatalog.INTERNAL_CATALOG_NAME.equals(mvName.getCtl())) {
+            throw new AnalysisException("REFRESH MATERIALIZED VIEW only supports MV in internal catalog, got: "
+                    + mvName.getCtl());
+        }
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, mvName.getDb(),
+                mvName.getTbl(), PrivPredicate.ALTER_CREATE)) {
+            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("ALTER",
                     ctx.getQualifiedUser(), ctx.getRemoteIP(),
                     mvName.getDb() + ": " + mvName.getTbl());
             throw new AnalysisException(message);
         }
+        MTMVPlanUtil.validateRefreshSessionVariables(ctx, sessionVariables);
         try {
             Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(mvName.getDb());
             MTMV mtmv = (MTMV) db.getTableOrMetaException(mvName.getTbl(), TableType.MATERIALIZED_VIEW);
@@ -230,6 +252,10 @@ public class RefreshMTMVInfo {
         return allowFallback;
     }
 
+    public Map<String, String> getSessionVariables() {
+        return sessionVariables;
+    }
+
     public static boolean defaultAllowFallback(RefreshMode refreshMode) {
         return refreshMode == RefreshMode.AUTO;
     }
@@ -250,6 +276,7 @@ public class RefreshMTMVInfo {
                 + ", partitions=" + partitions
                 + ", refreshMode=" + refreshMode
                 + ", allowFallback=" + allowFallback
+                + (sessionVariables.isEmpty() ? "" : ", sessionVariables=" + sessionVariables)
                 + '}';
     }
 }

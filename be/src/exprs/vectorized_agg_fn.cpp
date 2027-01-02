@@ -35,6 +35,7 @@
 #include "core/block/materialize_block.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "exec/common/util.hpp"
 #include "exprs/aggregate/aggregate_function_ai_agg.h"
 #include "exprs/aggregate/aggregate_function_java_udaf.h"
@@ -45,8 +46,10 @@
 #include "exprs/aggregate/aggregate_function_state_combine.h"
 #include "exprs/aggregate/aggregate_function_state_merge.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
+#include "exprs/aggregate/helpers.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "util/defer_op.h"
 
 static constexpr int64_t BE_VERSION_THAT_SUPPORT_NULLABLE_CHECK = 8;
 
@@ -58,14 +61,6 @@ class IColumn;
 } // namespace doris
 
 namespace doris {
-
-template <class FunctionType>
-AggregateFunctionPtr get_agg_state_function(const DataTypes& argument_types,
-                                            DataTypePtr return_type) {
-    return FunctionType::create(
-            assert_cast<const DataTypeAggState*>(argument_types[0].get())->get_nested_function(),
-            argument_types, return_type);
-}
 
 AggFnEvaluator::AggFnEvaluator(const TExprNode& desc, const bool without_key,
                                const bool is_window_function)
@@ -165,7 +160,7 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
     } else if (_fn.binary_type == TFunctionBinaryType::PYTHON_UDF) {
         if (config::enable_python_udf_support) {
             _function = AggregatePythonUDAF::create(_fn, argument_types, _data_type);
-            RETURN_IF_ERROR(static_cast<AggregatePythonUDAF*>(_function.get())->open());
+            RETURN_IF_ERROR(static_cast<AggregatePythonUDAF*>(_function.get())->open(state));
             LOG(INFO) << fmt::format(
                     "Created Python UDAF: {}, runtime_version: {}, function_code: {}",
                     _fn.name.function_name, _fn.runtime_version, _fn.function_code);
@@ -178,17 +173,13 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
         _function = AggregateRpcUdaf::create(_fn, argument_types, _data_type);
     } else if (_fn.binary_type == TFunctionBinaryType::AGG_STATE) {
         if (match_suffix(_fn.name.function_name, AGG_COMBINE_SUFFIX)) {
-            if (_data_type->is_nullable()) {
-                return Status::InternalError(
-                        "Combine function return type must be not nullable, real={}",
-                        _data_type->get_name());
-            }
-            if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
+            const auto state_data_type = remove_nullable(_data_type);
+            if (state_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
                         "Combine function return type must be AGG_STATE, real={}",
                         _data_type->get_name());
             }
-            const auto* state_type = assert_cast<const DataTypeAggState*>(_data_type.get());
+            const auto* state_type = assert_cast<const DataTypeAggState*>(state_data_type.get());
             if (state_type->get_function_name() + AGG_COMBINE_SUFFIX != _fn.name.function_name) {
                 return Status::InternalError("{} not match return type {}", _fn.name.function_name,
                                              _data_type->get_name());
@@ -207,47 +198,55 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                             argument_types[i]->get_name());
                 }
             }
+            // For SUM_COMBINE(non_null_col) without keys, the ordinary aggregate source
+            // supplies SQL NULL on zero rows. Nullable inputs can also form all-NULL groups.
+            const auto& result_type =
+                    _without_key && !have_nullable(argument_types) ? state_data_type : _data_type;
             _function = AggregateStateCombine::create(state_type->get_nested_function(),
-                                                      argument_types, _data_type);
+                                                      argument_types, result_type);
         } else {
             if (argument_types.size() != 1) {
                 return Status::InternalError("Agg state Function must input 1 argument but get {}",
                                              argument_types.size());
             }
-            if (argument_types[0]->is_nullable()) {
-                return Status::InternalError("Agg state function input type must be not nullable");
-            }
-            if (argument_types[0]->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
+            const auto input = remove_nullable(argument_types[0]);
+            if (input->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
                         "Agg state function input type must be agg_state but get {}",
                         argument_types[0]->get_family_name());
             }
 
-            std::string type_function_name =
-                    assert_cast<const DataTypeAggState*>(argument_types[0].get())
-                            ->get_function_name();
+            const auto* state_type = assert_cast<const DataTypeAggState*>(input.get());
+            const auto nested = state_type->get_nested_function();
+            const auto type_function_name = state_type->get_function_name();
+            const AggregateFunctionAttr attr {.is_window_function = _is_window_function,
+                                              .column_names = {},
+                                              .be_exec_version = state->be_exec_version()};
             if (type_function_name + AGG_UNION_SUFFIX == _fn.name.function_name) {
-                if (_data_type->is_nullable()) {
-                    return Status::InternalError(
-                            "Union function return type must be not nullable, real={}",
-                            _data_type->get_name());
+                if (!input->equals(*remove_nullable(_data_type))) {
+                    return Status::InternalError("Union function expects {}, but gets {}",
+                                                 input->get_name(), _data_type->get_name());
                 }
-                if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
-                    return Status::InternalError(
-                            "Union function return type must be AGG_STATE, real={}",
-                            _data_type->get_name());
-                }
-                _function = get_agg_state_function<AggregateStateUnion>(argument_types, _data_type);
+                // A non-NULL state such as SUM_STATE(NULL) can itself be empty. In this
+                // case UNION uses the nested validity flag and the adapter just skips
+                // SQL NULLs. Otherwise the ordinary unary adapter tracks valid rows.
+                const bool nullable_payload =
+                        _data_type->is_nullable() && nested->get_return_type()->is_nullable();
+                _function = creator_without_type::create_unary_arguments<AggregateStateUnion>(
+                        argument_types, _data_type->is_nullable() && !nullable_payload, attr,
+                        nested, nullable_payload ? _data_type : input);
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
-                auto type = assert_cast<const DataTypeAggState*>(argument_types[0].get())
-                                    ->get_nested_function()
-                                    ->get_return_type();
-                if (!type->equals(*_data_type)) {
+                // As for UNION, let the unary adapter track SQL NULL states only when
+                // the nested function does not already produce a nullable result.
+                const auto type = nested->get_return_type();
+                _function = creator_without_type::create_unary_arguments<AggregateStateMerge>(
+                        argument_types, _data_type->is_nullable() && !type->is_nullable(), attr,
+                        nested, type);
+                if (!remove_nullable(type)->equals(*remove_nullable(_data_type))) {
                     return Status::InternalError("{}'s expect return type is {}, but input {}",
                                                  argument_types[0]->get_name(), type->get_name(),
                                                  _data_type->get_name());
                 }
-                _function = get_agg_state_function<AggregateStateMerge>(argument_types, _data_type);
             } else {
                 return Status::InternalError("{} not match function {}",
                                              argument_types[0]->get_name(), _fn.name.function_name);
@@ -265,8 +264,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
-                     .enable_aggregate_function_null_v2 =
-                             state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,
@@ -277,8 +274,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
-                     .enable_aggregate_function_null_v2 =
-                             state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,
@@ -288,6 +283,15 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
     if (_function == nullptr) {
         return Status::InternalError("Agg Function {} is not implemented", _fn.signature);
     }
+
+    // Old coordinators can request String nullable states; old variadic producers always
+    // use String even when their unary-V2 option is enabled. Adapt only the wire codec,
+    // never the execution algorithm. Version 21 has a single native-column contract.
+    const auto& options = state->query_options();
+    _function = make_nullable_wire_compatible_function(
+            std::move(_function), state->be_exec_version(),
+            options.__isset.enable_aggregate_function_null_v2 &&
+                    options.enable_aggregate_function_null_v2);
 
     if (!_sort_description.empty()) {
         _function = transform_to_sort_agg_function(_function, _argument_types_with_sort,
@@ -356,6 +360,29 @@ Status AggFnEvaluator::streaming_agg_serialize_to_column(Block* block, MutableCo
     RETURN_IF_ERROR(_calc_argument_columns(block));
     _function->check_input_columns_type(_agg_columns.data());
     _function->streaming_agg_serialize_to_column(_agg_columns.data(), dst, num_rows, arena);
+    return Status::OK();
+}
+
+Status AggFnEvaluator::streaming_agg_serialize_runs(Block* block, const IColumn::Selector& starts,
+                                                    IColumn& dst) {
+    RETURN_IF_ERROR(_calc_argument_columns(block));
+    _function->check_input_columns_type(_agg_columns.data());
+    const bool has_null = std::ranges::any_of(
+            _agg_columns, [](const IColumn* column) { return column->has_null(); });
+    Arena arena;
+    // Keep one state live when the hash table already bypasses insertion for memory pressure.
+    auto* place = arena.aligned_alloc(_function->size_of_data(), _function->align_of_data());
+    _function->create(place);
+    Defer destroy([&] { _function->destroy(place); });
+    for (size_t run = 0; run < starts.size(); ++run) {
+        if (run != 0) {
+            _function->reset(place);
+        }
+        const size_t end = run + 1 == starts.size() ? block->rows() : starts[run + 1];
+        _function->add_batch_range(starts[run], end - 1, place, _agg_columns.data(), arena,
+                                   has_null);
+        _function->serialize_without_key_to_column(place, dst);
+    }
     return Status::OK();
 }
 

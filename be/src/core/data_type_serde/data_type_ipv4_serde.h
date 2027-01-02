@@ -55,12 +55,11 @@ public:
     Status read_column_from_arrow(IColumn& column, const arrow::Array* arrow_array, int64_t start,
                                   int64_t end, const cctz::time_zone& ctz) const override;
 
-    Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+    Status from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                              const FormatOptions& options) const override;
 
-    Status from_string_strict_mode_batch(
-            const ColumnString& str, IColumn& column, const FormatOptions& options,
-            const NullMap::value_type* null_map = nullptr) const override;
+    Status from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                         const FormatOptions& options) const override;
 
     Status from_string(StringRef& str, IColumn& column,
                        const FormatOptions& options) const override;

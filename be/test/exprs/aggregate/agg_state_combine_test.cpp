@@ -22,6 +22,7 @@
 #include "core/column/column_fixed_length_object.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_agg_state.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/aggregate/aggregate_function_state_combine.h"
@@ -35,7 +36,8 @@ class AggregateStateCombineTest : public testing::Test {
 protected:
     static DataTypePtr create_avg_state_type(const DataTypePtr& argument_type) {
         return std::make_shared<DataTypeAggState>(DataTypes {argument_type}, true, "avg",
-                                                  BeExecVersionManager::get_newest_version());
+                                                  BeExecVersionManager::get_newest_version(),
+                                                  std::make_shared<DataTypeFloat64>());
     }
 
     static ColumnPtr combine(AggregateFunctionPtr combine_function, const DataTypePtr& state_type,
@@ -158,10 +160,44 @@ TEST_F(AggregateStateCombineTest, AvgNullableInput) {
     EXPECT_TRUE(nullable_all_null_result.is_null_at(0));
 }
 
+TEST_F(AggregateStateCombineTest, SumNullableResultDistinguishesAllNullFromZero) {
+    auto argument_type = make_nullable(std::make_shared<DataTypeInt64>());
+    auto state_type = std::make_shared<DataTypeAggState>(DataTypes {argument_type}, true, "sum",
+                                                         BeExecVersionManager::get_newest_version(),
+                                                         std::make_shared<DataTypeInt64>());
+    auto result_type = make_nullable(state_type);
+    auto combine_function = AggregateStateCombine::create(state_type->get_nested_function(),
+                                                          DataTypes {argument_type}, result_type);
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0}, {1, 0});
+    const IColumn* columns[] = {input.get()};
+    Arena arena;
+    std::vector<AggregateDataPtr> places(2);
+    for (auto& place : places) {
+        place = reinterpret_cast<AggregateDataPtr>(arena.alloc(combine_function->size_of_data()));
+        combine_function->create(place);
+    }
+    combine_function->add_batch(input->size(), places.data(), 0, columns, arena, false);
+
+    auto result = result_type->create_column();
+    combine_function->insert_result_into(places[0], *result);
+    combine_function->insert_result_into_vec(places, 0, *result, places.size());
+    combine_function->insert_result_into(places[1], *result);
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_TRUE(result->is_null_at(0));
+    EXPECT_TRUE(result->is_null_at(1));
+    EXPECT_FALSE(result->is_null_at(2));
+    EXPECT_FALSE(result->is_null_at(3));
+    EXPECT_EQ(result->get_data_at(2), result->get_data_at(3));
+    for (auto* place : places) {
+        combine_function->destroy(place);
+    }
+}
+
 TEST_F(AggregateStateCombineTest, CountNullableInputPreservesGroupedStates) {
     auto argument_type = make_nullable(std::make_shared<DataTypeInt64>());
-    auto state_type = std::make_shared<DataTypeAggState>(
-            DataTypes {argument_type}, false, "count", BeExecVersionManager::get_newest_version());
+    auto state_type = std::make_shared<DataTypeAggState>(DataTypes {argument_type}, false, "count",
+                                                         BeExecVersionManager::get_newest_version(),
+                                                         std::make_shared<DataTypeInt64>());
     auto nested_function = state_type->get_nested_function();
     auto combine_function =
             AggregateStateCombine::create(nested_function, DataTypes {argument_type}, state_type);
@@ -219,9 +255,10 @@ TEST_F(AggregateStateCombineTest, LargeGroupedArrayState) {
     constexpr size_t row_count = group_count * rows_per_group;
 
     auto argument_type = std::make_shared<DataTypeInt64>();
-    auto state_type =
-            std::make_shared<DataTypeAggState>(DataTypes {argument_type}, false, "array_agg",
-                                               BeExecVersionManager::get_newest_version());
+    auto state_type = std::make_shared<DataTypeAggState>(
+            DataTypes {argument_type}, false, "array_agg",
+            BeExecVersionManager::get_newest_version(),
+            std::make_shared<DataTypeArray>(make_nullable(argument_type)));
     auto nested_function = state_type->get_nested_function();
     auto combine_function =
             AggregateStateCombine::create(nested_function, DataTypes {argument_type}, state_type);

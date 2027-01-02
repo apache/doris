@@ -24,6 +24,7 @@
 
 #include "core/column/column_decimal.h"
 #include "core/column/column_nothing.h"
+#include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -40,6 +41,7 @@
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type_serde/data_type_jsonb_serde.h"
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
+#include "core/string_buffer.hpp"
 #include "exec/common/variant_util.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_fwd.h"
@@ -165,7 +167,8 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     normal_column.set_name("test_col");
     normal_column.set_unique_id(1);
 
-    bool result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, normal_column);
+    bool result =
+            variant_util::inherit_index(parent_indexes, subcolumns_indexes, normal_column, false);
     EXPECT_FALSE(result);
 
     // 2. Test index inheritance for extracted column
@@ -177,7 +180,8 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     PathInData path("parent.path");
     extracted_column.set_path_info(path);
 
-    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, extracted_column);
+    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, extracted_column,
+                                         false);
     EXPECT_TRUE(result);
     EXPECT_EQ(subcolumns_indexes.size(), 1);
     EXPECT_EQ(subcolumns_indexes[0]->index_id(), 1);
@@ -193,7 +197,8 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     empty_array_column.set_unique_id(3);
     // No subcolumns added, so get_sub_columns() will be empty
 
-    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, empty_array_column);
+    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, empty_array_column,
+                                         false);
     EXPECT_FALSE(result);
 
     // 4. Test index inheritance for array type with non-empty subcolumns
@@ -212,7 +217,7 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     sub_column.set_unique_id(5);
     array_column.add_sub_column(sub_column);
 
-    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, array_column);
+    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, array_column, false);
     EXPECT_TRUE(result);
     EXPECT_EQ(subcolumns_indexes.size(), 1);
     EXPECT_EQ(subcolumns_indexes[0]->index_id(), 1);
@@ -231,7 +236,7 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     sub_column1.set_name("sub_col1");
     sub_column1.set_unique_id(6);
     array_column1.add_sub_column(sub_column1);
-    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, array_column1);
+    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, array_column1, false);
     EXPECT_TRUE(result);
     EXPECT_EQ(subcolumns_indexes.size(), 1);
     EXPECT_EQ(subcolumns_indexes[0]->index_id(), 1);
@@ -242,7 +247,8 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     std::vector<const TabletIndex*> empty_indexes;
     TabletIndexes empty_subcolumns_indexes;
 
-    result = variant_util::inherit_index(empty_indexes, empty_subcolumns_indexes, normal_column);
+    result = variant_util::inherit_index(empty_indexes, empty_subcolumns_indexes, normal_column,
+                                         false);
     EXPECT_FALSE(result);
     EXPECT_EQ(empty_subcolumns_indexes.size(), 0);
 
@@ -254,8 +260,34 @@ TEST_F(SchemaUtilTest, TestInheritIndex) {
     hll_column.set_parent_unique_id(1); // Set parent column id
     PathInData decimal_path("parent.hll");
     hll_column.set_path_info(decimal_path);
-    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, hll_column);
+    result = variant_util::inherit_index(parent_indexes, subcolumns_indexes, hll_column, false);
     EXPECT_FALSE(result);
+}
+
+TEST_F(SchemaUtilTest, EscapedVariantIndexInheritanceUsesStoragePathOnce) {
+    TabletIndexPB pb;
+    pb.set_index_id(1);
+    pb.set_index_name("v_idx");
+    pb.set_index_type(IndexType::INVERTED);
+    TabletIndex parent_index;
+    parent_index.init_from_pb(pb);
+    std::vector<const TabletIndex*> parent_indexes {&parent_index};
+    TabletColumn child;
+    child.set_unique_id(-1);
+    child.set_parent_unique_id(1);
+    child.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    child.set_path_info(PathInData("v.a%2Eb"));
+
+    // The schema-level flag also escapes '%', so stored "a%2Eb" and nested "a.b" differ.
+    TabletIndexes escaped;
+    ASSERT_TRUE(variant_util::inherit_index(parent_indexes, escaped, child, true));
+    ASSERT_EQ(escaped.size(), 1);
+    EXPECT_EQ(escaped[0]->get_index_suffix(), "v%2Ea%252Eb");
+
+    TabletIndexes legacy;
+    ASSERT_TRUE(variant_util::inherit_index(parent_indexes, legacy, child, false));
+    ASSERT_EQ(legacy.size(), 1);
+    EXPECT_EQ(legacy[0]->get_index_suffix(), "v%2Ea%2Eb");
 }
 
 TEST_F(SchemaUtilTest, inherit_column_attributes) {
@@ -343,6 +375,84 @@ TEST_F(SchemaUtilTest, test_multiple_index_inheritance) {
     }
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions keep the index-order and leaf-type matrix together.
+TEST_F(SchemaUtilTest, ValuesIndexPositionDoesNotChangePathInheritance) {
+    auto make_index = [](int64_t id, bool values, const std::string& parser,
+                         const std::string& selector = "parser") {
+        TabletIndexPB pb;
+        pb.set_index_id(id);
+        pb.set_index_name("idx_" + std::to_string(id));
+        pb.set_index_type(IndexType::INVERTED);
+        pb.add_col_unique_id(1);
+        (*pb.mutable_properties())[selector] = parser;
+        if (values) {
+            (*pb.mutable_properties())["variant_index_scope"] = "values";
+        }
+        TabletIndex index;
+        index.init_from_pb(pb);
+        return index;
+    };
+    for (bool analyzer : {false, true}) {
+        const std::string selector = analyzer ? "analyzer" : "parser";
+        auto english = make_index(101, false, "english", selector);
+        auto unicode = make_index(102, false, "unicode");
+        auto values = make_index(103, true, "english");
+        for (size_t position = 0; position < 3; ++position) {
+            SCOPED_TRACE(position);
+            std::vector<const TabletIndex*> parents {&english, &unicode};
+            parents.insert(parents.begin() + position, &values);
+            TabletIndexes inherited;
+            ASSERT_TRUE(variant_util::inherit_index(
+                    parents, inherited, FieldType::OLAP_FIELD_TYPE_STRING, "v.s", false, false));
+            ASSERT_EQ(inherited.size(), 2);
+            EXPECT_EQ(inherited[0]->index_id(), 101);
+            EXPECT_EQ(inherited[1]->index_id(), 102);
+            EXPECT_EQ(inherited[0]->properties().at(selector), "english");
+            EXPECT_EQ(inherited[1]->properties().at("parser"), "unicode");
+            for (const auto& index : inherited) {
+                EXPECT_FALSE(index->is_variant_values_index());
+                EXPECT_EQ(index->get_index_suffix(), "v%2Es");
+            }
+            for (bool array : {false, true}) {
+                for (auto type : {FieldType::OLAP_FIELD_TYPE_INT, FieldType::OLAP_FIELD_TYPE_DOUBLE,
+                                  FieldType::OLAP_FIELD_TYPE_STRING}) {
+                    if (!array && type == FieldType::OLAP_FIELD_TYPE_STRING) {
+                        continue; // Scalar strings were checked above; arrays inherit only the first index.
+                    }
+                    ASSERT_TRUE(variant_util::inherit_index(parents, inherited, type, "v.n", array,
+                                                            false));
+                    ASSERT_EQ(inherited.size(), 1);
+                    EXPECT_EQ(inherited.front()->index_id(), 101);
+                    EXPECT_FALSE(inherited.front()->properties().contains("parser"));
+                    EXPECT_FALSE(inherited.front()->properties().contains("analyzer"));
+                    EXPECT_EQ(inherited.front()->get_index_suffix(), "v%2En");
+                }
+            }
+            ASSERT_FALSE(variant_util::inherit_index(
+                    {&values}, inherited, FieldType::OLAP_FIELD_TYPE_STRING, "v.s", false, false));
+            EXPECT_TRUE(inherited.empty());
+            ASSERT_FALSE(variant_util::inherit_index(
+                    {&values}, inherited, FieldType::OLAP_FIELD_TYPE_INT, "v.n", false, false));
+            EXPECT_TRUE(inherited.empty());
+            for (const auto& [path, suffix] : std::vector<std::pair<std::string, std::string>> {
+                         {"v.a%2Eb", "v%2Ea%252Eb"},
+                         {"v.a.b", "v%2Ea%2Eb"},
+                         {"v.a%252Eb", "v%2Ea%25252Eb"}}) {
+                for (auto type :
+                     {FieldType::OLAP_FIELD_TYPE_INT, FieldType::OLAP_FIELD_TYPE_STRING}) {
+                    ASSERT_TRUE(variant_util::inherit_index(parents, inherited, type, path, false,
+                                                            true));
+                    ASSERT_EQ(inherited.size(), type == FieldType::OLAP_FIELD_TYPE_INT ? 1 : 2);
+                    for (const auto& index : inherited) {
+                        EXPECT_FALSE(index->is_variant_values_index());
+                        EXPECT_EQ(index->get_index_suffix(), suffix);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // static std::unordered_map<std::string, int> construct_column_map_with_random_values(
 //         auto& column_map, int key_size, int value_size, const std::string& prefix) {
 //     std::unordered_map<std::string, int> key_value_counts;
@@ -381,7 +491,9 @@ TEST_F(SchemaUtilTest, get_subpaths) {
 
     // get subpaths
     VariantCompactionPathsMap uid_to_paths_set_info;
-    variant_util::VariantCompactionUtil::get_subpaths(3, path_stats[1], uid_to_paths_set_info[1]);
+    variant_util::VariantCompactionUtil::get_subpaths(3,
+                                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                                      path_stats[1], uid_to_paths_set_info[1]);
 
     EXPECT_EQ(uid_to_paths_set_info[1].sub_path_set.size(), 3);
     EXPECT_EQ(uid_to_paths_set_info[1].sparse_path_set.size(), 2);
@@ -410,7 +522,9 @@ TEST_F(SchemaUtilTest, get_subpaths_equal_to_max) {
     path_stats[1] = {{"path1", 1000}, {"path2", 800}, {"path3", 500}};
 
     VariantCompactionPathsMap uid_to_paths_set_info;
-    variant_util::VariantCompactionUtil::get_subpaths(3, path_stats[1], uid_to_paths_set_info[1]);
+    variant_util::VariantCompactionUtil::get_subpaths(3,
+                                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                                      path_stats[1], uid_to_paths_set_info[1]);
 
     EXPECT_EQ(uid_to_paths_set_info[1].sub_path_set.size(), 3);
     EXPECT_EQ(uid_to_paths_set_info[1].sparse_path_set.size(), 0);
@@ -428,7 +542,8 @@ TEST_F(SchemaUtilTest, get_subpaths_selects_empty_key_as_subpath) {
             {"", 1000}, {"path1", 900}, {"path2", 800}, {"path3", 700}};
 
     VariantCompactionPaths limited_paths;
-    variant_util::VariantCompactionUtil::get_subpaths(2, path_stats, limited_paths);
+    variant_util::VariantCompactionUtil::get_subpaths(
+            2, VariantSerializeTypePB::VARIANT_SERIALIZE_V1, path_stats, limited_paths);
     EXPECT_TRUE(limited_paths.sub_path_set.contains(""));
     EXPECT_FALSE(limited_paths.sparse_path_set.contains(""));
     EXPECT_TRUE(limited_paths.sub_path_set.contains("path1"));
@@ -436,7 +551,8 @@ TEST_F(SchemaUtilTest, get_subpaths_selects_empty_key_as_subpath) {
     EXPECT_TRUE(limited_paths.sparse_path_set.contains("path3"));
 
     VariantCompactionPaths exact_limit_paths;
-    variant_util::VariantCompactionUtil::get_subpaths(4, path_stats, exact_limit_paths);
+    variant_util::VariantCompactionUtil::get_subpaths(
+            4, VariantSerializeTypePB::VARIANT_SERIALIZE_V1, path_stats, exact_limit_paths);
     EXPECT_TRUE(exact_limit_paths.sub_path_set.contains(""));
     EXPECT_FALSE(exact_limit_paths.sparse_path_set.contains(""));
     EXPECT_TRUE(exact_limit_paths.sub_path_set.contains("path1"));
@@ -444,7 +560,8 @@ TEST_F(SchemaUtilTest, get_subpaths_selects_empty_key_as_subpath) {
     EXPECT_TRUE(exact_limit_paths.sub_path_set.contains("path3"));
 
     VariantCompactionPaths unlimited_paths;
-    variant_util::VariantCompactionUtil::get_subpaths(0, path_stats, unlimited_paths);
+    variant_util::VariantCompactionUtil::get_subpaths(
+            0, VariantSerializeTypePB::VARIANT_SERIALIZE_V1, path_stats, unlimited_paths);
     EXPECT_TRUE(unlimited_paths.sub_path_set.contains(""));
     EXPECT_TRUE(unlimited_paths.sparse_path_set.empty());
     EXPECT_FALSE(unlimited_paths.sparse_path_set.contains(""));
@@ -455,8 +572,9 @@ TEST_F(SchemaUtilTest, get_subpaths_selects_empty_key_as_subpath) {
     variant_util::PathToNoneNullValues low_rank_empty_key_stats = {
             {"path1", 1000}, {"path2", 900}, {"", 100}};
     VariantCompactionPaths low_rank_empty_key_paths;
-    variant_util::VariantCompactionUtil::get_subpaths(2, low_rank_empty_key_stats,
-                                                      low_rank_empty_key_paths);
+    variant_util::VariantCompactionUtil::get_subpaths(
+            2, VariantSerializeTypePB::VARIANT_SERIALIZE_V1, low_rank_empty_key_stats,
+            low_rank_empty_key_paths);
     EXPECT_FALSE(low_rank_empty_key_paths.sub_path_set.contains(""));
     EXPECT_TRUE(low_rank_empty_key_paths.sparse_path_set.contains(""));
     EXPECT_TRUE(low_rank_empty_key_paths.sub_path_set.contains("path1"));
@@ -490,9 +608,15 @@ TEST_F(SchemaUtilTest, get_subpaths_multiple_variants) {
             {"path1", 1000}, {"path2", 800}, {"path3", 500}, {"path4", 300}, {"path5", 200}};
 
     VariantCompactionPathsMap uid_to_paths_set_info;
-    variant_util::VariantCompactionUtil::get_subpaths(3, path_stats[1], uid_to_paths_set_info[1]);
-    variant_util::VariantCompactionUtil::get_subpaths(2, path_stats[2], uid_to_paths_set_info[2]);
-    variant_util::VariantCompactionUtil::get_subpaths(4, path_stats[3], uid_to_paths_set_info[3]);
+    variant_util::VariantCompactionUtil::get_subpaths(3,
+                                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                                      path_stats[1], uid_to_paths_set_info[1]);
+    variant_util::VariantCompactionUtil::get_subpaths(2,
+                                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                                      path_stats[2], uid_to_paths_set_info[2]);
+    variant_util::VariantCompactionUtil::get_subpaths(4,
+                                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                                      path_stats[3], uid_to_paths_set_info[3]);
 
     EXPECT_EQ(uid_to_paths_set_info[1].sub_path_set.size(), 3);
     EXPECT_EQ(uid_to_paths_set_info[1].sparse_path_set.size(), 2);
@@ -541,7 +665,9 @@ TEST_F(SchemaUtilTest, get_subpaths_no_path_stats) {
     path_stats[2] = {{"path1", 1000}, {"path2", 800}};
 
     VariantCompactionPathsMap uid_to_paths_set_info;
-    variant_util::VariantCompactionUtil::get_subpaths(3, path_stats[2], uid_to_paths_set_info[2]);
+    variant_util::VariantCompactionUtil::get_subpaths(3,
+                                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                                      path_stats[2], uid_to_paths_set_info[2]);
 
     EXPECT_EQ(uid_to_paths_set_info[1].sub_path_set.size(), 0);
     EXPECT_EQ(uid_to_paths_set_info[1].sparse_path_set.size(), 0);
@@ -791,6 +917,45 @@ TEST_F(SchemaUtilTest, TestHasSchemaIndexDiff) {
     EXPECT_TRUE(variant_util::has_schema_index_diff(schema1.get(), schema2.get(), 0, 0));
 }
 
+// A schema change that adds, drops or changes an ANN index must rewrite the segments, not link them.
+TEST_F(SchemaUtilTest, TestHasSchemaIndexDiffAnnIndex) {
+    auto make_schema = [](const std::string& metric_type) {
+        auto schema = std::make_shared<TabletSchema>();
+        TabletColumn column;
+        column.set_unique_id(1);
+        column.set_name("embedding");
+        column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+        column.set_is_nullable(false);
+        TabletColumn item;
+        item.set_type(FieldType::OLAP_FIELD_TYPE_FLOAT);
+        column.add_sub_column(item);
+        schema->append_column(column);
+        if (!metric_type.empty()) {
+            TabletIndexPB index_pb;
+            index_pb.set_index_id(10000);
+            index_pb.set_index_name("ann_idx");
+            index_pb.set_index_type(IndexType::ANN);
+            index_pb.add_col_unique_id(1);
+            (*index_pb.mutable_properties())["metric_type"] = metric_type;
+            TabletIndex index;
+            index.init_from_pb(index_pb);
+            schema->append_index(std::move(index));
+        }
+        return schema;
+    };
+    TabletSchemaSPtr without_ann = make_schema("");
+    TabletSchemaSPtr l2 = make_schema("l2_distance");
+    TabletSchemaSPtr inner_product = make_schema("inner_product");
+
+    EXPECT_TRUE(variant_util::has_schema_index_diff(l2.get(), without_ann.get(), 0, 0));
+    EXPECT_TRUE(variant_util::has_schema_index_diff(without_ann.get(), l2.get(), 0, 0));
+    EXPECT_TRUE(variant_util::has_schema_index_diff(inner_product.get(), l2.get(), 0, 0));
+    EXPECT_FALSE(
+            variant_util::has_schema_index_diff(l2.get(), make_schema("l2_distance").get(), 0, 0));
+    EXPECT_FALSE(
+            variant_util::has_schema_index_diff(without_ann.get(), make_schema("").get(), 0, 0));
+}
+
 TEST_F(SchemaUtilTest, TestGetLeastCommonSchema) {
     // Create test schemas
     TabletSchemaPB schema1_pb;
@@ -898,6 +1063,245 @@ TEST_F(SchemaUtilTest, TestCastColumnWithExecuteFailure) {
     EXPECT_EQ(result->size(), 2);
     // TODO(lihangyu): ARRAY<IPv4> -> JSONB, the result will throw exception
     // EXPECT_EQ(result->get_data_at(0).size, 26);
+}
+
+TEST_F(SchemaUtilTest, CastNullFreeLeafKeepsIndependentMaps) {
+    auto leaf = ColumnNullable::create(ColumnInt32::create(2, 42), ColumnUInt8::create(2, 0));
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column(
+                        {leaf->get_ptr(), make_nullable(std::make_shared<DataTypeInt32>()), ""},
+                        make_nullable(std::make_shared<DataTypeVariantV2>()), &result)
+                        .ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
+    const auto& inner = assert_cast<const ColumnNullable&>(variant.typed_column());
+    EXPECT_NE(&inner.get_null_map_column(), &output.get_null_map_column());
+
+    auto detached = IColumn::mutate(std::move(result));
+    auto& nullable = assert_cast<ColumnNullable&>(*detached);
+    nullable.get_null_map_data()[0] = 1;
+    const auto& typed = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+    EXPECT_FALSE(typed.typed_column().has_null());
+}
+
+static void check_filtered_materialized_string(const ColumnPtr& filtered, size_t discarded_size) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column({filtered, variant_type, ""}, string_type, &result).ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    ASSERT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+    const auto& values = assert_cast<const ColumnString&>(output.get_nested_column());
+    EXPECT_EQ(values.get_data_at(0).to_string(), "ok");
+    EXPECT_EQ(values.get_data_at(1).size, 0);
+    EXPECT_LT(values.get_chars().capacity(), discarded_size);
+}
+
+TEST_F(SchemaUtilTest, FilteredMaterializedStringReleasesDiscardedBytes) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    const std::string large(256 * 1024, 'x');
+    auto strings = ColumnString::create();
+    strings->insert_data(large.data(), large.size());
+    strings->insert_data("ok", 2);
+    auto leaf = ColumnNullable::create(std::move(strings), ColumnUInt8::create(2, 0));
+    leaf->insert_default();
+
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type, &variant)
+                    .ok());
+    const IColumn::Filter keep {0, 1, 1};
+    ASSERT_NO_FATAL_FAILURE(
+            check_filtered_materialized_string(variant->filter(keep, 2), large.size()));
+    auto detached = IColumn::mutate(std::move(variant));
+    ASSERT_EQ(detached->filter(keep), 2);
+    ASSERT_NO_FATAL_FAILURE(check_filtered_materialized_string(detached->get_ptr(), large.size()));
+    const ColumnNullable& input = *leaf;
+    ASSERT_EQ(input.get_null_map_data(), (NullMap {0, 0, 1}));
+    EXPECT_EQ(input.get_nested_column().get_data_at(0).size, large.size());
+}
+
+TEST_F(SchemaUtilTest, MaterializedStringDefersUtf8Validation) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    for (bool missing : {false, true}) {
+        auto data = ColumnString::create();
+        // Together these bytes form valid UTF-8, but neither row is valid by itself.
+        data->insert_data("\xc2", 1);
+        data->insert_data("\xa2", 1);
+        auto leaf = ColumnNullable::create(std::move(data), ColumnUInt8::create(2, 0));
+        if (missing) {
+            leaf->insert_default();
+        }
+        const ColumnNullable& input = *leaf;
+        ColumnPtr variant;
+        ASSERT_TRUE(variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type,
+                                              &variant)
+                            .ok());
+        const auto& wrapped = assert_cast<const ColumnNullable&>(*variant);
+        const auto& typed = assert_cast<const ColumnVariantV2&>(wrapped.get_nested_column());
+        const auto& inner = assert_cast<const ColumnNullable&>(typed.typed_column());
+        EXPECT_NE(&inner.get_null_map_column(), &wrapped.get_null_map_column());
+        EXPECT_EQ(inner.get_null_map_data(), input.get_null_map_data());
+
+        ColumnPtr result;
+        ASSERT_TRUE(
+                variant_util::cast_column({variant, variant_type, ""}, string_type, &result).ok());
+        const auto& output = assert_cast<const ColumnNullable&>(*result);
+        EXPECT_EQ(&output.get_nested_column(), &input.get_nested_column());
+        EXPECT_EQ(output.get_null_map_data(), input.get_null_map_data());
+        EXPECT_EQ(output.get_nested_column().get_data_at(0), StringRef("\xc2", 1));
+        EXPECT_EQ(output.get_nested_column().get_data_at(1), StringRef("\xa2", 1));
+
+        uint64_t hashes[3] {};
+        EXPECT_THROW(typed.update_hashes_with_value(hashes, wrapped.get_null_map_data().data()),
+                     Exception);
+        EXPECT_THROW(typed.serialize_size_at(0), Exception);
+        auto json = ColumnString::create();
+        BufferWritable writer(*json);
+        DataTypeSerDe::FormatOptions options;
+        EXPECT_FALSE(DataTypeVariantV2SerDe()
+                             .serialize_one_cell_to_json(typed, 0, writer, options)
+                             .ok());
+        auto copy = typed.clone_resized(typed.size());
+        EXPECT_THROW(assert_cast<ColumnVariantV2&>(*copy).ensure_encoded(), Exception);
+    }
+}
+
+TEST_F(SchemaUtilTest, MaterializedStringDropsHiddenBytes) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto strings = ColumnString::create();
+    strings->insert_data("ok", 2);
+    strings->insert_data("\xff", 1);
+    strings->insert_data("wide", 4);
+    auto flags = ColumnUInt8::create(3, 0);
+    flags->get_data()[1] = 2;
+    auto leaf = ColumnNullable::create(std::move(strings), std::move(flags));
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type, &variant)
+                    .ok());
+    for (bool hide : {false, true}) {
+        if (hide) {
+            // IF(cond, NULL, leaf) adds an outer NULL without clearing the bytes.
+            auto changed = IColumn::mutate(std::move(variant));
+            assert_cast<ColumnNullable&>(*changed).get_null_map_data()[2] = 1;
+            variant = std::move(changed);
+        }
+        ColumnPtr result;
+        ASSERT_TRUE(
+                variant_util::cast_column({variant, variant_type, ""}, string_type, &result).ok());
+        const auto& output = assert_cast<const ColumnNullable&>(*result);
+        const auto& values = assert_cast<const ColumnString&>(output.get_nested_column());
+        EXPECT_TRUE(output.is_null_at(1));
+        EXPECT_EQ(output.is_null_at(2), hide);
+        EXPECT_EQ(values.get_chars().size(), hide ? 2 : 6);
+        EXPECT_EQ(values.get_data_at(0), StringRef("ok"));
+    }
+}
+
+TEST_F(SchemaUtilTest, MaterializedStringRespectsNewOuterNulls) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto strings = ColumnString::create();
+    strings->insert_data("ok", 2);
+    strings->insert_data("wide", 4);
+    auto leaf = ColumnNullable::create(std::move(strings), ColumnUInt8::create(2, 0));
+    leaf->insert_default();
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, variant_type, &variant)
+                    .ok());
+    auto changed = IColumn::mutate(std::move(variant));
+    assert_cast<ColumnNullable&>(*changed).get_null_map_data()[1] = 1;
+    ColumnPtr result;
+    ASSERT_TRUE(
+            variant_util::cast_column({changed->get_ptr(), variant_type, ""}, string_type, &result)
+                    .ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    EXPECT_EQ(output.get_null_map_data(), (NullMap {0, 1, 1}));
+    EXPECT_EQ(assert_cast<const ColumnString&>(output.get_nested_column()).get_chars().size(), 2);
+}
+
+TEST_F(SchemaUtilTest, SparseMaterializedStringCapacity) {
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto data = ColumnString::create();
+    data->reserve(4096);
+    data->insert_data("ok", 2);
+    auto leaf = ColumnNullable::create(std::move(data), ColumnUInt8::create(1, 0));
+    leaf->insert_default();
+    ColumnPtr variant;
+    ASSERT_TRUE(
+            variant_util::cast_column({leaf->get_ptr(), string_type, ""}, target, &variant).ok());
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column({variant, target, ""}, string_type, &result).ok());
+    const auto& output = assert_cast<const ColumnNullable&>(*result);
+    ASSERT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+    const auto& values = assert_cast<const ColumnString&>(output.get_nested_column());
+    EXPECT_EQ(values.get_data_at(0).to_string(), "ok");
+    EXPECT_LE(values.get_offsets().allocated_bytes(), 4096);
+    EXPECT_LE(values.get_chars().allocated_bytes(), 4096);
+}
+
+TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto check_leaf = [&](const DataTypePtr& type, StringRef value) {
+        auto nested = type->create_column();
+        ASSERT_TRUE(type->from_string(value, nested.get()).ok()) << type->get_name();
+        auto leaf = ColumnNullable::create(std::move(nested), ColumnUInt8::create(1, 0));
+        leaf->insert_default();
+        ColumnPtr result;
+        ASSERT_TRUE(variant_util::cast_column({leaf->get_ptr(), make_nullable(type), ""}, target,
+                                              &result)
+                            .ok());
+        const auto& output = assert_cast<const ColumnNullable&>(*result);
+        const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
+        const auto& inner = assert_cast<const ColumnNullable&>(variant.typed_column());
+        EXPECT_EQ(&inner, leaf.get());
+        EXPECT_NE(&inner.get_null_map_column(), &output.get_null_map_column());
+        EXPECT_EQ(inner.get_null_map_data()[0], 0);
+        EXPECT_EQ(inner.get_null_map_data()[1], 1);
+        EXPECT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
+        // Hashing and encoding can visit the default payload even under an outer SQL NULL.
+        variant.validate_typed_rows();
+        uint64_t hashes[2] {};
+        variant.update_hashes_with_value(hashes, output.get_null_map_data().data());
+        std::vector<char> encoded(variant.serialize_size_at(1));
+        EXPECT_EQ(variant.serialize_impl(encoded.data(), 1), encoded.size());
+    };
+    check_leaf(std::make_shared<DataTypeInt64>(), StringRef("42"));
+    check_leaf(std::make_shared<DataTypeFloat64>(), StringRef("3.25"));
+    check_leaf(std::make_shared<DataTypeString>(), StringRef("中文abc"));
+    check_leaf(std::make_shared<DataTypeDateV2>(), StringRef("2024-02-29"));
+    check_leaf(std::make_shared<DataTypeDateTimeV2>(6), StringRef("9999-12-31 23:59:59.999999"));
+    check_leaf(std::make_shared<DataTypeDecimal32>(9, 2), StringRef("-9999999.99"));
+    check_leaf(std::make_shared<DataTypeDecimal64>(18, 3), StringRef("999999999999999.999"));
+    check_leaf(std::make_shared<DataTypeDecimal128>(38, 6),
+               StringRef("99999999999999999999999999999999.999999"));
+}
+
+TEST_F(SchemaUtilTest, MaterializedScalarValidatesVisibleValues) {
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto check = [&](MutableColumnPtr values, const DataTypePtr& type) {
+        auto leaf = ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 0));
+        ColumnPtr result;
+        auto wrap = [&] {
+            return variant_util::cast_column({leaf->get_ptr(), make_nullable(type), ""}, target,
+                                             &result);
+        };
+        EXPECT_TRUE(wrap().is<ErrorCode::INVALID_ARGUMENT>());
+        leaf->get_null_map_data()[0] = 1;
+        ASSERT_TRUE(wrap().ok());
+        EXPECT_TRUE(result->is_null_at(0));
+    };
+    check(ColumnDateV2::create(1, DateV2Value<DateV2ValueType> {}),
+          std::make_shared<DataTypeDateV2>());
+    auto decimal = ColumnDecimal32::create(0, 2);
+    decimal->insert_value(Decimal32 {1000000000});
+    check(std::move(decimal), std::make_shared<DataTypeDecimal32>(9, 2));
 }
 
 TEST_F(SchemaUtilTest, TestCastColumnPropagatesVariantV2Failure) {
@@ -1257,6 +1661,49 @@ TEST_F(SchemaUtilTest, TestGetCompactionSchema) {
     const auto& variant_col = target_schema->column_by_uid(1);
     // this is not work!!!
     EXPECT_EQ(variant_col.get_sub_columns().size(), 0);
+}
+
+TEST_F(SchemaUtilTest, get_extended_compaction_schema_all_sparse_column) {
+    // A V2 column with count 0 gets its root and its sparse column(s) in the compaction schema.
+    struct Case {
+        int32_t sparse_hash_shard_count;
+        std::vector<std::string> expected_names;
+    };
+    const std::vector<Case> cases {
+            {.sparse_hash_shard_count = 0, .expected_names = {"v1", "v1." + SPARSE_COLUMN_PATH}},
+            {.sparse_hash_shard_count = 2,
+             .expected_names = {"v1", "v1." + SPARSE_COLUMN_PATH + ".b0",
+                                "v1." + SPARSE_COLUMN_PATH + ".b1"}},
+    };
+    for (const auto& test_case : cases) {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(KeysType::DUP_KEYS);
+        construct_column(schema_pb.add_column(), schema_pb.add_index(), 10000, "v1_index", 1,
+                         "VARIANT", "v1", IndexType::INVERTED);
+        schema_pb.mutable_column(0)->set_variant_max_subcolumns_count(0);
+        schema_pb.mutable_column(0)->set_variant_serialize_type(
+                VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+        schema_pb.mutable_column(0)->set_variant_sparse_hash_shard_count(
+                test_case.sparse_hash_shard_count);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        RowsetMetaSharedPtr rowset_meta = std::make_shared<RowsetMeta>();
+        std::vector<RowsetSharedPtr> rowsets {
+                std::make_shared<BetaRowset>(schema, rowset_meta, "")};
+
+        auto target_schema = std::make_shared<TabletSchema>();
+        target_schema->init_from_pb(schema_pb);
+        VariantCompactionPathsMap compaction_paths;
+        auto status = variant_util::VariantCompactionUtil::get_extended_compaction_schema(
+                rowsets, target_schema, compaction_paths);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+
+        std::vector<std::string> names;
+        for (const auto& column : target_schema->columns()) {
+            names.push_back(column->name());
+        }
+        EXPECT_EQ(names, test_case.expected_names);
+    }
 }
 
 TEST_F(SchemaUtilTest,
@@ -1711,7 +2158,6 @@ TEST_F(SchemaUtilTest, get_compaction_subcolumns_from_data_types) {
     EXPECT_TRUE(relative_path.get_parts()[0].key.empty());
 }
 
-// Test has_different_structure_in_same_path function indirectly through check_variant_has_no_ambiguous_paths
 TEST_F(SchemaUtilTest, has_different_structure_in_same_path_indirect) {
     // Test case 1: Same structure and same length - should not detect ambiguity
     {
@@ -1888,6 +2334,16 @@ TEST_F(SchemaUtilTest, has_different_structure_in_same_path_indirect) {
         auto status = variant_util::check_variant_has_no_ambiguous_paths(paths);
         EXPECT_TRUE(status.ok()) << status.to_string();
     }
+}
+
+TEST_F(SchemaUtilTest, RejectsAmbiguousPathAfterRepeatedDottedAndNestedKeys) {
+    PathsInData paths(1024, PathInDataBuilder().append("a.b", false).build());
+    paths.emplace_back(PathInDataBuilder().append("a", false).append("b", false).build());
+    ASSERT_TRUE(variant_util::check_variant_has_no_ambiguous_paths(paths).ok());
+
+    paths.emplace_back(PathInDataBuilder().append("a", true).append("b", false).build());
+    EXPECT_TRUE(variant_util::check_variant_has_no_ambiguous_paths(paths)
+                        .is<ErrorCode::DATA_QUALITY_ERROR>());
 }
 
 // Test check_path_conflicts_with_existing function indirectly through update_least_common_schema

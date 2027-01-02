@@ -20,6 +20,7 @@ package org.apache.doris.connector.fluss;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 
 import org.junit.jupiter.api.AfterEach;
@@ -65,8 +66,8 @@ public class LakeSiblingTest {
     public void theCallRunsUnderTheSiblingsOwnClassLoader() {
         RecordingLakeSibling sibling = new RecordingLakeSibling(Collections.emptyMap());
 
-        ClassLoader seen = LakeSibling.call(sibling,
-                () -> Thread.currentThread().getContextClassLoader());
+        ClassLoader seen = new SiblingConnector("paimon", sibling).call(
+                owner -> Thread.currentThread().getContextClassLoader());
 
         Assertions.assertSame(sibling.getClass().getClassLoader(), seen);
         Assertions.assertNotSame(callerLoader, seen);
@@ -77,7 +78,7 @@ public class LakeSiblingTest {
     public void theCallersClassLoaderIsRestoredAfterwards() {
         RecordingLakeSibling sibling = new RecordingLakeSibling(Collections.emptyMap());
 
-        LakeSibling.call(sibling, () -> null);
+        new SiblingConnector("paimon", sibling).call(owner -> null);
 
         Assertions.assertSame(callerLoader, Thread.currentThread().getContextClassLoader());
     }
@@ -92,7 +93,7 @@ public class LakeSiblingTest {
         RecordingLakeSibling sibling = new RecordingLakeSibling(Collections.emptyMap());
 
         Assertions.assertThrows(IllegalStateException.class,
-                () -> LakeSibling.call(sibling, () -> {
+                () -> new SiblingConnector("paimon", sibling).call(owner -> {
                     throw new IllegalStateException("boom");
                 }));
 
@@ -107,7 +108,7 @@ public class LakeSiblingTest {
     public void buildingTheSiblingsMetadataIsPinnedToo() {
         LoaderProbe sibling = new LoaderProbe();
 
-        LakeSibling.forward(new FlussTestSession(1L, "q1"), sibling,
+        new SiblingConnector("paimon", sibling).forward(new FlussTestSession(1L, "q1"),
                 metadata -> metadata.getTableHandle(null, "db", "tbl"));
 
         Assertions.assertSame(sibling.getClass().getClassLoader(), sibling.loaderWhileBuilding);
@@ -122,8 +123,10 @@ public class LakeSiblingTest {
         RecordingLakeSibling sibling = new RecordingLakeSibling(Collections.emptyMap());
         ConnectorSession session = new FlussTestSession(1L, "q1");
 
-        LakeSibling.forward(session, sibling, metadata -> metadata.getTableHandle(null, "db", "tbl"));
-        LakeSibling.forward(session, sibling, metadata -> metadata.getTableHandle(null, "db", "tbl"));
+        new SiblingConnector("paimon", sibling).forward(session,
+                metadata -> metadata.getTableHandle(null, "db", "tbl"));
+        new SiblingConnector("paimon", sibling).forward(session,
+                metadata -> metadata.getTableHandle(null, "db", "tbl"));
 
         Assertions.assertEquals(1, sibling.metadataBuilds);
     }

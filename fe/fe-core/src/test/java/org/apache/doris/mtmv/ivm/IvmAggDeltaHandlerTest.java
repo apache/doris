@@ -17,50 +17,95 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.ListPartitionInfo;
+import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionKey;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.cloud.proto.Cloud.TableStreamOffsetStatePB;
+import org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB;
+import org.apache.doris.mtmv.BaseColInfo;
+import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo;
+import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
+import org.apache.doris.mtmv.MTMVPartitionUtil;
+import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
+import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
-import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -69,6 +114,27 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
 
     private AggRewriteResult rewriteAgg(LogicalAggregate<? extends Plan> agg) {
         PlanBundle bundle = normalizeAggPlan(agg);
+        MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        Assertions.assertNotNull(rewritten);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> sink = getSink(command);
+        return new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+    }
+
+    /**
+     * Same as {@link #rewriteAgg}, but pins the MIN/MAX capacity on the statement's rewrite context
+     * so the test does not depend on the fixture scan's key model.
+     */
+    private AggRewriteResult rewriteAggWithTopK(LogicalAggregate<? extends Plan> agg, long topK) {
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setMinMaxTopK(topK);
+        PlanBundle bundle = normalizeAggPlan(agg, connectContext);
         MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
         mtmv.getIvmInfo().advanceSequencePrefix();
         mtmv.getIvmInfo().advanceSequencePrefix();
@@ -293,10 +359,15 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     void testMaxDeltaSubPlanHasDeleteExtremeSlot() {
         AggRewriteResult result = rewriteAgg(buildMaxAgg(buildScan()));
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
-        // Expected: [group_key, delta_group_count, delta_max, delta_del_max, delta_count]
+        // A capacity of at most one emits MAX + COUNT_AT_MAX per side and derives both pair arrays
+        // above the aggregate, so the aggregate carries the extremes and the top project the arrays.
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("DELMAX") || n.contains("transient")));
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("MAX")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_INS_VALUE")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_DEL_VALUE")));
+        List<String> topNames = getDeltaTopProject(result).getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("DELMAX")));
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("MAX")));
     }
 
     @Test
@@ -304,8 +375,12 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         AggRewriteResult result = rewriteAgg(buildMinAgg(buildScan()));
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("DELMIN") || n.contains("transient")));
-        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("MIN")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_INS_VALUE")));
+        Assertions.assertTrue(outputNames.stream().anyMatch(n -> n.contains("EXTREME_DEL_VALUE")));
+        List<String> topNames = getDeltaTopProject(result).getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("DELMIN")));
+        Assertions.assertTrue(topNames.stream().anyMatch(n -> n.contains("MIN")));
     }
 
     @Test
@@ -438,6 +513,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         // COUNT(name), SUM(id), AVG(id), MIN(name), MAX(name): AVG reuses visible sum_id as its hidden
         // SUM, AVG's hidden COUNT dedups with SUM's hidden COUNT, and MIN/MAX reuse visible cnt_name as
         // their hidden COUNT, so shared state removes two duplicate COUNT delta outputs.
+        // MIN/MAX run with a capacity of at most one here, so each contributes four aggregates
+        // (value and count per side) instead of two top-K arrays: 10 + 2 * 2.
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
         Assertions.assertEquals(14, outputNames.size());
         Assertions.assertTrue(outputNames.contains(Column.IVM_DELTA_GROUP_COUNT_COL));
@@ -450,19 +527,24 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "SUM")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "COUNT")));
         Assertions.assertTrue(outputNames.contains("sum_id"));
-        // ordinal 3: MIN(name) -> MIN + DELMIN + insert/delete extreme counts; COUNT absorbed by visible cnt_name
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(3, "MIN")));
-        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "DELMIN")));
+        // ordinal 3: MIN(name) -> MIN and COUNT_AT_MIN per side; COUNT absorbed by visible cnt_name
+        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_INS_VALUE")));
         Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_INS_COUNT")));
+        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_DEL_VALUE")));
         Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(3, "EXTREME_DEL_COUNT")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(3, "COUNT")));
         Assertions.assertTrue(outputNames.contains("cnt_name"));
-        // ordinal 4: MAX(name) -> MAX + DELMAX + insert/delete extreme counts; COUNT absorbed by visible cnt_name
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(4, "MAX")));
-        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "DELMAX")));
-        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "EXTREME_INS_COUNT")));
+        // ordinal 4: MAX(name) -> MAX and COUNT_AT_MAX per side; COUNT absorbed by visible cnt_name
+        Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "EXTREME_INS_VALUE")));
         Assertions.assertTrue(outputNames.contains(transientDeltaColumnName(4, "EXTREME_DEL_COUNT")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(4, "COUNT")));
+        // The pair arrays themselves are derived above the delta aggregate.
+        List<String> topNames = getDeltaTopProject(result).getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList());
+        Assertions.assertTrue(topNames.contains(IvmUtil.ivmAggHiddenColumnName(3, "MIN")));
+        Assertions.assertTrue(topNames.contains(transientDeltaColumnName(3, "DELMIN")));
+        Assertions.assertTrue(topNames.contains(IvmUtil.ivmAggHiddenColumnName(4, "MAX")));
+        Assertions.assertTrue(topNames.contains(transientDeltaColumnName(4, "DELMAX")));
     }
 
     @Test
@@ -620,11 +702,11 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     // ---- B3: Assert_true predicate semantics ----
 
     @Test
-    void testAssertTrueGuardPredicateIsCompoundOrExpression() {
-        AggRewriteResult result = rewriteAgg(buildMinAgg(buildScan()));
+    void testTopKGuardNegatesExhaustedCondition() {
+        AggRewriteResult result = rewriteAggWithTopK(buildMinAgg(buildScan()), 8);
 
-        // Find the boundary guard AssertTrue — the one whose condition is an Or expression.
-        // (assertNonNegative also uses AssertTrue but with GreaterThanEqual; skip those)
+        // The top-K boundary guard is assert_true(NOT(size(values) == 0 AND n' > 0)).
+        // assertNonNegative also uses AssertTrue but with GreaterThanEqual; skip those.
         List<AssertTrue> allAssertTrue = new ArrayList<>();
         for (NamedExpression expr : getApplyProject(result).getProjects()) {
             collectAssertTrue(expr, allAssertTrue);
@@ -633,23 +715,58 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
 
         AssertTrue boundaryGuard = null;
         for (AssertTrue at : allAssertTrue) {
-            if (at.child(0) instanceof Or) {
+            if (at.child(0) instanceof Not) {
                 boundaryGuard = at;
                 break;
             }
         }
         Assertions.assertNotNull(boundaryGuard,
-                "Should find a boundary guard AssertTrue with Or condition. Found "
+                "Should find a boundary guard AssertTrue negating the exhausted condition. Found "
                 + allAssertTrue.size() + " AssertTrue(s) with conditions: "
                 + allAssertTrue.stream().map(at -> at.child(0).getClass().getSimpleName())
                         .collect(Collectors.joining(", "))
                 + ". Projects: " + getApplyProject(result).getProjects().stream()
                         .map(e -> e.getName()).collect(Collectors.joining(", ")));
 
-        // Guard should be: OR(IS_NULL(deltaDel), OR(IS_NULL(old), deltaDel > old))
         Expression guardCondition = boundaryGuard.child(0);
-        Assertions.assertInstanceOf(Or.class, guardCondition,
-                "Guard predicate should be a compound Or expression");
+        Assertions.assertInstanceOf(Not.class, guardCondition,
+                "Guard predicate should negate the exhausted condition");
+        Expression exhausted = ((Not) guardCondition).child();
+        Assertions.assertInstanceOf(And.class, exhausted,
+                "Exhausted should require both an empty values list and surviving rows");
+        Expression emptyValues = exhausted.child(0);
+        Assertions.assertInstanceOf(EqualTo.class, emptyValues,
+                "Exhausted must compare the list size with zero");
+        Assertions.assertInstanceOf(Cardinality.class, emptyValues.child(0),
+                "The list size comes from cardinality(values)");
+        Assertions.assertInstanceOf(GreaterThan.class, exhausted.child(1),
+                "Exhausted must also require n' > 0");
+        assertGuardMessage(boundaryGuard);
+    }
+
+    @Test
+    void testExtremeOnlyGuardRejectsRetractions() {
+        AggRewriteResult result = rewriteAggWithTopK(buildMinAgg(buildScan()), 0);
+
+        // K = 0 relies on the append-only premise: a non-empty delete-side array means a value was
+        // retracted, which the extreme-only merge cannot handle.
+        List<AssertTrue> allAssertTrue = new ArrayList<>();
+        for (NamedExpression expr : getApplyProject(result).getProjects()) {
+            collectAssertTrue(expr, allAssertTrue);
+        }
+        AssertTrue boundaryGuard = allAssertTrue.stream()
+                .filter(at -> at.child(0) instanceof EqualTo
+                        && at.child(0).child(0) instanceof Cardinality)
+                .findFirst()
+                .orElse(null);
+        Assertions.assertNotNull(boundaryGuard,
+                "Extreme-only guard should be assert_true(cardinality(delete-side array) = 0)");
+        Assertions.assertInstanceOf(EqualTo.class, boundaryGuard.child(0));
+        Assertions.assertInstanceOf(Cardinality.class, boundaryGuard.child(0).child(0));
+        assertGuardMessage(boundaryGuard);
+    }
+
+    private void assertGuardMessage(AssertTrue boundaryGuard) {
         // The second child of AssertTrue should be the error message (StringLiteral)
         Assertions.assertInstanceOf(
                 StringLiteral.class,
@@ -840,6 +957,654 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    @Test
+    void testResolveAffectedMvPartitionIdsPrunesAndGuardsEdgeCases() throws Exception {
+        LogicalOlapScan factScan = buildScanForTableWithTwoPartitions(1401L, "fact_pct");
+        OlapTable factTable = (OlapTable) factScan.getTable();
+        addTestPartition(factTable, "p3", 140103L);
+        LogicalOlapScan dimScan = buildScanForTable(1402L, "dim_non_pct");
+        OlapTable dimTable = (OlapTable) dimScan.getTable();
+
+        MTMV mtmv = buildMtmvFromPlan(factScan.getOutput());
+        addTestPartition(mtmv, "mv_p1", 240101L);
+        addTestPartition(mtmv, "mv_p2", 240102L);
+        addTestPartition(mtmv, "mv_p3", 240103L);
+        long mvP1 = mtmv.getPartition("mv_p1").getId();
+        long mvP2 = mtmv.getPartition("mv_p2").getId();
+        long mvP3 = mtmv.getPartition("mv_p3").getId();
+        long factP1 = factTable.getPartition("p1").getId();
+        long factP2 = factTable.getPartition("p2").getId();
+        long factP3 = factTable.getPartition("p3").getId();
+
+        MTMVPartitionInfo followInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE);
+        followInfo.setPctInfos(ImmutableList.of(new BaseColInfo("id", new BaseTableInfo(factTable))));
+        mtmv.setMvPartitionInfo(followInfo);
+
+        Map<String, Map<MTMVRelatedTableIf, Set<String>>> mappings = new HashMap<>();
+        mappings.put("mv_p1", ImmutableMap.of(factTable, ImmutableSet.of("p1")));
+        mappings.put("mv_p2", ImmutableMap.of(factTable, ImmutableSet.of("p2")));
+        mappings.put("mv_p3", ImmutableMap.of(factTable, ImmutableSet.of("p3")));
+
+        // 1. Only p2 changed on PCT table -> prune MV scan to [mv_p2].
+        Optional<List<Long>> pruned = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertEquals(Optional.of(ImmutableList.of(mvP2)), pruned);
+
+        // 2. Isolate partition-type check: changing only partitionType to SELF_MANAGE disables pruning.
+        followInfo.setPartitionType(MTMVPartitionType.SELF_MANAGE);
+        Optional<List<Long>> selfManage = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertFalse(selfManage.isPresent());
+        followInfo.setPartitionType(MTMVPartitionType.FOLLOW_BASE_TABLE);
+
+        // 3. Non-PCT dim table also changed -> cannot prune statically.
+        long dimP1 = dimTable.getPartition("p1").getId();
+        Optional<List<Long>> withDimDelta = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2), dimTable, ImmutableSet.of(dimP1)), mappings);
+        Assertions.assertFalse(withDimDelta.isPresent());
+
+        // 4. All 3 partitions changed -> no pruning benefit, returns empty.
+        Optional<List<Long>> allChanged = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP1, factP2, factP3)), mappings);
+        Assertions.assertFalse(allChanged.isPresent());
+        Assertions.assertTrue(mvP1 > 0 && mvP3 > 0);
+
+        // 5. Unmapped / unsynced base partition -> conservatively skip pruning (both alone and
+        // when combined with a mapped partition factP2 so coverage check is exercised).
+        addTestPartition(factTable, "p4_unsynced", 140104L);
+        Optional<List<Long>> unsynced = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(140104L)), mappings);
+        Assertions.assertFalse(unsynced.isPresent());
+        Optional<List<Long>> partiallyMapped = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2, 140104L)), mappings);
+        Assertions.assertFalse(partiallyMapped.isPresent());
+
+        // 6. Default LIST catch-all partition -> conservatively skip pruning.
+        ListPartitionInfo listPartInfo = new ListPartitionInfo(
+                ImmutableList.of(factTable.getBaseSchema().get(0)));
+        ListPartitionItem defaultItem = new ListPartitionItem(
+                ImmutableList.of(PartitionKey.createInfinityPartitionKey(
+                        ImmutableList.of(factTable.getBaseSchema().get(0)), true)));
+        defaultItem.setDefaultPartition(true);
+        listPartInfo.setItem(factP2, false, defaultItem);
+        factTable.setPartitionInfo(listPartInfo);
+        Optional<List<Long>> defaultListPart = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertFalse(defaultListPart.isPresent());
+    }
+
+    @Test
+    void testDeltaRewriteStateTracksPendingPartitionsAndSelfJoin() {
+        LogicalOlapScan scan = buildScanForTableWithTwoPartitions(1411L, "state_two_parts");
+        OlapTable table = (OlapTable) scan.getTable();
+        MTMV mtmv = buildMtmvFromPlan(scan.getOutput());
+        OlapTableStream stream = getRegisteredStream(table, mtmv.getId());
+        // Advance only p2 to current TSO so only p1 has pending delta.
+        long p1Id = table.getPartition("p1").getId();
+        long p2Id = table.getPartition("p2").getId();
+        long p2Tso = table.getPartition("p2").getTso();
+        Map<Long, OlapTableStreamUpdate.PartitionUpdate> updates = new HashMap<>();
+        updates.put(p2Id, new OlapTableStreamUpdate.PartitionUpdate(
+                null, OlapTableStream.PartitionStreamState.initial().atOffset(p2Tso)));
+        stream.unprotectedUpdateStreamUpdate(
+                new OlapTableStreamUpdate(updates), System.currentTimeMillis());
+
+        ConnectContext connectContext = newConnectContext();
+        IvmIncrRefreshContext refreshCtx = new IvmIncrRefreshContext(mtmv, connectContext, null, false);
+        IvmDeltaRewriteState singleState = IvmDeltaRewriteState.forUniqueKeys(
+                scan, refreshCtx, 1L, Collections.emptyMap());
+        Assertions.assertFalse(singleState.hasDuplicateBaseTable());
+        Optional<LogicalOlapTableStreamScan> deltaScanOpt = singleState.createDeltaScan(scan);
+        Assertions.assertTrue(deltaScanOpt.isPresent());
+        Assertions.assertEquals(ImmutableSet.of(p1Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(deltaScanOpt.get()).get(table));
+
+        // Cloud pinned read state: if p2 also received a concurrent commit in the pinned snapshot,
+        // collectDeltaPartitionsFromPlan must include both p1 and p2 from the same pinned snapshot.
+        OlapTableStreamWrapper wrapper = deltaScanOpt.get().getTable();
+        TableStreamPartitionReadStatePB p1CloudState = TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(p1Id)
+                .setVisibleVersion(2L)
+                .setEndTso(100L)
+                .setOffsetState(TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(50L)
+                .build();
+        TableStreamPartitionReadStatePB p2CloudState = TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(p2Id)
+                .setVisibleVersion(2L)
+                .setEndTso(200L)
+                .setOffsetState(TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(100L)
+                .build();
+        wrapper.installCloudReadStates(ImmutableMap.of(p1Id, p1CloudState, p2Id, p2CloudState));
+        Assertions.assertEquals(ImmutableSet.of(p1Id, p2Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(deltaScanOpt.get()).get(table));
+
+        // Cloud initial snapshot pending with equal offset and end TSOs: only the pending
+        // initial-snapshot partition must be collected; the consumed partition with equal TSOs is skipped.
+        IvmDeltaRewriteState freshState = IvmDeltaRewriteState.forUniqueKeys(
+                scan, refreshCtx, 2L, Collections.emptyMap());
+        Optional<LogicalOlapTableStreamScan> freshDeltaScanOpt = freshState.createDeltaScan(scan);
+        Assertions.assertTrue(freshDeltaScanOpt.isPresent());
+        OlapTableStreamWrapper freshWrapper = freshDeltaScanOpt.get().getTable();
+        TableStreamPartitionReadStatePB p1InitialPending = TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(p1Id)
+                .setVisibleVersion(2L)
+                .setEndTso(100L)
+                .setOffsetState(TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING)
+                .setOffsetTso(100L)
+                .build();
+        TableStreamPartitionReadStatePB p2ConsumedEqualTso = TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(p2Id)
+                .setVisibleVersion(2L)
+                .setEndTso(100L)
+                .setOffsetState(TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(100L)
+                .build();
+        freshWrapper.installCloudReadStates(ImmutableMap.of(p1Id, p1InitialPending, p2Id, p2ConsumedEqualTso));
+        Assertions.assertEquals(ImmutableSet.of(p1Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(freshDeltaScanOpt.get()).get(table));
+
+        // Cloud partition with TABLE_STREAM_OFFSET_UNKNOWN and no offsetTso (e.g. newly added partition
+        // with no stored offset record): only the no-offset populated partition must be collected.
+        IvmDeltaRewriteState noOffsetState = IvmDeltaRewriteState.forUniqueKeys(
+                scan, refreshCtx, 3L, Collections.emptyMap());
+        Optional<LogicalOlapTableStreamScan> noOffsetDeltaScanOpt = noOffsetState.createDeltaScan(scan);
+        Assertions.assertTrue(noOffsetDeltaScanOpt.isPresent());
+        OlapTableStreamWrapper noOffsetWrapper = noOffsetDeltaScanOpt.get().getTable();
+        TableStreamPartitionReadStatePB p1UnknownNoOffset = TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(p1Id)
+                .setVisibleVersion(2L)
+                .setEndTso(100L)
+                .setOffsetState(TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                .build();
+        noOffsetWrapper.installCloudReadStates(ImmutableMap.of(p1Id, p1UnknownNoOffset, p2Id, p2ConsumedEqualTso));
+        Assertions.assertEquals(ImmutableSet.of(p1Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(noOffsetDeltaScanOpt.get()).get(table));
+
+        // Self-join on the same base table must mark hasDuplicateBaseTable = true.
+        LogicalOlapScan scanCopy = new LogicalOlapScan(
+                PlanConstructor.getNextRelationId(), table, ImmutableList.of("test_db"));
+        LogicalJoin<?, ?> selfJoin = new LogicalJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(scan.getOutput().get(0), scanCopy.getOutput().get(0))),
+                scan, scanCopy, JoinReorderContext.EMPTY);
+        IvmDeltaRewriteState selfJoinState = IvmDeltaRewriteState.forUniqueKeys(
+                selfJoin, refreshCtx, 1L, Collections.emptyMap());
+        Assertions.assertTrue(selfJoinState.hasDuplicateBaseTable());
+    }
+
+    @Test
+    void testCollectDeltaPartitionsFollowsNestedCteProducersAndGuardsMissingProducer() {
+        LogicalOlapScan factScan = buildScanForTableWithTwoPartitions(1431L, "cte_fact_pct");
+        OlapTable factTable = (OlapTable) factScan.getTable();
+        LogicalOlapScan dimScan = buildScanForTableWithTwoPartitions(1432L, "cte_dim_non_pct");
+        OlapTable dimTable = (OlapTable) dimScan.getTable();
+        long factP1 = factTable.getPartition("p1").getId();
+        long factP2 = factTable.getPartition("p2").getId();
+        long dimP1 = dimTable.getPartition("p1").getId();
+        long dimP2 = dimTable.getPartition("p2").getId();
+
+        MTMV mtmv = buildMtmvFromPlan(factScan.getOutput());
+        // Mark fact.p2 and dim.p1 consumed so only fact.p1 and dim.p2 have pending deltas.
+        OlapTableStream factStream = getRegisteredStream(factTable, mtmv.getId());
+        Map<Long, OlapTableStreamUpdate.PartitionUpdate> factUpdates = new HashMap<>();
+        factUpdates.put(factP2, new OlapTableStreamUpdate.PartitionUpdate(null,
+                OlapTableStream.PartitionStreamState.initial().atOffset(factTable.getPartition("p2").getTso())));
+        factStream.unprotectedUpdateStreamUpdate(
+                new OlapTableStreamUpdate(factUpdates), System.currentTimeMillis());
+
+        OlapTableStream dimStream = getRegisteredStream(dimTable, mtmv.getId());
+        Map<Long, OlapTableStreamUpdate.PartitionUpdate> dimUpdates = new HashMap<>();
+        dimUpdates.put(dimP1, new OlapTableStreamUpdate.PartitionUpdate(null,
+                OlapTableStream.PartitionStreamState.initial().atOffset(dimTable.getPartition("p1").getTso())));
+        dimStream.unprotectedUpdateStreamUpdate(
+                new OlapTableStreamUpdate(dimUpdates), System.currentTimeMillis());
+
+        ConnectContext connectContext = newConnectContext();
+        IvmIncrRefreshContext refreshCtx = new IvmIncrRefreshContext(mtmv, connectContext, null, false);
+        LogicalJoin<?, ?> joinInput = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(factScan.getOutput().get(0), dimScan.getOutput().get(0))),
+                factScan, dimScan, JoinReorderContext.EMPTY);
+        IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(
+                joinInput, refreshCtx, 1L, Collections.emptyMap());
+
+        LogicalOlapTableStreamScan factDelta = rewriteState.createDeltaScan(factScan).orElseThrow(AssertionError::new);
+        LogicalOlapTableStreamScan dimDelta = rewriteState.createDeltaScan(dimScan).orElseThrow(AssertionError::new);
+
+        // Build nested CTE producers: producerA wraps dimDelta; producerB consumes producerA.
+        LogicalCTEProducer<Plan> producerA = rewriteState.registerCteProducer(dimDelta, null);
+        LogicalCTEConsumer consumerA = new LogicalCTEConsumer(
+                PlanConstructor.getNextRelationId(), producerA.getCteId(), "cte_a", producerA);
+        LogicalCTEProducer<Plan> producerB = rewriteState.registerCteProducer(consumerA, null);
+        LogicalCTEConsumer consumerB = new LogicalCTEConsumer(
+                PlanConstructor.getNextRelationId(), producerB.getCteId(), "cte_b", producerB);
+
+        // Delta subtree contains inline factDelta joined with consumerB (whose underlying dimDelta
+        // lives in nested producerA anchored outside the join).
+        LogicalJoin<?, ?> deltaWithCte = new LogicalJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(factDelta.getOutput().get(0), consumerB.getOutput().get(0))),
+                factDelta, consumerB, JoinReorderContext.EMPTY);
+
+        Optional<Map<OlapTable, Set<Long>>> collected = IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(
+                deltaWithCte, rewriteState.cteProducersById());
+        Assertions.assertTrue(collected.isPresent());
+        Assertions.assertEquals(ImmutableSet.of(factP1), collected.get().get(factTable));
+        Assertions.assertEquals(ImmutableSet.of(dimP2), collected.get().get(dimTable));
+
+        // If a consumer references a missing producer, collection must fail closed (return empty)
+        // so static MV partition pruning is skipped instead of dropping that table's delta.
+        Optional<Map<OlapTable, Set<Long>>> missingProducer = IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(
+                deltaWithCte, Collections.emptyMap());
+        Assertions.assertFalse(missingProducer.isPresent());
+    }
+
+    @Test
+    void testHasVerifiedMvPartitionKeyRejectsSwappedColumnListAlias() {
+        // Base table has columns (id, val). MV records PCT on base column "id" and PARTITION BY(id),
+        // but an explicit MV column list swapped the outputs to SELECT val AS id, id AS src_id, COUNT(*) AS cnt.
+        LogicalOlapScan scan = buildScanForTableWithTwoPartitions(1421L, "t_swap");
+        OlapTable table = (OlapTable) scan.getTable();
+        Slot idSlot = scan.getOutput().get(0);
+        Slot valSlot = scan.getOutput().get(1);
+
+        Alias swappedPartitionKey = new Alias(valSlot, "id");
+        Alias renamedBasePartitionKey = new Alias(idSlot, "src_id");
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> swappedAgg = new LogicalAggregate<>(
+                ImmutableList.of(valSlot, idSlot),
+                ImmutableList.of(swappedPartitionKey, renamedBasePartitionKey, countAlias),
+                true, Optional.empty(), scan);
+
+        MTMV mtmv = buildMtmvFromPlan(swappedAgg.getOutput());
+        MTMVPartitionInfo followInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "id");
+        followInfo.setPctInfos(ImmutableList.of(new BaseColInfo("id", new BaseTableInfo(table))));
+        mtmv.setMvPartitionInfo(followInfo);
+
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(swappedAgg, mtmv),
+                "MV partition key aliased from non-PCT column val must not pass verification");
+
+        // Direct mapping (id -> id) must pass verification.
+        LogicalAggregate<LogicalOlapScan> directAgg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot, valSlot),
+                ImmutableList.of(idSlot, valSlot, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), scan);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(directAgg, mtmv),
+                "MV partition key directly tracing to PCT column id must pass verification");
+
+        // Outer LogicalProject path (production shape produced by explicit MV column list):
+        // direct-slot projection passes; non-PCT alias and computed expression both fail.
+        Slot aggIdSlot = directAgg.getOutput().get(0);
+        Slot aggValSlot = directAgg.getOutput().get(1);
+        Slot aggCntSlot = directAgg.getOutput().get(2);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> directProject = new LogicalProject<>(
+                ImmutableList.of(aggIdSlot, aggValSlot, aggCntSlot), directAgg);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(directProject, mtmv),
+                "outer LogicalProject forwarding PCT slot directly must pass verification");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> swappedOuterProject = new LogicalProject<>(
+                ImmutableList.of(new Alias(aggValSlot, "id"), new Alias(aggIdSlot, "src_id"), aggCntSlot),
+                directAgg);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(swappedOuterProject, mtmv),
+                "outer LogicalProject aliasing non-PCT slot as partition col must fail verification");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> exprOuterProject = new LogicalProject<>(
+                ImmutableList.of(new Alias(new Add(aggIdSlot, new IntegerLiteral(1)), "id"), aggCntSlot),
+                directAgg);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(exprOuterProject, mtmv),
+                "outer LogicalProject computing expression on PCT slot must fail verification");
+
+        // Renamed MV partition column (id AS mv_k, PARTITION BY mv_k) tracing to PCT column id must also pass.
+        MTMVPartitionInfo renamedInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "mv_k");
+        renamedInfo.setPctInfos(ImmutableList.of(new BaseColInfo("id", new BaseTableInfo(table))));
+        mtmv.setMvPartitionInfo(renamedInfo);
+        LogicalAggregate<LogicalOlapScan> renamedAgg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot, valSlot),
+                ImmutableList.of(new Alias(idSlot, "mv_k"), valSlot, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), scan);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(renamedAgg, mtmv),
+                "MV partition key renamed via alias from PCT column id must pass verification");
+
+        // Multi-arm UNION ALL: both arms tracing to recorded PCT columns must pass; changing only
+        // the second arm's effective partition output to a non-PCT column must fail verification.
+        LogicalOlapScan scanA = buildScanForTableWithTwoPartitions(1422L, "t_union_a");
+        LogicalOlapScan scanB = buildScanForTableWithTwoPartitions(1423L, "t_union_b");
+        OlapTable tableA = (OlapTable) scanA.getTable();
+        OlapTable tableB = (OlapTable) scanB.getTable();
+        SlotReference aId = (SlotReference) scanA.getOutput().get(0);
+        SlotReference bId = (SlotReference) scanB.getOutput().get(0);
+        SlotReference bVal = (SlotReference) scanB.getOutput().get(1);
+
+        SlotReference unionKeyOk = aId.withName("id");
+        LogicalUnion validUnion = new LogicalUnion(Qualifier.ALL,
+                ImmutableList.of(unionKeyOk),
+                ImmutableList.of(ImmutableList.of(aId), ImmutableList.of(bId)),
+                ImmutableList.of(), false,
+                ImmutableList.of(scanA, scanB));
+        LogicalAggregate<LogicalUnion> validUnionAgg = new LogicalAggregate<>(
+                ImmutableList.of(unionKeyOk),
+                ImmutableList.of(unionKeyOk, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), validUnion);
+
+        MTMV unionMtmv = buildMtmvFromPlan(validUnionAgg.getOutput());
+        MTMVPartitionInfo unionPctInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "id");
+        unionPctInfo.setPctInfos(ImmutableList.of(
+                new BaseColInfo("id", new BaseTableInfo(tableA)),
+                new BaseColInfo("id", new BaseTableInfo(tableB))));
+        unionMtmv.setMvPartitionInfo(unionPctInfo);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(validUnionAgg, unionMtmv),
+                "UNION ALL with all arms tracing to recorded PCT columns must pass verification");
+
+        SlotReference unionKeyBad = aId.withName("id");
+        LogicalUnion mismatchedSecondArmUnion = new LogicalUnion(Qualifier.ALL,
+                ImmutableList.of(unionKeyBad),
+                ImmutableList.of(ImmutableList.of(aId), ImmutableList.of(bVal)),
+                ImmutableList.of(), false,
+                ImmutableList.of(scanA, scanB));
+        LogicalAggregate<LogicalUnion> mismatchedUnionAgg = new LogicalAggregate<>(
+                ImmutableList.of(unionKeyBad),
+                ImmutableList.of(unionKeyBad, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), mismatchedSecondArmUnion);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(mismatchedUnionAgg, unionMtmv),
+                "UNION ALL with second arm projecting non-PCT column must fail verification");
+
+        // Table-identity check: same column name "id" from an unregistered table B must fail both
+        // in a single-scan plan and in a UNION ALL whose pctInfos only registers table A.
+        MTMV tableAOnlyMtmv = buildMtmvFromPlan(validUnionAgg.getOutput());
+        MTMVPartitionInfo tableAOnlyPctInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE, "id");
+        tableAOnlyPctInfo.setPctInfos(ImmutableList.of(new BaseColInfo("id", new BaseTableInfo(tableA))));
+        tableAOnlyMtmv.setMvPartitionInfo(tableAOnlyPctInfo);
+        LogicalAggregate<LogicalOlapScan> tableBAgg = new LogicalAggregate<>(
+                ImmutableList.of(bId),
+                ImmutableList.of(bId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), scanB);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(tableBAgg, tableAOnlyMtmv),
+                "same column name id from unregistered table B must fail verification");
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(validUnionAgg, tableAOnlyMtmv),
+                "UNION ALL with second arm from unregistered table B must fail verification");
+
+        // LogicalJoin side selection: verify left and right PCT slots pass, while non-PCT column
+        // or unregistered table on the selected side fails.
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> abJoin = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(aId, bId)),
+                scanA, scanB, JoinReorderContext.EMPTY);
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> leftKeyJoinAgg = new LogicalAggregate<>(
+                ImmutableList.of(aId),
+                ImmutableList.of(aId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), abJoin);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(leftKeyJoinAgg, unionMtmv),
+                "join selecting left PCT slot must pass verification");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> rightKeyJoinAgg = new LogicalAggregate<>(
+                ImmutableList.of(bId),
+                ImmutableList.of(bId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), abJoin);
+        Assertions.assertTrue(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(rightKeyJoinAgg, unionMtmv),
+                "join selecting right PCT slot must pass verification");
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(rightKeyJoinAgg, tableAOnlyMtmv),
+                "join selecting right slot from unregistered table B must fail verification");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> nonPctJoinAgg = new LogicalAggregate<>(
+                ImmutableList.of(bVal),
+                ImmutableList.of(new Alias(bVal, "id"), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), abJoin);
+        Assertions.assertFalse(IvmAggDeltaHandler.hasVerifiedMvPartitionKey(nonPctJoinAgg, unionMtmv),
+                "join selecting non-PCT column aliased as partition col must fail verification");
+    }
+
+    @Test
+    void testArrayAggDeltaPacksElementAsNullableStructField() {
+        // Non-key NOT NULL column (nn) becomes nullable=true on incremental stream scan, while key
+        // NOT NULL column (id) stays nullable=false. The packed struct(dml_factor, elem) field of
+        // both targets must be nullable regardless of the input nullability, so the ArrayFilter
+        // above the delta aggregate keeps the same struct type after AdjustNullable.
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("nn", Type.INT, false, AggregateType.NONE, false, null, ""));
+        OlapTable table = new OlapTable(50L, "t_arr_nn", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5001L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 50010L, 50010L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot idKeySlot = scan.getOutput().get(0);
+        Slot nonKeySlot = scan.getOutput().get(1);
+        Assertions.assertFalse(idKeySlot.nullable());
+        Assertions.assertFalse(nonKeySlot.nullable());
+
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idKeySlot),
+                ImmutableList.of(
+                        idKeySlot,
+                        new Alias(new ArrayAgg(nonKeySlot), "arr_non_key"),
+                        new Alias(new ArrayAgg(idKeySlot), "arr_key")),
+                true, Optional.empty(), scan);
+
+        AggRewriteResult result = rewriteAgg(agg);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+
+        List<ArrayFilter> filters = new ArrayList<>();
+        for (NamedExpression proj : deltaTop.getProjects()) {
+            proj.foreach(expr -> {
+                if (expr instanceof ArrayFilter) {
+                    filters.add((ArrayFilter) expr);
+                }
+            });
+        }
+        // Two targets (arr_non_key, arr_key) * two polarity sides (insert, delete) = 4 ArrayFilters.
+        Assertions.assertEquals(4, filters.size());
+        for (ArrayFilter filter : filters) {
+            StructType pairStruct = (StructType) ((ArrayType) filter.getDataType()).getItemType();
+            Assertions.assertFalse(pairStruct.getField("col1").isNullable());
+            Assertions.assertTrue(pairStruct.getField("col2").isNullable(),
+                    "packed element field must be nullable independent of the input nullability");
+            // The filtered pairs argument and the return type must agree on the struct type.
+            Assertions.assertEquals(filter.getDataType(), filter.child(0).getDataType());
+        }
+    }
+
+    private void markMvKeyColumns(MTMV mtmv, String... keyColNames) {
+        Set<String> keySet = new HashSet<>(Arrays.asList(keyColNames));
+        for (Column col : mtmv.getBaseSchema(true)) {
+            if (keySet.contains(col.getName())) {
+                col.setIsKey(true);
+            }
+        }
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(Plan plan, List<Slot> identityKeys, String... mvKeyCols) {
+        return rewriteAggPlanWithMvKeys(newConnectContext(), plan, identityKeys, mvKeyCols);
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(ConnectContext connectContext, Plan plan,
+            List<Slot> identityKeys, String... mvKeyCols) {
+        JobContext jobContext = newJobContextForRoot(plan, connectContext);
+        Plan normalizedPlan = new IvmNormalizeUniqKeysMTMV().normalize(plan, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedPlan);
+        PlanBundle bundle = new PlanBundle(connectContext, normalizedPlan, rewriteResult);
+        if (identityKeys != null) {
+            bundle.rewriteResult.setIdentityKeySlots(identityKeys);
+        }
+        MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
+        markMvKeyColumns(mtmv, mvKeyCols);
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        Assertions.assertNotNull(rewritten);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> sink = getSink(command);
+        return new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+    }
+
+    @Test
+    void testApplyJoinAddsVisibleMvKeyConjunctsWithoutFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        LogicalAggregate<LogicalOlapScan> agg = buildGroupedAgg(scan);
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, null, "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
+                "expected visible MV key conjunct plus row_id conjunct, got: " + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().stream()
+                .anyMatch(c -> c instanceof EqualTo
+                        && c.toSql().contains("id")
+                        && !c.toSql().contains(Column.IVM_ROW_ID_COL)),
+                "non-nullable visible MV key should use EqualTo to allow runtime-filter pushdown: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().stream()
+                .anyMatch(c -> c instanceof NullSafeEqual && c.toSql().contains(Column.IVM_ROW_ID_COL)));
+    }
+
+    @Test
+    void testApplyJoinDeduplicatesVisibleMvKeyWithFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        LogicalAggregate<LogicalOlapScan> agg = buildGroupedAgg(scan);
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, ImmutableList.of(idSlot), "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
+                "visible MV key already covered by identityKeys must not duplicate conjuncts: "
+                        + join.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testApplyJoinMapsAliasedSameNamedGroupKeysBySlotIdentity() {
+        LogicalOlapScan leftScan = buildScanForTable(1L, "l");
+        LogicalOlapScan rightScan = buildScanForTable(2L, "r");
+        Slot leftId = leftScan.getOutput().get(0);
+        Slot leftName = leftScan.getOutput().get(1);
+        Slot rightId = rightScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
+        // Join on name rather than id so left_id and right_id can hold distinct values.
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> joinInput = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftName, rightName)),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId, rightId),
+                ImmutableList.of(leftId, rightId, countAlias),
+                true, Optional.empty(), joinInput);
+        LogicalProject<LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>>> topProject =
+                new LogicalProject<>(ImmutableList.of(
+                        new Alias(leftId, "left_id"),
+                        new Alias(rightId, "right_id"),
+                        countAlias.toSlot()), agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "left_id", "right_id");
+        LogicalJoin<?, ?> join = getJoin(result);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+        Slot deltaLeftId = deltaTop.getOutput().get(1);
+        Slot deltaRightId = deltaTop.getOutput().get(2);
+
+        Map<String, ExprId> mvToDeltaKey = new HashMap<>();
+        for (Expression conjunct : join.getHashJoinConjuncts()) {
+            if (conjunct.toSql().contains(Column.IVM_ROW_ID_COL)) {
+                continue;
+            }
+            Assertions.assertTrue(conjunct instanceof EqualTo || conjunct instanceof NullSafeEqual,
+                    "unexpected apply join conjunct: " + conjunct);
+            Slot leftSlot = (Slot) conjunct.child(0);
+            Slot rightSlot = (Slot) conjunct.child(1);
+            mvToDeltaKey.put(leftSlot.getName(), rightSlot.getExprId());
+        }
+        Assertions.assertEquals(2, mvToDeltaKey.size(),
+                "expected aliased visible MV keys to produce distinct conjuncts: " + mvToDeltaKey);
+        Assertions.assertEquals(deltaLeftId.getExprId(), mvToDeltaKey.get("left_id"));
+        Assertions.assertEquals(deltaRightId.getExprId(), mvToDeltaKey.get("right_id"));
+    }
+
+    @Test
+    void testApplyJoinSkipsTransformedGroupKeyExpression() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // Project transforms id -> id + 1 while keeping column name "id".
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), "id"),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed MV key must not be joined against raw delta group key: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinDoesNotConflateUnicodeCaseFoldedColumnNames() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // U+0069 U+0307 (2 chars) and U+0130 (1 char) both map to the same string under
+        // toLowerCase(Locale.ROOT), but are distinct column names under equalsIgnoreCase().
+        // The transformed key must not pick up the direct alias of the other Unicode name.
+        String dottedLowerI = new String(new char[] {'i', 0x0307});
+        String dottedUpperI = String.valueOf((char) 0x0130);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), dottedLowerI),
+                        new Alias(idSlot, dottedUpperI),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, dottedLowerI);
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed key must not match distinct Unicode column under toLowerCase: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinSkipsVarcharKeyWhenInsertStrictDisabled() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias vcAlias = new Alias(new Cast(nameSlot, VarcharType.createVarcharType(16)), "vc");
+        LogicalProject<LogicalOlapScan> inputProject = new LogicalProject<>(ImmutableList.of(vcAlias), scan);
+        Slot vcSlot = vcAlias.toSlot();
+        Assertions.assertTrue(vcSlot.getDataType().isVarcharType());
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(vcSlot),
+                ImmutableList.of(vcSlot, countAlias),
+                true, Optional.empty(), inputProject);
+
+        ConnectContext strictCtx = newConnectContext();
+        strictCtx.getSessionVariable().setEnableInsertStrict(true);
+        LogicalJoin<?, ?> strictJoin = getJoin(rewriteAggPlanWithMvKeys(strictCtx, agg, null, "vc"));
+        Assertions.assertEquals(2, strictJoin.getHashJoinConjuncts().size(),
+                "strict mode should keep VARCHAR visible MV key conjunct: " + strictJoin.getHashJoinConjuncts());
+
+        ConnectContext nonStrictCtx = newConnectContext();
+        nonStrictCtx.getSessionVariable().setEnableInsertStrict(false);
+        LogicalJoin<?, ?> nonStrictJoin = getJoin(rewriteAggPlanWithMvKeys(nonStrictCtx, agg, null, "vc"));
+        Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
+                "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
+        Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
     }
 
     private static final class AggRewriteResult {

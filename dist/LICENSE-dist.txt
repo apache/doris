@@ -557,6 +557,8 @@ The Apache Software License, Version 2.0
         - org.apache.ant:ant:1.9.1 (http://ant.apache.org/)
     * Apache Ant Launcher:
         - org.apache.ant:ant-launcher:1.9.1 (http://ant.apache.org/)
+    * Apache Avro C++ (static library):
+        - Apache Avro C++ 1.12.1 (https://avro.apache.org)
     * Apache Avro:
         - org.apache.avro:avro:1.10.1 (https://avro.apache.org)
         - org.apache.avro:avro:1.7.4 (http://avro.apache.org)
@@ -1206,7 +1208,7 @@ The Apache Software License, Version 2.0
     * je:
         - com.sleepycat:je:18.3.12 (no url defined)
     * arthas-packaging:
-        - com.taobao.arthas:arthas-packaging:4.0.5 (https://github.com/alibaba/arthas)
+        - com.taobao.arthas:arthas-packaging:4.3.6 (https://github.com/alibaba/arthas)
     ### The following components use multiple licenses and we choose APLv2
     * JAX-RS provider for JSON content type:
         - org.codehaus.jackson:jackson-jaxrs:1.8.3 (http://jackson.codehaus.org)
@@ -1438,6 +1440,7 @@ This projects includes binary packages with the following licenses (BE part):
 ====================================================================================
 
 The Apache Software License, Version 2.0
+    * openssl: 3.5.10
     * thrift: 0.13
     * flatbuffers: 2.0.0
     * brpc: 1.1.0
@@ -1479,7 +1482,6 @@ LGPL -- licenes/LICENSE-LGPL.txt
 
 Other dependencies:
     * libevent: 2.1.12 -- licenses/LICENSE-libevent.txt
-    * openssl: 1.1.1s -- licenses/LICENSE-openssl.txt
     * gflag: 2.2.2 -- licenses/LICENSE-gflag.txt
     * glog: 0.4.0 -- licenses/LICENSE-glog.txt
     * gtest: 1.11.0 -- licenses/LICENSE-gtest.txt
@@ -1515,6 +1517,8 @@ Other dependencies:
     * pugixml 1.15 -- licenses/LICENSE-pugixml.txt
     * darts-clone (double-array trie, compiled into the kuromoji dictionary) -- licenses/LICENSE-darts-clone.txt
     * mecab-ipadic (IPADIC) 2.7.0-20250920 (Japanese dictionary data shipped under be/dict/kuromoji) -- licenses/LICENSE-ipadic.txt
+    * cppjieba (Chinese word segmentation, ported into the chinese parser) -- licenses/LICENSE-cppjieba.txt
+    * limonp (helpers of cppjieba, ported with it) -- licenses/LICENSE-limonp.txt
 
     * MongoDB C Driver (libmongoc/libbson): 2.5.8 -- Apache License 2.0; bundled notices in licenses/LICENSE-mongo-c-driver.txt
     * MongoDB Java Sync Driver (sync/core/bson/bson-record-codec): 5.14.0 -- Apache License 2.0

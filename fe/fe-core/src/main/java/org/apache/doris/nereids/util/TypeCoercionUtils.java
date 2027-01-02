@@ -20,6 +20,8 @@ package org.apache.doris.nereids.util;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
+import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
@@ -37,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
 import org.apache.doris.nereids.trees.expressions.Mod;
@@ -44,10 +47,12 @@ import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Ceil;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Round;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -65,7 +70,6 @@ import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Result;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeV2Literal;
@@ -76,6 +80,7 @@ import org.apache.doris.nereids.trees.expressions.literal.format.DateTimeChecker
 import org.apache.doris.nereids.trees.expressions.literal.format.FloatChecker;
 import org.apache.doris.nereids.trees.expressions.literal.format.IntegerChecker;
 import org.apache.doris.nereids.trees.expressions.literal.format.TimeChecker;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
@@ -251,8 +256,11 @@ public class TypeCoercionUtils {
      * NS-literal admission is handled separately; CAST legality is checked by CheckCast.
      */
     private static Optional<DataType> implicitCastPrimitive(DataType input, DataType expected) {
-        if (input.equals(expected) || expected instanceof AnyDataType) {
+        if (input.equals(expected)) {
             return Optional.of(input);
+        }
+        if (expected instanceof AnyDataType) {
+            return expected.acceptsType(input) ? Optional.of(input) : Optional.empty();
         }
         if (input instanceof NullType) {
             return Optional.of(expected.defaultConcreteType());
@@ -382,6 +390,15 @@ public class TypeCoercionUtils {
      */
     public static DataType replaceCharacterToString(DataType dataType) {
         return replaceSpecifiedType(dataType, CharacterType.class, StringType.INSTANCE);
+    }
+
+    /** Bind aggregate-state declarations before comparing a cast target with its source. */
+    public static DataType resolveAggStateDeclarations(DataType dataType) {
+        if (!hasSpecifiedType(dataType, DataType::isAggStateType)) {
+            return dataType;
+        }
+        return replaceSpecifiedType(dataType, DataType::isAggStateType,
+                type -> ((AggStateType) type).resolveDeclaration());
     }
 
     public static DataType replaceDecimalV2WithDefault(DataType dataType) {
@@ -606,9 +623,6 @@ public class TypeCoercionUtils {
     public static void checkCanCastTo(DataType input, DataType target) {
         if (canCastTo(input, target)) {
             return;
-        }
-        if (CheckCast.requiresExactAggStateMatch(input, target)) {
-            throw new AnalysisException(CheckCast.exactAggStateMatchError(input, target));
         }
         throw new AnalysisException("can not cast from origin type " + input + " to target type=" + target);
     }
@@ -915,14 +929,33 @@ public class TypeCoercionUtils {
                 }
             }
         }
-        // check
-        boundFunction.checkLegalityBeforeTypeCoercion();
+        // Constant-value checks run when DoPut binds real literals. Function lookup still runs at Prepare.
+        if (!FlightSqlPlaceholder.hasUnboundValue(boundFunction)) {
+            boundFunction.checkLegalityBeforeTypeCoercion();
+        }
         if (boundFunction instanceof CreateMap && boundFunction.arity() == 0) {
             return new MapLiteral();
         }
 
-        // type coercion
-        return implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
+        Expression coerced = implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
+        if ((coerced instanceof Round || coerced instanceof Ceil || coerced instanceof Floor)
+                && coerced.arity() == 2 && coerced.child(0).getDataType().isDoubleType()) {
+            Expression scale;
+            try {
+                scale = ExpressionUtils.foldConstantArgument(coerced.child(1));
+            } catch (CastException | NotSupportedException e) {
+                // Leave failures while computing the scale to the usual evaluation path.
+                return coerced;
+            }
+            if (scale instanceof IntegerLiteral) {
+                int value = ((IntegerLiteral) scale).getValue();
+                if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
+                    throw new AnalysisException("Scale argument for function " + boundFunction.getName()
+                            + " is out of bound: " + value);
+                }
+            }
+        }
+        return coerced;
     }
 
     /**
@@ -1023,18 +1056,8 @@ public class TypeCoercionUtils {
         // but if string literal could be cast to small type, we could use smaller type than double.
         binaryArithmetic = TypeCoercionUtils.processCharacterLiteralInBinaryOperator(binaryArithmetic);
 
-        // check string literal can cast to double
-        for (Expression expr : binaryArithmetic.children()) {
-            if (expr instanceof StringLikeLiteral) {
-                try {
-                    new BigDecimal(((StringLikeLiteral) expr).getStringValue());
-                } catch (NumberFormatException e) {
-                    throw new IllegalStateException(String.format(
-                            "string literal %s cannot be cast to double", expr.toSql()));
-                }
-            }
-        }
-
+        // Keep other strings for the CAST expressions below. CAST evaluation must use enable_strict_cast.
+        // For example, 'abc' + 1 returns NULL in non-strict mode and reports an error in strict mode.
         Expression left = binaryArithmetic.left();
         Expression right = binaryArithmetic.right();
         // 1. choose default numeric type for left and right
@@ -1521,8 +1544,7 @@ public class TypeCoercionUtils {
 
         boolean leftIsVariant = left.getDataType().isVariantType();
         boolean rightIsVariant = right.getDataType().isVariantType();
-        // V2 equality is shared by scalar predicates and canonical hash join keys. Keep
-        // ordering and mixed Variant/scalar comparisons on their existing coercion paths.
+        // V2 equality is shared by scalar predicates and canonical hash join keys.
         if (leftIsVariant && rightIsVariant && comparisonPredicate instanceof EqualPredicate) {
             return comparisonPredicate;
         }
@@ -1534,11 +1556,9 @@ public class TypeCoercionUtils {
             return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
                     castIfNotSameType(right, variantDataType));
         }
-        boolean isDirectVariantSubpathScalarComparison = leftIsVariant != rightIsVariant
-                && ((leftIsVariant && left instanceof ElementAt)
-                        || (rightIsVariant && right instanceof ElementAt));
-        if ((leftIsVariant || rightIsVariant)
-                && !isDirectVariantSubpathScalarComparison) {
+        boolean isMixedVariantComparison = leftIsVariant != rightIsVariant
+                && !(leftIsVariant ? right : left).getDataType().isNullType();
+        if ((leftIsVariant || rightIsVariant) && !isMixedVariantComparison) {
             DataType variantDataType = leftIsVariant
                     ? left.getDataType() : right.getDataType();
             throw new AnalysisException("data type " + variantDataType
@@ -1875,12 +1895,15 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
-            return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
+        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+                ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
+                : (comparison
+                        ? findWiderCommonTypeForComparison(dataTypes, true)
+                        : findWiderCommonTypeForCaseWhen(dataTypes));
+        if (!comparison && result.isPresent() && result.get() instanceof VariantType) {
+            return findCommonVariantType();
         }
-        return comparison
-                ? findWiderCommonTypeForComparison(dataTypes, true)
-                : findWiderCommonTypeForCaseWhen(dataTypes);
+        return result;
     }
 
     @Deprecated

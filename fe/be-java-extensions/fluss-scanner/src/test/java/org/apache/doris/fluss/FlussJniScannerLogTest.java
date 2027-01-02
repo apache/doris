@@ -26,11 +26,14 @@ import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
@@ -41,14 +44,20 @@ import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -59,6 +68,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * The scanner against a real fluss cluster started in this JVM.
@@ -76,7 +86,7 @@ public class FlussJniScannerLogTest {
 
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER = FlussClusterExtension.builder()
-            .setNumOfTabletServers(1)
+            .setNumOfTabletServers(2)
             .build();
 
     /** One bucket, so a fixture's rows land in a known place and the offsets are the row numbers. */
@@ -89,6 +99,81 @@ public class FlussJniScannerLogTest {
     private static String bootstrapServers;
 
     private String db;
+
+    @Test
+    public void preEpochTimestampsAndNarrowReadsSurviveSchemaEvolution() throws Exception {
+        TablePath path = TablePath.of(db, "before_epoch");
+        admin.createTable(path, TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("ts", DataTypes.TIMESTAMP(6))
+                        .column("ltz", DataTypes.TIMESTAMP_LTZ(6))
+                        .column("ns", DataTypes.TIMESTAMP(9))
+                        .column("ns_ltz", DataTypes.TIMESTAMP_LTZ(9)).build())
+                .distributedBy(BUCKETS).build(), false).get();
+        TimestampNtz ts = TimestampNtz.fromMicros(-1);
+        TimestampLtz ltz = TimestampLtz.fromEpochMicros(-1);
+        appendRows(path, GenericRow.of(1, ts, ltz, ts, ltz));
+        admin.alterTable(path, List.of(TableChange.addColumn(
+                "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last())), false).get();
+        appendRows(path, GenericRow.of(2, ts, ltz, ts, ltz, 20));
+        Assertions.assertArrayEquals(new Object[][] {{1}, {2}},
+                scanAll(path, columns("id", "int"), 0, 2, 1));
+        Assertions.assertArrayEquals(new Object[][] {{20}},
+                scanAll(path, columns("extra", "int"), 1, 2, 1));
+        LocalDateTime beforeEpoch = LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999999000);
+        Assertions.assertArrayEquals(new Object[][] {
+                {beforeEpoch, beforeEpoch, beforeEpoch, beforeEpoch, null},
+                {beforeEpoch, beforeEpoch, beforeEpoch, beforeEpoch, 20}},
+                scanAll(path, columns("ts", "datetimev2(6)", "ltz", "timestamptz(6)",
+                        "ns", "datetimev2(6)", "ns_ltz", "timestamptz(6)", "extra", "int"),
+                        0, 2, 1));
+    }
+
+    @Test
+    public void newlyAddedColumnProjectsNullFromEarlierBatches() throws Exception {
+        TablePath path = TablePath.of(db, "log_add_column");
+        createIntTable(path);
+        appendInts(path, 1, 3);
+        admin.alterTable(path, List.of(TableChange.addColumn(
+                "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last())), false).get();
+        appendRows(path, GenericRow.of(3, 30));
+        Assertions.assertArrayEquals(new Object[][] {{null, 1}, {null, 2}, {30, 3}},
+                scanAll(path, columns("extra", "int", "id", "int"), 0, 3, 1));
+        Assertions.assertArrayEquals(new Object[][] {{null}, {null}, {30}},
+                scanAll(path, columns("extra", "int"), 0, 3, 2));
+        // Reopening at offset zero would return the first row twice across adjacent ranges.
+        Assertions.assertArrayEquals(new Object[][] {{2, null}, {3, 30}},
+                scanAll(path, columns("id", "int", "extra", "int"), 1, 3, 2));
+    }
+
+    @Test
+    public void cachedRangeSurvivesTabletLeaderFailover() throws Exception {
+        TablePath path = TablePath.of(db, "replicated_log");
+        admin.createTable(path, TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 2)
+                .distributedBy(BUCKETS).build(), false).get();
+        TableInfo info = admin.getTableInfo(path).get();
+        TableBucket bucket = new TableBucket(info.getTableId(), 0);
+        Awaitility.await().atMost(Duration.ofSeconds(60)).until(
+                () -> FLUSS_CLUSTER.waitLeaderAndIsrReady(bucket).isr().size() == 2);
+        appendInts(path, 0, 3);
+        Map<String, String> planned = plannedMetadataParams(path, info);
+        Object[][] expected = {{0}, {1}, {2}};
+        Assertions.assertArrayEquals(expected, scanAll(path, planned, 0, 3, 1));
+
+        int leader = FLUSS_CLUSTER.waitAndGetLeader(bucket);
+        FLUSS_CLUSTER.stopTabletServer(leader);
+        try {
+            Awaitility.await().atMost(Duration.ofSeconds(60)).until(() -> {
+                int current = FLUSS_CLUSTER.waitAndGetLeader(bucket);
+                return current >= 0 && current != leader;
+            });
+            Assertions.assertArrayEquals(expected, scanAll(path, planned, 0, 3, 1));
+        } finally {
+            FLUSS_CLUSTER.startTabletServer(leader);
+        }
+    }
 
     @Test
     public void directProbeDistinguishesReadableLogFromEmptyEndOffset() throws Exception {
@@ -119,8 +204,9 @@ public class FlussJniScannerLogTest {
 
     @AfterAll
     public static void disconnect() throws Exception {
-        if (connection != null) {
-            connection.close();
+        // Fluss 1.0 leaves the admin's metadata refresh executor to its caller.
+        try (Connection ownedConnection = connection; Admin ownedAdmin = admin) {
+            // Close the admin before its underlying connection.
         }
     }
 
@@ -473,8 +559,8 @@ public class FlussJniScannerLogTest {
     /**
      * A connection serves one range at a time, so the scanner opens it with one network thread rather
      * than fluss's default four; a catalog that sets the number keeps it. Netty starts a thread for each
-     * server a connection reaches, up to that number, and a range here reaches two - the coordinator and
-     * the one tablet server - so one thread carries both, or two carry one each.
+     * server a connection reaches, up to that number. A range contacts at least the coordinator and a
+     * tablet server, enough to reach either the one-thread or two-thread cap exercised here.
      */
     @Test
     public void connectionRunsOneNetworkThreadUnlessTheCatalogSetsTheNumber() throws Exception {
@@ -588,7 +674,164 @@ public class FlussJniScannerLogTest {
         Assertions.assertTrue(rootMessage(e).contains("nope"), rootMessage(e));
     }
 
+    /**
+     * Table infos are kept from one range to the next ({@link FlussTableInfoCache}), so a range can find
+     * the info an earlier range kept from before a column was added. Newly planned ranges reload that info,
+     * including those projecting only the existing column, and can read the added column as well.
+     */
+    @Test
+    public void columnAddedAfterAnEarlierRangeIsFound() throws Exception {
+        TablePath tablePath = TablePath.of(db, "added_column");
+        createIntTable(tablePath);
+        appendInts(tablePath, 0, 1);
+        Map<String, String> planned = plannedMetadataParams(tablePath, admin.getTableInfo(tablePath).get());
+        Assertions.assertEquals(1, scanAll(tablePath, planned, 0, 1, 1024).length);
+
+        admin.alterTable(tablePath, Collections.singletonList(TableChange.addColumn(
+                "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last())), false).get();
+        appendRows(tablePath, GenericRow.of(1, 7));
+
+        planned = plannedMetadataParams(tablePath, admin.getTableInfo(tablePath).get());
+        Object[][] kept = scanAll(tablePath, planned, 0, 2, 1024);
+        Assertions.assertArrayEquals(new Object[][] {{0}, {1}}, kept);
+        planned.putAll(columns("id", "int", "extra", "int"));
+        Object[][] reloaded = scanAll(tablePath, planned, 1, 2, 1024);
+        Assertions.assertArrayEquals(new Object[][] {{1, 7}}, reloaded);
+    }
+
+    @Test
+    public void stalePlannedTableIdentityFailsInsteadOfReadingAnotherTable() throws Exception {
+        TablePath tablePath = TablePath.of(db, "planned_identity");
+        createIntTable(tablePath);
+        appendInts(tablePath, 0, 1);
+        Map<String, String> requested = columns("id", "int");
+        requested.put("fluss.table_id", String.valueOf(admin.getTableInfo(tablePath).get().getTableId() + 1));
+        IOException failure = Assertions.assertThrows(IOException.class,
+                () -> scanAll(tablePath, requested, 0, 1, 1024));
+        Assertions.assertTrue(rootMessage(failure).contains("identity or schema changed"), rootMessage(failure));
+    }
+
+    @Test
+    public void disabledMetadataCacheRejectsStalePlannedIdentity() throws Exception {
+        TablePath tablePath = TablePath.of(db, "uncached_planned_identity");
+        createIntTable(tablePath);
+        appendInts(tablePath, 0, 1);
+        TableInfo info = admin.getTableInfo(tablePath).get();
+        for (String ttl : Arrays.asList("0", "-1")) {
+            Map<String, String> planned = columns("id", "int");
+            planned.put("fluss.metadata.cache.ttl.sec", ttl);
+            planned.put("fluss.table_id", String.valueOf(info.getTableId()));
+            planned.put("fluss.schema_id", String.valueOf(info.getSchemaId()));
+            Assertions.assertArrayEquals(new Object[][] {{0}}, scanAll(tablePath, planned, 0, 1, 1024));
+            for (String key : Arrays.asList("fluss.table_id", "fluss.schema_id")) {
+                Map<String, String> stale = new HashMap<>(planned);
+                stale.put(key, String.valueOf(Long.parseLong(planned.get(key)) + 1));
+                IOException failure = Assertions.assertThrows(IOException.class,
+                        () -> scanAll(tablePath, stale, 0, 1, 1024));
+                Assertions.assertTrue(rootMessage(failure).contains("identity or schema changed"),
+                        rootMessage(failure));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-1"})
+    public void feMetadataTtlCanDisableReuseOfAnAlreadyCachedTable(String ttl) throws Exception {
+        TablePath tablePath = TablePath.of(db, "disabled_metadata_cache");
+        createIntTable(tablePath);
+        TableInfo info = admin.getTableInfo(tablePath).get();
+        Map<String, String> planned = plannedMetadataParams(tablePath, info);
+        TableInfo cached = openTableInfo(planned);
+        Assertions.assertSame(cached, openTableInfo(planned));
+
+        // Use FE's wire key independently of the scanner constant to catch parameter-name drift.
+        planned.put("fluss.metadata.cache.ttl.sec", ttl);
+        TableInfo live = openTableInfo(planned);
+        Assertions.assertNotSame(cached, live, "disabled TTL must bypass an existing cache entry");
+        Assertions.assertEquals(info.getTableId(), live.getTableId());
+        Assertions.assertEquals(info.getSchemaId(), live.getSchemaId());
+    }
+
+    @Test
+    public void feMetadataTtlControlsWhenScannerMetadataExpires() throws Exception {
+        TablePath tablePath = TablePath.of(db, "short_metadata_cache");
+        createIntTable(tablePath);
+        Map<String, String> planned = plannedMetadataParams(tablePath, admin.getTableInfo(tablePath).get());
+        planned.put("fluss.metadata.cache.ttl.sec", "1");
+        TableInfo cached = openTableInfo(planned);
+
+        Awaitility.await().pollInterval(Duration.ofMillis(250)).atMost(Duration.ofSeconds(5))
+                .until(() -> openTableInfo(planned) != cached);
+    }
+
+    @Test
+    public void feMetadataTtlCanShortenAnAlreadyCachedEntry() throws Exception {
+        TablePath tablePath = TablePath.of(db, "shortened_metadata_cache");
+        createIntTable(tablePath);
+        Map<String, String> planned = plannedMetadataParams(tablePath, admin.getTableInfo(tablePath).get());
+        TableInfo cached = openTableInfo(planned);
+        Assertions.assertSame(cached, openTableInfo(planned));
+
+        planned.put("fluss.metadata.cache.ttl.sec", "1");
+        Awaitility.await().pollInterval(Duration.ofMillis(250)).atMost(Duration.ofSeconds(5))
+                .until(() -> openTableInfo(planned) != cached);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fluss.table_id", "fluss.schema_id", "both"})
+    public void missingPlannedIdentityDoesNotReuseMetadataFromAnotherScan(String omitted) throws Exception {
+        TablePath tablePath = TablePath.of(db, "legacy_metadata_cache");
+        createIntTable(tablePath);
+        TableInfo original = admin.getTableInfo(tablePath).get();
+        Map<String, String> planned = plannedMetadataParams(tablePath, original);
+        TableInfo cached = openTableInfo(planned);
+        Assertions.assertSame(cached, openTableInfo(planned));
+
+        if ("fluss.schema_id".equals(omitted)) {
+            admin.alterTable(tablePath, Collections.singletonList(TableChange.addColumn(
+                    "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last())), false).get();
+        } else {
+            admin.dropTable(tablePath, false).get();
+            createIntTable(tablePath);
+        }
+        TableInfo current = admin.getTableInfo(tablePath).get();
+        planned = plannedMetadataParams(tablePath, current);
+        if ("both".equals(omitted)) {
+            planned.remove("fluss.table_id");
+            planned.remove("fluss.schema_id");
+        } else {
+            planned.remove(omitted);
+        }
+
+        TableInfo opened = openTableInfo(planned);
+        Assertions.assertEquals(current.getTableId(), opened.getTableId());
+        Assertions.assertEquals(current.getSchemaId(), opened.getSchemaId());
+        Assertions.assertEquals(current.getRowType(), opened.getRowType());
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private static Map<String, String> plannedMetadataParams(TablePath tablePath, TableInfo info) {
+        Map<String, String> planned = params(tablePath, columns("id", "int"), 0, 0);
+        planned.put("fluss.table_id", String.valueOf(info.getTableId()));
+        planned.put("fluss.schema_id", String.valueOf(info.getSchemaId()));
+        planned.put("fluss.metadata.cache.ttl.sec", "600");
+        return planned;
+    }
+
+    private static TableInfo openTableInfo(Map<String, String> planned) throws Exception {
+        FlussJniScanner scanner = new FlussJniScanner(1024, planned);
+        try {
+            scanner.open();
+            // Inspect metadata before fetching so a stale table ID fails here instead of waiting on its log.
+            Field tableField = FlussJniScanner.class.getDeclaredField("table");
+            tableField.setAccessible(true);
+            return ((Table) tableField.get(scanner)).getTableInfo();
+        } finally {
+            scanner.releaseTable();
+            scanner.close();
+        }
+    }
 
     private static String rootMessage(Throwable e) {
         StringBuilder message = new StringBuilder();
@@ -646,10 +889,11 @@ public class FlussJniScannerLogTest {
     private static void appendRows(TablePath tablePath, GenericRow... rows) throws Exception {
         try (Table table = connection.getTable(tablePath)) {
             AppendWriter writer = table.newAppend().createWriter();
-            for (GenericRow row : rows) {
-                writer.append(row);
-            }
+            // flush() waits for completion but a failed record is reported through its future.
+            CompletableFuture<?>[] writes = Arrays.stream(rows).map(writer::append)
+                    .toArray(CompletableFuture<?>[]::new);
             writer.flush();
+            CompletableFuture.allOf(writes).get();
         }
     }
 

@@ -22,6 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -31,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.plans.commands.info.AliasInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.repository.ResultRow;
@@ -679,17 +683,39 @@ public class Utils {
     }
 
     /**
-     * Execute a logical plan and return the results.
+     * Execute the query a SHOW statement answers from and return its rows as text.
      *
-     * @param ctx the context in which to execute the plan
-     * @param executor the executor to use to execute the plan
+     * <p>The frontend reads these rows, not the client, so the query runs in a context of its own: it sees
+     * the identity, the current database and the variables of the client's session, but not its protocol,
+     * which decides how backends encode the rows of the client's own queries.
+     *
+     * @param ctx the context of the SHOW statement
+     * @param executor the executor of the SHOW statement; cancelling it cancels the query
      * @param plan the plan to execute
      * @return the results of executing the plan
      */
-    public static List<List<String>> executePlan(ConnectContext ctx, StmtExecutor executor, LogicalPlan plan) {
-        LogicalPlanAdapter adapter = new LogicalPlanAdapter(plan, ctx.getStatementContext());
-        executor.setParsedStmt(adapter);
-        List<ResultRow> resultRows = executor.executeInternalQuery();
-        return resultRows.stream().map(ResultRow::getValues).collect(Collectors.toList());
+    public static List<List<String>> executePlan(ConnectContext ctx, StmtExecutor executor, LogicalPlan plan)
+            throws UserException {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(ctx.createInternalQueryContext());
+                StatementContext statementContext = ctx.getStatementContext()
+                        .createShowQueryContext(scope.connectContext)) {
+            ConnectContext internalContext = scope.connectContext;
+            internalContext.setStatementContext(statementContext);
+            LogicalPlanAdapter adapter = new LogicalPlanAdapter(plan, statementContext);
+            adapter.setOrigStmt(executor.getOriginStmt());
+            StmtExecutor internalExecutor = new StmtExecutor(internalContext, adapter);
+            internalContext.setExecutor(internalExecutor);
+            executor.setCancelDelegate(internalExecutor::cancel);
+            // Publish the delegate before checking for cancellation that arrived before publication.
+            Status cancelReason = executor.getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
+            return internalExecutor.executeInternalQuery().stream()
+                    .map(ResultRow::getValues)
+                    .collect(Collectors.toList());
+        } finally {
+            executor.clearCancelDelegate();
+        }
     }
 }

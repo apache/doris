@@ -105,7 +105,7 @@ Status RuntimeFilterExpr::open(RuntimeState* state, VExprContext* context,
     DCHECK(_prepare_finished);
     RETURN_IF_ERROR(_impl->open(state, context, scope));
     context->get_runtime_filter_selectivity().set_sampling_frequency(_sampling_frequency);
-    _open_finished = true;
+    _mark_open_finished(scope);
     return Status::OK();
 }
 

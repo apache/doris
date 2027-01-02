@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <simdjson.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -93,6 +95,7 @@ struct CastParameters;
 
 struct BsonValueView;
 struct BsonDecodeContext;
+struct SimdJsonReadContext;
 class DataTypeSerDe;
 using DataTypeSerDeSPtr = std::shared_ptr<DataTypeSerDe>;
 using DataTypeSerDeSPtrs = std::vector<DataTypeSerDeSPtr>;
@@ -352,7 +355,7 @@ public:
 
     // Override functions with _batch suffix only when performance is critical
     // Only used for basic data types, such as Ip, Date, Number, etc.
-    virtual Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+    virtual Status from_string_batch(const ColumnPtr& str, ColumnNullable& column,
                                      const FormatOptions& options) const {
         return Status::NotSupported("from_string is not supported");
     }
@@ -376,10 +379,10 @@ public:
         return from_olap_string(str, field, options);
     }
 
-    // For strict mode, we should not have nullable columns, as we will directly report errors when string conversion fails instead of handling them
-    virtual Status from_string_strict_mode_batch(
-            const ColumnString& str, IColumn& column, const FormatOptions& options,
-            const NullMap::value_type* null_map = nullptr) const {
+    // For strict mode, the target column is non-nullable and conversion errors are returned directly.
+    // The input ColumnPtr may be ColumnString, ColumnNullable(ColumnString), or ColumnConst wrapping either.
+    virtual Status from_string_strict_mode_batch(const ColumnPtr& str, IColumn& column,
+                                                 const FormatOptions& options) const {
         return Status::NotSupported("from_string is not supported");
     }
 
@@ -391,6 +394,14 @@ public:
     virtual Status serialize_column_to_json(const IColumn& column, int64_t start_idx,
                                             int64_t end_idx, BufferWritable& bw,
                                             FormatOptions& options) const = 0;
+
+    // Consumes one borrowed value and appends one cell. Errors propagate to the caller;
+    // the reader retains responsibility for handling invalid rows.
+    virtual Status deserialize_one_cell_from_simdjson(IColumn& column,
+                                                      simdjson::ondemand::value& value,
+                                                      const FormatOptions& options,
+                                                      SimdJsonReadContext& context,
+                                                      const std::string& column_name) const;
 
     virtual Status deserialize_one_cell_from_json(IColumn& column, Slice& slice,
                                                   const FormatOptions& options) const = 0;

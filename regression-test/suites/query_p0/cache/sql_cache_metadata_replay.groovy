@@ -27,10 +27,12 @@ suite("sql_cache_metadata_replay") {
         }
         def database = (sql "SELECT DATABASE()")[0][0]
         def url = "jdbc:mysql://${follower.Host}:${follower.QueryPort}/${database}?useLocalSessionState=true"
-        connect(context.config.jdbcUser, context.config.jdbcPassword, url) {
+        connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, url) {
             def originalInterval = (sql "ADMIN SHOW FRONTEND CONFIG LIKE 'cache_last_version_interval_second'")[0][1]
-            sql "ADMIN SET FRONTEND CONFIG ('cache_last_version_interval_second'='0')"
+            def originalSqlCacheNum = (sql "ADMIN SHOW FRONTEND CONFIG LIKE 'sql_cache_manage_num'")[0][1]
             try {
+                sql "ADMIN SET FRONTEND CONFIG ('cache_last_version_interval_second'='0')"
+                sql "ADMIN SET FRONTEND CONFIG ('sql_cache_manage_num'='10000')"
                 sql "SET enable_sql_cache=true"
                 sql "SET enable_strong_consistency_read=true"
                 sql "DROP VIEW IF EXISTS sql_cache_replay_view"
@@ -52,8 +54,10 @@ suite("sql_cache_metadata_replay") {
                     time 120
                 }
                 order_qt_after_drop "SELECT * FROM sql_cache_replay_table ORDER BY id"
-                sql "ALTER TABLE sql_cache_replay_table SET ('light_schema_change'='true')"
-                sql "SYNC"
+                if (!isCloudMode()) {
+                    sql "ALTER TABLE sql_cache_replay_table SET ('light_schema_change'='true')"
+                    sql "SYNC"
+                }
                 order_qt_before_rename "SELECT value FROM sql_cache_replay_table ORDER BY id"
                 retryUntilHasSqlCache("SELECT value FROM sql_cache_replay_table ORDER BY id")
                 explain {
@@ -79,7 +83,11 @@ suite("sql_cache_metadata_replay") {
                 sql "SYNC"
                 order_qt_after_truncate "SELECT * FROM sql_cache_replay_view ORDER BY id"
             } finally {
-                sql "ADMIN SET FRONTEND CONFIG ('cache_last_version_interval_second'='${originalInterval}')"
+                try {
+                    sql "ADMIN SET FRONTEND CONFIG ('cache_last_version_interval_second'='${originalInterval}')"
+                } finally {
+                    sql "ADMIN SET FRONTEND CONFIG ('sql_cache_manage_num'='${originalSqlCacheNum}')"
+                }
             }
         }
     }

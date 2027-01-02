@@ -62,13 +62,20 @@ struct CastResult {
 CastResult execute_from_variant(const ColumnPtr& source, const DataTypePtr& target_type,
                                 const NullMap::value_type* null_map = nullptr,
                                 std::string_view timezone = "UTC") {
-    auto variant_type = std::make_shared<DataTypeVariantV2>();
+    DataTypePtr variant_type = std::make_shared<DataTypeVariantV2>();
+    ColumnPtr source_col = source;
+    if (null_map != nullptr) {
+        auto col = ColumnUInt8::create(source->size());
+        std::copy_n(null_map, source->size(), col->get_data().data());
+        source_col = ColumnNullable::create(source, std::move(col));
+        variant_type = make_nullable(variant_type);
+    }
     ColumnPtr initial_result = target_type->create_column();
-    Block block {{source, variant_type, "source"}, {initial_result, target_type, "result"}};
+    Block block {{source_col, variant_type, "source"}, {initial_result, target_type, "result"}};
     RuntimeState state;
     state.set_timezone(std::string(timezone));
     Status status = create_cast_from_variant_v2_wrapper(target_type, CastOptions {})(
-            &state, block.get_by_position(0), block.get_by_position(1), source->size(), null_map);
+            &state, block.get_by_position(0), block.get_by_position(1), source->size());
     return CastResult {.status = std::move(status),
                        .column = block.get_by_position(1).column,
                        .initial_result = std::move(initial_result)};
@@ -180,6 +187,39 @@ TEST(CastVariantV2FromTest, EncodedScalarGroupsRestoreInputOrderAndNullFailures)
     EXPECT_EQ(values.get_data()[1], 7);
     EXPECT_EQ(nullable.get_null_map_data()[2], 1);
     EXPECT_EQ(nullable.get_null_map_data()[3], 1);
+}
+
+TEST(CastVariantV2FromTest, TypedScalarIdentityReusesOnlyCompatibleNullMaps) {
+    auto source = typed_ints();
+    const auto type = std::make_shared<DataTypeInt32>();
+    const auto& typed = source->typed_column();
+    const NullMap same {0, 1, 0};
+    auto plain = execute_from_variant(source->get_ptr(), type);
+    ASSERT_TRUE(plain.status.ok()) << plain.status;
+    EXPECT_EQ(plain.column.get(), &typed);
+    auto matched = execute_from_variant(source->get_ptr(), type, same.data());
+    ASSERT_TRUE(matched.status.ok()) << matched.status;
+    EXPECT_EQ(matched.column.get(), &typed);
+
+    const NullMap extra {1, 0, 0};
+    auto masked = execute_from_variant(source->get_ptr(), type, extra.data());
+    ASSERT_TRUE(masked.status.ok()) << masked.status;
+    EXPECT_EQ(nullable_result(masked.column).get_null_map_data(), (NullMap {1, 1, 0}));
+    EXPECT_EQ(nullable_result(plain.column).get_null_map_data(), same);
+}
+
+TEST(CastVariantV2FromTest, TypedDecimalRescalesWhenTargetScaleDiffers) {
+    auto values = ColumnDecimal32::create(0, 2);
+    values->insert_value(Decimal32 {123});
+    auto source = ColumnVariantV2::create_typed(
+            ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 0)),
+            std::make_shared<DataTypeDecimal32>(9, 2));
+    auto cast = execute_from_variant(source->get_ptr(), std::make_shared<DataTypeDecimal32>(9, 3));
+    ASSERT_TRUE(cast.status.ok()) << cast.status;
+    const auto& result = nullable_result(cast.column);
+    ASSERT_FALSE(result.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnDecimal32&>(result.get_nested_column()).get_data()[0].value,
+              1230);
 }
 
 TEST(CastVariantV2FromTest, TypedScalarDelegatesToConcreteNonStrictCast) {
@@ -467,6 +507,23 @@ TEST(CastVariantV2FromTest, JsonbPreservesObjectAndInnerVariantNull) {
     EXPECT_EQ(jsonb_text(nullable.get_nested_column(), 2), "{}");
 }
 
+TEST(CastVariantV2FromTest, YearZeroGregorianLeapDayCastsToNull) {
+    VariantBatchBuilder builder;
+    // Raw Gregorian epoch days from external Variant data, independent of the Doris encoder.
+    for (int32_t days : {-719470, -719469, -719468}) {
+        auto row = builder.begin_row();
+        row.add_date(days);
+        row.finish();
+    }
+    auto type = std::make_shared<DataTypeDateV2>();
+    auto cast = execute_from_variant(finish(&builder), type);
+    ASSERT_TRUE(cast.status.ok()) << cast.status;
+    const auto& nullable = nullable_result(cast.column);
+    ASSERT_EQ(nullable.get_null_map_data(), (PaddedPODArray<uint8_t> {0, 1, 0}));
+    EXPECT_EQ(type->to_string(nullable.get_nested_column(), 0), "0000-02-28");
+    EXPECT_EQ(type->to_string(nullable.get_nested_column(), 2), "0000-03-01");
+}
+
 TEST(CastVariantV2FromTest, NanosFloorToMicrosAndUtcUsesSessionTimezone) {
     constexpr std::array<int64_t, 6> NANOS {-1, -999, -1000, 0, 999, 1000};
     VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = NANOS.size() + 1});
@@ -742,8 +799,7 @@ TEST(CastVariantV2FromTest, NestedArrayRoundTripPreservesNullAndEmptyArray) {
                     {variant_type->create_column(), variant_type, "result"}};
     RuntimeState state;
     ASSERT_TRUE(create_cast_to_variant_v2_wrapper(outer_type)(&state, to_block.get_by_position(0),
-                                                              to_block.get_by_position(1), 1,
-                                                              nullptr)
+                                                              to_block.get_by_position(1), 1)
                         .ok());
     ColumnPtr encoded = to_block.get_by_position(1).column;
     VariantRef root = assert_cast<const ColumnVariantV2&>(*encoded).get_value_ref(0);
@@ -781,8 +837,8 @@ TEST(CastVariantV2FromTest, NullOnlyArrayEncodesNonEmptyElements) {
     Block block {{source->get_ptr(), array_type, "source"},
                  {variant_type->create_column(), variant_type, "result"}};
     RuntimeState state;
-    Status status = create_cast_to_variant_v2_wrapper(array_type)(
-            &state, block.get_by_position(0), block.get_by_position(1), 1, nullptr);
+    Status status = create_cast_to_variant_v2_wrapper(array_type)(&state, block.get_by_position(0),
+                                                                  block.get_by_position(1), 1);
     ASSERT_TRUE(status.ok()) << status;
 
     VariantRef encoded =

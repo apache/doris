@@ -19,6 +19,8 @@ package org.apache.doris.mysql.privilege;
 
 import com.google.common.base.Preconditions;
 
+import java.util.function.UnaryOperator;
+
 /*
  * TablePrivTable saves all table level privs
  */
@@ -29,7 +31,11 @@ public class TablePrivTable extends PrivTable {
      * be saved in 'savedPrivs'.
      */
     public void getPrivs(String ctl, String db, String tbl, PrivBitSet savedPrivs) {
-        TablePrivEntry matchedEntry = null;
+        getPrivs(ctl, db, tbl, savedPrivs, null);
+    }
+
+    void getPrivs(String ctl, String db, String tbl, PrivBitSet savedPrivs, UnaryOperator<String> tableNameKey) {
+        String lookupKey = tableNameKey == null ? null : tableNameKey.apply(tbl);
         for (PrivEntry entry : entries) {
             TablePrivEntry tblPrivEntry = (TablePrivEntry) entry;
             // check catalog
@@ -43,19 +49,17 @@ public class TablePrivTable extends PrivTable {
                 continue;
             }
 
-            // check table
-            if (!tblPrivEntry.getTblPattern().match(tbl)) {
-                continue;
+            if (tableNameKey == null) {
+                if (tblPrivEntry.getTblPattern().match(tbl)) {
+                    savedPrivs.or(tblPrivEntry.getPrivSet());
+                    return;
+                }
+            } else if (!tblPrivEntry.isAnyTbl() && lookupKey.equals(tableNameKey.apply(tblPrivEntry.getOrigTbl()))) {
+                // TablePattern routes wildcard table grants through the database privilege table.
+                // Multiple grant spellings can designate the same table. All of their grants apply.
+                savedPrivs.or(tblPrivEntry.getPrivSet());
             }
-
-            matchedEntry = tblPrivEntry;
-            break;
         }
-        if (matchedEntry == null) {
-            return;
-        }
-
-        savedPrivs.or(matchedEntry.getPrivSet());
     }
 
     public boolean hasPrivsOfCatalog(String ctl) {

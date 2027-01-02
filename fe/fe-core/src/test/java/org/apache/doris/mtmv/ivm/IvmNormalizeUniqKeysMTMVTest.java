@@ -30,6 +30,7 @@ import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Pair;
 import org.apache.doris.mtmv.ivm.agg.IvmAggFunctionKind;
 import org.apache.doris.mtmv.ivm.agg.IvmAggMeta;
@@ -43,6 +44,8 @@ import org.apache.doris.nereids.rules.analysis.IvmNormalizeMTMV;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -60,6 +63,8 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.BitmapFromString;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MurmurHash3128;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UuidNumeric;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -85,6 +90,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
@@ -125,24 +134,27 @@ class IvmNormalizeUniqKeysMTMVTest {
     }
 
     @Test
-    void testIvmRewriteContextEnablesNormalizeWithoutSessionVariable() {
-        JobContext jobContext = newJobContextForRoot(scan, false, Collections.emptySet(),
+    void testCreateResultSinkNormalizesWithNoSignature() {
+        Plan sink = new LogicalResultSink<>(ImmutableList.of(scan.getOutput().get(0)), scan);
+        JobContext jobContext = newJobContextForRoot(sink, false, Collections.emptySet(),
                 Optional.of(IvmRewriteContext.create("test_mtmv")));
-        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(scan, jobContext);
 
-        Assertions.assertInstanceOf(LogicalProject.class, result);
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalizeRoot(sink, jobContext);
+
+        Assertions.assertInstanceOf(LogicalResultSink.class, result);
         IvmRewriteResult rewriteResult = jobContext.getCascadesContext().getIvmRewriteResult().orElseThrow();
-        Assertions.assertNotNull(rewriteResult.getPlanSignature());
+        Assertions.assertNull(rewriteResult.getPlanSignature());
     }
 
     @Test
     void testIncrementalSignatureMismatchThrowsAtNormalize() {
         MTMV mtmv = mockIvmMtmv("stored-signature");
-        JobContext jobContext = newJobContextForRoot(scan, true, Collections.emptySet(),
+        Plan sink = signatureTestSink(mtmv);
+        JobContext jobContext = newJobContextForRoot(sink, true, Collections.emptySet(),
                 Optional.of(IvmRewriteContext.incremental(mtmv)));
 
         IvmException exception = Assertions.assertThrows(IvmException.class,
-                () -> new IvmNormalizeUniqKeysMTMV().normalize(scan, jobContext));
+                () -> new IvmNormalizeUniqKeysMTMV().normalizeRoot(sink, jobContext));
 
         Assertions.assertEquals(IvmFailureReason.PLAN_SIGNATURE_MISMATCH, exception.getFailureReason());
         Assertions.assertTrue(exception.getMessage().contains("storedSignature=stored-signature"));
@@ -150,28 +162,70 @@ class IvmNormalizeUniqKeysMTMVTest {
     }
 
     @Test
-    void testIncrementalSignatureMatchPassesNormalize() {
-        // Normalize once (CREATE mode) to learn the computed signature for this plan.
-        JobContext probe = newJobContextForRoot(scan, true);
-        new IvmNormalizeUniqKeysMTMV().normalize(scan, probe);
-        String signature = probe.getCascadesContext().getIvmRewriteResult().orElseThrow()
-                .getPlanSignature().getSha256();
-
-        MTMV mtmv = mockIvmMtmv(signature);
-        JobContext jobContext = newJobContextForRoot(scan, true, Collections.emptySet(),
+    void testIncrementalWithoutSignaturePassesNormalize() {
+        MTMV mtmv = mockIvmMtmv(null);
+        Plan sink = signatureTestSink(mtmv);
+        JobContext jobContext = newJobContextForRoot(sink, true, Collections.emptySet(),
                 Optional.of(IvmRewriteContext.incremental(mtmv)));
 
-        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(scan, jobContext);
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalizeRoot(sink, jobContext);
 
-        Assertions.assertInstanceOf(LogicalProject.class, result);
+        Assertions.assertInstanceOf(LogicalOlapTableSink.class, result);
+        IvmRewriteResult rewriteResult = jobContext.getCascadesContext().getIvmRewriteResult().orElseThrow();
+        Assertions.assertNotNull(rewriteResult.getPlanSignature());
+        Assertions.assertNull(mtmv.getIvmInfo().getPlanSignature());
+    }
+
+    @Test
+    void testPartitionRefreshRejectsSignatureDriftButCompleteCanRebuild() {
+        MTMV mtmv = mockIvmMtmv("stored-signature");
+        Plan sink = signatureTestSink(mtmv);
+        JobContext partitions = newJobContextForRoot(sink, true, Collections.emptySet(),
+                Optional.of(IvmRewriteContext.partitions(mtmv, Collections.emptyMap(), StreamReadMode.SNAPSHOT)));
+
+        assertIvmException(IvmFailureReason.PLAN_SIGNATURE_MISMATCH,
+                () -> new IvmNormalizeUniqKeysMTMV().normalizeRoot(sink, partitions));
+        Assertions.assertNull(partitions.getCascadesContext().getIvmRewriteResult().orElseThrow()
+                .getPlanSignature());
+
+        JobContext complete = newJobContextForRoot(sink, true, Collections.emptySet(),
+                Optional.of(IvmRewriteContext.complete(mtmv)));
+        new IvmNormalizeUniqKeysMTMV().normalizeRoot(sink, complete);
+        Assertions.assertNotNull(complete.getCascadesContext().getIvmRewriteResult().orElseThrow()
+                .getPlanSignature());
+    }
+
+    @Test
+    void testMowNormalizeRejectsRootWithoutSink() {
+        JobContext jobContext = newJobContextForRoot(scan, true, Collections.emptySet(),
+                Optional.of(IvmRewriteContext.incremental(mockIvmMtmv(null))));
+
+        IvmException exception = Assertions.assertThrows(IvmException.class,
+                () -> new IvmNormalizeUniqKeysMTMV().normalizeRoot(scan, jobContext));
+        Assertions.assertEquals(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, exception.getFailureReason());
+        Assertions.assertTrue(exception.getMessage().contains("requires a table or result sink"));
+    }
+
+    private Plan signatureTestSink(MTMV mtmv) {
+        LogicalOlapTableSink<Plan> sink = new LogicalOlapTableSink<>(new Database(), mtmv, ImmutableList.of(),
+                ImmutableList.of(), ImmutableList.copyOf(scan.getOutput()), false, TPartialUpdateNewRowPolicy.APPEND,
+                DMLCommandType.INSERT, scan);
+        ImmutableList<Slot> targetSlots = ImmutableList.<Slot>builder()
+                .add(new SlotReference(Column.IVM_ROW_ID_COL, IntegerType.INSTANCE, false))
+                .addAll(scan.getOutput())
+                .build();
+        return sink.withChildAndUpdateOutput(scan, ImmutableList.of(), Collections.emptyMap(), targetSlots);
     }
 
     private static MTMV mockIvmMtmv(String signature) {
         MTMV mtmv = Mockito.mock(MTMV.class);
         IvmInfo ivmInfo = new IvmInfo();
         ivmInfo.setPlanSignature(signature);
+        Column rowIdCol = new Column(Column.IVM_ROW_ID_COL, org.apache.doris.catalog.Type.INT, true, null, false,
+                null, "row_id");
         Mockito.when(mtmv.getName()).thenReturn("mv_signature_test");
         Mockito.when(mtmv.getIvmInfo()).thenReturn(ivmInfo);
+        Mockito.when(mtmv.getBaseSchema(true)).thenReturn(ImmutableList.of(rowIdCol));
         return mtmv;
     }
 
@@ -223,7 +277,6 @@ class IvmNormalizeUniqKeysMTMVTest {
         Assertions.assertFalse(rowId.nullable());
         IvmRewriteResult rewriteResult = jobContext.getCascadesContext().getIvmRewriteResult().orElseThrow();
         Assertions.assertTrue(rewriteResult.isDeterministic(rowId));
-        Assertions.assertNotNull(rewriteResult.getPlanSignature());
     }
 
     @Test
@@ -244,7 +297,7 @@ class IvmNormalizeUniqKeysMTMVTest {
 
     @Test
     void testProjectReplacesRowIdPlaceholderAndKeepsExprId() {
-        Alias placeholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias placeholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
         ExprId placeholderExprId = placeholder.getExprId();
         Slot slot = scan.getOutput().get(0);
         LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(placeholder, slot), scan);
@@ -266,7 +319,7 @@ class IvmNormalizeUniqKeysMTMVTest {
         // Simulate what BindSink produces for an incremental MTMV full-refresh:
         // a project child with user columns + a NULL placeholder for the IVM row-id at the end.
         Slot k1Slot = scan.getOutput().get(0);
-        Alias rowIdPlaceholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
         ExprId placeholderExprId = rowIdPlaceholder.getExprId();
         LogicalProject<Plan> projectWithPlaceholder = new LogicalProject<>(
                 ImmutableList.of(k1Slot, rowIdPlaceholder), scan);
@@ -797,14 +850,17 @@ class IvmNormalizeUniqKeysMTMVTest {
                         IvmUtil.ivmAggHiddenColumnName(0, "COUNT"), IvmUtil.ivmAggHiddenColumnName(0, "SUM"))),
                 Pair.of(new Count(nameSlot), concat(groupCount,
                         IvmUtil.ivmAggHiddenColumnName(0, "COUNT"))),
+                // MIN/MAX no longer carry their old value in the visible column: the top-K state
+                // holds the list and a separate bound column, so dropping the visible column
+                // adds no carrier.
                 Pair.of(new Min(nameSlot), concat(groupCount,
                         IvmUtil.ivmAggHiddenColumnName(0, "COUNT"),
-                        IvmUtil.ivmAggHiddenColumnName(0, "MIN_COUNT"),
-                        IvmUtil.ivmAggHiddenColumnName(0, "MIN"))),
+                        IvmUtil.ivmAggHiddenColumnName(0, "MIN_TOPK"),
+                        IvmUtil.ivmAggHiddenColumnName(0, "MIN_TOPK_BOUND"))),
                 Pair.of(new Max(nameSlot), concat(groupCount,
                         IvmUtil.ivmAggHiddenColumnName(0, "COUNT"),
-                        IvmUtil.ivmAggHiddenColumnName(0, "MAX_COUNT"),
-                        IvmUtil.ivmAggHiddenColumnName(0, "MAX"))),
+                        IvmUtil.ivmAggHiddenColumnName(0, "MAX_TOPK"),
+                        IvmUtil.ivmAggHiddenColumnName(0, "MAX_TOPK_BOUND"))),
                 Pair.of(new CollectList(nameSlot), concat(groupCount,
                         IvmUtil.ivmAggHiddenColumnName(0, "COLLECT_LIST"))),
                 Pair.of(new BitmapUnion(new BitmapFromString(nameSlot)), concat(groupCount,
@@ -1072,7 +1128,8 @@ class IvmNormalizeUniqKeysMTMVTest {
         JobContext jobContext = newJobContextForRoot(agg, true);
         Plan result = new IvmNormalizeUniqKeysMTMV().normalize(agg, jobContext);
 
-        // Normalization should succeed; no hidden MIN column, but COUNT and MIN_COUNT state columns.
+        // Normalization should succeed; no hidden MIN column, but the COUNT and MIN_TOPK state
+        // columns plus its derived bound column.
         Assertions.assertInstanceOf(LogicalProject.class, result);
         IvmAggMeta aggMeta = jobContext.getCascadesContext().getIvmRewriteResult().get().getAggMeta();
         Assertions.assertNotNull(aggMeta);
@@ -1080,18 +1137,50 @@ class IvmNormalizeUniqKeysMTMVTest {
         IvmAggTarget target = aggMeta.getAggTargets().get(0);
         Assertions.assertEquals(IvmAggFunctionKind.MIN, target.getFunctionKind());
         Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.COUNT));
-        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.MIN_COUNT));
+        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.MIN_TOPK));
+        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.MIN_TOPK_BOUND));
 
         LogicalProject<?> topProject = (LogicalProject<?>) result;
         Set<String> outputNames = topProject.getOutput().stream()
                 .map(Slot::getName).collect(Collectors.toSet());
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "MIN")));
         Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "COUNT")));
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "MIN_COUNT")));
+        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "MIN_TOPK")));
+        Assertions.assertTrue(outputNames.contains(
+                IvmUtil.ivmAggHiddenColumnName(0, "MIN_TOPK_BOUND")));
+        // The extreme-only mode does not use the bound, so its state column is a typed NULL.
+        Assertions.assertInstanceOf(NullLiteral.class,
+                ((Alias) projectOutput(topProject, IvmUtil.ivmAggHiddenColumnName(0,
+                        "MIN_TOPK_BOUND"))).child());
     }
 
     @Test
-    void testMaxAggProducesMaxAndCountHiddenColumns() {
+    void testBoundIsDerivedFromTheTopKArray() {
+        IvmRewriteContext rewriteContext = IvmRewriteContext.create("test_mtmv");
+        rewriteContext.setMinMaxTopK(8L);
+        LogicalAggregate<Plan> agg = minAgg(scan);
+        JobContext jobContext = newJobContextForRoot(agg, true, Collections.emptySet(),
+                Optional.of(rewriteContext));
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(agg, jobContext);
+
+        // A full refresh initializes the bound from the array it just built: an array shorter than
+        // K is complete (NULL bound), otherwise its K-th value is the truncation point.
+        NamedExpression boundOutput = projectOutput((LogicalProject<?>) result,
+                IvmUtil.ivmAggHiddenColumnName(0, "MIN_TOPK_BOUND"));
+        Assertions.assertTrue(boundOutput.anyMatch(node -> node instanceof CaseWhen));
+        Assertions.assertTrue(boundOutput.anyMatch(node -> node instanceof Cardinality));
+        Assertions.assertTrue(boundOutput.anyMatch(node -> node instanceof ElementAt));
+    }
+
+    private static NamedExpression projectOutput(LogicalProject<?> project, String name) {
+        return project.getProjects().stream()
+                .filter(output -> name.equals(output.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing project output " + name));
+    }
+
+    @Test
+    void testMaxAggProducesMaxAndTopKHiddenColumns() {
         Slot idSlot = scan.getOutput().get(0);
         Slot nameSlot = scan.getOutput().get(1);
         Alias maxAlias = new Alias(new Max(nameSlot), "mx");
@@ -1110,14 +1199,75 @@ class IvmNormalizeUniqKeysMTMVTest {
         IvmAggTarget target = aggMeta.getAggTargets().get(0);
         Assertions.assertEquals(IvmAggFunctionKind.MAX, target.getFunctionKind());
         Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.COUNT));
-        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.MAX_COUNT));
+        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.MAX_TOPK));
+        Assertions.assertNotNull(target.getHiddenStateSlot(IvmAggStateKey.MAX_TOPK_BOUND));
 
         LogicalProject<?> topProject = (LogicalProject<?>) result;
         Set<String> outputNames = topProject.getOutput().stream()
                 .map(Slot::getName).collect(Collectors.toSet());
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "MAX")));
         Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "COUNT")));
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "MAX_COUNT")));
+        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "MAX_TOPK")));
+        Assertions.assertTrue(outputNames.contains(
+                IvmUtil.ivmAggHiddenColumnName(0, "MAX_TOPK_BOUND")));
+        // The extreme-only mode does not use the bound, so its state column is a typed NULL.
+        Assertions.assertInstanceOf(NullLiteral.class,
+                ((Alias) projectOutput(topProject, IvmUtil.ivmAggHiddenColumnName(0,
+                        "MAX_TOPK_BOUND"))).child());
+    }
+
+    @Test
+    void testMinMaxCapacityAutoSelectsExtremeModeForAppendOnlyPlan() {
+        // The fixture table is DUP with a changelog and the plan has no join: the extreme alone is
+        // enough, so normalize resolves 0 instead of the default capacity.
+        LogicalAggregate<Plan> agg = minAgg(scan);
+        IvmAggTarget target = normalizeMinAgg(agg, newJobContextForRoot(agg, true));
+        Assertions.assertEquals(0, target.getMinMaxTopK());
+    }
+
+    @Test
+    void testMinMaxCapacityUsesExplicitProperty() {
+        IvmRewriteContext rewriteContext = IvmRewriteContext.create("test_mtmv");
+        rewriteContext.setMinMaxTopK(5L);
+        LogicalAggregate<Plan> agg = minAgg(scan);
+        JobContext jobContext = newJobContextForRoot(agg, true, Collections.emptySet(),
+                Optional.of(rewriteContext));
+        IvmAggTarget target = normalizeMinAgg(agg, jobContext);
+        Assertions.assertEquals(5, target.getMinMaxTopK());
+        Assertions.assertEquals(Long.valueOf(5L), rewriteContext.getResolvedMinMaxTopK());
+    }
+
+    @Test
+    void testMinMaxCapacityUsesDefaultForNonAppendOnlyPlan() {
+        // A merge-on-write base table emits retractions in its changelog, so deleting the current
+        // extreme must stay derivable: the default capacity is used.
+        OlapTable mowTable = PlanConstructor.newOlapTable(60, "minmax_mow", 0, KeysType.UNIQUE_KEYS);
+        TableProperty tableProperty = new TableProperty(new java.util.HashMap<>());
+        tableProperty.setEnableUniqueKeyMergeOnWrite(true);
+        mowTable.setTableProperty(tableProperty);
+        enableChangelog(mowTable);
+        LogicalOlapScan mowScan = new LogicalOlapScan(
+                PlanConstructor.getNextRelationId(), mowTable, ImmutableList.of("db"));
+
+        LogicalAggregate<Plan> agg = minAgg(mowScan);
+        IvmAggTarget target = normalizeMinAgg(agg, newJobContextForRoot(agg, true));
+        Assertions.assertEquals(IvmUtil.DEFAULT_MINMAX_TOP_K, target.getMinMaxTopK());
+    }
+
+    private LogicalAggregate<Plan> minAgg(LogicalOlapScan source) {
+        Slot idSlot = source.getOutput().get(0);
+        Slot nameSlot = source.getOutput().get(1);
+        return new LogicalAggregate<>(ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, new Alias(new Min(nameSlot), "mn")), true,
+                java.util.Optional.empty(), source);
+    }
+
+    private IvmAggTarget normalizeMinAgg(LogicalAggregate<Plan> agg, JobContext jobContext) {
+        new IvmNormalizeUniqKeysMTMV().normalize(agg, jobContext);
+        IvmAggMeta aggMeta = jobContext.getCascadesContext().getIvmRewriteResult().get().getAggMeta();
+        Assertions.assertNotNull(aggMeta);
+        Assertions.assertEquals(1, aggMeta.getAggTargets().size());
+        return aggMeta.getAggTargets().get(0);
     }
 
     @Test
@@ -1697,5 +1847,83 @@ class IvmNormalizeUniqKeysMTMVTest {
                 baseMeta.getSchemaVersion(), baseMeta.getSchemaHash(),
                 baseMeta.getShortKeyColumnCount(), baseMeta.getStorageType(), baseMeta.getKeysType());
         table.rebuildFullSchema();
+    }
+
+    @Test
+    void testRewriteIvmHiddenOutputCoercesRowIdPlaceholderToTargetType() {
+        Alias placeholder = new Alias(new NullLiteral(LargeIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        ExprId placeholderExprId = placeholder.getExprId();
+        Slot slot = scan.getOutput().get(0);
+        LogicalProject<?> project = new LogicalProject<>(ImmutableList.of(placeholder, slot), scan);
+
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(project, newJobContext(true));
+
+        Assertions.assertInstanceOf(LogicalProject.class, result);
+        LogicalProject<?> rewrittenProject = (LogicalProject<?>) result;
+        Alias rewrittenRowId = (Alias) rewrittenProject.getProjects().get(0);
+        Assertions.assertEquals(placeholderExprId, rewrittenRowId.getExprId());
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, rewrittenRowId.getName());
+        Assertions.assertInstanceOf(Cast.class, rewrittenRowId.child());
+        Cast cast = (Cast) rewrittenRowId.child();
+        Assertions.assertEquals(LargeIntType.INSTANCE, cast.getDataType());
+        Assertions.assertInstanceOf(Slot.class, cast.child());
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, ((Slot) cast.child()).getName());
+    }
+
+    @Test
+    void testCompleteRebuildCoercesHiddenArrayAggCarrierAndMatchesThroughCast() {
+        Database database = new Database(99L, "test_db");
+        List<Column> columns = ImmutableList.of(
+                new Column("k1", Type.INT, true, AggregateType.NONE, "0", ""),
+                new Column("d1", Type.DATE, false, AggregateType.NONE, null, ""));
+        OlapTable table = new OlapTable(9901L, "t_legacy_date", columns, KeysType.DUP_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0)))) {
+            @Override
+            public Database getDatabase() {
+                return database;
+            }
+        };
+        table.setIndexMeta(-1, "t_legacy_date", table.getFullSchema(), 0, 0, (short) 0,
+                TStorageType.COLUMN, KeysType.DUP_KEYS);
+        table.setQualifiedDbName("test_db");
+        enableChangelog(table);
+        LogicalOlapScan dateScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot k1 = dateScan.getOutput().get(0);
+        Slot d1 = dateScan.getOutput().get(1);
+
+        Alias collectAlias = new Alias(new CollectList(d1), "arr");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(k1),
+                ImmutableList.of(k1, collectAlias),
+                true, Optional.empty(), dateScan);
+        Alias szAlias = new Alias(new Cardinality(collectAlias.toSlot()), "sz");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> userProject = new LogicalProject<>(
+                ImmutableList.of(k1, szAlias), agg);
+
+        String hiddenCarrierName = IvmUtil.ivmAggHiddenColumnName(0, IvmAggFunctionKind.COLLECT_LIST.name());
+        ArrayType storedCarrierType = ArrayType.of(DateV2Type.INSTANCE);
+        Alias hiddenCarrierPlaceholder = new Alias(new NullLiteral(storedCarrierType), hiddenCarrierName);
+        Alias rowIdPlaceholder = new Alias(new NullLiteral(BigIntType.INSTANCE), Column.IVM_ROW_ID_COL);
+        LogicalProject<Plan> sinkProject = new LogicalProject<>(
+                ImmutableList.of(k1, szAlias.toSlot(), hiddenCarrierPlaceholder, rowIdPlaceholder), userProject);
+
+        MTMV mv = Mockito.mock(MTMV.class);
+        Mockito.when(mv.getColumn(hiddenCarrierName)).thenReturn(new Column(
+                hiddenCarrierName, storedCarrierType.toCatalogDataType(), false, AggregateType.NONE, true, null, ""));
+        JobContext jobContext = newJobContextForRoot(sinkProject, true, Collections.emptySet(),
+                Optional.of(IvmRewriteContext.complete(mv)));
+        Plan result = new IvmNormalizeUniqKeysMTMV().normalize(sinkProject, jobContext);
+
+        Assertions.assertInstanceOf(LogicalProject.class, result);
+        LogicalProject<?> rewrittenSinkProject = (LogicalProject<?>) result;
+        List<NamedExpression> carrierOutputs = rewrittenSinkProject.getProjects().stream()
+                .filter(e -> hiddenCarrierName.equalsIgnoreCase(e.getName()))
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, carrierOutputs.size(),
+                "cast-wrapped hidden carrier must be reused without duplicating carrier column");
+        Alias carrierAlias = (Alias) carrierOutputs.get(0);
+        Assertions.assertInstanceOf(Cast.class, carrierAlias.child());
+        Assertions.assertEquals(storedCarrierType, carrierAlias.child().getDataType());
     }
 }

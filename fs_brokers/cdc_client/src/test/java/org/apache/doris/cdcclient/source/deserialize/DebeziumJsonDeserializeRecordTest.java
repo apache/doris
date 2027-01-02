@@ -21,8 +21,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.apache.doris.cdcclient.common.Constants;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
+import io.debezium.data.Envelope;
+
+import org.apache.doris.cdcclient.common.Constants;
 import org.apache.kafka.connect.data.Decimal;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
@@ -32,11 +36,10 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
-
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import io.debezium.data.Envelope;
+import java.util.Set;
 
 /**
  * Unit tests for the full {@link DebeziumJsonDeserializer#deserialize} path: operation handling
@@ -131,6 +134,45 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     @Test
+    void floatVector_emitsNumericArray() throws Exception {
+        Schema vector =
+                SchemaBuilder.array(Schema.FLOAT32_SCHEMA)
+                        .name("io.debezium.data.FloatVector")
+                        .optional()
+                        .build();
+        Schema vectorRow =
+                SchemaBuilder.struct()
+                        .name("vector.Value")
+                        .field("id", Schema.INT32_SCHEMA)
+                        .field("v1", vector)
+                        .field("tail", Schema.STRING_SCHEMA)
+                        .build();
+        Envelope vectorEnvelope =
+                Envelope.defineSchema()
+                        .withName("vector.Envelope")
+                        .withRecord(vectorRow)
+                        .withSource(sourceSchema)
+                        .build();
+        Struct after =
+                new Struct(vectorRow)
+                        .put("id", 1)
+                        .put("v1", java.util.Arrays.asList(1.25f, -2.5f, 0f, 4f))
+                        .put("tail", "tail");
+        Struct value =
+                new Struct(vectorEnvelope.schema())
+                        .put(Envelope.FieldName.OPERATION, "c")
+                        .put(Envelope.FieldName.AFTER, after)
+                        .put(Envelope.FieldName.SOURCE, source("t1"));
+        SourceRecord record = new SourceRecord(null, null, "t1", vectorEnvelope.schema(), value);
+        DeserializeResult result =
+                newDeserializer(new HashMap<>()).deserialize(new HashMap<>(), record);
+        JsonNode row = MAPPER.readTree(result.getRecords().get(0));
+        assertTrue(row.get("v1").isArray());
+        assertEquals(MAPPER.readTree("[1.25,-2.5,0.0,4.0]"), row.get("v1"));
+        assertEquals("tail", row.get("tail").asText());
+    }
+
+    @Test
     void nonDataChangeRecord_returnsEmpty() throws Exception {
         DebeziumJsonDeserializer deserializer = newDeserializer(new HashMap<>());
         // A record whose value schema has no "op" field is not a data-change record.
@@ -139,6 +181,98 @@ class DebeziumJsonDeserializeRecordTest {
         DeserializeResult result = deserializer.deserialize(new HashMap<>(), record);
 
         assertEquals(DeserializeResult.Type.EMPTY, result.getType());
+    }
+
+    @Test
+    void updateComparesAllTargetKeys() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of("table.t1.target_table", "dst"));
+        decoder.setTargetKeyProvider(
+                table -> {
+                    assertEquals("dst", table);
+                    return Set.of("id", "name");
+                });
+        Struct after = row(1, "new", "2.00");
+
+        var moved = decoder.deserialize(Map.of(), update(row(1, null, "1.00"), after)).getRecords();
+        assertEquals(2, moved.size());
+        assertTrue(MAPPER.readTree(moved.get(0)).get("name").isNull());
+        assertEquals(1, MAPPER.readTree(moved.get(0)).get(DELETE_SIGN).asInt());
+        assertEquals(0, MAPPER.readTree(moved.get(1)).get(DELETE_SIGN).asInt());
+        assertEquals(1, decoder.deserialize(Map.of(), update(row(1, "new", "1.00"), after))
+                .getRecords().size());
+    }
+
+    @Test
+    void excludedTargetKeyWritesOnlyAfter() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of("table.t1.exclude_columns", "name"));
+        decoder.setTargetKeyProvider(table -> Set.of("id", "name"));
+        var rows = decoder.deserialize(Map.of(), update(row(1, "B", "1.00"), row(1, "C", "1.00")))
+                .getRecords();
+        assertEquals(1, rows.size());
+        JsonNode after = MAPPER.readTree(rows.get(0));
+        assertFalse(after.has("name"));
+        assertEquals(0, after.get(DELETE_SIGN).asInt());
+    }
+
+    @Test
+    void updateWithoutFullSourceKeyWritesOnlyAfter() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
+        Struct before = row(1, "B", "1.00");
+        Struct after = row(1, "C", "1.00");
+
+        // Another source row may already own B in Doris.
+        decoder.setTargetKeyProvider(table -> Set.of("name"));
+        var rows = decoder.deserialize(Map.of(), update(before, after)).getRecords();
+        assertEquals(1, rows.size());
+        JsonNode written = MAPPER.readTree(rows.get(0));
+        assertEquals("C", written.get("name").asText());
+        assertEquals(0, written.get(DELETE_SIGN).asInt());
+
+        decoder.setTargetKeyProvider(table -> Set.of("id", "name"));
+        Schema composite =
+                SchemaBuilder.struct()
+                        .field("id", Schema.INT32_SCHEMA)
+                        .field("amount", rowSchema.field("amount").schema())
+                        .build();
+        Struct key = new Struct(composite).put("id", 1).put("amount", before.get("amount"));
+        Struct value = envelopeValue(Envelope.Operation.UPDATE, before, after);
+        SourceRecord partial =
+                new SourceRecord(null, null, "t1", composite, key, envelope.schema(), value);
+        assertEquals(rows, decoder.deserialize(Map.of(), partial).getRecords());
+        assertEquals(rows, decoder.deserialize(Map.of(), record(value)).getRecords());
+    }
+
+    @Test
+    void incompleteUpdateSkipsTargetKeyLookup() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
+        decoder.setTargetKeyProvider(
+                table -> {
+                    throw new AssertionError("Unexpected target key lookup for " + table);
+                });
+        Struct row = row(1, "new", "2.00");
+        var rows = decoder.deserialize(Map.of(), update(null, row)).getRecords();
+        assertEquals(1, rows.size());
+        assertEquals(0, MAPPER.readTree(rows.get(0)).get(DELETE_SIGN).asInt());
+        assertTrue(decoder.deserialize(Map.of(), update(row, null)).getRecords().isEmpty());
+    }
+
+    @Test
+    void missingCompositeKeyColumnWritesOnlyAfterEvenIfFirstColumnChanged() throws Exception {
+        DebeziumJsonDeserializer decoder = newDeserializer(Map.of());
+        decoder.setTargetKeyProvider(table -> new LinkedHashSet<>(List.of("name", "id", "missing")));
+        var rows = decoder.deserialize(Map.of(), update(row(1, "old", "1.00"), row(1, "new", "2.00")))
+                .getRecords();
+        assertEquals(1, rows.size());
+        JsonNode after = MAPPER.readTree(rows.get(0));
+        assertEquals("new", after.get("name").asText());
+        assertEquals(0, after.get(DELETE_SIGN).asInt());
+    }
+
+    private SourceRecord update(Struct before, Struct after) {
+        Schema keySchema = SchemaBuilder.struct().field("id", Schema.INT32_SCHEMA).build();
+        Struct key = new Struct(keySchema).put("id", (before != null ? before : after).get("id"));
+        Struct value = envelopeValue(Envelope.Operation.UPDATE, before, after);
+        return new SourceRecord(null, null, "t1", keySchema, key, envelope.schema(), value);
     }
 
     // ─── helpers ───────────────────────────────────────────────────────────────

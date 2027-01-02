@@ -30,7 +30,9 @@ import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.SupportBinarySearchFilteringPartitions;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -371,6 +373,10 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
      * Lists partitions from the supplied handle, using the same column types that the caller publishes.
      * Both an opted-in latest pin and explicit time travel must use their retained schema here.
      * Unparseable partitions remain logged and skipped so the snapshot can fall back to scan-all.
+     *
+     * <p>A versioned listing and its columns belong to one pinned version. Without a version they come from two
+     * caches, so the values are first put in the order of the columns. That happens before the view cache is asked:
+     * its key holds the values and the column types, not the column names.</p>
      */
     private PluginDrivenPartitionView listPartitions(MetadataRead read, ConnectorMetadata metadata,
             ConnectorSession session,
@@ -384,7 +390,8 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                     read.execute(() -> metadata.listPartitions(session, handle, Optional.empty())), k.frozenTypes(),
                     k.buildSortedRanges()));
         }
-        return partitionView(read.execute(() -> metadata.listPartitions(session, handle, Optional.empty())), types);
+        return partitionView(listPartitionsInColumnOrder(
+                read, metadata, session, handle, Optional.empty(), partitionColumns), types);
     }
 
     PluginDrivenPartitionView partitionView(List<ConnectorPartitionInfo> parts, List<Type> types) {
@@ -532,15 +539,20 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                             latestSnapshotFence.get()).getConnectorSnapshot()))
                     : materializeLatest();
         }
-        // Mutual exclusion — parity with legacy PaimonScanNode.getProcessedTable:891-892.
-        if (tableSnapshot.isPresent() && scanParams.isPresent()) {
-            throw new RuntimeException("Can not specify scan params and table snapshot at same time.");
-        }
-        ConnectorTimeTravelSpec spec = toTimeTravelSpec(tableSnapshot, scanParams, latestSnapshotFence);
-
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
+        boolean snapshotInBranch = tableSnapshot.isPresent() && scanParams.isPresent();
+        // Mutual exclusion — parity with legacy PaimonScanNode.getProcessedTable:891-892 — except for a version
+        // or a time inside an @branch, which a connector declaring SUPPORTS_BRANCH_TIME_TRAVEL resolves on the
+        // branch's own chain. Any other connector would read its main chain instead.
+        if (snapshotInBranch && (!scanParams.get().isBranch()
+                || !connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL))) {
+            throw new RuntimeException("Can not specify scan params and table snapshot at same time.");
+        }
+        ConnectorTimeTravelSpec unqualified = toTimeTravelSpec(tableSnapshot, scanParams, latestSnapshotFence);
+        ConnectorTimeTravelSpec spec = snapshotInBranch
+                ? unqualified.withinBranch(extractBranchOrTagName(scanParams.get())) : unqualified;
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         MetadataRead read = observeConnectorMetadata(session, metadata);
@@ -616,7 +628,8 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * Source-agnostic dispatch of the analyzer's {@code FOR VERSION/TIME AS OF} ({@link TableSnapshot})
-     * or {@code @tag/@branch/@incr} ({@link TableScanParams}) into a {@link ConnectorTimeTravelSpec}.
+     * or {@code @tag/@branch/@incr} ({@link TableScanParams}) into a {@link ConnectorTimeTravelSpec}; a
+     * {@code FOR VERSION/TIME AS OF} wins over the scan params, which the caller rejects or adds as a branch.
      * A digital {@code FOR VERSION AS OF} is a snapshot id; a non-digital one is a source-resolved ref
      * ({@link ConnectorTimeTravelSpec.Kind#VERSION_REF}) — fe-core does NOT pre-decide tag-vs-branch
      * (the connector owns that: iceberg accepts a branch or a tag, paimon resolves it as a tag).
@@ -682,8 +695,16 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return params.getListParams().get(0);
     }
 
-    /** Translates a {@code resolveTimeTravel}-returned empty into a kind-specific user error message. */
+    /**
+     * Translates a {@code resolveTimeTravel}-returned empty into a user error message, which names the branch of a
+     * spec resolved inside an {@code @branch}: the branch's versions and times are not its main chain's.
+     */
     private static String notFoundMessage(ConnectorTimeTravelSpec spec) {
+        return notFoundMessageByKind(spec) + spec.getBranch().map(branch -> " in branch " + branch).orElse("");
+    }
+
+    /** The kind-specific part of {@link #notFoundMessage}. */
+    private static String notFoundMessageByKind(ConnectorTimeTravelSpec spec) {
         switch (spec.getKind()) {
             case SNAPSHOT_ID:
                 return "can't find snapshot by id: " + spec.getStringValue();   // parity PaimonUtil:687
@@ -752,17 +773,15 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * The LATEST (non-pinned) schema. For a no-cache catalog (the connector's {@code schemaCacheTtlSecondOverride}
-     * is {@code <= 0}, e.g. {@code meta.cache.paimon.table.ttl-second=0}) the schema is read FRESH via
-     * {@link #initSchema()}, bypassing the generic name-keyed schema cache.
+     * is {@code 0}) the schema is read FRESH via {@link #initSchema()}, bypassing the generic name-keyed schema
+     * cache.
      *
      * <p>Why bypass rather than rely on the cache TTL: the SPI routes the latest schema through the generic
-     * {@code DefaultExternalMetaCache} schema entry keyed by table NAME only (no schemaId, unlike master's
-     * {@code PaimonSchemaCacheKey(nameMapping, schemaId)}), and that entry's TTL spec is frozen at first build
-     * ({@code ExternalCatalogMetaCache.initCatalog} computeIfAbsent), so a {@code ttl-second=0} cannot reliably
-     * bust it after an external schema change. Reading fresh restores master's single-knob semantics
-     * ({@code meta.cache.paimon.table.ttl-second=0} -> always-fresh schema) and is cheap at ttl=0 by definition;
-     * {@code initSchema()} reloads via the connector's live {@code catalog.getTable} (master parity). The cached
-     * catalog (override absent or {@code > 0}) keeps the cached path; {@code REFRESH TABLE} still busts it.
+     * {@code DefaultExternalMetaCache} schema entry keyed by table NAME only (no schema id), and that entry's TTL
+     * spec is frozen at first build ({@code ExternalCatalogMetaCache.initCatalog} computeIfAbsent), so a
+     * {@code ttl-second=0} cannot reliably bust it after an external schema change. Reading fresh is cheap at
+     * ttl=0 by definition; {@code initSchema()} reloads through the connector. A catalog whose override is absent,
+     * {@code -1} or positive keeps the cached path; {@code REFRESH TABLE} still busts it.
      */
     protected Optional<SchemaCacheValue> getLatestSchemaCacheValue() {
         Connector localConnector = ((PluginDrivenExternalCatalog) catalog).getConnector();
@@ -782,16 +801,16 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * Whether the connector disables its schema cache (its {@code schemaCacheTtlSecondOverride()} is present
-     * and {@code <= 0} — the no-cache catalog, {@code meta.cache.paimon.table.ttl-second=0}). Such a catalog
-     * must serve a FRESH schema on every read, restoring master's single-knob semantics. A null/empty/positive
-     * override keeps the cached path.
+     * and {@link CacheSpec#ttlDisablesCache} holds for it: {@code 0}, the no-cache catalog). Such a catalog must
+     * serve a FRESH schema on every read. A null/empty/positive override, or {@code -1} (no expiration), keeps the
+     * cached path.
      */
     static boolean schemaCacheDisabled(Connector connector) {
         if (connector == null) {
             return false;
         }
         OptionalLong override = connector.schemaCacheTtlSecondOverride();
-        return override != null && override.isPresent() && override.getAsLong() <= 0;
+        return override != null && override.isPresent() && CacheSpec.ttlDisablesCache(override.getAsLong());
     }
 
     // ──────────────────── partition view (snapshot-aware) ────────────────────
@@ -987,6 +1006,11 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             throws AnalysisException {
         if (snapshot.isPresent() && snapshot.get() instanceof PluginDrivenMvccSnapshot) {
             PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) snapshot.get();
+            // The latest table can qualify for RANGE while this refresh pin only has LIST
+            // entries for scan statistics. Aligning an MV with those entries could drop valid ranges.
+            if (pin.getPartitionType() == PartitionType.UNPARTITIONED) {
+                throw new AnalysisException("Pinned snapshot cannot supply MV partitions for table " + getName());
+            }
             if (pin.isPartitionViewUnavailable() || pin.isPartitionViewMaterialized() && pin.isPartitionInvalid()) {
                 throw new AnalysisException("Partition view is unavailable for table " + getName());
             }

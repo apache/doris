@@ -101,7 +101,7 @@ class WarmupMetricsUtils {
     }
 
     static void clearFileCache(String ip, String httpPort) {
-        def response = readText("http://${ip}:${httpPort}/api/file_cache?op=clear&sync=true")
+        def response = readText(Http.opsRequest("http://${ip}:${httpPort}/api/file_cache?op=clear&sync=true").url)
         def json = new JsonSlurper().parseText(response)
         if (json.status != "OK") {
             throw new RuntimeException("Clear cache on ${ip}:${httpPort} failed: ${json.status}")

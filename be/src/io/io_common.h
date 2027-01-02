@@ -17,16 +17,17 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 
 namespace doris {
+
+class TUniqueId;
 
 enum class ReaderType : uint8_t {
     READER_QUERY = 0,
@@ -43,6 +44,7 @@ enum class ReaderType : uint8_t {
 namespace io {
 
 class RemoteScanCacheWriteLimiter;
+struct QueryReadAheadResources;
 enum class CacheWriteMode : uint8_t;
 
 enum class FileCacheMissPolicy : uint8_t {
@@ -87,10 +89,24 @@ struct FileCacheStatistics {
     int64_t lock_wait_timer = 0;
     int64_t get_timer = 0;
     int64_t set_timer = 0;
+    int64_t io_adaptor_lookup_count = 0;
+    int64_t io_adaptor_lookup_time_ns = 0;
+    int64_t io_adaptor_local_reads = 0;
+    int64_t io_adaptor_local_time_ns = 0;
+    int64_t io_adaptor_bypass_count = 0;
+    int64_t io_adaptor_bypass_bytes = 0;
+    int64_t io_adaptor_remote_bytes = 0;
+    int64_t io_adaptor_remote_time_ns = 0;
+    int64_t io_adaptor_local_probes = 0;
+    int64_t io_adaptor_remote_probes = 0;
+    int64_t io_adaptor_remote_failures = 0;
+    int64_t io_adaptor_fallback_local = 0;
     int64_t async_cache_write_submitted = 0;
     int64_t async_cache_write_rejected = 0;
     int64_t async_cache_write_buffer_alloc_fail = 0;
     int64_t async_cache_write_drop_stale_epoch = 0;
+    int64_t async_copy_to_user_timer = 0;
+    int64_t async_submit_write_timer = 0;
     int64_t inflight_write_buffer_index_hit = 0;
     int64_t inflight_write_buffer_index_miss = 0;
     int64_t probe_downloaded_hit = 0;
@@ -164,10 +180,24 @@ struct FileCacheStatistics {
         lock_wait_timer += other.lock_wait_timer;
         get_timer += other.get_timer;
         set_timer += other.set_timer;
+        io_adaptor_lookup_count += other.io_adaptor_lookup_count;
+        io_adaptor_lookup_time_ns += other.io_adaptor_lookup_time_ns;
+        io_adaptor_local_reads += other.io_adaptor_local_reads;
+        io_adaptor_local_time_ns += other.io_adaptor_local_time_ns;
+        io_adaptor_bypass_count += other.io_adaptor_bypass_count;
+        io_adaptor_bypass_bytes += other.io_adaptor_bypass_bytes;
+        io_adaptor_remote_bytes += other.io_adaptor_remote_bytes;
+        io_adaptor_remote_time_ns += other.io_adaptor_remote_time_ns;
+        io_adaptor_local_probes += other.io_adaptor_local_probes;
+        io_adaptor_remote_probes += other.io_adaptor_remote_probes;
+        io_adaptor_remote_failures += other.io_adaptor_remote_failures;
+        io_adaptor_fallback_local += other.io_adaptor_fallback_local;
         async_cache_write_submitted += other.async_cache_write_submitted;
         async_cache_write_rejected += other.async_cache_write_rejected;
         async_cache_write_buffer_alloc_fail += other.async_cache_write_buffer_alloc_fail;
         async_cache_write_drop_stale_epoch += other.async_cache_write_drop_stale_epoch;
+        async_copy_to_user_timer += other.async_copy_to_user_timer;
+        async_submit_write_timer += other.async_submit_write_timer;
         inflight_write_buffer_index_hit += other.inflight_write_buffer_index_hit;
         inflight_write_buffer_index_miss += other.inflight_write_buffer_index_miss;
         probe_downloaded_hit += other.probe_downloaded_hit;
@@ -240,6 +270,8 @@ struct IOContext {
     bool is_disposable = false;
     bool is_index_data = false;
     bool read_file_cache = true;
+    // Only explicitly enabled query IO may use adaptation; warmup and background IO default off.
+    bool enable_file_cache_io_adaptor = false;
     // TODO(lightman): use following member variables to control file cache
     bool is_persistent = false;
     // stop reader when reading, used in some interrupted operations
@@ -255,7 +287,7 @@ struct IOContext {
     // if `is_warmup` == true, this I/O request is from a warm up task
     bool is_warmup {false};
     int64_t condition_cache_filtered_rows = 0;
-    // Rows removed by file-local predicate conjuncts inside FileReader/TableReader. Scanner-level
+    // Rows removed by file-local predicate conjuncts inside FileReader/NativeTableReader. Scanner-level
     // output filtering already records its own unselected rows; this counter carries the rows that
     // were filtered before the block returned to Scanner.
     int64_t predicate_filtered_rows = 0;
@@ -271,10 +303,14 @@ struct IOContext {
     // the sole place that turns it into a file_cache_miss_policy -- keeping CLucene
     // index reads and data reads on the normal write-back path.
     bool inverted_index_snii_read_no_write_file_cache = false;
-    RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter = nullptr; // Ref
+    std::shared_ptr<RemoteScanCacheWriteLimiter> remote_scan_cache_write_limiter {};
     // Scanner-local ingestion counters shared by physical decoding and load materialization.
     int64_t load_filtered_rows = 0;
     int64_t load_unselected_rows = 0;
+
+    // Query-wide policy and admission/cancellation context, created by QueryContext.
+    // Scanner/segment IOContext copies share it; no file or reader-local stats are bound here.
+    std::shared_ptr<const QueryReadAheadResources> query_read_ahead {};
 };
 
 } // namespace io

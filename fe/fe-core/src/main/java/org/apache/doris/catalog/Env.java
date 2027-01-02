@@ -29,6 +29,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.arrowflight.DorisFlightSqlService;
 import org.apache.doris.authentication.AuthenticationIntegrationMgr;
 import org.apache.doris.authentication.AuthenticationIntegrationRuntime;
 import org.apache.doris.authentication.RoleMappingMgr;
@@ -50,6 +51,7 @@ import org.apache.doris.catalog.info.PartitionNamesInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.TableStreamManager;
+import org.apache.doris.changelog.ChangelogMonitor;
 import org.apache.doris.changelog.ChangelogTtlDiscovery;
 import org.apache.doris.clone.ColocateTableCheckerAndBalancer;
 import org.apache.doris.clone.DynamicPartitionScheduler;
@@ -135,6 +137,7 @@ import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.journal.JournalCursor;
 import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.journal.bdbje.BDBEnvironment;
 import org.apache.doris.journal.bdbje.Timestamp;
 import org.apache.doris.load.DeleteHandler;
 import org.apache.doris.load.ExportJob;
@@ -181,6 +184,7 @@ import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaStatusComman
 import org.apache.doris.nereids.trees.plans.commands.AdminSetReplicaVersionCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
@@ -226,6 +230,7 @@ import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropPartitionInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.GlobalVarPersistInfo;
+import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.ModifyPartitionInfo;
 import org.apache.doris.persist.ModifyTableDefaultDistributionBucketNumOperationLog;
 import org.apache.doris.persist.ModifyTablePropertyOperationLog;
@@ -272,6 +277,7 @@ import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyPublisher;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -291,10 +297,10 @@ import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.task.AgentBatchTask;
 import org.apache.doris.task.AgentTaskCleanupDaemon;
 import org.apache.doris.task.AgentTaskExecutor;
+import org.apache.doris.task.AgentTaskQueue;
 import org.apache.doris.task.CompactionTask;
 import org.apache.doris.task.MasterTaskExecutor;
 import org.apache.doris.task.PriorityMasterTaskExecutor;
-import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TFrontendInfo;
 import org.apache.doris.thrift.TGetMetaDBMeta;
 import org.apache.doris.thrift.TGetMetaIndexMeta;
@@ -324,8 +330,6 @@ import com.google.common.collect.Multimap;
 import com.google.common.collect.Queues;
 import com.google.common.collect.Sets;
 import com.sleepycat.je.rep.InsufficientLogException;
-import com.sleepycat.je.rep.NetworkRestore;
-import com.sleepycat.je.rep.NetworkRestoreConfig;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -335,6 +339,7 @@ import org.apache.thrift.TException;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
@@ -571,6 +576,7 @@ public class Env {
     private ConstraintManager constraintManager;
 
     private BinlogGcer binlogGcer;
+    private final ChangelogMonitor changelogMonitor = new ChangelogMonitor(this);
     private final ChangelogTtlDiscovery changelogTtlDiscovery = new ChangelogTtlDiscovery();
 
     private QueryCancelWorker queryCancelWorker;
@@ -674,7 +680,7 @@ public class Env {
         return this.systemInfo;
     }
 
-    private HeartbeatMgr getHeartbeatMgr() {
+    HeartbeatMgr getHeartbeatMgr() {
         return this.heartbeatMgr;
     }
 
@@ -894,6 +900,9 @@ public class Env {
         this.eventProcessor = new EventProcessor(mtmvService);
         this.insertOverwriteManager = new InsertOverwriteManager();
         this.dnsCache = new DNSCache();
+        // A host that moved to a new IP must not keep RPC channels to the old one.
+        this.dnsCache.addAddressChangeListener(
+                (hostname, oldIp, newIp) -> BackendServiceProxy.removeChannels(hostname, oldIp));
         this.sqlCacheManager = new NereidsSqlCacheManager();
         this.sortedPartitionsCacheManager = new NereidsSortedPartitionsCacheManager();
         this.mtmvCacheManager = new MTMVCacheManager();
@@ -999,6 +1008,13 @@ public class Env {
 
     public Auth getAuth() {
         return auth;
+    }
+
+    public void logBootstrapAuthenticationState() {
+        auth.logBootstrapAuthenticationState();
+        if (!isFirstTimeStartUp && !Strings.isNullOrEmpty(Config.initial_root_password)) {
+            LOG.info("initial_root_password is used only during cluster initialization and can be removed");
+        }
     }
 
     public AccessControllerManager getAccessManager() {
@@ -1383,6 +1399,11 @@ public class Env {
             // but if not, FE process will exit somehow.
             Storage storage = new Storage(this.imageDir);
             if (!roleFile.exists()) {
+                try {
+                    Auth.parseInitialRootPassword(Config.initial_root_password);
+                } catch (AnalysisException e) {
+                    throw new IOException("initial_root_password must be a two-stage SHA-1 hash", e);
+                }
                 // The very first time to start the first node of the cluster.
                 // It should became a Master node (Master node's role is also FOLLOWER, which means electable)
 
@@ -1804,11 +1825,16 @@ public class Env {
                 // if isFirstTimeStartUp is true, frontends must contains this Node.
                 Frontend self = frontends.get(nodeName);
                 Preconditions.checkNotNull(self);
+                self.setSecureInitialization();
                 // OP_ADD_FIRST_FRONTEND is emitted, so it can write to BDBJE even if canWrite is false
                 editLog.logAddFirstFrontend(self);
+                auth.setSecureInitialization();
+            }
 
+            // The first master-info record follows bootstrap setup and precedes serving clients.
+            // Finish setup after replay if the first frontend record was the last durable step.
+            if (auth.isSecureInitialization() && Strings.isNullOrEmpty(masterInfo.getHost())) {
                 initLowerCaseTableNames();
-                // Set initial root password if master FE first time launch.
                 auth.setInitialRootPassword(Config.initial_root_password);
             } else {
                 VariableMgr.forceUpdateVariables();
@@ -1858,6 +1884,8 @@ public class Env {
                             "true");
                 }
             }
+            // Like the upgrades above, rewrite the persisted global values that query_audit_always_on does not allow.
+            VariableMgr.applyQueryAuditPolicyToGlobalValues();
 
             getPolicyMgr().createDefaultStoragePolicy();
 
@@ -1902,6 +1930,9 @@ public class Env {
             catalogMgr.migrateVarbinaryMappingProperties();
 
             insertOverwriteManager.allTaskFail();
+
+            toMasterProgress = "restore internal tokens";
+            tokenManager.initializeMaster(this);
 
             toMasterProgress = "start daemon threads";
 
@@ -2021,6 +2052,11 @@ public class Env {
 
         // heartbeat mgr
         heartbeatMgr.setMaster(clusterId, token, epoch);
+        // Persist initial/recovered token state before this Master starts serving requests.
+        TokenManager.Snapshot tokenSnapshot = tokenManager.getSnapshot();
+        HbPackage initialHeartbeat = new HbPackage();
+        initialHeartbeat.setTokens(tokenSnapshot.getTokens(), tokenSnapshot.getActiveToken().getTokenId());
+        editLog.logHeartbeat(initialHeartbeat);
         heartbeatMgr.start();
 
         // alive session of all fes' mgr
@@ -2089,6 +2125,7 @@ public class Env {
         if (Config.isCloudMode()) {
             changelogTtlDiscovery.start();
         }
+        changelogMonitor.start();
         columnIdFlusher.start();
         insertOverwriteManager.start();
         dictionaryManager.start();
@@ -2116,7 +2153,6 @@ public class Env {
     // start threads that should run on all FE
     protected void startNonMasterDaemonThreads() {
         // start load manager thread
-        tokenManager.start();
         loadManager.start();
         tabletStatMgr.start();
 
@@ -2136,6 +2172,10 @@ public class Env {
         workloadRuntimeStatusMgr.start();
         admissionControl.start();
         splitSourceManager.start();
+
+        // loads the pinned hbo statistics this FE persisted in the internal database (a no-op when
+        // the feature is off); it runs in the background so that no user query pays for the load
+        hboPlanStatisticsManager.startPinnedStatisticsLoader();
     }
 
     private boolean transferToNonMaster(FrontendNodeType newType) {
@@ -2464,6 +2504,9 @@ public class Env {
 
     public long loadMasterInfo(DataInputStream dis, long checksum) throws IOException {
         masterInfo = MasterInfo.read(dis);
+        tokenManager.replay(masterInfo.getTokens(), masterInfo.getActiveSigningTokenId());
+        // Do not retain a second, stale copy of the Image's tokens in ordinary Master address metadata.
+        masterInfo = new MasterInfo(masterInfo.getHost(), masterInfo.getHttpPort(), masterInfo.getRpcPort());
         long newChecksum = checksum ^ masterInfo.getRpcPort();
         newChecksum ^= masterInfo.getHttpPort();
 
@@ -2698,6 +2741,7 @@ public class Env {
 
     public long loadAuthenticationIntegrations(DataInputStream in, long checksum) throws IOException {
         authenticationIntegrationMgr = AuthenticationIntegrationMgr.read(in);
+        authenticationIntegrationRuntime.clearAuthenticationIntegrations();
         LOG.info("finished replay authentication integrations from image");
         return checksum;
     }
@@ -2814,6 +2858,7 @@ public class Env {
             curFile.delete();
             throw new IOException();
         }
+        MetaHelper.syncDirectory(new File(this.imageDir));
         return curFile.getAbsolutePath();
     }
 
@@ -2851,7 +2896,13 @@ public class Env {
     }
 
     public long saveMasterInfo(CountingDataOutputStream dos, long checksum) throws IOException {
-        masterInfo.write(dos);
+        MasterInfo imageMasterInfo = new MasterInfo(masterInfo.getHost(), masterInfo.getHttpPort(),
+                masterInfo.getRpcPort());
+        TokenManager.Snapshot tokens = tokenManager.getSnapshot();
+        if (tokens != null) {
+            imageMasterInfo.setTokens(tokens.getTokens(), tokens.getActiveToken().getTokenId());
+        }
+        imageMasterInfo.write(dos);
         checksum ^= masterInfo.getRpcPort();
         checksum ^= masterInfo.getHttpPort();
         return checksum;
@@ -3205,14 +3256,11 @@ public class Env {
                     hasLog = replayJournal(-1);
                     metaReplayState.setOk();
                 } catch (InsufficientLogException insufficientLogEx) {
-                    // Copy the missing log files from a member of the
-                    // replication group who owns the files
-                    LOG.error("catch insufficient log exception. please restart.", insufficientLogEx);
-                    NetworkRestore restore = new NetworkRestore();
-                    NetworkRestoreConfig config = new NetworkRestoreConfig();
-                    config.setRetainLogFiles(false);
-                    restore.execute(insufficientLogEx, config);
-                    System.exit(-1);
+                    // Exit, the missing log files will be copied from a member of the
+                    // replication group who owns the files when opening bdb environment after restart
+                    LOG.error("catch insufficient log exception. will exit and restore after restart.",
+                            insufficientLogEx);
+                    BDBEnvironment.exitForNetworkRestore(insufficientLogEx, "replay journal");
                 } catch (Throwable e) {
                     LOG.error("replayer thread catch an exception when replay journal.", e);
                     metaReplayState.setException(e);
@@ -3638,17 +3686,6 @@ public class Env {
         }
     }
 
-    public boolean invalidCacheForCloud() {
-        if (Config.isCloudMode()) {
-            // the cloud mode will not update table version when use recover partition,
-            // so we should invalidate all cache to avoid bugs
-            invalidateCache("SQL", () -> getSqlCacheManager().invalidateAll());
-            invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateAll());
-            return true;
-        }
-        return false;
-    }
-
     private void removeDroppedFrontends(ConcurrentLinkedQueue<String> removedFrontends) {
         if (removedFrontends.size() == 0) {
             return;
@@ -3924,7 +3961,8 @@ public class Env {
         try {
             boolean isIvm = mtmv.isIvm();
             StringBuilder sb = new StringBuilder("CREATE MATERIALIZED VIEW ");
-            sb.append(mtmv.getName());
+            // quote the name so that the DDL re-executes for names such as `select` or `mv-1`
+            sb.append(SqlUtils.getIdentSql(mtmv.getName()));
             addColNameAndComment(mtmv, sb, isIvm);
             sb.append("\n");
             sb.append(mtmv.getRefreshInfo());
@@ -4030,8 +4068,8 @@ public class Env {
     private static void addMTMVPropertyInfo(MTMV mtmv, StringBuilder sb) {
         Map<String, String> mvProperties = mtmv.getMvProperties();
         for (Entry<String, String> entry : mvProperties.entrySet()) {
-            sb.append(",\n\"").append(entry.getKey()).append("\" = \"");
-            sb.append(entry.getValue()).append("\"");
+            sb.append(",\n\"").append(entry.getKey()).append("\" = ");
+            sb.append(SqlLiteralUtils.quoteStringLiteral(entry.getValue()));
         }
     }
 
@@ -4139,7 +4177,7 @@ public class Env {
         }
 
         // compression type
-        if (olapTable.getCompressionType() != TCompressionType.valueOf(Config.default_compression_type)) {
+        if (olapTable.getCompressionType() != PropertyAnalyzer.getDefaultCompressionType()) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_COMPRESSION).append("\" = \"");
             sb.append(olapTable.getCompressionType()).append("\"");
         }
@@ -4346,6 +4384,8 @@ public class Env {
         sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_DISABLE_AUTO_COMPACTION).append("\" = \"");
         sb.append(olapTable.disableAutoCompaction()).append("\"");
 
+        addVariantEscapeDotsInKeysProperty(olapTable, sb);
+
         if (olapTable.variantEnableFlattenNested()) {
             // enable flatten nested type in variant
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_FLATTEN_NESTED).append("\" = \"");
@@ -4399,6 +4439,13 @@ public class Env {
 
         if (olapTable.isInAtomicRestore()) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_IN_ATOMIC_RESTORE).append("\" = \"true\"");
+        }
+    }
+
+    private static void addVariantEscapeDotsInKeysProperty(OlapTable olapTable, StringBuilder sb) {
+        if (olapTable.getVariantEscapeDotsInKeys()) {
+            sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS)
+                    .append("\" = \"true\"");
         }
     }
 
@@ -4464,7 +4511,7 @@ public class Env {
                 sb.append("  ").append(
                         column.toSql(((OlapTable) table).getKeysType() == KeysType.UNIQUE_KEYS, true, true));
             } else {
-                sb.append("  ").append(column.toSql());
+                sb.append("  ").append(column.toSql(false, false, false, SqlModeHelper.hasNoBackSlashEscapes()));
             }
         }
         if (table instanceof OlapTable) {
@@ -4511,7 +4558,9 @@ public class Env {
                 sb.append("\nDISTRIBUTED BY HASH(").append(olapTable.getBaseSchema().get(0).getName())
                     .append(") BUCKETS 1");
                 sb.append("\nPROPERTIES (\n" + "\"replication_num\" = \"1\",\n" + "\"version_info\" = \""
-                        + specificVersion + "\"\n" + ")");
+                        + specificVersion + "\"");
+                addVariantEscapeDotsInKeysProperty(olapTable, sb);
+                sb.append("\n)");
                 createTableStmt.add(sb + ";");
                 return;
             }
@@ -4818,7 +4867,7 @@ public class Env {
                 sb.append("  ").append(
                         column.toSql(((OlapTable) table).getKeysType() == KeysType.UNIQUE_KEYS, true));
             } else {
-                sb.append("  ").append(column.toSql());
+                sb.append("  ").append(column.toSql(false, false, false, SqlModeHelper.hasNoBackSlashEscapes()));
             }
         }
         if (table instanceof OlapTable) {
@@ -4865,7 +4914,9 @@ public class Env {
                 sb.append("\nDISTRIBUTED BY HASH(").append(olapTable.getBaseSchema().get(0).getName())
                         .append(") BUCKETS 1");
                 sb.append("\nPROPERTIES (\n" + "\"replication_num\" = \"1\",\n" + "\"version_info\" = \""
-                        + specificVersion + "\"\n" + ")");
+                        + specificVersion + "\"");
+                addVariantEscapeDotsInKeysProperty(olapTable, sb);
+                sb.append("\n)");
                 createTableStmt.add(sb + ";");
                 return;
             }
@@ -5227,6 +5278,9 @@ public class Env {
     }
 
     public void replayAddFrontend(Frontend fe) {
+        if (fe.isSecureInitialization()) {
+            getAuth().setSecureInitialization();
+        }
         tryLock(true);
         try {
             Frontend existFe = checkFeExist(fe.getHost(), fe.getEditLogPort());
@@ -5272,6 +5326,9 @@ public class Env {
             // modify fe in frontends
             LOG.info("replay modify frontend with new host: {}, exist frontend: {}", fe.getHost(), existFe);
             existFe.setHost(fe.getHost());
+            if (!Strings.isNullOrEmpty(fe.getCloudUniqueId())) {
+                existFe.setCloudUniqueId(fe.getCloudUniqueId());
+            }
         } finally {
             unlock();
         }
@@ -5648,6 +5705,10 @@ public class Env {
         return this.isElectable;
     }
 
+    public ChangelogMonitor getChangelogMonitor() {
+        return changelogMonitor;
+    }
+
     public boolean isMaster() {
         return feType == FrontendNodeType.MASTER;
     }
@@ -5770,7 +5831,12 @@ public class Env {
     }
 
     public void alterTable(AlterTableCommand command) throws UserException {
-        this.alter.processAlterTable(command);
+        alterTable(command, null);
+    }
+
+    /** Executes an ALTER TABLE command with its authorized replacement operands, if present. */
+    public void alterTable(AlterTableCommand command, ReplaceTableBindings bindings) throws UserException {
+        this.alter.processAlterTable(command, bindings);
     }
 
     /**
@@ -5816,11 +5882,19 @@ public class Env {
     }
 
     public void renameTable(Database db, Table table, RenameTableOp renameTableOp) throws DdlException {
-        renameTable(db, table, renameTableOp.getNewTableName());
+        renameTable(db, table, renameTableOp.getNewTableName(), false);
     }
 
     // entry of rename table operation
     public void renameTable(Database db, Table table, String newTableName) throws DdlException {
+        renameTable(db, table, newTableName, true);
+    }
+
+    private void renameTable(Database db, Table table, String newTableName, boolean evictSimpleAgg)
+            throws DdlException {
+        String dbFullName;
+        String oldTableName;
+        FullTableName oldFullName;
         db.writeLockOrDdlException();
         try {
             table.writeLockOrDdlException();
@@ -5830,7 +5904,8 @@ public class Env {
                     olapTable.checkNormalStateForAlter();
                 }
 
-                String oldTableName = table.getName();
+                dbFullName = db.getFullName();
+                oldTableName = table.getName();
                 if (GlobalVariable.isStoredTableNamesLowerCase() && !Strings.isNullOrEmpty(newTableName)) {
                     newTableName = newTableName.toLowerCase();
                 }
@@ -5861,6 +5936,26 @@ public class Env {
                     table.setName(newTableName);
                 }
 
+                oldFullName = new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, oldTableName);
+                final String finalNewTableName = newTableName;
+                FullTableName newFullName = new FullTableName(
+                        InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, finalNewTableName);
+                // Advance SQL revisions and clear sorted-partition entries BEFORE exposing newTableName
+                // so (a) concurrent readers of newTableName observe post-rename revisions and keep fresh
+                // post-unlock ranges, and (b) stale ranges cached under an earlier name before a
+                // rename-back are removed under lock by tableId.
+                getSqlCacheManager().invalidateMetadataVersionsAboutTable(table.getId(), oldFullName);
+                getSqlCacheManager().invalidateMetadataVersionsAboutTable(-1L, newFullName);
+                if (table instanceof OlapTable) {
+                    invalidateCache("sorted partitions", () -> {
+                        getSortedPartitionsCacheManager().invalidateTable(table.getId());
+                        getSortedPartitionsCacheManager().invalidateTable(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, oldTableName);
+                        getSortedPartitionsCacheManager().invalidateTable(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, finalNewTableName);
+                    });
+                }
+
                 db.registerTable(table);
                 TableInfo tableInfo = TableInfo.createForTableRename(db.getId(), table.getId(), oldTableName,
                         newTableName);
@@ -5874,6 +5969,15 @@ public class Env {
             }
         } finally {
             db.writeUnlock();
+        }
+        // Evict obsolete SQL cache entries after releasing db.writeLock(). Do NOT evict dependent
+        // MTMV rewrite plans here: Alter / AlterMTMVRenameInfo must mark dependent MTMVs stale
+        // first so a NORMAL MTMV cannot rebuild against a replacement object reusing oldTableName.
+        if (table instanceof OlapTable || table instanceof View) {
+            invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutTable(table.getId(), oldFullName));
+        }
+        if (evictSimpleAgg && table instanceof OlapTable) {
+            invalidateSimpleAggCache(table.getId());
         }
     }
 
@@ -6980,6 +7084,14 @@ public class Env {
         if ("ldap_default_roles".equals(key)) {
             getAuth().getLdapManager().refresh(true, null);
         }
+        if ("arrow_flight_ticket_lifetime_seconds".equals(key) && Config.arrow_flight_sql_port != -1) {
+            DorisFlightSqlService.warnIfTicketLifetimeExceedsTokenRetention();
+        }
+        Field field = ConfigBase.getField(key);
+        if (field != null && "enable_changelog_monitor".equals(field.getName())
+                && "false".equalsIgnoreCase(value.trim())) {
+            changelogMonitor.reset();
+        }
         if (configtoThreads.get(key) != null) {
             try {
                 // not atomic. maybe delay to aware. but acceptable.
@@ -7453,6 +7565,7 @@ public class Env {
     public void eraseDatabase(long dbId, boolean needEditLog) {
         // remove database transaction manager
         Env.getCurrentGlobalTransactionMgr().removeDatabaseTransactionMgr(dbId);
+        AgentTaskQueue.removePublishVersionTasks(dbId);
 
         if (needEditLog) {
             Env.getCurrentEnv().getEditLog().logEraseDb(dbId);
@@ -7834,6 +7947,85 @@ public class Env {
         onTableChanged(table.getId(), name, table instanceof OlapTable);
     }
 
+    /**
+     * Invalidate caches after {@code RECOVER PARTITION} (and its replay) for {@code table}.
+     *
+     * <p>In Cloud mode, partition recovery does not advance the MetaService table version, so
+     * SQL, sorted-partition, and simple-aggregate caches are invalidated for {@code table} while
+     * leaving MTMV rewrite caches untouched (matching pre-change Cloud behavior so an MTMV cannot
+     * regenerate a plan against a recovered partition while its MetaService table version matches).
+     * In shared-nothing mode, the caller already bumped {@code table.visibleVersion} under lock,
+     * so advancing only existing SQL revision cells keeps unrelated late-binding statements
+     * eligible for SQL-cache publication.
+     */
+    public void onTableRecovered(OlapTable table) {
+        DatabaseIf<?> db = table.getDatabase();
+        FullTableName name = db == null || db.getCatalog() == null ? null
+                : new FullTableName(db.getCatalog().getName(), db.getFullName(), table.getName());
+        long tableId = table.getId();
+        if (Config.isCloudMode()) {
+            invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutTable(tableId, name));
+            invalidateCache("sorted partitions", () -> {
+                getSortedPartitionsCacheManager().invalidateTable(tableId);
+                if (name != null) {
+                    getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table);
+                }
+            });
+            invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTable(tableId));
+        } else {
+            invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutTableWithoutGlobalFence(tableId, name));
+            invalidateCache("sorted partitions", () -> {
+                getSortedPartitionsCacheManager().invalidateTable(tableId);
+                if (name != null) {
+                    getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table);
+                }
+            });
+            if (name != null) {
+                invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
+                        .invalidateRewriteCaches(name.catalog, name.db, name.table));
+            }
+            invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTable(tableId));
+        }
+    }
+
+    /**
+     * O(1) per-table fences safe to run under {@code olapTable.writeLock()} as restored metadata
+     * becomes readable: advances SQL revisions, evicts the exact sorted-partition key, and fences
+     * simple-aggregate COUNT/MIN/MAX entries before releasing the lock.
+     */
+    public void invalidateTableMetadataForRestore(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().invalidateMetadataVersionsAboutTable(tableId, name));
+        if (name != null) {
+            invalidateCache("sorted partitions",
+                    () -> getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table));
+        }
+        if (tableId != -1L) {
+            invalidateCache("simple aggregates",
+                    () -> SimpleAggCacheMgr.internalInstance().invalidateTableRevision(tableId));
+        }
+    }
+
+    /** Single-pass SQL cache eviction for a batch of tables/views whose revisions were advanced under lock. */
+    public void evictSqlCacheAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        invalidateCache("SQL", () -> getSqlCacheManager().evictEntriesAboutTables(tableIds, tableNames));
+    }
+
+    /** Single-pass cache eviction for a batch of restored OLAP tables whose fences were updated under lock. */
+    public void onTablesChangedAfterRestoreRevisionUpdate(Set<Long> tableIds, Set<FullTableName> tableNames,
+            boolean invalidateMtmv) {
+        invalidateCache("SQL", () -> getSqlCacheManager().evictEntriesAboutTables(tableIds, tableNames));
+        invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateTables(tableIds));
+        invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().sweepTables(tableIds));
+        if (invalidateMtmv && tableNames != null) {
+            for (FullTableName name : tableNames) {
+                if (name != null && name.table != null) {
+                    invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
+                            .invalidateRewriteCaches(name.catalog, name.db, name.table));
+                }
+            }
+        }
+    }
+
     /** The table may have been removed by the operation whose journal is being replayed. */
     public void onTableChanged(long dbId, long tableId) {
         Database db = getInternalCatalog().getDbNullable(dbId);
@@ -7876,11 +8068,89 @@ public class Env {
         onTableChanged(-1L, new FullTableName(catalog, db, table), false);
     }
 
+    /** Resolved external table DDL/refresh carries the canonical table ID so live aliases stay isolated. */
+    public void onResolvedExternalTableChanged(String catalog, String db, String table, long tableId) {
+        onTableChanged(tableId, new FullTableName(catalog, db, table), false);
+    }
+
     public void onDatabaseChanged(String catalog, String db) {
         invalidateCache("SQL", () -> getSqlCacheManager().invalidateAboutDatabase(catalog, db));
         invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateDatabase(catalog, db));
         invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
                 .invalidateRewriteCaches(catalog, db, null));
+    }
+
+    /** O(1) SQL metadata-revision update safe to run under metadata write locks. */
+    public void invalidateSqlMetadataVersionsAboutTable(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().invalidateMetadataVersionsAboutTable(tableId, name));
+    }
+
+    /** O(1) exact-key sorted-partition eviction safe to run under metadata write locks. */
+    public void invalidateSortedPartitionsCacheKey(FullTableName name) {
+        if (name != null) {
+            invalidateCache("sorted partitions",
+                    () -> getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table));
+        }
+    }
+
+    /** Sweep only obsolete SQL cache entries for a database whose revision was already advanced under lock. */
+    public void sweepSqlCacheAboutDatabase(String catalog, String db) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutDatabase(catalog, db));
+    }
+
+    /** Single-pass SQL cache sweep for multiple databases in one catalog whose revisions were advanced. */
+    public void sweepSqlCacheAboutDatabases(String catalog, Set<String> dbs) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutDatabases(catalog, dbs));
+    }
+
+    /** Sweep only obsolete SQL cache entries for a table/view whose revision was already advanced under lock. */
+    public void sweepSqlCacheAboutTable(long tableId, FullTableName name) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutTable(tableId, name));
+    }
+
+    /** Single-pass SQL cache sweep for a batch of tables/views whose revisions were advanced under lock. */
+    public void sweepSqlCacheAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        invalidateCache("SQL", () -> getSqlCacheManager().sweepEntriesAboutTables(tableIds, tableNames));
+    }
+
+    /** Evict sorted-partition cache entries for a database while holding the metadata write lock. */
+    public void invalidateSortedPartitionsCacheAboutDatabase(String catalog, String db) {
+        invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateDatabase(catalog, db));
+    }
+
+    /** Evict sorted-partition cache entries for a table while holding the metadata write lock. */
+    public void invalidateSortedPartitionsCacheAboutTable(long tableId, FullTableName name) {
+        invalidateCache("sorted partitions", () -> {
+            if (tableId != -1L) {
+                getSortedPartitionsCacheManager().invalidateTable(tableId);
+            }
+            if (name != null) {
+                getSortedPartitionsCacheManager().invalidateTable(name.catalog, name.db, name.table);
+            }
+        });
+    }
+
+    /** Single-pass sorted-partition cache eviction for a batch of retired table IDs. */
+    public void invalidateSortedPartitionsCacheAboutTables(Set<Long> tableIds) {
+        invalidateCache("sorted partitions", () -> getSortedPartitionsCacheManager().invalidateTables(tableIds));
+    }
+
+    /** Evict only the simple-aggregate cache entry for {@code tableId} without sweeping other caches. */
+    public void invalidateSimpleAggCache(long tableId) {
+        if (tableId != -1L) {
+            invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTable(tableId));
+        }
+    }
+
+    /** Single-pass simple-aggregate cache eviction for a batch of retired table IDs. */
+    public void invalidateSimpleAggCache(Set<Long> tableIds) {
+        invalidateCache("simple aggregates", () -> SimpleAggCacheMgr.internalInstance().invalidateTables(tableIds));
+    }
+
+    /** Evict MTMV rewrite caches for {@code (catalog, db, table)} after MTMV state hooks have run. */
+    public void invalidateMtmvRewriteCaches(String catalog, String db, String table) {
+        invalidateCache("MTMV rewrite",
+                () -> getMtmvService().getRelationManager().invalidateRewriteCaches(catalog, db, table));
     }
 
     public void onCatalogChanged(String catalog) {

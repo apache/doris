@@ -85,8 +85,8 @@ protected:
     }
 
 private:
-    int _slot_id;
-    int _column_id;
+    int _slot_id = -1;
+    int _column_id = -1;
     int _column_uniq_id = -1;
     std::string _owned_column_name;
     const std::string* _column_name = nullptr;

@@ -168,7 +168,7 @@ public class RemoteDorisScanNode extends FileQueryScanNode {
         createColumns();
         createFilters();
 
-        if (isExplainStatement()) {
+        if (scanContext.isExplainOnly()) {
             return new ArrayList<>();
         }
 
@@ -368,12 +368,6 @@ public class RemoteDorisScanNode extends FileQueryScanNode {
 
         return expr.accept(ExprToExternalSqlVisitor.INSTANCE,
                 new ToSqlParams(false, true, TableIf.TableType.DORIS_EXTERNAL_TABLE, tbl));
-    }
-
-    // TODO: Use AST parsing instead of string matching for EXPLAIN detection
-    private boolean isExplainStatement() {
-        return ConnectContext.get().getStatementContext().getOriginStatement().originStmt
-            .trim().toLowerCase().startsWith("explain");
     }
 
     private List<Pair<String, ByteBuffer>> processFlightEndpoints(List<FlightEndpoint> endpoints) {

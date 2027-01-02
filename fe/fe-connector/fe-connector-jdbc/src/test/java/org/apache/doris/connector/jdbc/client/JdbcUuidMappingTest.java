@@ -29,6 +29,44 @@ import java.util.Optional;
 
 class JdbcUuidMappingTest {
     @Test
+    void mariaDbUuidUsesItsNativeNameRatherThanItsPhysicalJdbcType() {
+        JdbcConnectorClient client = new JdbcMySQLConnectorClient("test", JdbcDbType.MYSQL,
+                "jdbc:mariadb://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        for (String name : new String[] {"uuid", "UUID"}) {
+            for (int sqlType : new int[] {Types.OTHER, Types.CHAR}) {
+                JdbcFieldInfo field = new JdbcFieldInfo("u", Optional.of(name), sqlType,
+                        Optional.of(36), Optional.of(0), Optional.empty());
+                Assertions.assertEquals(ConnectorType.of("UUID"), client.jdbcTypeToConnectorType(field));
+            }
+        }
+        JdbcFieldInfo text = new JdbcFieldInfo("u", Optional.of("CHAR"), Types.CHAR,
+                Optional.of(36), Optional.of(0), Optional.empty());
+        Assertions.assertNotEquals(ConnectorType.of("UUID"), client.jdbcTypeToConnectorType(text));
+    }
+
+    @Test
+    void postgresArrayWithoutDeclaredDimensionsKeepsItsArrayType() {
+        JdbcConnectorClient postgres = new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL,
+                "jdbc:postgresql://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        ConnectorType array = ConnectorType.arrayOf(ConnectorType.of("UUID"));
+        for (int dimensions : new int[] {0, 1, 2}) {
+            JdbcFieldInfo field = new JdbcFieldInfo("items", Optional.of("_uuid"), Types.ARRAY,
+                    Optional.of(0), Optional.of(0), Optional.of(dimensions));
+            Assertions.assertEquals(dimensions == 2 ? ConnectorType.arrayOf(array) : array,
+                    postgres.jdbcTypeToConnectorType(field));
+        }
+    }
+
+    @Test
+    void postgresEnumWithLeadingUnderscoreStaysScalar() {
+        JdbcConnectorClient postgres = new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL,
+                "jdbc:postgresql://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        JdbcFieldInfo field = new JdbcFieldInfo("status", Optional.of("_state"), Types.VARCHAR,
+                Optional.of(0), Optional.of(0), Optional.of(0));
+        Assertions.assertEquals(ConnectorType.of("STRING"), postgres.jdbcTypeToConnectorType(field));
+    }
+
+    @Test
     void nativeUuidNamesRetainTheirLogicalType() {
         JdbcConnectorClient[] clients = {
                 new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL, "jdbc:postgresql://localhost/test",

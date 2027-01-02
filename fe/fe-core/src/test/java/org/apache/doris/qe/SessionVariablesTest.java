@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BoolLiteral;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.SetVar;
@@ -95,6 +96,21 @@ public class SessionVariablesTest extends TestWithFeService {
         master.setForwardedSessionVariables(vars);
         Assertions.assertEquals(7, master.indexDiskUsageMaxTablets);
         Assertions.assertEquals(3, master.indexDiskUsagePositionDetailMaxTablets);
+    }
+
+    @Test
+    public void testForwardKeepIsNotNullThreshold() {
+        for (long threshold : new long[] {1L, -1L}) {
+            SessionVariable follower = new SessionVariable();
+            follower.keepIsNotNullNumNullsThreshold = threshold;
+            Map<String, String> vars = follower.getForwardVariables();
+            Assertions.assertEquals(Long.toString(threshold),
+                    vars.get(SessionVariable.KEEP_IS_NOT_NULL_NUM_NULLS_THRESHOLD));
+
+            SessionVariable master = new SessionVariable();
+            master.setForwardedSessionVariables(vars);
+            Assertions.assertEquals(threshold, master.keepIsNotNullNumNullsThreshold);
+        }
     }
 
     @Test
@@ -238,6 +254,46 @@ public class SessionVariablesTest extends TestWithFeService {
                 "fluss_union_read_mode value is invalid",
                 () -> VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
                         SessionVariable.FLUSS_UNION_READ_MODE, new StringLiteral("nonsense"))));
+    }
+
+    @Test
+    public void testLanceFragmentsPerSplitReachesConnectorsAndRejectsNegativeValues() throws Exception {
+        SessionVariable sessionVar = new SessionVariable();
+        VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION, SessionVariable.LANCE_FRAGMENTS_PER_SPLIT,
+                new IntLiteral(3)));
+        Assertions.assertEquals(3, sessionVar.lanceFragmentsPerSplit);
+        // The lance connector reads it from the session properties, which carry only visible variables.
+        Assertions.assertEquals("3", VariableMgr.toMap(sessionVar).get(SessionVariable.LANCE_FRAGMENTS_PER_SPLIT));
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "lance_fragments_per_split must be non-negative",
+                () -> VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                        SessionVariable.LANCE_FRAGMENTS_PER_SPLIT, new IntLiteral(-1))));
+        Assertions.assertEquals(3, sessionVar.lanceFragmentsPerSplit);
+    }
+
+    @Test
+    public void testLanceZoneMapPruningDefaultsToDisabledAndReachesConnectors() throws Exception {
+        SessionVariable sessionVar = new SessionVariable();
+        Assertions.assertFalse(sessionVar.enableLanceZoneMapPruning);
+        Assertions.assertEquals("false",
+                VariableMgr.toMap(sessionVar).get(SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING));
+
+        VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING, new BoolLiteral(true)));
+        Assertions.assertTrue(sessionVar.enableLanceZoneMapPruning);
+        Assertions.assertEquals("true",
+                VariableMgr.toMap(sessionVar).get(SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING));
+        SessionVariable forwarded = new SessionVariable();
+        forwarded.setForwardedSessionVariables(sessionVar.getForwardVariables());
+        Assertions.assertTrue(forwarded.enableLanceZoneMapPruning);
+
+        VariableMgr.setVar(sessionVar, new SetVar(SetType.SESSION,
+                SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING, new BoolLiteral(false)));
+        Assertions.assertFalse(sessionVar.enableLanceZoneMapPruning);
+        Assertions.assertEquals("false",
+                VariableMgr.toMap(sessionVar).get(SessionVariable.ENABLE_LANCE_ZONEMAP_PRUNING));
+        forwarded.setForwardedSessionVariables(sessionVar.getForwardVariables());
+        Assertions.assertFalse(forwarded.enableLanceZoneMapPruning);
     }
 
     @Test
@@ -453,6 +509,24 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testAnnIndexMaxDistanceComputations() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        String name = SessionVariable.ANN_INDEX_MAX_DISTANCE_COMPUTATIONS;
+        Assertions.assertEquals(2_048_000L, sv.toThrift().getAnnIndexMaxDistanceComputations());
+
+        for (long budget : new long[] {0, 9, 3_000_000_000L}) {
+            VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(budget)));
+            TQueryOptions options = sv.toThrift();
+            Assertions.assertTrue(options.isSetAnnIndexMaxDistanceComputations());
+            Assertions.assertEquals(budget, options.getAnnIndexMaxDistanceComputations());
+        }
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(-1))));
+        Assertions.assertTrue(error.getMessage().contains(name + " should be greater than or equal to 0"));
+        Assertions.assertEquals(3_000_000_000L, sv.annIndexMaxDistanceComputations);
+    }
+
+    @Test
     public void testAnnSessionVariableChecker() throws Exception {
         SessionVariable sv = new SessionVariable();
 
@@ -468,17 +542,28 @@ public class SessionVariablesTest extends TestWithFeService {
         Assertions.assertTrue(hnswException.getMessage().contains("hnsw_ef_search must be >= 1"));
         Assertions.assertEquals(1, sv.hnswEFSearch);
 
-        // ivf_nprobe: valid value accepted
+        // By default both fixed-nlist and cluster-rows IVF indexes probe by ratio.
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+        Assertions.assertEquals(0.05, sv.ivfNprobeRatio);
+
+        // A positive value explicitly selects an absolute probe count.
         VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
                 new IntLiteral(2)));
         Assertions.assertEquals(2, sv.ivfNprobe);
 
-        // ivf_nprobe: zero rejected
-        DdlException nprobeException = Assertions.assertThrows(DdlException.class,
-                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
-                        SessionVariable.IVF_NPROBE, new IntLiteral(0))));
-        Assertions.assertTrue(nprobeException.getMessage().contains("ivf_nprobe must be >= 1"));
-        Assertions.assertEquals(2, sv.ivfNprobe);
+        // -1 restores ratio-based probing.
+        VariableMgr.setVar(sv, new SetVar(SetType.SESSION, SessionVariable.IVF_NPROBE,
+                new IntLiteral(-1)));
+        Assertions.assertEquals(-1, sv.ivfNprobe);
+
+        // Other nonpositive values are invalid.
+        for (int invalid : new int[] {0, -2}) {
+            DdlException nprobeException = Assertions.assertThrows(DdlException.class,
+                    () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION,
+                            SessionVariable.IVF_NPROBE, new IntLiteral(invalid))));
+            Assertions.assertTrue(nprobeException.getMessage().contains("ivf_nprobe must be -1 or >= 1"));
+            Assertions.assertEquals(-1, sv.ivfNprobe);
+        }
     }
 
     @Test

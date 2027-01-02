@@ -35,6 +35,7 @@ import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
+import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
@@ -42,12 +43,15 @@ import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
@@ -146,11 +150,17 @@ public class SimpleAggCacheMgr {
         private final ColumnMinMax minMax;
         private final long version;
         private final long versionTime;
+        // Strong reference keeps the weak-value revision cell alive in tableRevisions while cached.
+        private final AtomicLong revisionCell;
+        private final long revision;
 
-        CacheValue(ColumnMinMax minMax, long version, long versionTime) {
+        CacheValue(ColumnMinMax minMax, long version, long versionTime,
+                AtomicLong revisionCell, long revision) {
             this.minMax = minMax;
             this.version = version;
             this.versionTime = versionTime;
+            this.revisionCell = revisionCell;
+            this.revision = revision;
         }
 
         ColumnMinMax minMax() {
@@ -164,6 +174,10 @@ public class SimpleAggCacheMgr {
         long versionTime() {
             return versionTime;
         }
+
+        boolean isStale() {
+            return revisionCell.get() != revision;
+        }
     }
 
     /**
@@ -173,11 +187,16 @@ public class SimpleAggCacheMgr {
         private final long rowCount;
         private final long version;
         private final long versionTime;
+        private final AtomicLong revisionCell;
+        private final long revision;
 
-        RowCountValue(long rowCount, long version, long versionTime) {
+        RowCountValue(long rowCount, long version, long versionTime,
+                AtomicLong revisionCell, long revision) {
             this.rowCount = rowCount;
             this.version = version;
             this.versionTime = versionTime;
+            this.revisionCell = revisionCell;
+            this.revision = revision;
         }
 
         long rowCount() {
@@ -191,6 +210,10 @@ public class SimpleAggCacheMgr {
         long versionTime() {
             return versionTime;
         }
+
+        boolean isStale() {
+            return revisionCell.get() != revision;
+        }
     }
 
     private static final Logger LOG = LogManager.getLogger(SimpleAggCacheMgr.class);
@@ -200,6 +223,10 @@ public class SimpleAggCacheMgr {
 
     private final AsyncLoadingCache<ColumnMinMaxKey, Optional<CacheValue>> cache;
     private final AsyncLoadingCache<Long, Optional<RowCountValue>> rowCountCache;
+    // Per-table freshness fence for O(1) lock-scoped invalidation (e.g. Cloud restore replay
+    // where table visibleVersion is pushed asynchronously). Weak values are automatically reclaimed
+    // once no cached entry or in-flight loader references the cell.
+    private final Cache<Long, AtomicLong> tableRevisions = Caffeine.newBuilder().weakValues().build();
 
     /**
      * Protected no-arg constructor for test subclassing.
@@ -214,11 +241,44 @@ public class SimpleAggCacheMgr {
         this.cache = Caffeine.newBuilder()
                 .maximumSize(Config.stats_cache_size)
                 .executor(executor)
-                .buildAsync(new CacheLoader());
+                .buildAsync(new CacheLoader(this));
         this.rowCountCache = Caffeine.newBuilder()
                 .maximumSize(Config.stats_cache_size)
                 .executor(executor)
-                .buildAsync(new RowCountLoader());
+                .buildAsync(new RowCountLoader(this));
+    }
+
+    @VisibleForTesting
+    public static SimpleAggCacheMgr createForTest(ExecutorService executor) {
+        return new SimpleAggCacheMgr(executor);
+    }
+
+    private AtomicLong getOrCreateRevisionCell(long tableId) {
+        return tableRevisions.get(tableId, id -> new AtomicLong());
+    }
+
+    @VisibleForTesting
+    public void putStatsForTest(ColumnMinMaxKey key, ColumnMinMax minMax, long version, long versionTime) {
+        AtomicLong cell = getOrCreateRevisionCell(key.getTableId());
+        cache.put(key, CompletableFuture.completedFuture(
+                Optional.of(new CacheValue(minMax, version, versionTime, cell, cell.get()))));
+    }
+
+    @VisibleForTesting
+    public void putRowCountForTest(long tableId, long rowCount, long version, long versionTime) {
+        AtomicLong cell = getOrCreateRevisionCell(tableId);
+        rowCountCache.put(tableId, CompletableFuture.completedFuture(
+                Optional.of(new RowCountValue(rowCount, version, versionTime, cell, cell.get()))));
+    }
+
+    @VisibleForTesting
+    public boolean hasCachedStatsForTest(ColumnMinMaxKey key) {
+        return cache != null && cache.asMap().containsKey(key);
+    }
+
+    @VisibleForTesting
+    public boolean hasCachedRowCountForTest(long tableId) {
+        return rowCountCache != null && rowCountCache.asMap().containsKey(tableId);
     }
 
     private static SimpleAggCacheMgr getInstance() {
@@ -289,7 +349,7 @@ public class SimpleAggCacheMgr {
                 Optional<CacheValue> cacheValue = future.get();
                 if (cacheValue.isPresent()) {
                     CacheValue value = cacheValue.get();
-                    if (value.versionTime() == callerVersionTime) {
+                    if (!value.isStale() && value.versionTime() == callerVersionTime) {
                         // Times match — verify version to guard against two writes in the same ms.
                         // versionSupplier may be an RPC in cloud mode; it is only invoked here.
                         long callerVersion = versionSupplier.getAsLong();
@@ -298,18 +358,18 @@ public class SimpleAggCacheMgr {
                             // Do not invalidate: keep the existing entry so it can be reused once the RPC recovers.
                             return Optional.empty();
                         }
-                        if (value.version() == callerVersion) {
+                        if (value.version() == callerVersion && !value.isStale()) {
                             return Optional.of(value.minMax());
                         }
                         // Same time but different version: two writes in the same ms — stale.
                     }
-                    // Times differ → definitely stale; skip the version RPC entirely.
+                    // Times differ or table revision advanced → definitely stale; skip the version RPC entirely.
                 }
-                // Either empty (load failed) or stale — evict so next call triggers a fresh reload.
-                cache.synchronous().invalidate(key);
+                // Either empty (load failed) or stale — evict only this future so a concurrent fresh load survives.
+                cache.asMap().remove(key, future);
             } catch (Exception e) {
                 LOG.warn("Failed to get MinMax for column: {}, versionTime: {}", key, callerVersionTime, e);
-                cache.synchronous().invalidate(key);
+                cache.asMap().remove(key, future);
             }
         }
         return Optional.empty();
@@ -323,15 +383,89 @@ public class SimpleAggCacheMgr {
     }
 
     /**
-     * Evict all cached simple aggregate values for a table.
+     * O(1) freshness fence safe to run under {@code olapTable.writeLock()}: advances the table's
+     * aggregate revision so cached MIN/MAX and COUNT entries (and in-flight loads) are rejected
+     * immediately even when the Cloud visible version has not been pushed yet, and evicts the
+     * table's row-count entry in O(1).
      */
-    public void invalidateTable(long tableId) {
+    public void invalidateTableRevision(long tableId) {
+        AtomicLong cell = tableRevisions.getIfPresent(tableId);
+        if (cell != null) {
+            cell.incrementAndGet();
+        }
         if (rowCountCache != null) {
             rowCountCache.synchronous().invalidate(tableId);
         }
+    }
+
+    /**
+     * Evict all cached simple aggregate values for a table.
+     */
+    public void invalidateTable(long tableId) {
+        invalidateTableRevision(tableId);
         if (cache != null) {
             cache.synchronous().asMap().keySet().removeIf(key -> key.getTableId() == tableId);
         }
+    }
+
+    /** Single-pass eviction for a batch of modified tables. */
+    public void invalidateTables(Set<Long> tableIds) {
+        if (tableIds == null || tableIds.isEmpty()) {
+            return;
+        }
+        for (Long tableId : tableIds) {
+            invalidateTableRevision(tableId);
+        }
+        sweepTables(tableIds);
+    }
+
+    /**
+     * Single-pass cleanup of stale simple-aggregate entries for tables whose revisions were already
+     * advanced under lock via {@link #invalidateTableRevision(long)}. Fresh entries loaded after
+     * the revision bump are preserved.
+     */
+    public void sweepTables(Set<Long> tableIds) {
+        if (tableIds == null || tableIds.isEmpty()) {
+            return;
+        }
+        if (rowCountCache != null) {
+            for (Long tableId : tableIds) {
+                CompletableFuture<Optional<RowCountValue>> future = rowCountCache.asMap().get(tableId);
+                if (future != null && isStaleRowCountFuture(future)) {
+                    rowCountCache.asMap().remove(tableId, future);
+                }
+            }
+        }
+        if (cache != null) {
+            for (Map.Entry<ColumnMinMaxKey, CompletableFuture<Optional<CacheValue>>> entry
+                    : cache.asMap().entrySet()) {
+                if (tableIds.contains(entry.getKey().getTableId()) && isStaleMinMaxFuture(entry.getValue())) {
+                    cache.asMap().remove(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+    }
+
+    private static boolean isStaleMinMaxFuture(CompletableFuture<Optional<CacheValue>> future) {
+        if (!future.isDone()) {
+            return false;
+        }
+        if (future.isCompletedExceptionally()) {
+            return true;
+        }
+        Optional<CacheValue> value = future.getNow(Optional.empty());
+        return !value.isPresent() || value.get().isStale();
+    }
+
+    private static boolean isStaleRowCountFuture(CompletableFuture<Optional<RowCountValue>> future) {
+        if (!future.isDone()) {
+            return false;
+        }
+        if (future.isCompletedExceptionally()) {
+            return true;
+        }
+        Optional<RowCountValue> value = future.getNow(Optional.empty());
+        return !value.isPresent() || value.get().isStale();
     }
 
     /**
@@ -360,7 +494,7 @@ public class SimpleAggCacheMgr {
                 Optional<RowCountValue> cached = future.get();
                 if (cached.isPresent()) {
                     RowCountValue value = cached.get();
-                    if (value.versionTime() == callerVersionTime) {
+                    if (!value.isStale() && value.versionTime() == callerVersionTime) {
                         // Times match — verify version to guard against two writes in the same ms.
                         long callerVersion = versionSupplier.getAsLong();
                         if (callerVersion < 0) {
@@ -368,18 +502,18 @@ public class SimpleAggCacheMgr {
                             // Do not invalidate: keep the existing entry so it can be reused once the RPC recovers.
                             return OptionalLong.empty();
                         }
-                        if (value.version() == callerVersion) {
+                        if (value.version() == callerVersion && !value.isStale()) {
                             return OptionalLong.of(value.rowCount());
                         }
                         // Same time but different version: two writes in the same ms — stale.
                     }
-                    // Times differ → definitely stale; skip the version RPC entirely.
+                    // Times differ or table revision advanced → definitely stale; skip the version RPC entirely.
                 }
-                // Either empty (load failed) or stale — evict so next call triggers a fresh reload.
-                rowCountCache.synchronous().invalidate(tableId);
+                // Either empty (load failed) or stale — evict only this future so a concurrent fresh load survives.
+                rowCountCache.asMap().remove(tableId, future);
             } catch (Exception e) {
                 LOG.warn("Failed to get row count for table: {}, versionTime: {}", tableId, callerVersionTime, e);
-                rowCountCache.synchronous().invalidate(tableId);
+                rowCountCache.asMap().remove(tableId, future);
             }
         }
         return OptionalLong.empty();
@@ -471,6 +605,11 @@ public class SimpleAggCacheMgr {
      */
     protected static final class CacheLoader
             implements AsyncCacheLoader<ColumnMinMaxKey, Optional<CacheValue>> {
+        private final SimpleAggCacheMgr owner;
+
+        CacheLoader(SimpleAggCacheMgr owner) {
+            this.owner = owner;
+        }
 
         @Override
         public @NonNull CompletableFuture<Optional<CacheValue>> asyncLoad(
@@ -486,6 +625,9 @@ public class SimpleAggCacheMgr {
         }
 
         private Optional<CacheValue> doLoad(ColumnMinMaxKey key) throws Exception {
+            AtomicLong revisionCell = owner.getOrCreateRevisionCell(key.getTableId());
+            long revisionBefore = revisionCell.get();
+
             // Look up the table by its ID
             TableIf tableIf = Env.getCurrentInternalCatalog().getTableByTableId(key.getTableId());
             if (!(tableIf instanceof OlapTable)) {
@@ -540,7 +682,11 @@ public class SimpleAggCacheMgr {
             if (versionAfter != versionBefore) {
                 return Optional.empty();
             }
-            return Optional.of(new CacheValue(new ColumnMinMax(minVal, maxVal), versionAfter, versionTimeBefore));
+            if (revisionCell.get() != revisionBefore) {
+                return Optional.empty();
+            }
+            return Optional.of(new CacheValue(
+                    new ColumnMinMax(minVal, maxVal), versionAfter, versionTimeBefore, revisionCell, revisionBefore));
         }
     }
 
@@ -550,6 +696,11 @@ public class SimpleAggCacheMgr {
      */
     protected static final class RowCountLoader
             implements AsyncCacheLoader<Long, Optional<RowCountValue>> {
+        private final SimpleAggCacheMgr owner;
+
+        RowCountLoader(SimpleAggCacheMgr owner) {
+            this.owner = owner;
+        }
 
         @Override
         public @NonNull CompletableFuture<Optional<RowCountValue>> asyncLoad(
@@ -565,6 +716,9 @@ public class SimpleAggCacheMgr {
         }
 
         private Optional<RowCountValue> doLoad(Long tableId) throws Exception {
+            AtomicLong revisionCell = owner.getOrCreateRevisionCell(tableId);
+            long revisionBefore = revisionCell.get();
+
             TableIf tableIf = Env.getCurrentInternalCatalog().getTableByTableId(tableId);
             if (!(tableIf instanceof OlapTable)) {
                 return Optional.empty();
@@ -602,7 +756,10 @@ public class SimpleAggCacheMgr {
             if (versionAfter != versionBefore) {
                 return Optional.empty();
             }
-            return Optional.of(new RowCountValue(count, versionAfter, versionTimeBefore));
+            if (revisionCell.get() != revisionBefore) {
+                return Optional.empty();
+            }
+            return Optional.of(new RowCountValue(count, versionAfter, versionTimeBefore, revisionCell, revisionBefore));
         }
     }
 }

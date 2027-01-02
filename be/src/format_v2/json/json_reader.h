@@ -28,8 +28,9 @@
 
 #include "core/custom_allocator.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/data_type_serde/simdjson_read_context.h"
 #include "exprs/json_functions.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 
@@ -97,7 +98,7 @@ public:
 
     // Initializes scan attributes and builds the synthetic schema from FE slots.
     Status init(RuntimeState* state) override;
-    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
+    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
@@ -110,10 +111,14 @@ public:
     Status close() override;
 
 #ifdef BE_TEST
-    size_t TEST_document_buffer_size() const { return _document_buffer.size(); }
+    bool TEST_document_in_padding_buffer() const {
+        return !_document_view.empty() && _document_view.data() == _padding_buffer.data();
+    }
+    size_t TEST_padding_buffer_size() const { return _padding_buffer.size(); }
 #endif
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     // A requested column keeps both identities:
     // - `source_index`: index in FE file slots, used for jsonpaths and SerDe lookup.
@@ -128,9 +133,10 @@ private:
 
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
-    // Reconciles TableReader's split/range descriptor with FileReader's concrete file description.
+    // Reconciles NativeTableReader's split/range descriptor with FileReader's concrete file description.
     TFileRangeDesc _json_range() const;
     Status _open_file_reader(bool need_schema = false);
+    Status _filter_rows(Block* block, size_t* rows);
     Status _create_decompressor();
     Status _create_line_reader();
     Status _parse_jsonpath_and_json_root();
@@ -138,30 +144,40 @@ private:
     // Chunked HTTP transfers concatenate their pipe buffers into one document.
     Status _read_one_document(size_t* size, bool* eof);
     Status _read_one_document_from_pipe(size_t* read_size);
+    // Grows `_padding_buffer` to hold `size` bytes plus simdjson padding, keeping its contents.
+    void _grow_padding_buffer(size_t size);
     // Moves the logical document into a simdjson-padded buffer and creates an ondemand document.
     Status _parse_next_json(size_t* size, bool* eof);
     // Applies json_root and validates the object/array shape required by strip_outer_array.
     Status _extract_json_value(size_t size, bool* eof, bool* is_empty_row);
-    Status _append_rows_from_current_value(Block* block, bool* is_empty_row, bool* eof);
-    Status _append_simple_json_rows(Block* block, bool* is_empty_row, bool* eof);
-    Status _append_flat_array_jsonpath_rows(Block* block, bool* is_empty_row, bool* eof);
-    Status _append_nested_jsonpath_row(Block* block, bool* is_empty_row, bool* eof);
-    Status _set_column_values_from_object(simdjson::ondemand::object* object_value, Block* block,
-                                          bool* valid);
+    Status _append_rows_from_current_value(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _append_simple_json_rows(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _append_flat_array_jsonpath_rows(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _append_nested_jsonpath_row(MutableColumns& columns, bool* is_empty_row, bool* eof);
+    Status _set_column_values_from_object(simdjson::ondemand::object* object_value,
+                                          MutableColumns& columns, bool* valid);
     Status _has_matching_jsonpath(simdjson::ondemand::object* object_value, bool* matches) const;
-    Status _write_columns_by_jsonpath(simdjson::ondemand::object* object_value, Block* block,
-                                      bool* valid);
+    Status _write_columns_by_jsonpath(simdjson::ondemand::object* object_value,
+                                      MutableColumns& columns, bool* valid);
     template <bool use_string_cache>
     Status _write_data_to_column(simdjson::ondemand::value& value, const DataTypePtr& type_desc,
                                  IColumn* column_ptr, const std::string& column_name,
                                  const DataTypeSerDeSPtr& serde, bool* valid);
     Status _fill_missing_column(const RequestedColumn& column, IColumn* column_ptr, bool* valid);
-    Status _append_null_for_malformed_json(Block* block);
-    Status _handle_json_error(const Status& status, Block* block, size_t original_rows,
-                              bool* is_empty_row);
-    Status _apply_filters(Block* file_block, size_t* rows);
-    void _truncate_block_to_rows(Block* block, size_t num_rows);
-    void _pop_back_last_inserted_value(Block* block, size_t column_index);
+    Status _append_null_for_malformed_json(MutableColumns& columns, bool use_lazy_default);
+    Status _handle_json_error(const Status& status, MutableColumns& columns, size_t original_rows,
+                              bool* is_empty_row, bool use_lazy_default);
+    void _truncate_columns_to_rows(MutableColumns& columns, size_t num_rows);
+    void _init_column_fill_meta();
+    size_t _current_block_bytes(const MutableColumns& columns) const;
+    Status _read_batch_documents(MutableColumns& columns, size_t batch_size, size_t max_block_bytes,
+                                 bool use_lazy_default);
+    Status _read_document_into_columns(MutableColumns& columns, size_t original_rows,
+                                       bool use_lazy_default, size_t* doc_size, bool* is_empty_row);
+    void _fill_lazy_default_gap(IColumn* column_ptr, size_t column_index, size_t prev_size,
+                                size_t target_rows);
+    void _flush_lazy_default_columns(MutableColumns& columns, size_t target_rows,
+                                     bool finalize_missing_fields);
     size_t _column_index(std::string_view key, size_t key_index);
     bool _is_root_path_for_column(const RequestedColumn& column) const;
 
@@ -180,6 +196,20 @@ private:
     std::unordered_map<std::string, size_t, CaseInsensitiveStringHash, CaseInsensitiveStringEqual>
             _hive_slot_name_to_index;
     std::vector<size_t> _previous_positions;
+    // Non-nullable and non-STRING columns that are filled/validated eagerly on each row.
+    std::vector<size_t> _eager_missing_col_indices;
+    // Nullable STRING columns whose omitted values are deferred and filled via insert_many_defaults.
+    std::vector<size_t> _lazy_default_col_indices;
+    // Use periodic block byte checks when simple JSON reads only STRING columns (and optional
+    // skip_bitmap). Materialized string payload bytes stay bounded by raw JSON text, while fixed
+    // per-row column metadata (4B/5B per STRING column and sizeof(BitmapValue) for skip_bitmap)
+    // is accumulated via `_periodic_min_row_bytes` so wide sparse tables still trigger checks
+    // within the max_block_bytes / 16 cadence (e.g., 10,000 Nullable(STRING) cols at 1 MiB budget
+    // add 50 KiB/row and check every 2 rows instead of overshooting to 64 rows).
+    bool _use_periodic_byte_budget = false;
+    size_t _periodic_min_row_bytes = 0;
+    // Flat per-position missing-field masks used in lazy simple-JSON mode to avoid per-cell map lookups.
+    std::vector<std::vector<uint8_t>> _lazy_missing_masks;
 
     RuntimeProfile::Counter* _total_time = nullptr;
     RuntimeProfile::Counter* _open_time = nullptr;
@@ -222,12 +252,10 @@ private:
     simdjson::ondemand::value _json_value;
     simdjson::ondemand::array _array;
     simdjson::ondemand::array_iterator _array_iter;
-    std::string _document_buffer;
     std::string_view _document_view;
     std::string _padding_buffer;
     size_t _original_doc_size = 0;
-    size_t _padded_size = 1024 * 1024 * 8 + simdjson::SIMDJSON_PADDING;
-    std::unordered_map<std::string_view, std::string_view> _cached_string_values;
+    SimdJsonReadContext _simdjson_context;
 };
 
 } // namespace doris::format::json

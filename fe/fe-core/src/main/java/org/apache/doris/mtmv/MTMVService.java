@@ -19,7 +19,6 @@ package org.apache.doris.mtmv;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
@@ -38,24 +37,44 @@ import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MTMVService implements EventListener {
     private static final Logger LOG = LogManager.getLogger(MTMVService.class);
 
+    private static final class RefreshState {
+        private int running;
+        private boolean changed;
+    }
+
     private Map<String, MTMVHookService> hooks = Maps.newConcurrentMap();
     private MTMVRelationManager relationManager = new MTMVRelationManager();
     private MTMVJobManager jobManager = new MTMVJobManager();
+    private final ConcurrentHashMap<Long, RefreshState> refreshingMvs = new ConcurrentHashMap<>();
 
     public MTMVService() {
+        this(new MTMVRelationManager(), new MTMVJobManager());
+    }
+
+    @VisibleForTesting
+    MTMVService(MTMVRelationManager relationManager, MTMVJobManager jobManager) {
+        this.relationManager = Objects.requireNonNull(relationManager, "relationManager can not be null");
+        this.jobManager = Objects.requireNonNull(jobManager, "jobManager can not be null");
         registerHook("MTMVJobManager", jobManager);
         registerHook("MTMVRelationManager", relationManager);
     }
@@ -105,12 +124,28 @@ public class MTMVService implements EventListener {
         }
     }
 
-    public void dropTable(Table table) {
-        Objects.requireNonNull(table, "table can not be null");
-        LOG.info("dropTable, tableName: {}", table.getName());
+    public void dropTable(BaseTableInfo baseTableInfo) {
+        Objects.requireNonNull(baseTableInfo, "baseTableInfo can not be null");
+        LOG.info("dropTable, table: {}", baseTableInfo);
         for (MTMVHookService mtmvHookService : hooks.values()) {
-            mtmvHookService.dropTable(table);
+            mtmvHookService.dropTable(baseTableInfo);
         }
+    }
+
+    public List<EditLogItem> dropTablesAsync(Collection<BaseTableInfo> baseTableInfos) {
+        Objects.requireNonNull(baseTableInfos, "baseTableInfos can not be null");
+        if (baseTableInfos.isEmpty()) {
+            return Collections.emptyList();
+        }
+        LOG.info("dropTablesAsync, tableCount: {}", baseTableInfos.size());
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("dropTablesAsync, tables: {}", baseTableInfos);
+        }
+        List<EditLogItem> edits = new ArrayList<>();
+        for (MTMVHookService mtmvHookService : hooks.values()) {
+            edits.addAll(mtmvHookService.dropTablesAsync(baseTableInfos));
+        }
+        return edits;
     }
 
     public void alterTable(BaseTableInfo oldTableInfo, Optional<BaseTableInfo> newTableInfo, boolean isReplace,
@@ -179,6 +214,42 @@ public class MTMVService implements EventListener {
         }
     }
 
+    public void beginRefresh(long mvId) {
+        refreshingMvs.compute(mvId, (k, state) -> {
+            if (state == null) {
+                state = new RefreshState();
+            }
+            state.running++;
+            return state;
+        });
+    }
+
+    public boolean finishRefresh(long mvId) {
+        boolean[] changed = {false};
+        refreshingMvs.computeIfPresent(mvId, (k, state) -> {
+            state.running--;
+            if (state.running <= 0) {
+                changed[0] = state.changed;
+                return null;
+            }
+            return state;
+        });
+        return changed[0];
+    }
+
+    public void triggerOnCommitAfterRefresh(long dbId, long mvId) {
+        TableIf table;
+        try {
+            table = Env.getCurrentInternalCatalog()
+                    .getDbOrAnalysisException(dbId)
+                    .getTableOrAnalysisException(mvId);
+        } catch (AnalysisException e) {
+            LOG.warn("skip triggerOnCommitAfterRefresh, table not found, dbId: {}, mvId: {}", dbId, mvId, e);
+            return;
+        }
+        triggerDownstreamOnCommit(table);
+    }
+
     @Override
     public void processEvent(Event event) throws EventException {
         Objects.requireNonNull(event, "event can not be null");
@@ -199,6 +270,20 @@ public class MTMVService implements EventListener {
         } catch (AnalysisException e) {
             throw new EventException(e);
         }
+        boolean suppressed = refreshingMvs.computeIfPresent(table.getId(), (k, state) -> {
+            state.changed = true;
+            return state;
+        }) != null;
+        if (suppressed) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("suppress event during mv refresh, table: {}, event: {}", table.getName(), event);
+            }
+            return;
+        }
+        triggerDownstreamOnCommit(table);
+    }
+
+    private void triggerDownstreamOnCommit(TableIf table) {
         Set<BaseTableInfo> mtmvs = relationManager.getMtmvsByBaseTableOneLevelAndFromView(
                 new BaseTableInfo(table));
         for (BaseTableInfo baseTableInfo : mtmvs) {
@@ -209,7 +294,8 @@ public class MTMVService implements EventListener {
                     jobManager.onCommit(mtmv);
                 }
             } catch (Exception e) {
-                throw new EventException(e);
+                LOG.warn("trigger downstream mtmv failed, baseTable: {}, mtmv: {}",
+                        table.getName(), baseTableInfo, e);
             }
         }
     }

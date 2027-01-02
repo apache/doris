@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
+import org.apache.doris.thrift.TPaimonWriteMode;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fs.Path;
@@ -44,9 +45,83 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 public class PaimonWritePlanProviderTest {
+
+    @Test
+    public void rustSelectionSupportsInsertAndOverwriteButNotChangelog() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path("file:/tmp/rust-write-selection"), new TableSchema(0,
+                        Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                        0, Collections.emptyList(), Collections.singletonList("id"),
+                        Collections.singletonMap("bucket", "2"), ""));
+        ConnectorSession enabled = new PropertySession(Collections.emptyMap());
+        List<String> columns = Collections.singletonList("id");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
+                    enabled, table, columns, Collections.emptyMap(), mode, List.of()).isEmpty());
+        }
+        Assertions.assertEquals(Optional.of("changelog_write"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.CHANGELOG, List.of()));
+        Assertions.assertEquals(Optional.of("rust_writer_disabled"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                new PropertySession(Collections.singletonMap("enable_paimon_rust_writer", "false")),
+                table, columns, Collections.emptyMap(), TPaimonWriteMode.OVERWRITE, List.of()));
+        table.options().put("changelog-producer", "input");
+        Assertions.assertEquals(Optional.of("automatic_compaction"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+        table.options().put("write-only", "true");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
+                    enabled, table, columns, Collections.emptyMap(), mode, List.of()).isEmpty());
+        }
+        Assertions.assertEquals(Optional.of("changelog_write"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.CHANGELOG, List.of()));
+        table.options().put("changelog-file.format", "orc");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+        table.options().remove("changelog-file.format");
+        table.options().put("changelog-producer", "lookup");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+        table.options().remove("changelog-producer");
+        table.options().put("merge-engine", "first-row");
+        Assertions.assertEquals(Optional.of("first_row_requires_compaction"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+    }
+
+    @Test
+    public void jindoImplementationIsSharedByOssAndOssHdfs() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path("oss://bucket/warehouse/events"),
+                new TableSchema(0, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())),
+                        0, Collections.emptyList(), Collections.emptyList(),
+                        Collections.singletonMap("bucket", "-1"), ""));
+        PropertySession session = new PropertySession(Collections.emptyMap());
+        List<String> columns = Collections.singletonList("id");
+        Map<String, String> storage = new HashMap<>();
+        storage.put("fs.oss.accessKeyId", "example");
+        storage.put("fs.oss.accessKeySecret", "example");
+        storage.put("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        storage.put("fs.oss.endpoint", "oss-cn-shanghai.aliyuncs.com");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertEquals(Optional.empty(), PaimonWritePlanProvider.rustWriterFallbackReason(
+                    session, table, columns, storage, mode, List.of("OSS")));
+        }
+        storage.put("fs.oss.endpoint", "custom.example.org");
+        Assertions.assertEquals(Optional.empty(), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND, List.of("OSS")));
+        Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND, List.of("OSS_HDFS")));
+        // A DLS endpoint identifies OSS-HDFS even without an explicit catalog flag.
+        storage.put("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
+        Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND, List.of()));
+    }
 
     @Test
     public void charPaddingFollowsTheSessionVariableAndDefaultsToOn() {

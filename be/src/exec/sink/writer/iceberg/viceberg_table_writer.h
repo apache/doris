@@ -20,12 +20,17 @@
 #include <gen_cpp/DataSinks_types.h>
 #include <gtest/gtest_prod.h>
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 
 #include "common/atomic_shared_ptr.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
+#include "core/column/column_vector.h"
+#include "core/string_ref.h"
 #include "exec/sink/writer/iceberg/iceberg_output_location.h"
 #include "exec/sink/writer/iceberg/partition_data.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
@@ -126,6 +131,67 @@ private:
         std::unique_ptr<PartitionColumnTransform> _partition_column_transform;
     };
 
+    // The node-based writer map owns these groups. Rehashing the map and growing a
+    // permutation both preserve the address of the group for the entire dispatch.
+    struct PartitionRows {
+        explicit PartitionRows(size_t first) : positions {first} {}
+        PartitionRows(const PartitionRows&) = delete;
+        PartitionRows& operator=(const PartitionRows&) = delete;
+
+        IColumn::Permutation positions;
+    };
+
+    // Only the index is bounded. Once full, existing entries remain usable and
+    // uncached keys still go through the canonical writer lookup.
+    class PartitionRouteIndex {
+    public:
+        explicit PartitionRouteIndex(const Block& block);
+
+        struct Lookup {
+            PartitionRows* match;
+            uint8_t* vacant;
+            uint64_t tag;
+        };
+
+        Lookup find(size_t row);
+        void insert(const Lookup& result, PartitionRows& group);
+
+    private:
+        struct Field {
+            const IColumn* values;
+            const UInt8* nulls;
+            enum class Floating { NONE, FLOAT32, FLOAT64 } floating;
+
+            std::optional<StringRef> at(size_t row) const;
+        };
+
+        Field _describe(size_t i) const;
+
+        Field _field(size_t i) const;
+        uint64_t _int_key(size_t row) const;
+        uint64_t _hash(size_t row) const;
+        bool _equal(size_t a, size_t b) const;
+
+        static constexpr unsigned ROOT_BITS = 8;
+        struct Entry {
+            uint64_t tag;
+            PartitionRows* group;
+        };
+        // Match the default writer limit without tying correctness to the runtime setting.
+        static constexpr size_t CAPACITY = 128;
+        static_assert(CAPACITY <= UINT8_MAX);
+        // Zero denotes an empty link. Store one-based indices only after filling the entry.
+        std::array<uint8_t, 1 << ROOT_BITS> _roots {};
+        std::array<Entry, CAPACITY> _entries;
+        std::array<std::array<uint8_t, 2>, CAPACITY> _children;
+        size_t _used = 0;
+        // Inline descriptors are a convenience, not a limit on key width.
+        std::array<Field, 16> _fields;
+        const Block& _block;
+        const ColumnInt32* _ints = nullptr;
+        const UInt8* _nulls = nullptr;
+    };
+
     std::vector<IcebergPartitionColumn> _to_iceberg_partition_columns();
     ColumnWithTypeAndName _nested_partition_source(
             const Block& block, const IcebergPartitionColumn& partition_column) const;
@@ -133,7 +199,8 @@ private:
     std::string _partition_to_writer_key(const doris::iceberg::StructLike& data);
     std::string _partition_to_path(const doris::iceberg::StructLike& data);
     std::string _escape(const std::string& path);
-    std::vector<std::string> _partition_values(const doris::iceberg::StructLike& data);
+    std::vector<std::optional<std::string>> _partition_values(
+            const doris::iceberg::StructLike& data);
 
     // Initialize static partition values from Thrift config
     void _init_static_partition_values();
@@ -197,7 +264,7 @@ private:
     // Pre-computed static partition path prefix (for full static mode, this is the complete path)
     std::string _static_partition_path;
     // Pre-computed static partition value list (for full static mode only)
-    std::vector<std::string> _static_partition_value_list;
+    std::vector<std::optional<std::string>> _static_partition_value_list;
 
     std::unordered_map<std::string, std::shared_ptr<IPartitionWriterBase>> _partitions_to_writers;
     // Rolled writers are no longer active, so retain their physical paths until statement outcome is known.

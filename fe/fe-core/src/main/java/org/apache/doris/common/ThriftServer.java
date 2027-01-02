@@ -19,6 +19,7 @@ package org.apache.doris.common;
 
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.tls.TlsAcceptedThriftSocket;
 
 import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
@@ -33,8 +34,10 @@ import org.apache.thrift.server.TThreadedSelectorServer;
 import org.apache.thrift.transport.TNonblockingServerSocket;
 import org.apache.thrift.transport.TNonblockingSocket;
 import org.apache.thrift.transport.TServerSocket;
+import org.apache.thrift.transport.TServerTransport;
 import org.apache.thrift.transport.TSocket;
 import org.apache.thrift.transport.TTransportException;
+import org.apache.thrift.transport.layered.TFramedTransport;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -42,6 +45,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.Set;
 import java.util.concurrent.ThreadPoolExecutor;
+import javax.net.ssl.SSLSocket;
 
 public class ThriftServer {
     private static final Logger LOG = LogManager.getLogger(ThriftServer.class);
@@ -136,13 +140,27 @@ public class ThriftServer {
     }
 
     private void createThreadPoolServer(ServerSocket listener) throws TTransportException {
-        TThreadPoolServer.Args serverArgs = new TThreadPoolServer.Args(createBlockingSocket(listener))
+        server = createThreadPoolServer(createBlockingSocket(listener), processor, false);
+    }
+
+    /**
+     * Creates a blocking Thrift server that uses Doris' standard daemon worker pool.
+     *
+     * <p>Callers that interoperate with a threaded-selector endpoint can retain its framed wire
+     * protocol by setting {@code useFramedTransport} to true while using a blocking server transport.
+     */
+    public static TThreadPoolServer createThreadPoolServer(
+            TServerTransport serverTransport, TProcessor processor, boolean useFramedTransport) {
+        TThreadPoolServer.Args serverArgs = new TThreadPoolServer.Args(serverTransport)
                 .protocolFactory(new TBinaryProtocol.Factory())
                 .processor(processor);
+        if (useFramedTransport) {
+            serverArgs.transportFactory(new TFramedTransport.Factory(Config.thrift_max_frame_size));
+        }
         ThreadPoolExecutor threadPoolExecutor = ThreadPoolManager.newDaemonCacheThreadPool(
                 Config.thrift_server_max_worker_threads, "thrift-server-pool", true);
         serverArgs.executorService(threadPoolExecutor);
-        server = new TThreadPoolServer(serverArgs);
+        return new TThreadPoolServer(serverArgs);
     }
 
     public void start() throws IOException {
@@ -220,7 +238,9 @@ public class ThriftServer {
                 throw new TTransportException("Blocking server's accept() may not return NULL");
             }
 
-            TSocket socket = new TSocket(result);
+            // Authenticate on the request worker; a stalled peer must not block the serial accept loop.
+            TSocket socket = result instanceof SSLSocket
+                    ? new TlsAcceptedThriftSocket((SSLSocket) result) : new TSocket(result);
 
             TConfiguration cfg = socket.getConfiguration();
             cfg.setMaxMessageSize(Config.thrift_max_message_size);

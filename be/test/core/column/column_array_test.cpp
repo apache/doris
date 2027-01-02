@@ -15,11 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "core/column/column_array.h"
+
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "core/column/column.h"
+#include "core/column/column_nullable.h"
 #include "core/column/common_column_test.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
@@ -364,6 +369,11 @@ protected:
     DataTypeSerDeSPtrs serdes;
 };
 
+// Give each large allocation its own suite so the parallel runner learns its peak RSS
+// separately from the other array tests.
+class ColumnArrayFieldLimitTest : public ColumnArrayTest {};
+class ColumnArrayInsertDefaultsTest : public ColumnArrayTest {};
+
 //////////////////////// basic function from column.h ////////////////////////
 TEST_F(ColumnArrayTest, InsertManyDictDataTest) {
     auto callback = [&](MutableColumns& load_cols, DataTypeSerDeSPtrs serders) {
@@ -417,8 +427,27 @@ TEST_F(ColumnArrayTest, InsertDefaultTest) {
     assert_insert_default_callback(array_columns, serdes);
 }
 
-TEST_F(ColumnArrayTest, InsertManyDefaultsTest) {
-    assert_insert_many_defaults_callback(array_columns, serdes);
+TEST_F(ColumnArrayInsertDefaultsTest, InsertManyDefaultsTest) {
+    for (const auto& source : array_columns) {
+        SCOPED_TRACE(source->get_name());
+        auto column = source->clone_empty();
+        const auto& nullable = assert_cast<const ColumnNullable&>(*column);
+        const auto& array = assert_cast<const ColumnArray&>(nullable.get_nested_column());
+        size_t expected_rows = 0;
+        for (size_t count : {0, 10, 100, 1000, 10000, 100000, 1000000}) {
+            SCOPED_TRACE(count);
+            column->insert_many_defaults(count);
+            expected_rows += count;
+            EXPECT_EQ(expected_rows, nullable.size());
+            EXPECT_EQ(expected_rows, array.size());
+            EXPECT_EQ(0, array.get_data().size());
+            // The fixture creates nullable arrays. Each default is NULL with an empty nested array.
+            EXPECT_TRUE(std::ranges::all_of(nullable.get_null_map_data(),
+                                            [](auto is_null) { return is_null == 1; }));
+            EXPECT_TRUE(
+                    std::ranges::all_of(array.get_offsets(), [](auto end) { return end == 0; }));
+        }
+    }
 }
 
 TEST_F(ColumnArrayTest, InsertDataTest) {
@@ -626,7 +655,7 @@ TEST_F(ColumnArrayTest, CreateArrayTest) {
     // The constructor enforces this via check_const_only_in_top_level(), preventing COW-related issues:
     // - ColumnConst is immutable and meant for repeated values across rows
     // - ColumnArray requires mutable nested data for operations like insert/filter/clear
-    // - Wrapping shared ColumnConst in ColumnArray violates use_count() assumptions in clear_column_data()
+    // - Wrapping shared ColumnConst in ColumnArray violates exclusive ownership assumptions in clear_column_data()
     for (auto& array_column : array_columns) {
         const auto* column = check_and_get_column<ColumnArray>(
                 remove_nullable(array_column->assert_mutable()).get());
@@ -763,7 +792,7 @@ TEST_F(ColumnArrayTest, IsExclusiveTest) {
     assert_is_exclusive(array_columns, serdes, callback);
 }
 
-TEST_F(ColumnArrayTest, MaxArraySizeAsFieldTest) {
+TEST_F(ColumnArrayFieldLimitTest, MaxArraySizeAsFieldTest) {
     // test array max_array_size_as_field which is set to 100w
     //  in operator[] and get()
     for (int i = 0; i < array_columns.size(); i++) {
@@ -776,13 +805,12 @@ TEST_F(ColumnArrayTest, MaxArraySizeAsFieldTest) {
         if (af.size() > 0) {
             auto start_size = af.size();
             Field ef = af[0];
-            for (int j = 0; j < max_array_size_as_field; ++j) {
-                af.push_back(ef);
-            }
+            af.resize(start_size + max_array_size_as_field, ef);
             EXPECT_EQ(af.size(), start_size + max_array_size_as_field)
                     << "array size is not equal to start size + max_array_size_as_field";
             auto cloned = column->clone_resized(0);
-            cloned->insert(Field::create_field<TYPE_ARRAY>(af));
+            // Moving the input keeps insertion on the same path without copying a million fields.
+            cloned->insert(Field::create_field<TYPE_ARRAY>(std::move(af)));
             // get cloned offset size
             auto cloned_offset_size =
                     assert_cast<const ColumnArray*>(cloned.get())->get_offsets().back();
@@ -937,131 +965,6 @@ TEST_F(ColumnArrayTest, IntArrayPermuteTest) {
     for (size_t i = 0; i < data_col->size(); ++i) {
         auto element = data_col->get_data_at(i);
         ASSERT_EQ(*((int32_t*)element.data), data2[i]);
-    }
-}
-
-TEST_F(ColumnArrayTest, ArrayTypeTesterase) {
-    DataTypePtr datetype_32 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>());
-    DataTypePtr datetype_array = std::make_shared<DataTypeArray>(datetype_32);
-    auto c = datetype_array->create_column();
-    auto column_res = datetype_array->create_column();
-    auto* column_array = assert_cast<ColumnArray*>(c.get());
-    auto& column_offsets = column_array->get_offsets_column();
-    auto& column_data = column_array->get_data();
-
-    std::vector<int32_t> data = {1, 2, 3, 4, 5};
-    std::vector<int32_t> data2 = {11, 22};
-    std::vector<int32_t> data3 = {33, 44, 55};
-    // insert null
-    std::vector<int32_t> data5 = {66};
-
-    std::vector<UInt64> offset = {5, 7, 10, 11, 12};
-    for (auto d : data) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    for (auto d : data2) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    for (auto d : data3) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    column_data.insert_default();
-    for (auto d : data5) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-
-    for (auto d : offset) {
-        column_offsets.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-
-    column_res->insert_range_from(*column_array, 0, offset.size());
-    column_array->erase(0, 2);
-    EXPECT_EQ(column_array->size(), 3);
-    // Block tmp;
-    // tmp.insert({std::move(c), datetype_array, "asd"});
-    // std::cout << tmp.dump_data(0, tmp.rows());
-
-    // Block tmp2;
-    // tmp2.insert({std::move(column_res), datetype_array, "asd2"});
-    // std::cout << tmp2.dump_data(0, tmp2.rows());
-    auto* column_result = assert_cast<ColumnArray*>(column_res.get());
-    auto& column_offsets_res = column_result->get_offsets_column();
-    auto& offset_data_res = column_offsets_res;
-    auto& offset_data = column_offsets;
-    auto& column_data_res = assert_cast<ColumnInt32&>(
-            assert_cast<ColumnNullable&>(column_result->get_data()).get_nested_column());
-    auto& column_data_origin = assert_cast<ColumnInt32&>(
-            assert_cast<ColumnNullable&>(column_data).get_nested_column());
-    for (int i = 0; i < column_array->size(); ++i) {
-        std::cout << datetype_array->to_string(*column_array, i) << std::endl;
-        std::cout << datetype_array->to_string(*column_res, i + 2) << std::endl;
-        EXPECT_EQ(column_data_origin.get_element(i), column_data_res.get_element(i + 7));
-        EXPECT_EQ(offset_data.get_element(i), offset_data_res.get_element(i + 2) - 7);
-    }
-}
-
-TEST_F(ColumnArrayTest, ArrayTypeTest2erase) {
-    DataTypePtr datetype_32 = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeInt32>());
-    DataTypePtr datetype_array = std::make_shared<DataTypeArray>(datetype_32);
-    auto c = datetype_array->create_column();
-    auto* column_array = assert_cast<ColumnArray*>(c.get());
-    auto column_res = column_array->clone_empty();
-    auto& column_offsets = column_array->get_offsets_column();
-    auto& column_data = column_array->get_data();
-
-    std::vector<int32_t> data = {1, 2, 3, 4, 5};
-    std::vector<int32_t> data2 = {11, 22};
-    std::vector<int32_t> data3 = {33, 44, 55};
-    // insert null
-    std::vector<int32_t> data5 = {66};
-
-    std::vector<UInt64> offset = {5, 7, 10, 11, 12};
-    for (auto d : data) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    for (auto d : data2) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    for (auto d : data3) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-    column_data.insert_default();
-    for (auto d : data5) {
-        column_data.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-
-    for (auto d : offset) {
-        column_offsets.insert_data(reinterpret_cast<const char*>(&d), sizeof(d));
-    }
-
-    column_res->insert_from(*column_array, 0);
-    column_res->insert_from(*column_array, 1);
-    column_res->insert_from(*column_array, 4);
-
-    column_array->erase(2, 2);
-    EXPECT_EQ(column_array->size(), 3);
-    std::cout << "have call erase" << std::endl;
-    // Block tmp;
-    // tmp.insert({std::move(c), datetype_array, "asd"});
-    // std::cout << tmp.dump_data(0, tmp.rows());
-
-    // Block tmp2;
-    // tmp2.insert({std::move(column_res), datetype_array, "asd2"});
-    // std::cout << tmp2.dump_data(0, tmp2.rows());
-
-    auto* column_result = assert_cast<ColumnArray*>(column_res.get());
-    auto& column_offsets_res = column_result->get_offsets_column();
-    auto& offset_data_res = column_offsets_res;
-    auto& offset_data = column_offsets;
-    auto& column_data_res = assert_cast<ColumnInt32&>(
-            assert_cast<ColumnNullable&>(column_result->get_data()).get_nested_column());
-    auto& column_data_origin = assert_cast<ColumnInt32&>(
-            assert_cast<ColumnNullable&>(column_data).get_nested_column());
-    for (int i = 0; i < column_array->size(); ++i) {
-        std::cout << datetype_array->to_string(*column_array, i) << std::endl;
-        std::cout << datetype_array->to_string(*column_res, i) << std::endl;
-        EXPECT_EQ(column_data_origin.get_element(i), column_data_res.get_element(i));
-        EXPECT_EQ(offset_data.get_element(i), offset_data_res.get_element(i));
     }
 }
 

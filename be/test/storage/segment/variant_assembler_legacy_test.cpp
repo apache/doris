@@ -44,10 +44,10 @@
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
+#include "core/value/variant/variant_assembler.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "exprs/function/parse/variant_string_parse.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
 #include "util/variant/variant_test_utils.h"
 
 namespace doris::segment_v2::variant_v2 {
@@ -205,6 +205,28 @@ ColumnMap::MutablePtr map_column_rows(const std::vector<MapEntries>& rows) {
 
 ColumnMap::MutablePtr map_column(const MapEntries& entries) {
     return map_column_rows({entries});
+}
+
+TEST(VariantAssemblerLegacyTest, AppendBinaryBucketRangeKeepsKeysAndValuesAligned) {
+    auto first = map_column_rows({{{"ignored", "0"}}, {{"b", "B"}, {"a", "A"}}, {}});
+    auto second = map_column_rows({{}, {{"a%2Eb", "dot"}}, {{"tail", "T"}}});
+    auto result = map_column({{"seed", "S"}});
+    const std::array<const ColumnMap*, 1> single_bucket {first.get()};
+    append_variant_binary_bucket_range(single_bucket, 1, 1, *result);
+    const std::array<const ColumnMap*, 2> multiple_buckets {first.get(), second.get()};
+    append_variant_binary_bucket_range(multiple_buckets, 1, 2, *result);
+
+    ASSERT_EQ(result->size(), 4);
+    EXPECT_EQ(result->size_at(1), 2);
+    EXPECT_EQ(result->size_at(2), 3);
+    EXPECT_EQ(result->size_at(3), 1);
+    const MapEntries expected {{"seed", "S"},    {"b", "B"}, {"a", "A"},   {"a", "A"},
+                               {"a%2Eb", "dot"}, {"b", "B"}, {"tail", "T"}};
+    ASSERT_EQ(result->get_keys().size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(result->get_keys().get_data_at(i).to_string_view(), expected[i].first);
+        EXPECT_EQ(result->get_values().get_data_at(i).to_string_view(), expected[i].second);
+    }
 }
 
 struct LegacyCells {
@@ -1031,6 +1053,21 @@ TEST(VariantAssemblerLegacyTest, MixedDocRowsPreserveMaterializedAndRootPreceden
     }
 }
 
+TEST(VariantAssemblerLegacyTest, LegacyBlockReadsDocAndSparseRows) {
+    const auto cell = fixed_storage_cell<int32_t>(FieldType::OLAP_FIELD_TYPE_INT, 20);
+    auto sparse = map_column_rows({{{"s", cell}}, {{"s", cell}}, {}});
+    auto doc = map_column_rows({{}, {{"d", cell}}, {}});
+    VariantAssemblerOptions options;
+    options.storage_map_kind = StorageMapKind::SPARSE;
+    auto assembler = create_assembler(std::move(options));
+    expect_assembled_rows(*assembler,
+                          {.num_rows = 3,
+                           .materialized_columns = {},
+                           .storage_map = sparse.get(),
+                           .legacy_doc_map = doc.get()},
+                          {R"({"s":20})", R"({"d":20})", "{}"});
+}
+
 TEST(VariantAssemblerLegacyTest, VisibleSlotsResetAcrossBatchBoundaries) {
     auto type = make_nullable(std::make_shared<DataTypeInt32>());
     VariantAssemblerOptions options;
@@ -1797,4 +1834,28 @@ TEST(VariantAssemblerLegacyTest, NestedArrayPathReturnsNotSupported) {
 }
 
 } // namespace
+
+TEST(VariantAssemblerLegacyTest, EscapedSparseAndDocKeysDecodeOnce) {
+    const auto cell = fixed_storage_cell<int32_t>(FieldType::OLAP_FIELD_TYPE_INT, 1);
+    for (auto kind : {StorageMapKind::SPARSE, StorageMapKind::DOC}) {
+        VariantAssemblerOptions options;
+        options.path_encoding = 1;
+        options.storage_map_kind = kind;
+        auto assembler = create_assembler(std::move(options));
+        ASSERT_NE(assembler, nullptr);
+        auto storage = map_column({{"a%252Eb", cell}, {"a%2Eb", cell}, {"a.b", cell}});
+        VariantAssemblerBatchView batch;
+        batch.num_rows = 1;
+        batch.storage_map = storage.get();
+        ColumnNullable::MutablePtr output;
+        ASSERT_TRUE(assembler->assemble(batch, &output).ok());
+        EXPECT_EQ(json_at(assembled_values(output), 0), R"({"a":{"b":1},"a%2Eb":1,"a.b":1})");
+        for (const auto& invalid : {"a%", "a%2e", "a%20"}) {
+            storage = map_column({{invalid, cell}});
+            batch.storage_map = storage.get();
+            EXPECT_TRUE(assembler->assemble(batch, &output).is<ErrorCode::CORRUPTION>());
+        }
+    }
+}
+
 } // namespace doris::segment_v2::variant_v2

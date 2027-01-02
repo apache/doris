@@ -17,9 +17,6 @@
 
 #pragma once
 
-#include <CLucene.h>
-#include <CLucene/store/IndexInput.h>
-#include <CLucene/store/IndexOutput.h>
 // clang-format off
 #include "common/compile_check_avoid_begin.h"
 #include <faiss/Index.h>
@@ -27,6 +24,7 @@
 // clang-format on
 #include <gen_cpp/olap_file.pb.h>
 
+#include <mutex>
 #include <string>
 
 #include "common/status.h"
@@ -34,7 +32,9 @@
 #include "storage/index/ann/ann_index.h"
 
 namespace doris::segment_v2 {
+class AnnIndexInput;
 struct IndexSearchParameters;
+struct IVFSearchParameters;
 struct IndexSearchResult;
 /**
  * @brief Build parameters for constructing FAISS-based vector indexes.
@@ -144,7 +144,7 @@ struct FaissBuildParameter {
  * - High-performance approximate nearest neighbor search
  * - Support for both exact and range search queries
  * - Integration with Doris storage and query execution
- * - Persistence to/from Lucene directory storage
+ * - Persistence to/from ANN index storage (ann_index_storage.h)
  * - Bitmap-based result filtering
  *
  * Thread safety: This class is NOT thread-safe. Concurrent access should be
@@ -210,6 +210,10 @@ public:
      */
     doris::Status add(Int64 n, const float* vec) override;
 
+    doris::Status add_with_ids(Int64 n, const float* vec, const Int64* rowids) override;
+
+    Int64 get_num_rows_in_index() const override;
+
     /**
      * @brief Returns the minimum number of rows required for training the index.
      *
@@ -229,6 +233,21 @@ public:
      * @param params Build parameters including index type, metric, and dimensions
      */
     void build(const FaissBuildParameter& params);
+
+    /**
+     * @brief nprobe to use for this segment: ceil(nprobe_ratio * real nlist) when nprobe is -1,
+     * otherwise the absolute nprobe; clamped to [1, nlist].
+     */
+    int effective_ivf_nprobe(const IVFSearchParameters& params) const;
+
+    /// Real nlist of the built or loaded IVF index (0 if not IVF).
+    int64_t ivf_nlist() const;
+
+    /**
+     * @brief Rebuild the (untrained, empty) IVF index with a different nlist, keeping every other
+     * build parameter. Used to size nlist from the segment's row count once it is known.
+     */
+    void rebuild_ivf_with_nlist(int nlist);
 
     /**
      * @brief Performs approximate k-nearest neighbor search.
@@ -267,24 +286,29 @@ public:
     /**
      * @brief Saves the index to persistent storage.
      *
-     * Serializes the complete FAISS index to the provided Lucene directory
+     * Serializes the complete FAISS index into the files of the provided sink
      * for later loading. This enables index persistence across restarts.
      *
-     * @param directory Lucene directory for writing index data
+     * @param sink Storage the index files are written to
+     * @param rows_of_segment Physical row count including empty arrays
      * @return Status indicating success or failure
      */
-    doris::Status save(lucene::store::Directory*) override;
+    doris::Status save(AnnIndexSink* sink, size_t rows_of_segment) override;
 
     /**
      * @brief Loads the index from persistent storage.
      *
-     * Deserializes a previously saved FAISS index from the provided Lucene
-     * directory. The loaded index is ready for search operations.
+     * Deserializes a previously saved FAISS index from the files of the provided
+     * source. The loaded index is ready for search operations.
      *
-     * @param directory Lucene directory containing saved index data
+     * For IVF_ON_DISK the loaded index keeps reading ann.ivfdata from the source
+     * while it searches, so the source must outlive this index.
+     *
+     * @param source Storage holding the saved index files
+     * @param io_ctx IO context the reads of this load are charged to
      * @return Status indicating success or failure
      */
-    doris::Status load(lucene::store::Directory*) override;
+    doris::Status load(AnnIndexSource* source, const io::IOContext* io_ctx) override;
 
     /**
      * @brief Sets a prefix string used as the cache key for ivfdata blocks.
@@ -297,6 +321,14 @@ public:
     }
 
 private:
+    void _reset_row_metadata();
+    // Cache the full segment, independent of the query filter.
+    Status _init_row_metadata(size_t rows_of_segment, const io::IOContext* io_ctx);
+
+    // Only sparse range complements need this bitmap. Release the map input once it is built.
+    std::mutex _row_metadata_mutex;
+    std::unique_ptr<AnnIndexInput> _ivf_map_input;
+    std::unique_ptr<roaring::Roaring> _indexed_rows;
     std::unique_ptr<faiss::Index> _index = nullptr; ///< Underlying FAISS index instance
     std::unique_ptr<faiss::Index> _quantizer = nullptr;
     FaissBuildParameter _params;           ///< Build parameters for the index

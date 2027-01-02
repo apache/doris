@@ -52,6 +52,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_number.h"
@@ -60,8 +61,10 @@
 #include "core/string_ref.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
@@ -69,6 +72,8 @@
 #include "exprs/vmatch_predicate.h"
 #include "exprs/vslot_ref.h"
 #include "io/fs/file_reader.h"
+#include "io/fs/read_ahead_io_resources.h"
+#include "io/fs/read_ahead_metrics.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
@@ -100,6 +105,8 @@
 #include "storage/predicate/column_predicate.h"
 #include "storage/predicate/shared_predicate.h"
 #include "storage/schema.h"
+#include "storage/segment/column_read_ahead.h"
+#include "storage/segment/column_read_ahead_controller.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/condition_cache.h"
@@ -107,7 +114,6 @@
 #include "storage/segment/row_ranges.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_prefetcher.h"
-#include "storage/segment/segment_read_ahead.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/segment/virtual_column_iterator.h"
 #include "storage/tablet/tablet_schema.h"
@@ -149,10 +155,9 @@ private:
 SegmentIterator::~SegmentIterator() = default;
 
 void SegmentIterator::_init_row_bitmap_by_condition_cache() {
-    // Delete bitmaps vary by read version, but the condition cache key does not.
-    auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
-    if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr &&
-        !delete_bitmap_it->second->isEmpty()) {
+    // Ranked SEARCH can filter deleted matches inside the index, before
+    // _apply_scan_restrictions() can observe which candidates were removed.
+    if (_score_runtime && _opts.delete_bitmap.contains(segment_id())) {
         _opts.condition_cache_digest = 0;
         return;
     }
@@ -387,62 +392,6 @@ Status SegmentIterator::init(const StorageReadOptions& opts) {
     return status;
 }
 
-Status SegmentIterator::_init_query_read_ahead() {
-    if (!SegmentReadAhead::enabled() || _opts.io_ctx.reader_type != ReaderType::READER_QUERY) {
-        return Status::OK();
-    }
-
-    DORIS_CHECK(_opts.runtime_state != nullptr);
-    auto* exec_env = _opts.runtime_state->exec_env();
-    DORIS_CHECK(exec_env != nullptr);
-    auto* scheduler = exec_env->file_range_read_scheduler();
-    DORIS_CHECK(scheduler != nullptr);
-    auto* query_context = _opts.runtime_state->get_query_ctx();
-    DORIS_CHECK(query_context != nullptr);
-    auto read_context = query_context->get_or_create_file_range_read_context(scheduler);
-    const auto status = SegmentReadAhead::create_for_query(
-            _file_reader, exec_env, std::move(read_context), _opts, &_segment_read_ahead);
-    if (!status.ok()) {
-        LOG_EVERY_N(WARNING, 100)
-                << "failed to initialize query read-ahead; use the original read path: " << status;
-        return Status::OK();
-    }
-    // Both enable switches are mutable. If one was disabled after the entry check,
-    // create_for_query() leaves the context empty and the original reader remains in use.
-    if (_segment_read_ahead == nullptr) {
-        return Status::OK();
-    }
-    _column_read_ahead_context =
-            std::make_unique<ColumnReadAheadContext>(_segment_read_ahead->column_context());
-    return Status::OK();
-}
-
-std::unique_ptr<AdaptiveBlockSizePredictor> SegmentIterator::_make_block_size_predictor() const {
-    if (!config::enable_adaptive_batch_size || _opts.preferred_block_size_bytes == 0) {
-        return nullptr;
-    }
-
-    // Collect per-column raw byte metadata from the segment footer for the visible Block
-    // columns. Delete-predicate suffix columns do not contribute to the output byte budget.
-    uint32_t seg_rows = _segment->num_rows();
-    uint64_t total_raw_bytes = 0;
-    double metadata_hint_bytes_per_row = 0.0;
-    if (seg_rows > 0) {
-        for (size_t ordinal = 0; ordinal < _schema->num_block_columns(); ++ordinal) {
-            const auto& col = _schema->columns()[ordinal];
-            int32_t uid = col->unique_id();
-            if (uid >= 0) {
-                total_raw_bytes += _segment->column_raw_data_bytes(uid);
-            }
-        }
-        metadata_hint_bytes_per_row = total_raw_bytes / static_cast<double>(seg_rows);
-    }
-
-    return std::make_unique<AdaptiveBlockSizePredictor>(
-            _opts.preferred_block_size_bytes, metadata_hint_bytes_per_row,
-            AdaptiveBlockSizePredictor::kDefaultProbeRows, _opts.block_row_max);
-}
-
 Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // get file handle from file descriptor of segment
     if (_inited) {
@@ -452,7 +401,16 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_timer_ns);
     _inited = true;
     _file_reader = _segment->_file_reader;
-    RETURN_IF_ERROR(_init_query_read_ahead());
+    if (_opts.io_ctx.query_read_ahead != nullptr &&
+        _opts.io_ctx.reader_type == ReaderType::READER_QUERY) {
+        if (_opts.stats->read_ahead_stats == nullptr) {
+            _opts.stats->read_ahead_stats = std::make_shared<io::ReadAheadStatistics>();
+        }
+        auto probe = _opts.use_page_cache ? make_storage_page_cache_probe(_file_reader)
+                                          : io::ReadAheadPageCacheProbe {};
+        _opts.file_read_ahead = io::FileReadAheadResources::create(
+                _file_reader, _opts.io_ctx, _opts.stats->read_ahead_stats, std::move(probe));
+    }
     _col_predicates.clear();
 
     for (const auto& predicate : opts.column_predicates) {
@@ -472,9 +430,8 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // Read options will not change, so that just resize here
     _block_rowids.resize(_opts.block_row_max);
 
-    // Adaptive batch size: snapshot the initial row limit and create predictor if enabled.
+    // Snapshot the row limit before the predictor adjusts it on the first batch.
     _initial_block_row_max = _opts.block_row_max;
-    _block_size_predictor = _make_block_size_predictor();
 
     _virtual_column_exprs = _opts.virtual_column_exprs;
     _score_runtime = _opts.score_runtime;
@@ -597,8 +554,23 @@ void SegmentIterator::_initialize_predicate_results() {
 }
 
 Status SegmentIterator::init_iterators() {
-    RETURN_IF_ERROR(_init_column_iterators());
-    RETURN_IF_ERROR(_init_index_iterators());
+    const bool collect_hint =
+            config::enable_adaptive_batch_size && _opts.preferred_block_size_bytes != 0;
+    uint64_t total_raw_bytes = 0;
+    RETURN_IF_ERROR(_init_column_iterators(collect_hint ? &total_raw_bytes : nullptr));
+    // BUILD INDEX reads column values while the new index container is still being written.
+    if (!_opts.skip_index_iterators) {
+        RETURN_IF_ERROR(_init_index_iterators());
+    }
+    // Build the predictor after the required readers exist, but before next_batch predicts
+    // its first row limit. A zero-row segment has no per-row metadata hint.
+    if (collect_hint) {
+        const auto rows = _segment->num_rows();
+        const double hint = rows > 0 ? total_raw_bytes / static_cast<double>(rows) : 0.0;
+        _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
+                _opts.preferred_block_size_bytes, hint,
+                AdaptiveBlockSizePredictor::kDefaultProbeRows, _initial_block_row_max);
+    }
     return Status::OK();
 }
 
@@ -662,12 +634,6 @@ Status SegmentIterator::_lazy_init(Block* block) {
     return Status::OK();
 }
 
-bool SegmentIterator::_use_read_ahead_for_column(ColumnId cid) const {
-    const auto* column = _schema->column(cid);
-    return _column_read_ahead_context != nullptr && is_scalar_type(column->type()) &&
-           !column->is_extracted_column();
-}
-
 void SegmentIterator::_init_segment_prefetchers() {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_segment_prefetchers_timer_ns);
     if (!config::is_cloud_mode()) {
@@ -704,11 +670,6 @@ void SegmentIterator::_init_segment_prefetchers() {
             SegmentPrefetcherConfig prefetch_config(window_size,
                                                     config::file_cache_each_block_size);
             for (uint32_t cid = 0; cid < _schema->num_read_columns(); ++cid) {
-                // Only scalar columns use the new windows. Nested columns keep their existing
-                // prefetchers even when the query has a read-ahead context.
-                if (_use_read_ahead_for_column(cid)) {
-                    continue;
-                }
                 auto& column_iter = _column_iterators[cid];
                 if (column_iter == nullptr) {
                     continue;
@@ -740,10 +701,6 @@ void SegmentIterator::_init_segment_prefetchers() {
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
             for (size_t idx = 0; idx < _column_iterators.size(); ++idx) {
                 auto cid = cast_set<ColumnId>(idx);
-                // Match initialization above so each column uses one prefetch mechanism.
-                if (_use_read_ahead_for_column(cid)) {
-                    continue;
-                }
                 auto* column_iter = _column_iterators[cid].get();
                 if (column_iter != nullptr) {
                     ScopedColumnIteratorReadPhase scoped_read_phase {
@@ -767,40 +724,24 @@ void SegmentIterator::_init_segment_prefetchers() {
 }
 
 void SegmentIterator::_prepare_scan_read_ahead() {
-    auto plans = _plan_scan_read_ahead();
-    if (!plans.empty()) {
-        DORIS_CHECK(_segment_read_ahead != nullptr);
-        static_cast<void>(_segment_read_ahead->apply_plans(std::move(plans)));
+    if (_opts.file_read_ahead == nullptr || _row_bitmap.isEmpty()) {
+        return;
     }
-}
-
-std::vector<ColumnReadAheadPlan> SegmentIterator::_plan_scan_read_ahead() {
-    if (_column_read_ahead_context == nullptr || _row_bitmap.isEmpty()) {
-        return {};
-    }
-    std::vector<ColumnReadAheadPlan> plans;
     const auto prepare_columns = [&](const std::vector<ColumnId>& ordinals,
                                      ColumnReadAheadRole role) {
         for (ColumnId cid : ordinals) {
             DORIS_CHECK_LT(cid, _column_iterators.size());
-            // Nested columns have independent child positions across read phases and stay on
-            // the original path, including their offsets and null maps.
-            if (!_use_read_ahead_for_column(cid)) {
-                continue;
-            }
             if (_no_need_read_key_data_eligible(cid) || !_need_read_data(cid)) {
                 continue;
             }
             auto* column_iterator = _column_iterators[cid].get();
             DORIS_CHECK(column_iterator != nullptr);
-            const ColumnReadAheadRequest request {
-                    .scan_rowids = &_row_bitmap,
-                    .context = _column_read_ahead_context.get(),
+            const ScanReadAheadHint request {
+                    .candidate_rows = &_row_bitmap,
                     .role = role,
                     .reverse = _opts.read_orderby_key_reverse,
-                    .page_driven = true,
             };
-            const auto status = column_iterator->prepare_read_ahead(request, &plans);
+            const auto status = column_iterator->prepare_read_ahead(request);
             if (!status.ok()) {
                 LOG_EVERY_N(WARNING, 100)
                         << "failed to prepare column read-ahead; use the original read path: "
@@ -822,9 +763,25 @@ std::vector<ColumnReadAheadPlan> SegmentIterator::_plan_scan_read_ahead() {
     } else {
         prepare_columns(_output_ordinals, ColumnReadAheadRole::EAGER);
     }
-
-    return plans;
 }
+
+namespace {
+// Out-of-order hits can bridge earlier fragments (e.g. [0, 2), [4, 6), [2, 4)).
+// Sort once and compact in place rather than copying into a second interval container.
+void compact_unordered_row_ranges(DorisVector<RowRange>& seek_ranges) {
+    std::ranges::sort(seek_ranges, {}, &RowRange::from);
+    size_t last = 0;
+    for (size_t i = 1; i < seek_ranges.size(); ++i) {
+        RowRange merged;
+        if (RowRange::range_union(seek_ranges[last], seek_ranges[i], &merged)) {
+            seek_ranges[last] = merged;
+        } else {
+            seek_ranges[++last] = seek_ranges[i];
+        }
+    }
+    seek_ranges.resize(last + 1);
+}
+} // namespace
 
 Status SegmentIterator::_get_row_ranges_by_keys() {
     SCOPED_RAW_TIMER(&_opts.stats->generate_row_ranges_by_keys_ns);
@@ -844,8 +801,9 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         return Status::OK();
     }
 
-    RowRanges result_ranges;
-    for (auto& key_range : _opts.key_ranges) {
+    DorisVector<RowRange> seek_ranges;
+    bool ordered = true;
+    for (const auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
         RETURN_IF_ERROR(_prepare_seek(key_range));
@@ -860,11 +818,37 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
                                             upper_rowid, &lower_rowid));
         }
-        auto row_range = RowRanges::create_single(lower_rowid, upper_rowid);
-        RowRanges::ranges_union(result_ranges, row_range, &result_ranges);
+        DCHECK_LE(lower_rowid, upper_rowid);
+        // A seek that lands between existing keys contributes no rows.
+        if (lower_rowid >= upper_rowid) {
+            continue;
+        }
+        const RowRange range(lower_rowid, upper_rowid);
+        if (!seek_ranges.empty()) {
+            auto& last = seek_ranges.back();
+            // Coalesce adjacent/overlapping hits inline (e.g. [0, 1), [1, 2), ... -> [0, 2))
+            // so ordered contiguous seeks retain O(1) intervals instead of buffering every hit.
+            // A hit starting before the tail may overlap earlier fragments, so defer sorting below.
+            ordered &= last.from() <= range.from();
+            RowRange merged;
+            if (RowRange::range_union(last, range, &merged)) {
+                last = merged;
+                continue;
+            }
+        }
+        seek_ranges.push_back(range);
+    }
+    TEST_SYNC_POINT_CALLBACK("SegmentIterator::key_seek_ranges", seek_ranges.size(),
+                             seek_ranges.capacity());
+    if (!ordered) {
+        compact_unordered_row_ranges(seek_ranges);
+    }
+    roaring::Roaring seek_bitmap;
+    for (const auto& range : seek_ranges) {
+        seek_bitmap.addRange(range.from(), range.to());
     }
     size_t pre_size = _row_bitmap.cardinality();
-    _row_bitmap &= RowRanges::ranges_to_roaring(result_ranges);
+    _row_bitmap &= seek_bitmap;
     _opts.stats->rows_key_range_filtered += (pre_size - _row_bitmap.cardinality());
 
     return Status::OK();
@@ -928,6 +912,7 @@ Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_ra
                 .file_reader = _file_reader.get(),
                 .stats = _opts.stats,
                 .io_ctx = _opts.io_ctx,
+                .file_read_ahead = _opts.file_read_ahead,
         };
         RETURN_IF_ERROR(iter->init(iter_opts));
         _seek_column_iterators[i] = iter.get();
@@ -947,6 +932,10 @@ static bool can_consume_candidate_rows(const VExprContextSPtr& expr_ctx) {
         DORIS_CHECK(virtual_expr != nullptr);
         effective_root = virtual_expr.get();
     }
+    // A filtering SEARCH starts from the candidate rows at its root.
+    if (!root->is_virtual_slot_ref() && root->node_type() == TExprNodeType::SEARCH_EXPR) {
+        return true;
+    }
     if (effective_root->node_type() != TExprNodeType::MATCH_PRED) {
         return false;
     }
@@ -959,18 +948,26 @@ Status SegmentIterator::_apply_scan_restrictions() {
     if (_row_bitmap.isEmpty()) {
         return Status::OK();
     }
+    // The digest includes this scanner's range, but the delete bitmap covers the
+    // entire segment. Only deletions inside the range can affect this cache entry.
+    if (!_opts.row_ranges.is_empty()) {
+        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
+    }
+
     auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
     if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr) {
-        size_t pre_size = _row_bitmap.cardinality();
+        const auto pre_size = _row_bitmap.cardinality();
         _row_bitmap -= *delete_bitmap_it->second;
-        _opts.stats->rows_del_by_bitmap += (pre_size - _row_bitmap.cardinality());
+        const auto deleted_rows = pre_size - _row_bitmap.cardinality();
+        _opts.stats->rows_del_by_bitmap += deleted_rows;
+        // A delete can remove the last match in a granule. Since the key omits the
+        // read version, publishing that negative result would hide it from older readers.
+        if (deleted_rows > 0) {
+            _opts.condition_cache_digest = 0;
+        }
         VLOG_DEBUG << "read on segment: " << segment_id()
                    << ", delete bitmap cardinality: " << delete_bitmap_it->second->cardinality()
                    << ", " << _opts.stats->rows_del_by_bitmap << " rows deleted by bitmap";
-    }
-
-    if (!_opts.row_ranges.is_empty()) {
-        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
     }
 
     if (!_row_bitmap.isEmpty() &&
@@ -1132,15 +1129,35 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         // Zero candidates: nothing for TopN to select, and the residual
         // conjuncts that used to veto this path may have been consumed by the
         // proved-empty short circuit. Fall back before touching the ANN index
-        // (the small-candidate fallback may be disabled by its thresholds).
+        // (the distance budget may be disabled).
         return Status::OK();
     }
 
     VLOG_DEBUG << fmt::format("Try apply ann topn: {}", _ann_topn_runtime->debug_string());
     // AnnTopNRuntime keeps VSlotRef::column_id(), which is the read-schema ordinal.
     ColumnId src_cid = cast_set<ColumnId>(_ann_topn_runtime->get_src_column_idx());
+    // FAISS requires a non-empty query vector. NULL/[] query arguments still use
+    // scalar evaluation, which returns NULL distances.
+    if (_ann_topn_runtime->has_missing_query_vector()) {
+        _column_states[src_cid].need_read_data = true;
+        _opts.stats->ann_fall_back_brute_force_cnt += 1;
+        return Status::OK();
+    }
     IndexIterator* ann_index_iterator = _index_iterators[src_cid].get();
     bool has_ann_index = _column_has_ann_index(src_cid);
+    if (has_ann_index) {
+        // Validate against index metadata before any scalar fallback. An all-empty
+        // segment has no non-empty data vector from which to infer the dimension.
+        auto reader = ann_index_iterator->get_reader(AnnIndexReaderType::ANN);
+        auto* ann_reader = dynamic_cast<AnnIndexReader*>(reader.get());
+        // A missing or mismatched reader cannot provide the required index dimension.
+        if (ann_reader == nullptr) {
+            return Status::InternalError(
+                    "Expected ANN index reader when validating query dimension, column id={}",
+                    src_cid);
+        }
+        RETURN_IF_ERROR(_ann_topn_runtime->validate_query_dimension(ann_reader->get_dimension()));
+    }
     bool has_common_expr_push_down = !_common_expr_ctxs_push_down.empty();
     bool has_predicate_column = std::ranges::any_of(
             _column_states, [](const auto& state) { return state.has_predicate(); });
@@ -1193,14 +1210,19 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
 
     size_t pre_size = _row_bitmap.cardinality();
     size_t rows_of_segment = _segment->num_rows();
+    // TopN cannot prune any candidates when k covers them all. Evaluate distances normally
+    // instead of passing a potentially huge k to the index (e.g. LIMIT 4294967297 over 3 rows).
+    if (_ann_topn_runtime->get_limit() >= pre_size) {
+        _column_states[src_cid].need_read_data = true;
+        _opts.stats->ann_fall_back_brute_force_cnt += 1;
+        return Status::OK();
+    }
     const auto& user_params = _ann_topn_runtime->user_params();
-    if (user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment)) {
+    const size_t dimension = ann_index_reader->get_dimension();
+    if (user_params.should_fallback_by_distance_budget(pre_size, dimension)) {
         VLOG_DEBUG << fmt::format(
-                "Ann topn predicate input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                pre_size, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN TopN for {} candidates of dimension {} within distance budget {}",
+                pre_size, dimension, user_params.ann_index_max_distance_computations);
         // Disable index-only scan on ann indexed column.
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
@@ -1212,7 +1234,7 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
     std::shared_ptr<std::vector<uint64_t>> result_row_ids;
     segment_v2::AnnIndexStats ann_index_stats;
 
-    // Try to load ANN index before search
+    // Load ANN index before search
     auto ann_index_iterator_casted =
             dynamic_cast<segment_v2::AnnIndexIterator*>(ann_index_iterator);
     if (ann_index_iterator_casted == nullptr) {
@@ -1225,18 +1247,24 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
     // Track load index timing
     {
         SCOPED_TIMER(&(ann_index_stats.load_index_costs_ns));
-        if (!ann_index_iterator_casted->try_load_index()) {
-            VLOG_DEBUG << "Failed to load ANN index, fallback to brute force search";
+        Status load_status = ann_index_iterator_casted->load_index();
+        // Old segments may not have a newly added ANN index yet. Only absence permits a scan;
+        // IO, memory and invalid-index failures must reach the caller.
+        if (load_status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) {
+            VLOG_DEBUG << "ANN index is missing, fallback to brute force search: " << load_status;
             _column_states[src_cid].need_read_data = true;
             _opts.stats->ann_fall_back_brute_force_cnt += 1;
             return Status::OK();
         }
+        RETURN_IF_ERROR(load_status);
         double load_costs_ms =
                 static_cast<double>(ann_index_stats.load_index_costs_ns.value()) / 1000000.0;
         DorisMetrics::instance()->ann_index_load_costs_ms->increment(
                 static_cast<int64_t>(load_costs_ms));
     }
 
+    // The remaining ANN path ranks indexed nonempty vectors only. The fallback above
+    // evaluates all candidates, including empty vectors whose distances are NULL.
     bool enable_ann_index_result_cache =
             !_opts.runtime_state ||
             !_opts.runtime_state->query_options().__isset.enable_ann_index_result_cache ||
@@ -1421,6 +1449,15 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
                                                       _opts.target_cast_type_for_variants, _opts)) {
                 continue;
             }
+            const auto delete_it = _opts.del_predicates_for_zone_map.find(cid);
+            const auto* delete_predicates = delete_it == _opts.del_predicates_for_zone_map.end()
+                                                    ? nullptr
+                                                    : &delete_it->second;
+            // Once the inverted index has resolved every predicate on this column, its
+            // page zone map can only prune more rows for a separate delete predicate.
+            if (!_column_states[cid].need_read_data && delete_predicates == nullptr) {
+                continue;
+            }
             // do not check zonemap if predicate does not support zonemap
             if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
@@ -1429,10 +1466,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
             // get row ranges by zone map of this column,
             RowRanges column_row_ranges = RowRanges::create_single(num_rows());
             RETURN_IF_ERROR(_column_iterators[cid]->get_row_ranges_by_zone_map(
-                    _opts.col_id_to_predicates.at(cid).get(),
-                    _opts.del_predicates_for_zone_map.count(cid) > 0
-                            ? &(_opts.del_predicates_for_zone_map.at(cid))
-                            : nullptr,
+                    _opts.col_id_to_predicates.at(cid).get(), delete_predicates,
                     &column_row_ranges));
             // intersect different columns's row ranges to get final row ranges by zone map
             RowRanges::ranges_intersection(zone_map_row_ranges, column_row_ranges,
@@ -1543,7 +1577,10 @@ Status SegmentIterator::_apply_index_expr() {
     // a compound predicate or a SEARCH, which combines its own leaf bitmaps the
     // same way, are therefore evaluated without the candidate; the top-level
     // single-predicate consumption stays exact within the candidate.
-    auto evaluate_with_candidate_policy = [&](const VExprContextSPtr& expr_ctx) {
+    // A filtering conjunct that is a SEARCH by itself still gets the candidate, at its root
+    // only: SEARCH answers two-valued, and the conjunct reads its result only within the
+    // candidate.
+    auto evaluate_with_candidate_policy = [&](const VExprContextSPtr& expr_ctx, bool filters) {
         // Earlier expression conjuncts may have crossed the engage threshold.
         // Refresh for both subsequent conjuncts and virtual-column projections.
         _refresh_candidate_pushdown();
@@ -1560,12 +1597,20 @@ Status SegmentIterator::_apply_index_expr() {
                               _index_query_context->candidate_rows != nullptr &&
                               combines_index_results(*effective_root);
         const roaring::Roaring* saved = suppress ? _index_query_context->candidate_rows : nullptr;
+        const bool search_root = suppress && filters && !root->is_virtual_slot_ref() &&
+                                 root->node_type() == TExprNodeType::SEARCH_EXPR;
         if (suppress) {
             _index_query_context->candidate_rows = nullptr;
+        }
+        if (search_root) {
+            _index_query_context->search_root_candidates = saved;
         }
         Status st = expr_ctx->evaluate_inverted_index(num_rows());
         if (suppress) {
             _index_query_context->candidate_rows = saved;
+        }
+        if (search_root) {
+            _index_query_context->search_root_candidates = nullptr;
         }
         return st;
     };
@@ -1593,7 +1638,7 @@ Status SegmentIterator::_apply_index_expr() {
         // answer approximately then knows its work will be used. The virtual column loop
         // further down consumes none, and deliberately names none.
         expr_ctx->set_approx_index_result_consumer(expr_ctx->root().get());
-        if (Status st = evaluate_with_candidate_policy(expr_ctx); !st.ok()) {
+        if (Status st = evaluate_with_candidate_policy(expr_ctx, /*filters=*/true); !st.ok()) {
             if (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR) {
                 continue;
             } else {
@@ -1643,7 +1688,7 @@ Status SegmentIterator::_apply_index_expr() {
             if (expr_ctx->get_index_context() == nullptr) {
                 continue;
             }
-            if (Status st = evaluate_with_candidate_policy(expr_ctx); !st.ok()) {
+            if (Status st = evaluate_with_candidate_policy(expr_ctx, /*filters=*/false); !st.ok()) {
                 if (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR) {
                     continue;
                 } else {
@@ -1660,9 +1705,7 @@ Status SegmentIterator::_apply_index_expr() {
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         if (_row_bitmap.isEmpty()) {
             // A range search intersects into the bitmap; with zero candidates
-            // it cannot add rows, so loading and searching the ANN index
-            // (bypassing the small-candidate fallback when its thresholds are
-            // disabled) would be pure waste.
+            // it cannot add rows, even when the distance budget is disabled.
             break;
         }
         segment_v2::AnnIndexStats ann_index_stats;
@@ -1996,9 +2039,16 @@ bool SegmentIterator::_need_read_data(ColumnId cid) {
         return true;
     }
     const auto& column = *_schema->column(cid);
-    // Different subcolumns may share the same parent_unique_id, so we choose to abandon this optimization.
+    // The subcolumns of a variant share its unique id, so the output set cannot tell an output
+    // subcolumn from a filter-only one. Read every subcolumn of a variant that has any output
+    // column; one whose variant has none (e.g. read only by SEARCH) is decided below like any
+    // other column. A reader that passes no output set cannot say which variants are output, and
+    // virtual columns read their inputs outside the output set, so both keep reading every
+    // subcolumn.
     if (column.is_extracted_column() &&
-        _opts.push_down_agg_type_opt != TPushAggOp::COUNT_ON_INDEX) {
+        _opts.push_down_agg_type_opt != TPushAggOp::COUNT_ON_INDEX &&
+        (_opts.output_columns == nullptr || !_virtual_column_exprs.empty() ||
+         _output_column_uids.contains(column.parent_unique_id()))) {
         return true;
     }
     int32_t unique_id = column.unique_id();
@@ -2082,7 +2132,7 @@ bool SegmentIterator::_check_all_conditions_passed_inverted_index_for_column(Col
     return default_return;
 }
 
-Status SegmentIterator::_init_column_iterators() {
+Status SegmentIterator::_init_column_iterators(uint64_t* total_raw_bytes) {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_column_iterators_timer_ns);
     if (_cur_rowid >= num_rows()) {
         return Status::OK();
@@ -2114,21 +2164,28 @@ Status SegmentIterator::_init_column_iterators() {
         }
 
         if (_column_iterators[cid] == nullptr) {
+            uint64_t raw_bytes = 0;
+            // Delete-predicate suffix columns are read, but are not part of the Block byte budget.
+            uint64_t* hint = total_raw_bytes != nullptr && cid < _schema->num_block_columns()
+                                     ? &raw_bytes
+                                     : nullptr;
             RETURN_IF_ERROR(_segment->new_column_iterator(*_schema->column(cid),
                                                           &_column_iterators[cid], &_opts,
-                                                          &_variant_sparse_column_cache));
+                                                          &_variant_sparse_column_cache, hint));
             ColumnIteratorOptions iter_opts {
                     .use_page_cache = _opts.use_page_cache,
                     // If the col is predicate column, then should read the last page to check
                     // if the column is full dict encoding
                     .is_predicate_column = _column_states[cid].has_predicate(),
-                    .file_reader = _use_read_ahead_for_column(cid)
-                                           ? _segment_read_ahead->file_reader().get()
-                                           : _file_reader.get(),
+                    .file_reader = _file_reader.get(),
                     .stats = _opts.stats,
                     .io_ctx = _opts.io_ctx,
+                    .file_read_ahead = _opts.file_read_ahead,
             };
             RETURN_IF_ERROR(_column_iterators[cid]->init(iter_opts));
+            if (hint != nullptr) {
+                *total_raw_bytes += raw_bytes;
+            }
         }
     }
 
@@ -3179,10 +3236,12 @@ Status SegmentIterator::_convert_column_to_expected_type(ColumnId column_id) {
     const auto& file_column_type = _storage_name_and_type[column_id].second;
     if (!file_column_type->equals(*expected_type)) {
         ColumnPtr expected;
-        ColumnPtr original = _current_columns[column_id]->assert_mutable()->get_ptr();
-        RETURN_IF_ERROR(variant_util::cast_column({original, file_column_type, ""}, expected_type,
-                                                  &expected));
-        _current_columns[column_id] = expected->assert_mutable();
+        // Casting a typed VARIANT to its scalar type can return the input's nullable leaf.
+        // Release the input before mutate() so only leaves still shared elsewhere are copied.
+        RETURN_IF_ERROR(variant_util::cast_column(
+                {std::move(_current_columns[column_id]), file_column_type, ""}, expected_type,
+                &expected));
+        _current_columns[column_id] = IColumn::mutate(std::move(expected));
         VLOG_DEBUG << fmt::format("Convert {} from materialization type {} to {}, num_rows {}",
                                   column_desc->path_info_ptr() == nullptr
                                           ? ""
@@ -3475,7 +3534,15 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
+    std::optional<ScanBatchVirtualColumns> virtual_columns;
+    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime) {
+        virtual_columns.emplace(block, selected_size);
+    }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+        std::optional<ScanBatchVirtualColumns::Scope> scope;
+        if (virtual_columns) {
+            scope.emplace(*expr_ctx, *virtual_columns);
+        }
         RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
                                                  &can_filter_all));
         if (can_filter_all) {
@@ -3484,7 +3551,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
 
     std::vector<uint32_t> materialized_block_ordinals;
-    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
+    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size() +
+                                        _virtual_column_exprs.size());
     for (auto ordinal : _predicate_ordinals) {
         if (ordinal < _schema->num_block_columns()) {
             materialized_block_ordinals.push_back(ordinal);
@@ -3492,10 +3560,19 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
+    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
+    // Lazy reads can replace placeholder MAP keys or copy shared STRUCT fields.
+    // A later read limit can also truncate the selected rows.
+    if (!_lazy_pruned_ordinals.empty() ||
+        (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
+        virtual_columns.reset();
+    }
+    if (virtual_columns) {
+        // Apply the same mask to cached results and their inputs before projection.
+        virtual_columns->publish_columns(*block, materialized_block_ordinals);
+    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
-
-    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();
 }
@@ -3638,6 +3715,7 @@ Status SegmentIterator::_construct_compound_expr_context() {
             .file_reader = _file_reader.get(),
             .stats = _opts.stats,
             .io_ctx = _opts.io_ctx,
+            .file_read_ahead = _opts.file_read_ahead,
     };
     auto inverted_index_context = std::make_shared<IndexExecContext>(
             _index_iterators, _storage_name_and_type, _common_expr_index_exec_status,
@@ -3690,6 +3768,7 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
             .file_reader = _file_reader.get(),
             .stats = _opts.stats,
             .io_ctx = _opts.io_ctx,
+            .file_read_ahead = _opts.file_read_ahead,
     };
     for (const auto& [slot_index, slot_conjuncts] : ctxs_by_slot) {
         DORIS_CHECK_LT(cast_set<size_t>(slot_index), _schema->num_block_columns());
@@ -3760,11 +3839,22 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
         }
         _common_expr_to_slotref_map[root_expr_ctx.get()] = std::unordered_map<ColumnId, VExpr*>();
 
+        // A conjunct that is a column, or a cast of one, reads the column itself and no index
+        // answers it, so the column keeps its data even when the index answers every other
+        // conjunct on it. The walk below records slots by the parent they sit under, which a
+        // root has none of.
+        if (const auto root_column = VExpr::expr_without_cast(root_expr);
+            root_column->is_slot_ref()) {
+            const auto* slot_ref = assert_cast<const VSlotRef*>(root_column.get());
+            _common_expr_index_exec_status[cast_set<ColumnId>(slot_ref->column_id())]
+                                          [root_expr.get()] = false;
+        }
+
         std::stack<VExprSPtr> stack;
         stack.emplace(root_expr);
 
         while (!stack.empty()) {
-            const auto& expr = stack.top();
+            auto expr = std::move(stack.top());
             stack.pop();
 
             for (const auto& child : expr->children()) {
@@ -3780,7 +3870,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                         vir_stack.emplace(vir_expr);
 
                         while (!vir_stack.empty()) {
-                            const auto& vir_node = vir_stack.top();
+                            auto vir_node = std::move(vir_stack.top());
                             vir_stack.pop();
 
                             for (const auto& vir_child : vir_node->children()) {
@@ -3949,11 +4039,12 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
             RETURN_IF_ERROR(column_expr->root()->execute_column(column_expr.get(), block, nullptr,
                                                                 _selected_size, result_column));
 
-            // The materialized value is cached in the block and later consumed as the slot's
-            // concrete column type, so do not let a ColumnConst cross this boundary.
-            result_column = result_column->convert_to_full_column_if_const();
             block->replace_by_position(materialized_pos, std::move(result_column));
         }
+        // Both the scan filter and the expression can supply a constant. Expand it only
+        // after the filter and the read limit have determined the final number of rows.
+        // The output slot requires a concrete column.
+        block->replace_by_position_if_const(materialized_pos);
     }
     return Status::OK();
 }

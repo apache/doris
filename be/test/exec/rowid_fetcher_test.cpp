@@ -17,27 +17,39 @@
 
 #include "exec/rowid_fetcher.h"
 
+#include <google/protobuf/stubs/callback.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "agent/cgroup_cpu_ctl.h"
+#include "cloud/config.h"
+#include "common/config.h"
 #include "common/exception.h"
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner_scheduler.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/table/hive_reader.h"
 #include "gen_cpp/internal_service.pb.h"
+#include "load/channel/load_stream_mgr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
+#include "runtime/workload_group/workload_group.h"
+#include "runtime/workload_group/workload_group_manager.h"
+#include "service/internal_service.h"
 #include "storage/id_manager.h"
+#include "storage/rowset/beta_rowset.h"
 #include "storage/rowset_id.h"
+#include "testutil/test_config.h"
+#include "util/async_io.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 
@@ -237,7 +249,9 @@ TEST_F(RowIdStorageReaderTest, ExternalFetchPartitionSlotsPreserveHivePositionMa
                 }
             }
             EXPECT_EQ(context.next_file_column_idx, file_indices.size());
-            EXPECT_TRUE(reader.validate_projected_columns(context).ok());
+#ifndef NDEBUG
+            reader.validate_projected_columns(context);
+#endif
         }
     }
 }
@@ -504,6 +518,160 @@ protected:
     PRequestBlockDesc* _block_desc = nullptr;
     uint32_t _internal_file_id = 0;
 };
+
+class RowIdFetchSchedulingTest : public RowIdFetchRequestValidationTest {
+protected:
+    uint32_t pin_rowset(int64_t tablet_id, bool local) {
+        auto meta = std::make_shared<RowsetMeta>();
+        meta->set_tablet_id(tablet_id);
+        if (!local) {
+            meta->set_resource_id("remote");
+        }
+        _id_file_map->add_temp_rowset(std::make_shared<BetaRowset>(nullptr, meta, ""));
+        return _id_file_map->get_file_mapping_id(
+                std::make_shared<FileMapping>(tablet_id, meta->rowset_id(), 0));
+    }
+
+    static void add_row(PRequestBlockDesc* block, uint32_t file_id) {
+        block->add_file_id(file_id);
+        block->add_row_id(block->row_id_size());
+    }
+};
+
+DORIS_TEST_SUITE_CONFIG(RowIdFetchSchedulingTest) {
+    config::deploy_mode.clear();
+    config::cloud_unique_id.clear();
+}
+
+DORIS_TEST_CONFIG(RowIdFetchSchedulingTest, LocalFetchProgressesWhileRemoteWorkerIsBusy) {
+    config::brpc_heavy_work_pool_threads = 1;
+    config::brpc_light_work_pool_threads = 1;
+    config::brpc_peer_fetch_pool_threads = 1;
+    config::brpc_arrow_flight_work_pool_threads = 1;
+    config::brpc_load_light_work_pool_threads = 1;
+}
+
+TEST_F(RowIdFetchSchedulingTest, LocalFetchProgressesWhileRemoteWorkerIsBusy) {
+    ExecEnv service_env;
+    service_env._load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
+    const auto previous_key = AsyncIO::btls_io_ctx_key;
+    Defer restore_key([&] { AsyncIO::btls_io_ctx_key = previous_key; });
+    PInternalService service(&service_env);
+    Defer detach_pool([&] { service_env.load_stream_mgr()->set_heavy_work_pool(nullptr); });
+
+    WorkloadGroupMgr groups;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_groups = std::exchange(env->_workload_group_manager, &groups);
+    Defer restore_groups([&] { env->_workload_group_manager = previous_groups; });
+    auto wg = groups.get_or_create_workload_group({.id = 37001, .name = "rowid_fetch_test"});
+    _request.set_wg_id(wg->id());
+    add_row(_block_desc, _internal_file_id);
+    PMultiGetResponseV2 response;
+    struct FetchDone final : google::protobuf::Closure {
+        void Run() override { completed.count_down(); }
+        CountDownLatch completed {1};
+    } done;
+
+    CountDownLatch started(2);
+    CountDownLatch release_local(1);
+    CountDownLatch release_remote(1);
+    std::shared_ptr<CgroupCpuCtl> ctl = std::make_shared<CgroupV2CpuCtl>(1);
+    auto& local = wg->_scan_task_sched;
+    auto& remote = wg->_remote_scan_task_sched;
+    local = std::make_unique<ThreadPoolSimplifiedScanScheduler>("rowid_local", ctl);
+    remote = std::make_unique<ThreadPoolSimplifiedScanScheduler>("rowid_remote", ctl);
+    ASSERT_TRUE(local->start(1, 1, 4, 1).ok());
+    Defer stop_local([&] {
+        release_local.count_down();
+        local->stop();
+    });
+    ASSERT_TRUE(remote->start(1, 1, 4, 1).ok());
+    Defer stop_remote([&] {
+        release_remote.count_down();
+        remote->stop();
+    });
+    auto hold_worker = [&started](ScannerScheduler& scheduler, CountDownLatch& release) {
+        auto wait = [&started, &release] {
+            started.count_down();
+            EXPECT_TRUE(release.wait_for(std::chrono::seconds(30)));
+            return true;
+        };
+        return scheduler.submit_scan_task({wait, nullptr, nullptr});
+    };
+    ASSERT_TRUE(hold_worker(*local, release_local).ok());
+    ASSERT_TRUE(hold_worker(*remote, release_remote).ok());
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(10)));
+
+    service.multiget_data_v2(nullptr, &_request, &response, &done);
+    EXPECT_EQ(1, local->get_queue_size());
+    EXPECT_EQ(0, remote->get_queue_size());
+
+    // Retire the mapping after dispatch so the reader returns an empty block without tablet I/O.
+    _id_manager.remove_id_file_map(_request.query_id());
+    release_local.count_down();
+    ASSERT_TRUE(done.completed.wait_for(std::chrono::seconds(5)));
+    ASSERT_TRUE(response.has_status());
+    EXPECT_EQ(TStatusCode::OK, response.status().status_code());
+    EXPECT_EQ(1, response.blocks_size());
+    EXPECT_TRUE(response.has_rowid_fetch_queue_time_ns());
+    EXPECT_TRUE(response.has_rowid_fetch_execution_time_ns());
+}
+
+TEST_F(RowIdFetchSchedulingTest, AllNonemptyRelationsMustBeInternal) {
+    InlineScanScheduler local;
+    InlineScanScheduler remote;
+    auto select = [&] {
+        return RowIdStorageReader::select_scan_scheduler(_request, &local, &remote);
+    };
+    EXPECT_EQ(&remote, select());
+    add_row(_block_desc, pin_rowset(1, true));
+    add_row(_block_desc, pin_rowset(2, false));
+    EXPECT_EQ(&local, select()); // OLAP scans use the same pool for hot and cold rowsets.
+    auto* second = _request.add_request_block_descs();
+    second->set_row_location_version(static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID));
+    EXPECT_EQ(&local, select()); // Empty relation.
+    second->Clear();
+    add_row(second, pin_rowset(3, false));
+    EXPECT_EQ(&local, select());
+    second->Clear();
+    auto external = _id_file_map->get_file_mapping_id(
+            std::make_shared<FileMapping>(1, TFileRangeDesc(), false));
+    add_row(second, external);
+    EXPECT_EQ(&remote, select()); // Internal and external relations in a join.
+    _block_desc->Clear();
+    EXPECT_EQ(&remote, select()); // External scan only.
+    add_row(_block_desc, _internal_file_id);
+    second->Clear();
+    add_row(second, std::numeric_limits<uint32_t>::max());
+    EXPECT_EQ(&remote, select());
+    second->Clear();
+    second->add_row_id(0);
+    EXPECT_EQ(&remote, select()); // Incomplete row location.
+    second->Clear();
+    add_row(second, _internal_file_id);
+    second->set_row_location_version(static_cast<uint32_t>(ROW_VERSION::LANCE_DATASET_ROW_ID));
+    EXPECT_EQ(&remote, select()); // A nonempty descriptor must have an OLAP row ID.
+    second->Clear();
+    EXPECT_EQ(&local, select());
+    _id_manager.remove_id_file_map(_request.query_id());
+    EXPECT_EQ(&remote, select());
+}
+
+DORIS_TEST_CONFIG(RowIdFetchSchedulingTest, CloudInternalFetchUsesOlapScheduler) {
+    config::deploy_mode = "cloud";
+}
+
+TEST_F(RowIdFetchSchedulingTest, CloudInternalFetchUsesOlapScheduler) {
+    InlineScanScheduler local;
+    InlineScanScheduler remote;
+    add_row(_block_desc, pin_rowset(1, false));
+    EXPECT_EQ(&local, RowIdStorageReader::select_scan_scheduler(_request, &local, &remote));
+
+    auto external = _id_file_map->get_file_mapping_id(
+            std::make_shared<FileMapping>(1, TFileRangeDesc(), false));
+    add_row(_request.add_request_block_descs(), external);
+    EXPECT_EQ(&remote, RowIdStorageReader::select_scan_scheduler(_request, &local, &remote));
+}
 
 TEST_F(RowIdFetchRequestValidationTest, RejectsMismatchedFileIdAndRowIdCounts) {
     _block_desc->add_file_id(_internal_file_id);

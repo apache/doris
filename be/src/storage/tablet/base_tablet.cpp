@@ -61,8 +61,6 @@
 #include "storage/rowset/rowset_reader.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/column_reader.h"
-#include "storage/segment/rowid_read_ahead.h"
-#include "storage/segment/segment_read_ahead.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/txn/txn_manager.h"
 #include "util/bvar_helper.h"
@@ -147,41 +145,6 @@ Status _get_segment_column_iterator(const BetaRowsetSharedPtr& rowset, uint32_t 
             _load_segment(rowset, segid, segment_cache_handle, &segment, stats, input_io_ctx));
     return _init_segment_column_iterator(rowset, segment, target_column, column_iterator, stats,
                                          input_io_ctx);
-}
-
-Status _read_row_store_with_read_ahead(
-        const BetaRowsetSharedPtr& rowset, const RowLocation& row_location,
-        const segment_v2::SegmentSharedPtr& segment, const TabletColumn& column,
-        OlapReaderStatistics& stats, const io::IOContext* io_ctx,
-        const std::shared_ptr<io::FileRangeReadContext>& read_ahead_context,
-        MutableColumnPtr& result) {
-    DORIS_CHECK(read_ahead_context != nullptr);
-
-    StorageReadOptions read_options(stats);
-    read_options.version = rowset->version();
-    read_options.commit_tso = rowset->commit_tso();
-    read_options.use_page_cache = !config::disable_storage_page_cache;
-    if (io_ctx != nullptr) {
-        read_options.io_ctx = *io_ctx;
-    }
-    read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
-    read_options.io_ctx.file_cache_stats = &stats.file_cache_stats;
-    std::unique_ptr<segment_v2::SegmentReadAhead> read_ahead;
-    RETURN_IF_ERROR(segment_v2::SegmentReadAhead::create_for_query(
-            segment->file_reader(), ExecEnv::GetInstance(), read_ahead_context, read_options,
-            &read_ahead));
-
-    std::vector<segment_v2::rowid_t> rowids {static_cast<segment_v2::rowid_t>(row_location.row_id)};
-    std::unique_ptr<segment_v2::ColumnIterator> column_iterator;
-    // A switch can close after the point request creates its context. The factory then returns
-    // no read-ahead object; reuse the loaded segment with the original synchronous reader.
-    if (read_ahead == nullptr) {
-        RETURN_IF_ERROR(_init_segment_column_iterator(rowset, segment, column, &column_iterator,
-                                                      stats, io_ctx));
-        return column_iterator->read_by_rowids(rowids.data(), rowids.size(), result);
-    }
-    return segment_v2::read_column_by_rowids_with_read_ahead(
-            *segment, column, rowids, result, read_options, column_iterator, *read_ahead);
 }
 
 } // namespace
@@ -566,53 +529,18 @@ Status BaseTablet::_lookup_row_data(const Slice& encoded_key, const RowLocation&
     CHECK(rowset);
     const TabletSchemaSPtr tablet_schema = rowset->tablet_schema();
     SegmentCacheHandle segment_cache_handle;
-    std::unique_ptr<segment_v2::ColumnIterator> column_iterator;
-    const auto& column = *DORIS_TRY(tablet_schema->column(BeConsts::ROW_STORE_COL));
-    if (segment != nullptr) {
-        RETURN_IF_ERROR(_init_segment_column_iterator(rowset, *segment, column, &column_iterator,
-                                                      stats, io_ctx));
-    } else {
-        RETURN_IF_ERROR(_get_segment_column_iterator(rowset, row_location.segment_id, column,
-                                                     &segment_cache_handle, &column_iterator, stats,
-                                                     io_ctx));
+    auto resolved_segment = segment != nullptr ? *segment : segment_v2::SegmentSharedPtr {};
+    if (resolved_segment == nullptr) {
+        RETURN_IF_ERROR(_load_segment(rowset, row_location.segment_id, &segment_cache_handle,
+                                      &resolved_segment, stats, io_ctx));
     }
-    // get and parse tuple row
+    const auto& column = *DORIS_TRY(tablet_schema->column(BeConsts::ROW_STORE_COL));
+    std::unique_ptr<segment_v2::ColumnIterator> column_iterator;
+    RETURN_IF_ERROR(_init_segment_column_iterator(rowset, resolved_segment, column,
+                                                  &column_iterator, stats, io_ctx));
     MutableColumnPtr column_ptr = ColumnString::create();
     std::vector<segment_v2::rowid_t> rowids {static_cast<segment_v2::rowid_t>(row_location.row_id)};
-    RETURN_IF_ERROR(column_iterator->read_by_rowids(rowids.data(), 1, column_ptr));
-    assert(column_ptr->size() == 1);
-    auto* string_column = static_cast<ColumnString*>(column_ptr.get());
-    StringRef value = string_column->get_data_at(0);
-    values = value.to_string();
-    if (write_to_cache) {
-        RowCache::instance()->insert({tablet_id(), encoded_key}, Slice {value.data, value.size});
-    }
-    return Status::OK();
-}
-
-Status BaseTablet::lookup_row_data_with_read_ahead(
-        const Slice& encoded_key, const RowLocation& row_location,
-        const segment_v2::SegmentSharedPtr& segment, RowsetSharedPtr input_rowset,
-        OlapReaderStatistics& stats, std::string& values, bool write_to_cache,
-        const io::IOContext* io_ctx,
-        const std::shared_ptr<io::FileRangeReadContext>& read_ahead_context) {
-    DCHECK(segment != nullptr);
-    DCHECK_EQ(segment->id(), row_location.segment_id);
-    MonotonicStopWatch watch;
-    size_t row_size = 1;
-    watch.start();
-    Defer _defer([&]() {
-        LOG_EVERY_N(INFO, 500) << "get a single_row, cost(us):" << watch.elapsed_time() / 1000
-                               << ", row_size:" << row_size;
-    });
-
-    BetaRowsetSharedPtr rowset = std::static_pointer_cast<BetaRowset>(input_rowset);
-    CHECK(rowset);
-    const TabletSchemaSPtr tablet_schema = rowset->tablet_schema();
-    const auto& column = *DORIS_TRY(tablet_schema->column(BeConsts::ROW_STORE_COL));
-    MutableColumnPtr column_ptr = ColumnString::create();
-    RETURN_IF_ERROR(_read_row_store_with_read_ahead(rowset, row_location, segment, column, stats,
-                                                    io_ctx, read_ahead_context, column_ptr));
+    RETURN_IF_ERROR(column_iterator->read_by_rowids(rowids.data(), rowids.size(), column_ptr));
     assert(column_ptr->size() == 1);
     auto* string_column = static_cast<ColumnString*>(column_ptr.get());
     StringRef value = string_column->get_data_at(0);
@@ -1788,9 +1716,10 @@ Status BaseTablet::check_delete_bitmap_correctness(DeleteBitmapPtr delete_bitmap
     return Status::OK();
 }
 
-Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInfo* txn_info,
-                                        int64_t txn_id, int64_t txn_expiration,
-                                        DeleteBitmapPtr tablet_delete_bitmap) {
+Status BaseTablet::update_delete_bitmap(
+        const BaseTabletSPtr& self, TabletTxnInfo* txn_info, int64_t txn_id, int64_t txn_expiration,
+        DeleteBitmapPtr tablet_delete_bitmap,
+        std::shared_ptr<const changelog::ResolvedChangelogLayout> changelog_layout) {
     SCOPED_BVAR_LATENCY(g_tablet_update_delete_bitmap_latency);
     RowsetIdUnorderedSet cur_rowset_ids;
     RowsetIdUnorderedSet rowset_ids_to_add;
@@ -1804,31 +1733,15 @@ Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInf
     bool is_partial_update =
             txn_info->partial_update_info && txn_info->partial_update_info->is_partial_update();
     const auto& changelog_rs = txn_info->attach_changelog.rowset;
-    if (changelog_rs != nullptr && changelog_rs->rowset_meta() != nullptr &&
-        changelog_rs->rowset_meta()->is_changelog()) {
+    if (changelog_rs != nullptr) {
         DCHECK(txn_info->attach_changelog.tablet != nullptr);
-        changelog_rowset = changelog_rs;
-        build_changelog =
-                is_partial_update ||
-                txn_info->attach_changelog.tablet->binlog_config().need_historical_value();
-    }
-    // The rewrite below reads the LSN of conflicting rows from the attached changelog rowset and
-    // derives TSO/LSN/OP for new changelog segments, at positions found by the hidden column
-    // names. Example: a load committed by a build that named those columns differently, then
-    // published after the upgrade (the FE resends the publish after every restart): its rowset
-    // has none of them, and the LSN read would index past the schema. Fail the publish instead.
-    if (build_changelog) {
-        const auto& changelog_schema = *changelog_rowset->tablet_schema();
-        if (changelog_schema.changelog_tso_col_idx() < 0 ||
-            changelog_schema.changelog_lsn_col_idx() < 0 ||
-            changelog_schema.changelog_op_col_idx() < 0) {
-            return Status::InternalError<false>(
-                    "changelog rowset {} misses its hidden columns {}, {} or {}: changelog "
-                    "tablet={}, base tablet={}, txn_id={}",
-                    changelog_rowset->rowset_id().to_string(), CHANGELOG_TSO_COL, CHANGELOG_LSN_COL,
-                    CHANGELOG_OP_COL, txn_info->attach_changelog.tablet->tablet_id(),
-                    self->tablet_id(), txn_id);
+        // Publishing validates before visibility and supplies the same schema-bound
+        // layout to this writer, including key-only historical transactions.
+        if (changelog_layout == nullptr) {
+            return Status::InvalidArgument("changelog bitmap update requires resolved layout");
         }
+        changelog_rowset = changelog_rs;
+        build_changelog = is_partial_update || changelog_layout->need_historical_value;
     }
 
     // rewrite conflict only when partial update or need before
@@ -1973,6 +1886,8 @@ Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInf
         auto& changelog_ctx =
                 const_cast<RowsetWriterContext&>(transient_changelog_writer->context());
         auto& cfg = changelog_ctx.write_changelog_opt().write_changelog_config();
+        cfg.layout = changelog_layout;
+        cfg.write_before = cfg.layout->need_historical_value;
         cfg.source.tablet_schema = data_ctx.tablet_schema;
         cfg.source.partial_update_info = data_ctx.partial_update_info;
         cfg.source.mow_context = data_ctx.mow_context;
@@ -2094,7 +2009,7 @@ Status BaseTablet::update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInf
     return Status::OK();
 }
 
-void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
+Status BaseTablet::calc_compaction_output_rowset_delete_bitmap(
         const std::vector<RowsetSharedPtr>& input_rowsets, const RowsetSharedPtr& output_rowset,
         const RowIdConversion& rowid_conversion, uint64_t start_version, uint64_t end_version,
         std::set<RowLocation>* missed_rows,
@@ -2102,12 +2017,15 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
         const DeleteBitmap& input_delete_bitmap, DeleteBitmap* output_rowset_delete_bitmap) {
     DORIS_CHECK_EQ(output_rowset->rowset_id(), rowid_conversion.get_dst_rowset_id());
     RowLocation src;
-    RowIdConversion::DestinationRowId converted_dst;
+    RowIdConversionSource::Pair converted_dst;
+    CompressedRowIdMap::DecodeWorkspace workspace;
+    CompressedRowIdMap::Cursor cursor;
     for (auto& rowset : input_rowsets) {
         src.rowset_id = rowset->rowset_id();
         for (auto seg : rowset->segments()) {
             auto seg_id = cast_set<uint32_t>(seg.id());
             src.segment_id = seg_id;
+            auto source = rowid_conversion.find_source(src.rowset_id, seg_id);
             DeleteBitmap subset_map(tablet_id());
             input_delete_bitmap.subset({rowset->rowset_id(), seg_id, start_version},
                                        {rowset->rowset_id(), seg_id, end_version}, &subset_map);
@@ -2117,7 +2035,8 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
                 auto cur_version = std::get<2>(iter->first);
                 for (auto index = iter->second.begin(); index != iter->second.end(); ++index) {
                     src.row_id = *index;
-                    if (rowid_conversion.get(src, &converted_dst) != 0) {
+                    RETURN_IF_ERROR(source.get(src.row_id, cursor, workspace, &converted_dst));
+                    if (converted_dst.first == UINT32_MAX && converted_dst.second == UINT32_MAX) {
                         VLOG_CRITICAL << "Can't find rowid, may be deleted by the delete_handler, "
                                       << " src loaction: |" << src.rowset_id << "|"
                                       << src.segment_id << "|" << src.row_id
@@ -2127,8 +2046,8 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
                         }
                         continue;
                     }
-                    RowLocation dst = output_rowset->segment(converted_dst.segment_pos)
-                                              .row_location(converted_dst.row_id);
+                    RowLocation dst = output_rowset->segment(converted_dst.first)
+                                              .row_location(converted_dst.second);
                     VLOG_DEBUG << "calc_compaction_output_rowset_delete_bitmap dst location: |"
                                << dst.rowset_id << "|" << dst.segment_id << "|" << dst.row_id
                                << " src location: |" << src.rowset_id << "|" << src.segment_id
@@ -2143,6 +2062,7 @@ void BaseTablet::calc_compaction_output_rowset_delete_bitmap(
             }
         }
     }
+    return Status::OK();
 }
 
 Status BaseTablet::check_rowid_conversion(

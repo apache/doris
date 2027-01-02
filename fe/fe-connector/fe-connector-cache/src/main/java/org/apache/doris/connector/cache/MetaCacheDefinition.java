@@ -22,6 +22,8 @@ import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 
 /**
  * Declarative definition of one physical metadata cache in a catalog.
@@ -40,7 +42,11 @@ public final class MetaCacheDefinition<K, V> {
     private final BiConsumer<K, V> discardListener;
     private final Duration refreshAfterWrite;
     private final Executor refreshExecutor;
+    private final boolean autoRefresh;
+    private final boolean expireAtRefreshInterval;
     private final MetaCacheSizeEstimator<K, V> sizeEstimator;
+    private final Predicate<V> retentionPredicate;
+    private final ToLongFunction<V> accessTtlSeconds;
 
     private MetaCacheDefinition(Builder<K, V> builder) {
         name = requireName(builder.name);
@@ -52,9 +58,19 @@ public final class MetaCacheDefinition<K, V> {
         discardListener = builder.discardListener;
         refreshAfterWrite = builder.refreshAfterWrite;
         refreshExecutor = builder.refreshExecutor;
+        autoRefresh = builder.autoRefresh;
+        expireAtRefreshInterval = builder.expireAtRefreshInterval;
         sizeEstimator = builder.sizeEstimator;
-        if (refreshAfterWrite != null && loader == null) {
+        retentionPredicate = builder.retentionPredicate;
+        accessTtlSeconds = builder.accessTtlSeconds;
+        if ((refreshAfterWrite != null || autoRefresh) && loader == null) {
             throw new IllegalArgumentException("refresh-after-write requires a default loader");
+        }
+        if (refreshAfterWrite != null && autoRefresh) {
+            throw new IllegalArgumentException("a fixed refresh-after-write excludes the automatic one");
+        }
+        if (expireAtRefreshInterval && (autoRefresh || refreshAfterWrite != null || accessTtlSeconds != null)) {
+            throw new IllegalArgumentException("expiring at the refresh interval excludes refresh and per-value TTLs");
         }
     }
 
@@ -101,8 +117,24 @@ public final class MetaCacheDefinition<K, V> {
         return refreshExecutor;
     }
 
+    boolean autoRefresh() {
+        return autoRefresh;
+    }
+
+    boolean expireAtRefreshInterval() {
+        return expireAtRefreshInterval;
+    }
+
     MetaCacheSizeEstimator<K, V> sizeEstimator() {
         return sizeEstimator;
+    }
+
+    ToLongFunction<V> accessTtlSeconds() {
+        return accessTtlSeconds;
+    }
+
+    Predicate<V> retentionPredicate() {
+        return retentionPredicate;
     }
 
     private static String requireName(String name) {
@@ -122,7 +154,11 @@ public final class MetaCacheDefinition<K, V> {
         private BiConsumer<K, V> discardListener;
         private Duration refreshAfterWrite;
         private Executor refreshExecutor;
+        private boolean autoRefresh;
+        private boolean expireAtRefreshInterval;
         private MetaCacheSizeEstimator<K, V> sizeEstimator;
+        private Predicate<V> retentionPredicate = value -> true;
+        private ToLongFunction<V> accessTtlSeconds;
         private String budgetGroup;
 
         private Builder(String name, CacheSpec cacheSpec, Function<K, ScopePath> scopeResolver) {
@@ -131,6 +167,11 @@ public final class MetaCacheDefinition<K, V> {
             this.scopeResolver = scopeResolver;
         }
 
+        /**
+         * The catalog-level loader: {@link MetaCache#get(Object)} misses and every background refresh run it. A
+         * refresh never runs the loader a caller passed to {@link MetaCache#get(Object, Function)}, because that
+         * one may hold the caller's request state; so this loader needs nothing but the key.
+         */
         public Builder<K, V> loader(Function<K, V> loader) {
             this.loader = Objects.requireNonNull(loader, "loader can not be null");
             return this;
@@ -160,8 +201,51 @@ public final class MetaCacheDefinition<K, V> {
             return this;
         }
 
+        /**
+         * Refreshes with FE's interval and executor ({@link MetaCacheGovernance#configureAutoRefresh}): a value
+         * that is read again once it is older than the interval is reloaded in the background with the default
+         * {@link #loader}, and the read returns the current value meanwhile. A value whose TTL is "no
+         * expiration" ({@link CacheSpec#CACHE_NO_TTL}, or a negative {@link #accessTtlSeconds}) is never
+         * refreshed; it changes only when it is invalidated.
+         */
+        public Builder<K, V> autoRefresh() {
+            this.autoRefresh = true;
+            return this;
+        }
+
+        /**
+         * For a cache that only its readers can fill (streaming or bulk loads, no default {@link #loader}): a value
+         * expires once it is older than FE's refresh interval ({@link MetaCacheGovernance#configureAutoRefresh}),
+         * so the next reader loads it again through its own path. A TTL of "no expiration"
+         * ({@link CacheSpec#CACHE_NO_TTL}) sets no such limit.
+         */
+        public Builder<K, V> expireAtRefreshInterval() {
+            this.expireAtRefreshInterval = true;
+            return this;
+        }
+
         public Builder<K, V> sizeEstimator(MetaCacheSizeEstimator<K, V> estimator) {
             this.sizeEstimator = Objects.requireNonNull(estimator, "estimator can not be null");
+            return this;
+        }
+
+        /**
+         * Declines retention of request-owned values, independently of count or weight limits. The predicate
+         * must be pure and non-blocking; a declined load is still returned and its discard listener runs.
+         * Use load scopes as well when an in-flight value must not be shared between requests.
+         */
+        public Builder<K, V> retainIf(Predicate<V> predicate) {
+            this.retentionPredicate = Objects.requireNonNull(predicate, "retention predicate can not be null");
+            return this;
+        }
+
+        /**
+         * For a heterogeneous cache whose access TTL is known only when loading the value.
+         * The function must be pure and non-blocking. Return a negative value for no expiry.
+         * Use retainIf to decline publication altogether.
+         */
+        public Builder<K, V> accessTtlSeconds(ToLongFunction<V> ttl) {
+            this.accessTtlSeconds = Objects.requireNonNull(ttl, "access TTL function");
             return this;
         }
 

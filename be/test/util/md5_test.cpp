@@ -17,8 +17,7 @@
 
 #include "util/md5.h"
 
-#include <gtest/gtest-message.h>
-#include <gtest/gtest-test-part.h>
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
@@ -27,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-#include "gtest/gtest_pred_impl.h"
+#include "util/sha.h"
 
 namespace doris {
 namespace {
@@ -91,11 +90,44 @@ void expect_batch_matches_scalar(const std::vector<std::string>& inputs) {
 
 } // namespace
 
-class Md5Test : public testing::Test {
-public:
-    Md5Test() {}
-    virtual ~Md5Test() {}
-};
+class Md5Test : public testing::Test {};
+
+TEST_F(Md5Test, ReuseContext) {
+    Md5Digest digest;
+    digest.update("a", 1);
+    digest.update("bc", 2);
+    ASSERT_TRUE(digest.digest());
+    EXPECT_EQ("900150983cd24fb0d6963f7d28e17f72", digest.hex());
+    digest.reset();
+    ASSERT_TRUE(digest.digest());
+    EXPECT_EQ("d41d8cd98f00b204e9800998ecf8427e", digest.hex());
+}
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+TEST_F(Md5Test, UnavailableDigest) {
+    auto* ctx = OSSL_LIB_CTX_new();
+    ASSERT_NE(nullptr, ctx);
+    ASSERT_EQ(1, EVP_set_default_properties(ctx, "provider=unavailable"));
+    auto* previous = OSSL_LIB_CTX_set0_default(ctx);
+    {
+        Md5Digest digest;
+        digest.update("abc", 3);
+        EXPECT_FALSE(digest.digest());
+        EXPECT_TRUE(digest.hex().empty());
+        SHA256Digest sha;
+        sha.reset("abc", 3);
+        EXPECT_TRUE(sha.digest().empty());
+#ifndef __AVX2__
+        const auto* data = reinterpret_cast<const unsigned char*>("abc");
+        size_t len = 3;
+        char output[MD5_HEX_LENGTH];
+        EXPECT_FALSE(md5_hex_batch(&data, &len, output, 1));
+#endif
+    }
+    OSSL_LIB_CTX_set0_default(previous);
+    OSSL_LIB_CTX_free(ctx);
+}
+#endif
 
 TEST_F(Md5Test, empty) {
     Md5Digest digest;
@@ -108,6 +140,23 @@ TEST_F(Md5Test, normal) {
     digest.update("abcdefg", 7);
     digest.digest();
     EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", digest.hex().c_str());
+}
+
+TEST_F(Md5Test, move_semantics) {
+    Md5Digest src;
+    src.update("abc", 3);
+    Md5Digest moved_ctor(std::move(src));
+    moved_ctor.update("defg", 4);
+    moved_ctor.digest();
+    EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", moved_ctor.hex().c_str());
+
+    // Overwrite an active Md5Digest via move assignment (e.g. SmallFileMgr).
+    Md5Digest dst;
+    dst.update("stale", 5);
+    dst = Md5Digest();
+    dst.update("abcdefg", 7);
+    dst.digest();
+    EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", dst.hex().c_str());
 }
 
 TEST_F(Md5Test, batch_known_vectors) {
@@ -158,7 +207,8 @@ TEST_F(Md5Test, batch_block_padding_boundaries) {
 }
 
 TEST_F(Md5Test, batch_size_boundaries) {
-    const std::vector<size_t> counts = {0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49};
+    const std::vector<size_t> counts = {0,  1,  2,  3,  4,  5,  7,  8,  9,
+                                        15, 16, 17, 31, 32, 33, 47, 48, 49};
     const std::vector<size_t> boundary_lengths = {0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 121};
 
     for (size_t count : counts) {
@@ -189,6 +239,34 @@ TEST_F(Md5Test, batch_binary_payloads) {
                                        make_binary_input(128, 6),  make_binary_input(129, 7)};
 
     expect_batch_matches_scalar(inputs);
+}
+
+TEST_F(Md5Test, batch_unaligned_inputs_and_null_empty_input) {
+    const std::array<size_t, 14> boundary_lengths = {0,  1,  15,  16,  55,  56,  63,
+                                                     64, 65, 119, 120, 127, 128, 4097};
+    constexpr size_t count = 65;
+    std::vector<std::string> inputs(count);
+    std::vector<std::string> storage(count);
+    std::vector<const unsigned char*> data(count);
+    std::vector<size_t> lengths(count);
+    for (size_t i = 0; i < count; ++i) {
+        lengths[i] = boundary_lengths[i % boundary_lengths.size()];
+        inputs[i] = make_binary_input(lengths[i], i);
+        const size_t prefix = i % 16 + 1;
+        storage[i] = std::string(prefix, '!') + inputs[i];
+        data[i] = lengths[i] == 0
+                          ? nullptr
+                          : reinterpret_cast<const unsigned char*>(storage[i].data() + prefix);
+    }
+    std::vector<char> output(count * MD5_HEX_LENGTH + 2, '!');
+    md5_hex_batch(data.data(), lengths.data(), output.data() + 1, count);
+    EXPECT_EQ('!', output.front());
+    EXPECT_EQ('!', output.back());
+    for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(scalar_md5_hex(inputs[i]),
+                  std::string(output.data() + 1 + i * MD5_HEX_LENGTH, MD5_HEX_LENGTH))
+                << i;
+    }
 }
 
 } // namespace doris

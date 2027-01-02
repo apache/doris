@@ -579,10 +579,11 @@ inline void CastToString::push_uuid(UUIDValueType value, BufferWritable& bw) {
 class CastToStringFunction {
 public:
     static Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
-                               ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                               const NullMap::value_type* null_map = nullptr) {
-        const IDataType& type = *source_column.type;
-        const IColumn& col_from = *source_column.column;
+                               ColumnWithTypeAndName& target_column, size_t input_rows_count) {
+        const NullMap::value_type* null_map = nullptr;
+        const auto source_type = remove_nullable(source_column.type);
+        const IDataType& type = *source_type;
+        const IColumn& col_from = peel_nullable(*source_column.column, 0, &null_map);
 
         auto col_to = ColumnString::create();
 
@@ -622,10 +623,9 @@ namespace CastWrapper {
 
 inline WrapperType create_string_wrapper(const DataTypePtr& from_type) {
     return [](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-              ColumnWithTypeAndName& target_column, size_t input_rows_count,
-              const NullMap::value_type* null_map = nullptr) {
+              ColumnWithTypeAndName& target_column, size_t input_rows_count) {
         return CastToStringFunction::execute_impl(state, source_column, target_column,
-                                                  input_rows_count, null_map);
+                                                  input_rows_count);
     };
 }
 

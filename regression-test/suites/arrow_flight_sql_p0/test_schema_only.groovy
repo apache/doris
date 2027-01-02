@@ -333,6 +333,37 @@ suite("test_schema_only", "arrow_flight_sql") {
                     state.close(options)
                 }
 
+                // COMBINE and UNION expose nullable states even when the input is nonempty.
+                [false, true].each { empty ->
+                    String query = """SELECT group_concat_combine(CAST(number AS STRING)) AS c,
+                                             group_concat_union(group_concat_state(CAST(number AS STRING))) AS u
+                                      FROM numbers("number"="1") ${empty ? 'WHERE number * number = 5' : ''}"""
+                    def prepared = client.prepare(query, options)
+                    try {
+                        def fields = prepared.getResultSetSchema().getFields()
+                        assertEquals([new ArrowType.Utf8(), new ArrowType.Utf8()], fields*.getType())
+                        assertEquals([true, true], fields*.isNullable())
+                        def info = prepared.execute(options)
+                        assertEquals(fields, info.getSchema().getFields())
+                        def rows = []
+                        info.getEndpoints().each { endpoint ->
+                            FlightClient.builder(allocator, endpoint.getLocations()[0]).build().withCloseable { be ->
+                                be.getStream(endpoint.getTicket(), options).withCloseable { stream ->
+                                    while (stream.next()) {
+                                        def root = stream.getRoot()
+                                        for (int i = 0; i < root.getRowCount(); ++i) {
+                                            rows.add([root.getVector("c").isNull(i), root.getVector("u").isNull(i)])
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assertEquals([[empty, empty]], rows)
+                    } finally {
+                        prepared.close(options)
+                    }
+                }
+
                 // Executing an explicit namespace change must not invalidate that same handle.
                 ["USE mysql", "USE mysql; SHOW VARIABLES LIKE 'query_timeout'"].each { query ->
                     client.execute("USE information_schema", options)

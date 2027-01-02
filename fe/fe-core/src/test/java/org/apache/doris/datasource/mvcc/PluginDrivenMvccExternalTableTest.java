@@ -95,6 +95,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -745,17 +746,24 @@ public class PluginDrivenMvccExternalTableTest {
 
     @Test
     public void testSchemaCacheDisabledByConnectorTtl() {
-        // ttl-second <= 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
-        // bypassed and the schema read fresh; an absent/positive override keeps the cached path.
+        // ttl-second = 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
+        // bypassed and the schema read fresh; an absent/positive override, or -1 (no expiration), keeps the cached
+        // path.
         Connector noCache = Mockito.mock(Connector.class);
         Mockito.when(noCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(0));
         Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(noCache),
                 "ttl-second=0 (no-cache catalog) must disable the schema cache");
 
-        Connector negative = Mockito.mock(Connector.class);
-        Mockito.when(negative.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
-        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(negative),
-                "a negative ttl-second also disables the schema cache");
+        // DDL rejects a TTL below -1, but a catalog created before that check can still carry one.
+        Connector invalid = Mockito.mock(Connector.class);
+        Mockito.when(invalid.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-2));
+        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(invalid),
+                "a TTL below -1 reads the schema live, like 0");
+
+        Connector noExpiry = Mockito.mock(Connector.class);
+        Mockito.when(noExpiry.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
+        Assertions.assertFalse(PluginDrivenMvccExternalTable.schemaCacheDisabled(noExpiry),
+                "ttl-second=-1 means no expiration, so the schema stays cached");
 
         Connector withCache = Mockito.mock(Connector.class);
         Mockito.when(withCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.empty());
@@ -1643,6 +1651,73 @@ public class PluginDrivenMvccExternalTableTest {
         Assertions.assertEquals(1, view.get().size());
     }
 
+    // Another engine re-created the table with the partition keys (q, p) instead of (p, q). The connector has already
+    // reloaded its table and lists the partitions with the new keys; FE's schema cache is reloaded later.
+
+    @Test
+    public void testScanPartitionViewBindsReorderedKeysByName() {
+        // MUTATION: binding the values by position -> p=20 and q=10, so WHERE p = 10 prunes the partition -> red.
+        String nullPartition = "q=" + ConnectorPartitionValues.NULL_PARTITION_NAME + "/p=30";
+        Fixture f = Fixture.connectorPartitionPruning(Type.INT, Arrays.asList(
+                cpiKeyed("q=20/p=10", Arrays.asList(false, false), Collections.emptyList()),
+                cpiKeyed(nullPartition, Arrays.asList(true, false), Collections.emptyList())));
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("INT"), 10);
+        Mockito.when(f.metadata.applyFilter(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(Optional.of(new FilterApplicationResult<>(f.pinnedHandle, predicate, false)));
+
+        for (Map<String, PartitionItem> view : Arrays.asList(
+                f.table.getNameToPartitionItemsForScan(Optional.of(pin)).orElseThrow(),
+                f.table.applyPartitionFilterForScan(Optional.of(pin), predicate).orElseThrow().getItems())) {
+            Assertions.assertEquals(Arrays.asList("10", "20"), keyValues(view, "q=20/p=10"));
+            Assertions.assertEquals(Arrays.asList("30", null), keyValues(view, nullPartition));
+        }
+    }
+
+    @Test
+    public void testEagerPartitionViewFollowsTheOrderOfTheColumns() {
+        // Both listings hold the same values and the columns the same types. MUTATION: ordering the values after the
+        // view cache was asked -> the view built for the old columns is served to the new ones -> red.
+        Fixture f = Fixture.with(Collections.singletonList(
+                cpiKeyed("q=20/p=10", Collections.emptyList(), Collections.emptyList())), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+        Assertions.assertEquals(Arrays.asList("10", "20"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=20/p=10"));
+
+        cachePartitionColumns(f, new Column("q", Type.INT), new Column("p", Type.INT));
+        Assertions.assertEquals(Arrays.asList("20", "10"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=20/p=10"));
+    }
+
+    @Test
+    public void testReorderedValuesKeepTheirOwnTypes() {
+        // MUTATION: leaving the types in the listed order -> "x" is parsed as an INT and the partition is lost -> red.
+        Fixture f = Fixture.with(Collections.singletonList(cpiKeyed("q=x/p=10", Collections.emptyList(),
+                Arrays.asList(ConnectorType.of("STRING"), ConnectorType.of("INT")))), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.STRING));
+
+        Assertions.assertEquals(Arrays.asList("10", "x"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=x/p=10"));
+    }
+
+    @Test
+    public void testListedOrderIsKeptWhenTheValueMapHasAnotherOrder() {
+        // The keys of a map that does not list the values in their order tell no positions, and the values are in the
+        // order of the columns already. MUTATION: trusting the order of the map -> p=20, q=10 -> red.
+        Map<String, String> otherOrder = new LinkedHashMap<>();
+        otherOrder.put("q", "20");
+        otherOrder.put("p", "10");
+        Fixture f = Fixture.with(Collections.singletonList(new ConnectorPartitionInfo("p=10/q=20", otherOrder,
+                Collections.emptyMap(), Arrays.asList("10", "20"), Collections.emptyList())), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+
+        Assertions.assertEquals(Arrays.asList("10", "20"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "p=10/q=20"));
+    }
+
     @Test
     public void testConnectorPartitionPruningUsesOnDemandMtmvFreshness() throws AnalysisException {
         Fixture f = Fixture.connectorPartitionPruning();
@@ -1923,6 +1998,50 @@ public class PluginDrivenMvccExternalTableTest {
                 e.getMessage());
     }
 
+    @Test
+    public void testBranchWithSnapshotIsQualifiedOnlyForAConnectorThatDeclaresIt() {
+        TableScanParams dev = new TableScanParams(TableScanParams.BRANCH,
+                Collections.emptyMap(), Collections.singletonList("dev"));
+        // Without SUPPORTS_BRANCH_TIME_TRAVEL the connector would read its main chain: rejected as before.
+        Fixture plain = Fixture.timeTravel();
+        RuntimeException rejected = Assertions.assertThrows(RuntimeException.class,
+                () -> plain.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("2")), Optional.of(dev)));
+        Assertions.assertEquals("Can not specify scan params and table snapshot at same time.",
+                rejected.getMessage());
+        Mockito.verify(plain.metadata, Mockito.never()).resolveTimeTravel(Mockito.any(), Mockito.any(),
+                Mockito.any());
+
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        f.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("2")), Optional.of(dev));
+        // MUTATION: dropping the branch (the bare snapshot spec) reads version 2 of the main chain -> red.
+        Assertions.assertEquals(ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev"), f.captureSpec());
+
+        Fixture timed = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) timed.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        timed.table.loadSnapshot(Optional.of(TableSnapshot.timeOf("2026-09-19 13:06:10")),
+                Optional.of(new TableScanParams(TableScanParams.BRANCH,
+                        Collections.singletonMap(TableScanParams.PARAMS_NAME, "dev"), Collections.emptyList())));
+        Assertions.assertEquals(ConnectorTimeTravelSpec.timestamp("2026-09-19 13:06:10", false).withinBranch("dev"),
+                timed.captureSpec());
+    }
+
+    @Test
+    public void testOnlyABranchCombinesWithASnapshotEvenForAConnectorThatDeclaresIt() {
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> f.table.loadSnapshot(Optional.of(TableSnapshot.versionOf("1")),
+                        Optional.of(new TableScanParams(TableScanParams.TAG,
+                                Collections.singletonMap(TableScanParams.PARAMS_NAME, "t1"),
+                                Collections.emptyList()))));
+        Assertions.assertEquals("Can not specify scan params and table snapshot at same time.", e.getMessage());
+        Mockito.verify(f.metadata, Mockito.never()).resolveTimeTravel(Mockito.any(), Mockito.any(), Mockito.any());
+    }
+
     // ==================== loadSnapshot: not-found translation ====================
 
     @Test
@@ -1966,6 +2085,31 @@ public class PluginDrivenMvccExternalTableTest {
         // MUTATION: relabeling the TIMESTAMP case to another kind's text (or the default) makes this red.
         assertNotFound(TableSnapshot.timeOf("2024-01-01 00:00:00"), Optional.empty(),
                 "can't find snapshot earlier than or equal to time: 2024-01-01 00:00:00");
+    }
+
+    @Test
+    public void testNotFoundTranslationNamesTheBranchASnapshotWasResolvedIn() {
+        // A spec qualified with an @branch was resolved on the branch's own chain, whose versions and times are
+        // not the main chain's, so the message names the branch.
+        // MUTATION: leaving the branch out of the message makes this red.
+        TableScanParams dev = new TableScanParams(TableScanParams.BRANCH,
+                Collections.emptyMap(), Collections.singletonList("dev"));
+        assertNotFoundInBranch(TableSnapshot.versionOf("9"), dev, "can't find snapshot by id: 9 in branch dev");
+        assertNotFoundInBranch(TableSnapshot.versionOf("no_such_ref"), dev,
+                "can't find snapshot by tag: no_such_ref in branch dev");
+        assertNotFoundInBranch(TableSnapshot.timeOf("2024-01-01 00:00:00"), dev,
+                "can't find snapshot earlier than or equal to time: 2024-01-01 00:00:00 in branch dev");
+    }
+
+    private void assertNotFoundInBranch(TableSnapshot ts, TableScanParams branch, String expectedMsg) {
+        Fixture f = Fixture.timeTravel();
+        Mockito.when(((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector().getCapabilities())
+                .thenReturn(Collections.singleton(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+        Mockito.when(f.metadata.resolveTimeTravel(Mockito.any(), Mockito.any(), Mockito.any()))
+                .thenReturn(Optional.empty());
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class,
+                () -> f.table.loadSnapshot(Optional.of(ts), Optional.of(branch)));
+        Assertions.assertEquals(expectedMsg, e.getMessage());
     }
 
     private void assertNotFound(TableSnapshot ts, Optional<TableScanParams> sp, String expectedMsg) {
@@ -2495,6 +2639,19 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void latestRangeCannotAuthorizeAlignmentWithAnIneligiblePin() throws AnalysisException {
+        Fixture f = Fixture.rangeView(ConnectorMvccPartitionView.unpartitioned());
+        Optional<MvccSnapshot> pin = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Mockito.when(f.metadata.getMvccPartitionView(f.session, f.pinnedHandle))
+                .thenReturn(Optional.of(rangeView(rangePart("p1", "2024-01-01", "2024-01-02", FRESH_555))));
+        Assertions.assertTrue(f.table.isValidRelatedTable());
+        Assertions.assertEquals(2, f.table.getNameToPartitionItems(pin).size());
+        Assertions.assertThrows(AnalysisException.class, () -> f.table.getAndCopyPartitionItems(pin));
+        Optional<MvccSnapshot> eligible = Optional.of(f.table.loadSnapshot(Optional.empty(), Optional.empty()));
+        Assertions.assertEquals(Collections.singleton("p1"), f.table.getAndCopyPartitionItems(eligible).keySet());
+    }
+
+    @Test
     public void testRangeViewAppliesSnapshotBeforeQueryingViewOnPinnedHandle() {
         // Snapshot-consistency: the query-begin pin must be threaded onto the handle (applySnapshot) BEFORE
         // getMvccPartitionView, and the view must be enumerated from that pinned handle — so the MTMV partition
@@ -2603,6 +2760,33 @@ public class PluginDrivenMvccExternalTableTest {
         return new ConnectorPartitionInfo(name, Collections.emptyMap(), Collections.emptyMap(),
                 ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, lastModifiedMillis,
                 ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), flags);
+    }
+
+    /** Like {@link #cpi} but with the values also keyed by the names of the partition keys, in the listed order. */
+    private static ConnectorPartitionInfo cpiKeyed(String name, List<Boolean> nullFlags,
+            List<ConnectorType> valueTypes) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String segment : name.split("/")) {
+            values.put(segment.substring(0, segment.indexOf('=')), segment.substring(segment.indexOf('=') + 1));
+        }
+        return new ConnectorPartitionInfo(name, values, Collections.emptyMap(),
+                ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, TS_2024_01_01,
+                ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), nullFlags, valueTypes);
+    }
+
+    /** Makes {@code columns} the partition columns in FE's schema cache; the connector's names are the local ones. */
+    private static void cachePartitionColumns(Fixture f, Column... columns) {
+        f.latestCacheValue.getPartitionColumns().clear();
+        f.latestCacheValue.getPartitionColumns().addAll(Arrays.asList(columns));
+        Mockito.when(f.metadata.fromRemoteColumnName(Mockito.eq(f.session), Mockito.eq("REMOTE_DB"),
+                Mockito.eq("REMOTE_TBL"), Mockito.anyString())).thenAnswer(inv -> inv.getArgument(3, String.class));
+    }
+
+    /** The values of a partition in the order of the partition columns, {@code null} for SQL NULL. */
+    private static List<String> keyValues(Map<String, PartitionItem> items, String partitionName) {
+        return ((ListPartitionItem) items.get(partitionName)).getItems().get(0).getKeys().stream()
+                .map(key -> key.isNullLiteral() ? null : key.getStringValue())
+                .collect(Collectors.toList());
     }
 
     /**

@@ -27,7 +27,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.FromSecond;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
@@ -63,6 +62,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.Month;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -897,7 +897,7 @@ public class DateTimeExtractAndTransform {
 
     private static String getTimestamp(LocalDateTime dateTime, int scale) {
         LocalDateTime specialLowerBound = LocalDateTime.of(1970, 1, 1, 0, 0, 0);
-        Instant instant = DateTimeLiteral.convertLocalToInstantPreservingFraction(
+        Instant instant = DateUtils.convertLocalToInstant(
                 dateTime, DateUtils.getTimeZone());
         dateTime = LocalDateTime.ofInstant(instant, ZoneId.of("UTC+0"));
         if (dateTime.isBefore(specialLowerBound)) {
@@ -1368,20 +1368,26 @@ public class DateTimeExtractAndTransform {
 
     @ExecFunction(name = "monthname")
     public static Expression monthName(DateTimeV2Literal dateTime) {
-        return new VarcharLiteral(dateTime.toJavaDateType().getMonth().getDisplayName(TextStyle.FULL,
-                getSessionLocale()));
+        return localizedMonthName(dateTime.toJavaDateType().getMonth());
     }
 
     @ExecFunction(name = "monthname")
     public static Expression monthName(DateV2Literal date) {
-        return new VarcharLiteral(date.toJavaDateType().getMonth().getDisplayName(TextStyle.FULL,
-                getSessionLocale()));
+        return localizedMonthName(date.toJavaDateType().getMonth());
     }
 
     @ExecFunction(name = "monthname")
     public static Expression monthName(TimeStampNsLiteral date) {
-        return new VarcharLiteral(date.toJavaDateType().getMonth().getDisplayName(TextStyle.FULL,
-                getSessionLocale()));
+        return localizedMonthName(date.toJavaDateType().getMonth());
+    }
+
+    private static Expression localizedMonthName(Month month) {
+        Locale locale = getSessionLocale();
+        if (month == Month.JULY && "eu".equals(locale.getLanguage()) && "ES".equals(locale.getCountry())) {
+            // Match the July spelling returned by the BE ICU locale data.
+            return new VarcharLiteral("uztailak");
+        }
+        return new VarcharLiteral(month.getDisplayName(TextStyle.FULL, locale));
     }
 
     @ExecFunction(name = "from_second")
