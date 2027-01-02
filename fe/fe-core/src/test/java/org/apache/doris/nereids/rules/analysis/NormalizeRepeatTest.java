@@ -20,11 +20,17 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.functions.agg.GroupConcat;
+import org.apache.doris.nereids.trees.expressions.functions.agg.PercentileReservoir;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Grouping;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.algebra.Repeat;
@@ -161,5 +167,58 @@ public class NormalizeRepeatTest implements MemoPatternMatchSupported {
                         && ((Slot) expression).getName().startsWith(Repeat.GROUPING_PREFIX))
                 .map(expression -> ((Slot) expression).getName())
                 .collect(ImmutableList.toImmutableList());
+    }
+
+    @Test
+    public void testPreserveConstantAggregateArgumentsInGroupingSets() {
+        Slot grp = scan1.getOutput().get(0);
+        Slot name = scan1.getOutput().get(1);
+        DoubleLiteral rank = new DoubleLiteral(0.5);
+        VarcharLiteral sep = new VarcharLiteral("|");
+        PercentileReservoir percentile = new PercentileReservoir(grp, rank);
+        GroupConcat concat = new GroupConcat(name, sep);
+        LogicalRepeat<Plan> repeat = new LogicalRepeat<>(
+                ImmutableList.of(ImmutableList.of(grp, sep, rank), ImmutableList.of(grp)),
+                ImmutableList.of(
+                        grp,
+                        new Alias(sep, "sep_col"),
+                        new Alias(new Grouping(sep), "g_sep"),
+                        new Alias(percentile, "p"),
+                        new Alias(concat, "gc"),
+                        new Alias(new WindowExpression(new Sum(grp), ImmutableList.of(grp), ImmutableList.of()),
+                                "win_grp"),
+                        new Alias(new WindowExpression(new Sum(percentile), ImmutableList.of(sep),
+                                ImmutableList.of()), "win_p")),
+                RepeatType.GROUPING_SETS,
+                scan1);
+
+        LogicalAggregate<Plan> normalized = NormalizeRepeat.doNormalize(repeat);
+
+        // Top-level grouping constant is still normalized to a nullable slot (unwrapped from its self-alias).
+        SlotReference sepCol = (SlotReference) normalized.getOutputExpressions().get(1);
+        Assertions.assertTrue(sepCol.nullable());
+
+        // Constant aggregate arguments stay literals and pass post-rewrite validation.
+        PercentileReservoir normalizedPercentile =
+                (PercentileReservoir) ((Alias) normalized.getOutputExpressions().get(3)).child();
+        Assertions.assertEquals(rank, normalizedPercentile.child(1));
+        Assertions.assertDoesNotThrow(normalizedPercentile::checkLegalityAfterRewrite);
+
+        GroupConcat normalizedConcat =
+                (GroupConcat) ((Alias) normalized.getOutputExpressions().get(4)).child();
+        Assertions.assertEquals(sep, normalizedConcat.child(1));
+
+        // Window function normalization is preserved, without descending into nested aggregates.
+        WindowExpression winGrp = (WindowExpression) ((Alias) normalized.getOutputExpressions().get(5)).child();
+        Sum winGrpSum = (Sum) winGrp.getFunction();
+        Assertions.assertInstanceOf(SlotReference.class, winGrpSum.child());
+        Assertions.assertTrue(winGrpSum.child().nullable());
+
+        WindowExpression winP = (WindowExpression) ((Alias) normalized.getOutputExpressions().get(6)).child();
+        Assertions.assertInstanceOf(SlotReference.class, winP.getPartitionKeys().get(0));
+        Assertions.assertTrue(winP.getPartitionKeys().get(0).nullable());
+        PercentileReservoir nestedPercentile =
+                (PercentileReservoir) ((Sum) winP.getFunction()).child();
+        Assertions.assertEquals(rank, nestedPercentile.child(1));
     }
 }
