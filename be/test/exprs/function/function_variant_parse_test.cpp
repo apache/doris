@@ -37,6 +37,7 @@
 #include "exprs/function/function_test_util.h"
 #include "exprs/function/parse/variant_string_parse.h"
 #include "exprs/function/simple_function_factory.h"
+#include "runtime/thread_context.h"
 
 namespace doris {
 namespace {
@@ -284,6 +285,86 @@ TEST(FunctionVariantParseTest, DistinguishesSqlNullJsonNullEmptyAndConst) {
     EXPECT_EQ(variant_json_at(constant_result.output, 3), "[1,2]");
 }
 
+TEST(FunctionVariantParseTest, ExactWideIntegers) {
+    const DataTypePtr string_type = std::make_shared<DataTypeString>();
+    const std::string maximum(38, '9');
+    const std::vector<std::string> valid = {
+            "42",
+            R"({"n":42})",
+            "18446744073709551616",
+            "-9223372036854775809",
+            maximum,
+            "-" + maximum,
+            R"({"n":18446744073709551616})",
+            R"([1.25,{"a":-9223372036854775809,"b":"18446744073709551616"},true,null])"};
+    for (const auto* prefix : {"", "\xEF\xBB\xBF "}) {
+        std::vector<std::string> inputs;
+        for (const auto& document : valid) {
+            inputs.push_back(prefix + document);
+        }
+        for (const auto* name : {"parse_to_variant", "try_parse_to_variant"}) {
+            ExecutionResult result =
+                    execute_parse(name, make_strings(inputs), string_type, inputs.size());
+            ASSERT_TRUE(result.status.ok()) << result.status.to_string();
+            for (size_t i = 0; i < valid.size(); ++i) {
+                ASSERT_FALSE(is_sql_null_at(result.output, i));
+                EXPECT_EQ(variant_json_at(result.output, i), valid[i]);
+            }
+        }
+    }
+
+    const std::vector<std::string> rows = {R"({"a":18446744073709551616,"a":1})",
+                                           "[18446744073709551616,01]",
+                                           R"([18446744073709551616,"k":1}])",
+                                           "[18446744073709551616\v]",
+                                           "1844674407370955161０",
+                                           "[18446744073709551616,1e999]",
+                                           "018446744073709551616",
+                                           "[18446744073709551616] false",
+                                           "18446744073709551616 2",
+                                           "[-" + maximum + "0]",
+                                           R"({"a":18446744073709551616})"};
+    ExecutionResult result =
+            execute_parse("try_parse_to_variant", make_strings(rows), string_type, rows.size());
+    ASSERT_TRUE(result.status.ok()) << result.status.to_string();
+    for (size_t i = 0; i + 1 < rows.size(); ++i) {
+        EXPECT_TRUE(is_sql_null_at(result.output, i)) << rows[i];
+    }
+    ASSERT_FALSE(is_sql_null_at(result.output, rows.size() - 1));
+    EXPECT_EQ(variant_json_at(result.output, rows.size() - 1), rows.back());
+}
+
+TEST(FunctionVariantParseTest, WideIntegerScratchLimitIsNotInvalidJson) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
+                                                    "VariantParseScratch", 8192);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto options = JsonToVariantOptions::current_config();
+    options.allow_large_integers = true;
+    try {
+        JsonStringToVariantEncoder encoder(options);
+        auto status = encoder.try_add_json(StringRef(R"({"n":18446744073709551616})"));
+        FAIL() << status.to_string();
+    } catch (const Exception& error) {
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, error.code());
+    }
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(0, tracker->consumption());
+
+    // Reserve mode checks the limit at reservation time. The row must use this credit.
+    constexpr int64_t reserved = 64 * 1024;
+    tracker->set_limit(reserved);
+    tracker->set_enable_check_limit(false);
+    auto& manager = thread_context()->thread_mem_tracker_mgr;
+    ASSERT_TRUE(manager->try_reserve(reserved, ThreadMemTrackerMgr::TryReserveChecker::CHECK_TASK)
+                        .ok());
+    {
+        JsonStringToVariantEncoder encoder(options);
+        ASSERT_TRUE(encoder.try_add_json(StringRef(R"({"n":18446744073709551616})")).ok());
+    }
+    EXPECT_EQ(reserved, manager->reserved_mem());
+    EXPECT_EQ(reserved, tracker->consumption());
+}
+
 TEST(FunctionVariantParseTest, StrictFailureDoesNotPublishPartialBatch) {
     const DataTypePtr string_type = std::make_shared<DataTypeString>();
     ExecutionResult result =
@@ -348,13 +429,13 @@ TEST(FunctionVariantParseTest, ConfiguredInputValidationUsesFailOrOuterNull) {
         EXPECT_TRUE(is_sql_null_at(null.output, 0));
     }
     {
-        // The DOM parser cannot read an integer beyond 64 bits, so the document is invalid JSON.
-        ExecutionResult fail = execute_parse(
-                "parse_to_variant", make_strings({"18446744073709551616"}), string_type, 1);
+        const std::string overflow = "1" + std::string(38, '0');
+        ExecutionResult fail =
+                execute_parse("parse_to_variant", make_strings({overflow}), string_type, 1);
         EXPECT_FALSE(fail.status.ok());
         ExecutionResult null =
-                execute_parse("try_parse_to_variant",
-                              make_strings({R"({"n":18446744073709551616})"}), string_type, 1);
+                execute_parse("try_parse_to_variant", make_strings({R"({"n":-)" + overflow + "}"}),
+                              string_type, 1);
         ASSERT_TRUE(null.status.ok()) << null.status.to_string();
         EXPECT_TRUE(is_sql_null_at(null.output, 0));
     }

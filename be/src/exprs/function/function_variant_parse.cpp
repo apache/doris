@@ -74,7 +74,9 @@ public:
         const IDataType* result_type = remove_nullable(block.get_by_position(result).type).get();
         DORIS_CHECK(dynamic_cast<const DataTypeVariantV2*>(result_type) != nullptr);
 
-        JsonStringToVariantEncoder encoder(JsonToVariantOptions::current_config());
+        auto options = JsonToVariantOptions::current_config();
+        options.allow_large_integers = true;
+        JsonStringToVariantEncoder encoder(options);
         const StringRef null_json("null", 4);
         for (size_t row = 0; row < input_rows_count; ++row) {
             if (input_nulls != nullptr && (*input_nulls)[row] != 0) {
