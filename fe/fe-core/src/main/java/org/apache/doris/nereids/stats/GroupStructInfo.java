@@ -435,7 +435,7 @@ public class GroupStructInfo {
     }
 
     /**
-     * The sha256 of {@link #shapeKey(LiteralMode)}: the key an hbo entry is registered under.
+     * The sha256 of {@link #shapeKey}: the key an hbo entry is registered under.
      *
      * <p>The preimage is the structural form of this description, not the canonical string: every field
      * is written with its length, so a table name, an alias or a literal which contains a character of
@@ -443,12 +443,16 @@ public class GroupStructInfo {
      * projection of the same tree ({@link #getCanonical}), and a pasted struct info is never hashed.
      */
     public String getFingerprint(LiteralMode mode) {
+        return getFingerprint(mode, null);
+    }
+
+    String getFingerprint(LiteralMode mode, ConditionKeyCache cache) {
         boolean noLiteral = mode == LiteralMode.NO_LITERAL;
         String materialized = noLiteral ? fingerprintNoLiteral : fingerprintWithLiteral;
         if (materialized != null) {
             return materialized;
         }
-        materialized = sha256(shapeKey(mode));
+        materialized = sha256(shapeKey(mode, cache));
         if (noLiteral) {
             fingerprintNoLiteral = materialized;
         } else {
@@ -462,7 +466,7 @@ public class GroupStructInfo {
     }
 
     /** The structural identity of this description in one literal mode (see {@link #getFingerprint}). */
-    private byte[] shapeKey(LiteralMode mode) {
+    private byte[] shapeKey(LiteralMode mode, ConditionKeyCache cache) {
         ShapeKeyWriter out = new ShapeKeyWriter();
         if (root == null) {
             // an invalid description has no tree: its key is a marker of its own
@@ -470,7 +474,7 @@ public class GroupStructInfo {
             return out.toByteArray();
         }
         out.tag(0);
-        appendShapeKey(out, root, mode);
+        appendShapeKey(out, root, mode, cache);
         return out.toByteArray();
     }
 
@@ -479,12 +483,13 @@ public class GroupStructInfo {
      * (each as one length prefixed text) and the children. A field is never split by the text of another
      * one, which the printed grammar cannot promise for a value which carries its characters.
      */
-    private static void appendShapeKey(ShapeKeyWriter out, Node node, LiteralMode mode) {
+    private static void appendShapeKey(ShapeKeyWriter out, Node node, LiteralMode mode,
+            ConditionKeyCache cache) {
         if (node.kind == Kind.PASSTHROUGH && node.children.size() == 1) {
             // a node which only composes its child renders no text of its own, so a plan which keeps such
             // a node and the same plan with it inlined are one description: the identity must not name
             // the node, otherwise the two forms of one plan would be keyed apart
-            appendShapeKey(out, node.children.get(0).node, mode);
+            appendShapeKey(out, node.children.get(0).node, mode, cache);
             return;
         }
         out.tag(node.kind.ordinal());
@@ -501,15 +506,15 @@ public class GroupStructInfo {
                 }
                 return;
             case FILTER:
-                appendConditionsKey(out, node.conditions, mode, false);
+                appendConditionsKey(out, node.conditions, mode, false, cache);
                 break;
             case AGGREGATE:
-                appendConditionsKey(out, node.conditions, LiteralMode.WITH_LITERAL, false);
+                appendConditionsKey(out, node.conditions, LiteralMode.WITH_LITERAL, false, cache);
                 break;
             case JOIN:
                 out.text(node.flattenable ? "inner" : String.valueOf(node.joinType));
                 out.flag(node.markJoin);
-                appendConditionsKey(out, node.conditions, LiteralMode.WITH_LITERAL, true);
+                appendConditionsKey(out, node.conditions, LiteralMode.WITH_LITERAL, true, cache);
                 break;
             case TOPN: {
                 StringBuilder header = new StringBuilder();
@@ -575,7 +580,7 @@ public class GroupStructInfo {
             for (Expression mapped : child.mapping) {
                 appendExpressionKey(out, mapped, mode);
             }
-            appendShapeKey(out, child.node, mode);
+            appendShapeKey(out, child.node, mode, cache);
         }
     }
 
@@ -663,14 +668,46 @@ public class GroupStructInfo {
         }
     }
 
+    /**
+     * Parents and flattened join chains reuse the same resolved expressions across memo groups.
+     * Cache only the individual condition bytes, before sorting and de-duplication. Expression
+     * equality can ignore fields the key includes (e.g. a slot's qualifier), so match by identity.
+     * The optimizer is single threaded and the session settings used by expressionName are fixed
+     * within one optimization. Never share these entries across optimizations.
+     */
+    public static final class ConditionKeyCache {
+        private final Map<Expression, byte[]> withLiteral = new IdentityHashMap<>();
+        private final Map<Expression, byte[]> noLiteral = new IdentityHashMap<>();
+        // Bound retained payload for large predicates. Existing entries remain usable at the limit.
+        private int remainingBytes = 256 * 1024;
+
+        byte[] getOrCompute(Expression condition, LiteralMode mode) {
+            Map<Expression, byte[]> keys = mode == LiteralMode.NO_LITERAL ? noLiteral : withLiteral;
+            byte[] key = keys.get(condition);
+            if (key != null) {
+                return key;
+            }
+            key = encodeCondition(condition, mode);
+            if (key.length <= remainingBytes) {
+                keys.put(condition, key);
+                remainingBytes -= key.length;
+            }
+            return key;
+        }
+    }
+
+    private static byte[] encodeCondition(Expression condition, LiteralMode mode) {
+        ShapeKeyWriter key = new ShapeKeyWriter();
+        appendExpressionKey(key, condition, mode);
+        return key.toByteArray();
+    }
+
     /** The key of a condition collection: sorted by its bytes, de-duplicated when the renderer does. */
     private static void appendConditionsKey(ShapeKeyWriter out, List<Expression> conditions, LiteralMode mode,
-            boolean dedupe) {
+            boolean dedupe, ConditionKeyCache cache) {
         List<byte[]> keys = new ArrayList<>(conditions.size());
         for (Expression condition : conditions) {
-            ShapeKeyWriter key = new ShapeKeyWriter();
-            appendExpressionKey(key, condition, mode);
-            keys.add(key.toByteArray());
+            keys.add(cache == null ? encodeCondition(condition, mode) : cache.getOrCompute(condition, mode));
         }
         keys.sort(Arrays::compareUnsigned);
         out.count(keys.size());
@@ -718,11 +755,15 @@ public class GroupStructInfo {
      * Resolve the group fingerprint of a plan node in the given literal mode.
      */
     public static Optional<String> fingerprintOfPlanNode(AbstractPlan planNode, LiteralMode mode) {
+        return fingerprintOfPlanNode(planNode, mode, null);
+    }
+
+    static Optional<String> fingerprintOfPlanNode(AbstractPlan planNode, LiteralMode mode, ConditionKeyCache cache) {
         Group group = planNode.getGroupExpression().map(GroupExpression::getOwnerGroup).orElse(null);
         if (hasNoHboLookupPath(planNode, group)) {
             return Optional.empty();
         }
-        return fingerprintOfGroup(group, mode);
+        return fingerprintOfGroup(group, mode, cache);
     }
 
     /**
@@ -745,12 +786,12 @@ public class GroupStructInfo {
         if (hasNoHboLookupPath(planNode, group)) {
             return Optional.empty();
         }
-        return fingerprintOfGroup(group, mode);
+        return fingerprintOfGroup(group, mode, null);
     }
 
-    private static Optional<String> fingerprintOfGroup(Group group, LiteralMode mode) {
+    private static Optional<String> fingerprintOfGroup(Group group, LiteralMode mode, ConditionKeyCache cache) {
         GroupStructInfo structInfo = group == null ? INVALID : group.getOrComputeHboStructInfo();
-        return structInfo.isValid() ? Optional.of(structInfo.getFingerprint(mode)) : Optional.empty();
+        return structInfo.isValid() ? Optional.of(structInfo.getFingerprint(mode, cache)) : Optional.empty();
     }
 
     /**

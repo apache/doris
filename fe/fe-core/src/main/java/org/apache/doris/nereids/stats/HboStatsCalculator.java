@@ -312,7 +312,7 @@ public class HboStatsCalculator extends StatsCalculator {
                 continue;
             }
             GroupStructInfo structInfo = structInfoOpt.get();
-            String fingerprint = structInfo.getFingerprint(mode);
+            String fingerprint = structInfo.getFingerprint(mode, cascadesContext.getHboConditionKeyCache());
             Optional<HboPlanStatisticsManager.PinnedHboStatistics> pinnedOpt = Env.getCurrentEnv()
                     .getHboPlanStatisticsManager().getPinnedPlanStatistics(fingerprint);
             if (!pinnedOpt.isPresent()) {
@@ -378,7 +378,8 @@ public class HboStatsCalculator extends StatsCalculator {
         if (!hboPlanStatisticsProvider.hasAnyHboPlanStats()) {
             return null;
         }
-        Optional<PlanNodeAndHash> planNodeAndHashOpt = HboUtils.getHboPlanNodeAndHash(planNode, mode);
+        Optional<PlanNodeAndHash> planNodeAndHashOpt = HboUtils.getHboPlanNodeAndHash(planNode, mode,
+                cascadesContext.getHboConditionKeyCache());
         if (!planNodeAndHashOpt.isPresent() || !planNodeAndHashOpt.get().getHash().isPresent()) {
             return null;
         }

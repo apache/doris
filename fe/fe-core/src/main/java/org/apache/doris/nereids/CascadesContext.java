@@ -43,6 +43,7 @@ import org.apache.doris.nereids.rules.RuleFactory;
 import org.apache.doris.nereids.rules.RuleSet;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializationContext;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.stats.GroupStructInfo;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -97,6 +98,7 @@ public class CascadesContext implements ScheduleContext {
     private Optional<RootRewriteJobContext> currentRootRewriteJobContext;
     // in optimize stage, the plan will storage in the memo
     private Memo memo;
+    private GroupStructInfo.ConditionKeyCache hboConditionKeyCache;
     private final StatementContext statementContext;
 
     private CTEContext cteContext;
@@ -322,6 +324,7 @@ public class CascadesContext implements ScheduleContext {
         if (memo != null) {
             groupExpressionCount = memo.getGroupExpressionsSize();
             this.memo = null;
+            this.hboConditionKeyCache = null;
         }
     }
 
@@ -355,6 +358,14 @@ public class CascadesContext implements ScheduleContext {
 
     public JobContext getCurrentJobContext() {
         return currentJobContext;
+    }
+
+    /** Shared by the stats jobs of this optimization, allocated only on the HBO fingerprint path. */
+    public GroupStructInfo.ConditionKeyCache getHboConditionKeyCache() {
+        if (hboConditionKeyCache == null) {
+            hboConditionKeyCache = new GroupStructInfo.ConditionKeyCache();
+        }
+        return hboConditionKeyCache;
     }
 
     public RuntimeFilterContext getRuntimeFilterContext() {
