@@ -34,6 +34,7 @@ from typing import (
 
 import agate
 import dbt.exceptions
+from dbt.adapters.base.meta import available
 from dbt.adapters.base.relation import BaseRelation
 from dbt.adapters.doris.column import DorisColumn
 from dbt.adapters.doris.connections import DorisConnectionManager
@@ -89,6 +90,17 @@ class DorisAdapter(SQLAdapter):
 
     def quote(self, identifier):
         return "`{}`".format(identifier)
+
+    @available
+    def build_and_publish_table(self, build, target, ddl, projection):
+        # Publish only a fully loaded table, including the first incremental run.
+        self.execute(ddl)
+        try:
+            self.execute(f"insert into {build} {projection}")
+            self.execute(f"alter table {build} rename {self.quote(target.identifier)}")
+        except Exception:
+            self.execute(f"drop table if exists {build}")
+            raise
 
     def check_schema_exists(self, database, schema):
         results = self.execute_macro(LIST_SCHEMAS_MACRO_NAME, kwargs={"database": database})
@@ -183,7 +195,7 @@ class DorisAdapter(SQLAdapter):
     def render_raw_columns_constraints(cls, raw_columns: Dict[str, Dict[str, Any]]) -> List:
         rendered_column_constraints = []
         for v in raw_columns.values():
-            cols_name = cls.quote(v["name"]) if v.get("quote") else v["name"]
+            cols_name = v["name"]  # DorisColumnItem quotes the projected identifier.
             data_type = v.get('data_type')
             comment = v.get('description')
 
