@@ -246,6 +246,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.H3CellToBound
 import org.apache.doris.nereids.trees.expressions.functions.scalar.H3CellToLatLng;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.H3LatLngToCell;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HammingDistance;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Hash128;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Hex;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HllCardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HllEmpty;
@@ -859,6 +860,7 @@ public class BuiltinScalarFunctions implements FunctionHelper {
             scalar(Grouping.class, "grouping"),
             scalar(GroupingId.class, "grouping_id"),
             scalar(HammingDistance.class, "hamming_distance"),
+            scalar(Hash128.class, "hash_128"),
             scalar(Hex.class, "hex"),
             scalar(HllCardinality.class, "hll_cardinality"),
             scalar(HllEmpty.class, "hll_empty"),
