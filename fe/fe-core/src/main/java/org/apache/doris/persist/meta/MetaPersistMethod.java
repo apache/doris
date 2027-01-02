@@ -305,6 +305,12 @@ public class MetaPersistMethod {
                 metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveTSO",
                         CountingDataOutputStream.class, long.class);
                 break;
+            case "indexChangeJob":
+                metaPersistMethod.readMethod = Env.class.getDeclaredMethod("loadIndexChangeJob",
+                        DataInputStream.class, long.class);
+                metaPersistMethod.writeMethod = Env.class.getDeclaredMethod("saveIndexChangeJob",
+                        CountingDataOutputStream.class, long.class);
+                break;
             default:
                 break;
         }
