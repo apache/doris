@@ -4596,12 +4596,12 @@ protected:
     }
 
     // Runs the SEARCH, or `root` in its place, as one scanner of `query` does, with the result
-    // cache off. `root_candidates` are the rows the scanner still holds, which SegmentIterator
+    // cache off unless `enable_cache`. `root_candidates` are the rows the scanner still holds, which SegmentIterator
     // hands a filtering SEARCH.
     Status run(const FunctionSearch& function, RuntimeState* query,
                InvertedIndexResultBitmap* result, bool scoring = false,
                std::optional<TSearchClause> root = std::nullopt,
-               const roaring::Roaring* root_candidates = nullptr) {
+               const roaring::Roaring* root_candidates = nullptr, bool enable_cache = false) {
         auto context = std::make_shared<IndexQueryContext>();
         context->runtime_state = query;
         context->search_root_candidates = root_candidates;
@@ -4615,8 +4615,8 @@ protected:
             search_param.root = *root;
         }
         return function.evaluate_inverted_index_with_search_param(
-                search_param, _data_type_with_names, _iterators, 4, *result,
-                /*enable_cache=*/false, nullptr, {}, context);
+                search_param, _data_type_with_names, _iterators, 4, *result, enable_cache, nullptr,
+                {}, context);
     }
 
     TabletIndex _index_meta = make_test_inverted_index(
@@ -4758,6 +4758,38 @@ TEST_F(SearchFlightTest, SearchesWithinCandidateRowsRunAlone) {
     expect_bitmap_eq(*second.get_data_bitmap() & second_rows, {2});
     EXPECT_EQ(0U, counter.leaders());
     EXPECT_EQ(0U, counter.followers());
+}
+
+// The cache answers a SEARCH within candidate rows from an earlier run within the same rows. A
+// run within other rows, or over the whole segment, never takes that partial result.
+TEST_F(SearchFlightTest, CacheServesOnlyTheSameCandidateRows) {
+    ScopedInvertedIndexQueryCache cache_guard;
+    auto query = make_query(1);
+    const auto search = [&](const roaring::Roaring* rows) {
+        InvertedIndexResultBitmap result;
+        auto status = run(*function_search, query.get(), &result, /*scoring=*/false, std::nullopt,
+                          rows, /*enable_cache=*/true);
+        EXPECT_TRUE(status.ok()) << status;
+        return *result.get_data_bitmap();
+    };
+    const auto first_rows = make_bitmap({0, 1});
+    const auto second_rows = make_bitmap({2, 3});
+
+    expect_bitmap_eq(search(&first_rows) & first_rows, {0});
+    EXPECT_EQ(1, _reader->open_source_calls);
+    const auto same_rows = make_bitmap({1, 0});
+    expect_bitmap_eq(search(&same_rows) & same_rows, {0});
+    EXPECT_EQ(1, _reader->open_source_calls);
+
+    expect_bitmap_eq(search(&second_rows) & second_rows, {2});
+    EXPECT_EQ(2, _reader->open_source_calls);
+    expect_bitmap_eq(search(nullptr), {0, 2});
+    EXPECT_EQ(3, _reader->open_source_calls);
+
+    // The rows of the whole segment then answer a run within any rows.
+    const auto third_rows = make_bitmap({1, 2});
+    expect_bitmap_eq(search(&third_rows) & third_rows, {2});
+    EXPECT_EQ(3, _reader->open_source_calls);
 }
 
 } // namespace doris
