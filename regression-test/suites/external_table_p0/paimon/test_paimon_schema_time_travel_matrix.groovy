@@ -57,17 +57,21 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
     }
 
     def snapshotCommitTimeMillis = { String tableName, String snapshotId ->
-        List<List<Object>> rows = spark_paimon """
-            -- Paimon's TIMESTAMP_NTZ commit time is a UTC wall clock; convert it to the
-            -- Spark session zone before casting so unix_millis keeps the actual instant.
-            SELECT unix_millis(CAST(
-                convert_timezone('UTC', current_timezone(), commit_time) AS TIMESTAMP
-            ))
-            FROM paimon.${dbName}.`${tableName}\$snapshots`
-            WHERE snapshot_id = ${snapshotId}
-        """
-        assertEquals(1, rows.size())
-        return rows[0][0].toString()
+        // Paimon renders commit_time in the JVM default zone without an offset. Interpret it
+        // in that same zone so the scan stays on the snapshot before the column rename.
+        String sessionZone = spark_paimon("SELECT current_timezone()")[0][0].toString()
+        try {
+            spark_paimon "SET TIME ZONE LOCAL"
+            List<List<Object>> rows = spark_paimon """
+                SELECT unix_millis(CAST(commit_time AS TIMESTAMP_LTZ))
+                FROM paimon.${dbName}.`${tableName}\$snapshots`
+                WHERE snapshot_id = ${snapshotId}
+            """
+            assertEquals(1, rows.size())
+            return rows[0][0].toString()
+        } finally {
+            spark_paimon "SET TIME ZONE '${sessionZone}'"
+        }
     }
 
     def assertUnknownColumn = { String query, String columnName ->
