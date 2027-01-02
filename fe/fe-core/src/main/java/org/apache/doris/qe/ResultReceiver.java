@@ -132,7 +132,7 @@ public class ResultReceiver {
                         if (runStatus.ok()) {
                             LOG.warn("ResultReceiver is not set to cancelled state, this should not happen");
                         } else {
-                            status.updateStatus(runStatus.getErrorCode(), runStatus.getErrorMsg());
+                            status.updateStatus(runStatus);
                             return null;
                         }
                     } catch (TimeoutException e) {
@@ -140,7 +140,7 @@ public class ResultReceiver {
                                 + ", get result duration " + (timeoutTs - currentTs) + " ms";
                         LOG.warn(timeoutReason);
                         runStatus.updateStatus(TStatusCode.TIMEOUT, timeoutReason);
-                        status.updateStatus(runStatus.getErrorCode(), runStatus.getErrorMsg());
+                        status.updateStatus(runStatus);
                         return null;
                     } catch (InterruptedException e) {
                         // continue to get result
@@ -150,7 +150,7 @@ public class ResultReceiver {
                         if (runStatus.ok()) {
                             runStatus.updateStatus(TStatusCode.INTERNAL_ERROR, "got interrupted Exception");
                         }
-                        status.updateStatus(runStatus.getErrorCode(), runStatus.getErrorMsg());
+                        status.updateStatus(runStatus);
                         return null;
                     }
                 }
@@ -234,7 +234,7 @@ public class ResultReceiver {
         }
 
         if (!runStatus.ok()) {
-            status.updateStatus(runStatus.getErrorCode(), runStatus.getErrorMsg());
+            status.updateStatus(runStatus);
         }
         return rowBatch;
     }
@@ -259,7 +259,7 @@ public class ResultReceiver {
                     DebugUtil.printId(queryId), runStatus.toString(), reason.toString());
             return;
         }
-        runStatus.updateStatus(reason.getErrorCode(), reason.getErrorMsg());
+        runStatus.updateStatus(reason);
         if (currentThread != null) {
             // TODO(cmy): we cannot interrupt this thread, or we may throw
             // java.nio.channels.ClosedByInterruptException when we call

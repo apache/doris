@@ -856,7 +856,11 @@ public class StmtExecutor {
             } catch (Exception e) {
                 ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Nereids execute failed. {}",
                         context.getQueryIdentifier(), e);
-                context.getState().setError(e.getMessage());
+                if (e instanceof UserException) {
+                    context.getState().setError(((UserException) e).getMysqlErrorCode(), e.getMessage());
+                } else {
+                    context.getState().setError(e.getMessage());
+                }
                 throw e;
             }
         } finally {
@@ -1988,7 +1992,7 @@ public class StmtExecutor {
                     for (ByteBuffer row : batch.getBatch().getRows()) {
                         Status cancelReason = getPendingCancelReason();
                         if (cancelReason != null) {
-                            throw new UserException(cancelReason.getErrorMsg());
+                            throw cancelReason.toUserException();
                         }
                         sender.sendRow(row);
                     }
@@ -2151,7 +2155,7 @@ public class StmtExecutor {
             // Recheck cancellation before deleting output that the query can no longer replace.
             Status cancelReason = getPendingCancelReason();
             if (cancelReason != null) {
-                throw new UserException(cancelReason.getErrorMsg());
+                throw cancelReason.toUserException();
             }
             fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
         } catch (java.io.IOException e) {

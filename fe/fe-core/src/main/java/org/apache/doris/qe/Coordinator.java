@@ -160,14 +160,14 @@ public class Coordinator implements CoordInterface {
     public void exec() throws Exception {
         Status status = getQueryStatus();
         if (!status.ok()) {
-            throw new UserException(status.getErrorMsg());
+            throw status.toUserException();
         }
         enqueue(coordinatorContext.connectContext);
 
         processTopSink(coordinatorContext, coordinatorContext.topDistributedPlan);
         status = getQueryStatus();
         if (!status.ok()) {
-            throw new UserException(status.getErrorMsg());
+            throw status.toUserException();
         }
 
         QeProcessorImpl.INSTANCE.registerInstances(coordinatorContext.queryId, coordinatorContext.instanceNum.get());
@@ -533,7 +533,7 @@ public class Coordinator implements CoordInterface {
     protected UserException preferTerminalReason(UserException queueFailure) {
         Status current = getQueryStatus();
         if (!current.ok()) {
-            return new UserException(current.getErrorMsg());
+            return current.toUserException();
         }
         return queueFailure;
     }

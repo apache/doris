@@ -159,7 +159,7 @@ public class QueryProcessor extends AbstractJobProcessor {
                 tryFinishSchedule();
                 String errMsg = copyStatus.getErrorMsg();
                 LOG.warn("query failed: {}", errMsg);
-                throw new UserException(errMsg);
+                throw copyStatus.toUserException();
             }
         }
 

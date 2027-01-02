@@ -1386,7 +1386,9 @@ public class ConnectContext {
             killConnection();
         }
         // Now, cancel running query.
-        cancelQuery(new Status(TStatusCode.CANCELLED, "cancel query by user from " + getRemoteHostPortString()));
+        cancelQuery(new Status(TStatusCode.CANCELLED,
+                "cancel query by user from " + getRemoteHostPortString(),
+                ErrorCode.ERR_QUERY_INTERRUPTED));
     }
 
     // kill operation with no protect by timeout.
