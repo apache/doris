@@ -3342,6 +3342,14 @@ public class Config extends ConfigBase {
             + "prefixes must be between 96 and 128. IPv6 zone identifiers are not supported.")
     public static String proxy_protocol_networks = "";
 
+    // XNIO does not wait at all for 0. Each wait holds a MySQL handshake worker, so keep it bounded.
+    @ConfField(mutable = true, minValue = "1", maxValue = "10000",
+            description = "How long this FE waits for the first byte of a PROXY protocol header on a new MySQL "
+            + "connection, in milliseconds. If nothing arrives in time, the connection is handled as a direct client. "
+            + "Increase it when a proxy may send the header late. Direct clients send nothing first, so each of their "
+            + "connections waits this long. Only takes effect when enable_proxy_protocol is true.")
+    public static int proxy_protocol_first_byte_timeout_ms = 10;
+
     @ConfField(description = "Profile async collect expire time. After the query is completed, if the profile is not "
             + "collected within the time specified by this parameter, the uncompleted profile will be " + "abandoned.")
     public static int profile_async_collect_expire_time_secs = 5;

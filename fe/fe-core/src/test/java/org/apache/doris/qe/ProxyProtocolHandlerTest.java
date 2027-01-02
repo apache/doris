@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.mysql.BytesChannel;
 import org.apache.doris.mysql.ProxyProtocolHandler;
 import org.apache.doris.mysql.ProxyProtocolHandler.ProtocolType;
@@ -33,6 +34,7 @@ public class ProxyProtocolHandlerTest {
         private byte[] data;
         private int pos;
         private int testReadReturn = 1;
+        private long firstByteDelayMs = 0;
 
         public TestChannel(byte[] data) {
             this.data = data;
@@ -41,6 +43,10 @@ public class ProxyProtocolHandlerTest {
 
         public void setTestReadReturn(int testReadReturn) {
             this.testReadReturn = testReadReturn;
+        }
+
+        public void setFirstByteDelayMs(long firstByteDelayMs) {
+            this.firstByteDelayMs = firstByteDelayMs;
         }
 
         @Override
@@ -55,6 +61,10 @@ public class ProxyProtocolHandlerTest {
 
         @Override
         public int testReadWithTimeout(ByteBuffer buffer, long timeoutMs) {
+            if (firstByteDelayMs > timeoutMs) {
+                // Same as MysqlChannel: 0 means that nothing arrived in time.
+                return 0;
+            }
             if (testReadReturn == 1) {
                 return read(buffer);
             } else {
@@ -170,5 +180,33 @@ public class ProxyProtocolHandlerTest {
             testChannel = new TestChannel(data);
             ProxyProtocolHandler.handle(testChannel);
         });
+    }
+
+    @Test
+    public void handleDelayedHeaderWithinConfiguredTimeout() throws IOException {
+        int previousTimeout = Config.proxy_protocol_first_byte_timeout_ms;
+        Config.proxy_protocol_first_byte_timeout_ms = 100;
+        try {
+            ProxyProtocolHandler.ProxyProtocolResult result = handleHeaderDelayedBy(50);
+            Assertions.assertEquals(ProtocolType.PROTOCOL_WITH_IP, result.pType);
+            Assertions.assertEquals("192.168.0.1", result.sourceIP);
+            Assertions.assertEquals(12345, result.sourcePort);
+
+            Assertions.assertEquals(ProtocolType.NOT_PROXY_PROTOCOL, handleHeaderDelayedBy(101).pType);
+        } finally {
+            Config.proxy_protocol_first_byte_timeout_ms = previousTimeout;
+        }
+    }
+
+    @Test
+    public void defaultTimeoutKeepsShortWaitForDirectClients() throws IOException {
+        Assertions.assertEquals(ProtocolType.PROTOCOL_WITH_IP, handleHeaderDelayedBy(10).pType);
+        Assertions.assertEquals(ProtocolType.NOT_PROXY_PROTOCOL, handleHeaderDelayedBy(11).pType);
+    }
+
+    private ProxyProtocolHandler.ProxyProtocolResult handleHeaderDelayedBy(long delayMs) throws IOException {
+        testChannel = new TestChannel("PROXY TCP4 192.168.0.1 192.168.0.2 12345 54321\r\n".getBytes());
+        testChannel.setFirstByteDelayMs(delayMs);
+        return ProxyProtocolHandler.handle(testChannel);
     }
 }

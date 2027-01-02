@@ -17,6 +17,8 @@
 
 package org.apache.doris.mysql;
 
+import org.apache.doris.common.Config;
+
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -77,11 +79,11 @@ public class ProxyProtocolHandler {
     public static ProxyProtocolResult handle(BytesChannel channel) throws IOException {
         // First read 1 byte to see if it is V1 or V2
         ByteBuffer buffer = ByteBuffer.allocate(1);
-        int readLen = channel.testReadWithTimeout(buffer, 10);
+        int readLen = channel.testReadWithTimeout(buffer, Config.proxy_protocol_first_byte_timeout_ms);
         if (readLen == -1) {
             throw new IOException("Remote peer closed the channel, ignore.");
         } else if (readLen == 0) {
-            // 0 means remote peer does not send proxy protocol content.
+            // 0 means remote peer does not send proxy protocol content in time.
             ProxyProtocolResult result = new ProxyProtocolResult();
             result.pType = ProtocolType.NOT_PROXY_PROTOCOL;
             return result;
