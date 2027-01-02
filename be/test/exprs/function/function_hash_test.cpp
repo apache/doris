@@ -19,6 +19,7 @@
 
 #include <stdint.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@
 #include "gtest/gtest_pred_impl.h"
 #include "testutil/any_type.h"
 #include "util/hash/murmur_hash3.h"
+#include "util/hash_util.hpp"
 
 namespace doris {
 using namespace ut_type;
@@ -382,6 +384,92 @@ TEST(HashFunctionTest, xxhash_64_test) {
 
         static_cast<void>(check_function<DataTypeInt64, true>(func_name, input_types, data_set));
     };
+}
+
+namespace {
+
+int64_t null_safe_hash_for_test(const std::vector<std::optional<std::string>>& values) {
+    constexpr uint64_t null_tag = 0x9E3779B97F4A7C15ULL;
+    uint64_t hash = 0;
+    for (const auto& value : values) {
+        if (value.has_value()) {
+            hash = HashUtil::xxHash64WithSeed(value->data(), value->size(), hash);
+        } else {
+            hash = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&null_tag),
+                                              sizeof(null_tag), hash);
+        }
+    }
+    return static_cast<int64_t>(hash);
+}
+
+} // namespace
+
+TEST(HashFunctionTest, null_safe_hash_test) {
+    std::string func_name = "nn_hash";
+    const std::optional<std::string> null;
+
+    EXPECT_EQ(null_safe_hash_for_test({"hello"}), -7685981735718036227LL);
+    EXPECT_EQ(null_safe_hash_for_test({"hello", "world"}), 7001965798170371843LL);
+
+    EXPECT_NE(null_safe_hash_for_test({"a", null}), null_safe_hash_for_test({null, "a"}));
+    EXPECT_NE(null_safe_hash_for_test({"a", null}), null_safe_hash_for_test({"a", ""}));
+    EXPECT_NE(null_safe_hash_for_test({null}), null_safe_hash_for_test({""}));
+
+    {
+        InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR};
+        DataSet data_set = {{{Null()}, null_safe_hash_for_test({null})},
+                            {{std::string("")}, null_safe_hash_for_test({""})},
+                            {{std::string("hello")}, null_safe_hash_for_test({"hello"})}};
+        static_cast<void>(check_function<DataTypeInt64, false>(func_name, input_types, data_set));
+    }
+
+    {
+        InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR, PrimitiveType::TYPE_VARCHAR,
+                                    PrimitiveType::TYPE_VARCHAR};
+        DataSet data_set = {
+                {{std::string("a"), std::string("b"), std::string("c")},
+                 null_safe_hash_for_test({"a", "b", "c"})},
+                {{Null(), std::string("b"), std::string("c")},
+                 null_safe_hash_for_test({null, "b", "c"})},
+                {{std::string("a"), Null(), std::string("c")},
+                 null_safe_hash_for_test({"a", null, "c"})},
+                {{std::string("a"), std::string("b"), Null()},
+                 null_safe_hash_for_test({"a", "b", null})},
+                {{Null(), Null(), Null()}, null_safe_hash_for_test({null, null, null})},
+                {{std::string("c"), std::string("b"), std::string("a")},
+                 null_safe_hash_for_test({"c", "b", "a"})}};
+        static_cast<void>(check_function<DataTypeInt64, false>(func_name, input_types, data_set));
+    }
+
+    {
+        InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR,
+                                    Consted {PrimitiveType::TYPE_VARCHAR}};
+        DataSet data_set = {{{std::string("a"), Null()}, null_safe_hash_for_test({"a", null})}};
+        static_cast<void>(check_function<DataTypeInt64, false>(func_name, input_types, data_set));
+    }
+
+    {
+        InputTypeSet input_types = {Consted {PrimitiveType::TYPE_VARCHAR},
+                                    PrimitiveType::TYPE_VARCHAR};
+        DataSet data_set = {{{std::string("a"), Null()}, null_safe_hash_for_test({"a", null})}};
+        static_cast<void>(check_function<DataTypeInt64, false>(func_name, input_types, data_set));
+    }
+
+    {
+        InputTypeSet input_types = {Consted {PrimitiveType::TYPE_VARCHAR},
+                                    Consted {PrimitiveType::TYPE_VARCHAR}};
+        DataSet data_set = {{{Null(), std::string("a")}, null_safe_hash_for_test({null, "a"})}};
+        static_cast<void>(check_function<DataTypeInt64, false>(func_name, input_types, data_set));
+    }
+
+    {
+        InputTypeSet input_types = {PrimitiveType::TYPE_VARBINARY, PrimitiveType::TYPE_VARBINARY};
+        DataSet data_set = {
+                {{VARBINARY("hello"), VARBINARY("world")},
+                 null_safe_hash_for_test({"hello", "world"})},
+                {{VARBINARY("hello"), Null()}, null_safe_hash_for_test({"hello", null})}};
+        static_cast<void>(check_function<DataTypeInt64, false>(func_name, input_types, data_set));
+    }
 }
 
 TEST(HashFunctionTest, murmur_hash3_helper_functions_test) {

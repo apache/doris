@@ -26,6 +26,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
@@ -383,6 +384,64 @@ struct XxHashImpl {
 using FunctionXxHash_32 = FunctionVariadicArgumentsBase<DataTypeInt32, XxHashImpl<TYPE_INT>>;
 using FunctionXxHash_64 = FunctionVariadicArgumentsBase<DataTypeInt64, XxHashImpl<TYPE_BIGINT>>;
 
+// Same seed chain as xxhash_64, but a NULL argument is hashed as NULL_TAG.
+struct NullSafeXxHashImpl {
+    static constexpr auto name = "nn_hash";
+    // Never change: it would change every stored hash value.
+    static constexpr uint64_t NULL_TAG = 0x9E3779B97F4A7C15ULL;
+
+    static Status empty_apply(IColumn& icolumn, size_t input_rows_count) {
+        return XxHashImpl<TYPE_BIGINT>::empty_apply(icolumn, input_rows_count);
+    }
+
+    static Status first_apply(const IDataType* /*type*/, const IColumn* column,
+                              size_t input_rows_count, IColumn& icolumn) {
+        assert_cast<ColumnInt64&>(icolumn).insert_many_defaults(input_rows_count);
+        return combine_apply(nullptr, column, input_rows_count, icolumn);
+    }
+
+    static Status combine_apply(const IDataType* /*type*/, const IColumn* column,
+                                size_t input_rows_count, IColumn& icolumn) {
+        auto& col_to_data = assert_cast<ColumnInt64&>(icolumn).get_data();
+        bool is_const = false;
+        const IColumn* data_column = column;
+        if (const auto* col_const = check_and_get_column<ColumnConst>(column)) {
+            is_const = true;
+            data_column = &col_const->get_data_column();
+        }
+        const NullMap* null_map = nullptr;
+        if (const auto* col_nullable = check_and_get_column<ColumnNullable>(data_column)) {
+            null_map = &col_nullable->get_null_map_data();
+            data_column = &col_nullable->get_nested_column();
+        }
+        if (!check_and_get_column<ColumnString>(data_column) &&
+            !check_and_get_column<ColumnVarbinary>(data_column)) {
+            DCHECK(false);
+            return Status::NotSupported("Illegal column {} of argument of function {}",
+                                        column->get_name(), name);
+        }
+        for (size_t i = 0; i < input_rows_count; ++i) {
+            const size_t row = is_const ? 0 : i;
+            if (null_map != nullptr && (*null_map)[row]) {
+                col_to_data[i] = HashUtil::xxHash64WithSeed(
+                        reinterpret_cast<const char*>(&NULL_TAG), sizeof(NULL_TAG),
+                        col_to_data[i]);
+            } else {
+                const StringRef value = data_column->get_data_at(row);
+                col_to_data[i] = HashUtil::xxHash64WithSeed(value.data, value.size, col_to_data[i]);
+            }
+        }
+        return Status::OK();
+    }
+};
+
+class FunctionNullSafeHash final
+        : public FunctionVariadicArgumentsBase<DataTypeInt64, NullSafeXxHashImpl> {
+public:
+    static FunctionPtr create() { return std::make_shared<FunctionNullSafeHash>(); }
+    bool use_default_implementation_for_nulls() const override { return false; }
+};
+
 void register_function_hash(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionMurmurHash3_32>();
     factory.register_function<FunctionMurmurHash3_64>();
@@ -393,5 +452,6 @@ void register_function_hash(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionXxHash_32>();
     factory.register_function<FunctionXxHash_64>();
     factory.register_alias("xxhash_64", "xxhash3_64");
+    factory.register_function<FunctionNullSafeHash>();
 }
 } // namespace doris
