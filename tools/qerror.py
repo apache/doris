@@ -110,22 +110,22 @@ def get_q_error(trace_id):
 
 def iterates_sqls(path: str, if_write_results: bool) -> list:
     cost_times = []
-    files = os.listdir(path)
+    with os.scandir(path) as entries:
+        files = [entry.name for entry in entries if entry.name.endswith(".sql") and entry.is_file()]
     files.sort(key=extract_number)
     for filename in files:
-        if filename.endswith(".sql"):
-            filepath = os.path.join(path, filename)
-            traced_sql_file = filepath + ".traced"
-            content = read_lines(filepath)
-            sql_num = extract_number(filename)
-            print("sql num" + str(sql_num))
-            if if_write_results:
-                write_results(traced_sql_file, str(sql_file_prefix_for_trace.format(sql_num)), content)
-                execute_sql(traced_sql_file)
-                get_q_error(sql_num)
-                os.remove(traced_sql_file)
-            else:
-                execute_sql(filepath)
+        filepath = os.path.join(path, filename)
+        traced_sql_file = filepath + ".traced"
+        content = read_lines(filepath)
+        sql_num = extract_number(filename)
+        print("sql num" + str(sql_num))
+        if if_write_results:
+            write_results(traced_sql_file, str(sql_file_prefix_for_trace.format(sql_num)), content)
+            execute_sql(traced_sql_file)
+            get_q_error(sql_num)
+            os.remove(traced_sql_file)
+        else:
+            execute_sql(filepath)
     return cost_times
 
 
