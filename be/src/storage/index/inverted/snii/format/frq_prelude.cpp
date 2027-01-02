@@ -73,6 +73,11 @@ Status validate_window_doc_count(bool first_window, uint64_t win_base, uint64_t 
                 "frq_prelude: invalid window docid range");
     }
     const uint64_t width = last_docid - first_docid + 1;
+    // Each window ends at a document held by this term, even when the window has gaps.
+    if (doc_count == 0) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "frq_prelude: empty window");
+    }
     if (doc_count > width) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "frq_prelude: doc_count exceeds window width");
@@ -108,7 +113,7 @@ Status validate_input(const FrqPreludeColumns& cols, ByteSink* out) {
 //
 // dd_off/prx_off are NOT serialized: each was a pure running prefix sum
 // of the per-window disk/prx lengths, which the reader reconstructs (see
-// decode_window_row / RunningOffsets). dd_uncomp_len is written
+// decode_window_row / WindowTotals). dd_uncomp_len is written
 // ONLY when the region's zstd win_mode bit is set; a raw region's uncomp_len is
 // defined to equal its disk_len (open_region enforces uncomp_len == disk_len on
 // raw region bytes), so the reader derives it without a stored field.
@@ -314,22 +319,18 @@ Status check_win_mode(uint8_t mode) {
     return Status::OK();
 }
 
-// Running per-block byte offsets, chained across windows AND across super-blocks
-// with the same lifetime as prev_last: dd is the prefix sum of the per-window
-// on-disk region lengths, prx the prefix sum of prx lengths. They replace the
-// three offset columns the row used to serialize (each was exactly this sum), so
-// the reader reproduces dd_off/prx_off bit-identically to the old
-// explicit fields.
-struct RunningOffsets {
+// The byte totals also give the next window's offsets, including across super-blocks.
+struct WindowTotals {
     uint64_t dd = 0;
     uint64_t prx = 0;
+    uint64_t docs = 0;
 };
 
 // Decodes one window row, advancing prev_last to this window's absolute last and
 // the running offsets past this window's dd/prx regions.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Keep invariant-sensitive state transitions together.
 Status decode_window_row(ByteSource* src, bool has_prx, bool first_window, uint64_t* prev_last,
-                         RunningOffsets* run, WindowMeta* m) {
+                         WindowTotals* totals, WindowMeta* m) {
     uint64_t ldd = 0, doc_count = 0;
     RETURN_IF_ERROR(src->get_varint64(&ldd));
     RETURN_IF_ERROR(src->get_varint64(&doc_count));
@@ -342,9 +343,9 @@ Status decode_window_row(ByteSource* src, bool has_prx, bool first_window, uint6
     // then advance it (overflow-guarded). uncomp_len is stored only for a zstd
     // region; a raw region's uncomp_len == disk_len by contract.
     RETURN_IF_ERROR(src->get_varint64(&m->dd_disk_len));
-    m->dd_off = run->dd;
-    RETURN_IF_ERROR(checked_add_u64(run->dd, m->dd_disk_len,
-                                    "frq_prelude: dd-block offset overflow", &run->dd));
+    m->dd_off = totals->dd;
+    RETURN_IF_ERROR(checked_add_u64(totals->dd, m->dd_disk_len,
+                                    "frq_prelude: dd-block offset overflow", &totals->dd));
     if (m->dd_zstd) {
         RETURN_IF_ERROR(src->get_varint64(&m->dd_uncomp_len));
     } else {
@@ -353,9 +354,9 @@ Status decode_window_row(ByteSource* src, bool has_prx, bool first_window, uint6
     RETURN_IF_ERROR(src->get_fixed32(&m->crc_dd));
     if (has_prx) {
         RETURN_IF_ERROR(src->get_varint64(&m->prx_len));
-        m->prx_off = run->prx;
-        RETURN_IF_ERROR(checked_add_u64(run->prx, m->prx_len, "frq_prelude: prx offset overflow",
-                                        &run->prx));
+        m->prx_off = totals->prx;
+        RETURN_IF_ERROR(checked_add_u64(totals->prx, m->prx_len, "frq_prelude: prx offset overflow",
+                                        &totals->prx));
     }
     uint64_t last_docid = 0;
     RETURN_IF_ERROR(checked_add_u64(*prev_last, ldd, "frq_prelude: window last_docid overflow",
@@ -366,6 +367,8 @@ Status decode_window_row(ByteSource* src, bool has_prx, bool first_window, uint6
             checked_u32(last_docid, "frq_prelude: window last_docid exceeds u32", &m->last_docid));
     RETURN_IF_ERROR(
             checked_u32(doc_count, "frq_prelude: window doc_count exceeds u32", &m->doc_count));
+    // The windows cover disjoint ranges of 32-bit docids, so their counts fit in uint64_t.
+    totals->docs += m->doc_count;
     *prev_last = last_docid;
     return Status::OK();
 }
@@ -373,12 +376,13 @@ Status decode_window_row(ByteSource* src, bool has_prx, bool first_window, uint6
 // Decodes one super-block's window block (<=G rows) into the global window list,
 // seeding win_base from prev_last and re-checking the recorded sb last docid.
 Status decode_one_block(Slice block, const Header& h, uint64_t sb_last_docid, size_t row_count,
-                        uint64_t* prev_last, RunningOffsets* run,
+                        uint64_t* prev_last, WindowTotals* totals,
                         std::vector<WindowMeta>* windows) {
     ByteSource src(block);
     for (size_t i = 0; i < row_count; ++i) {
         WindowMeta m;
-        RETURN_IF_ERROR(decode_window_row(&src, h.has_prx, windows->empty(), prev_last, run, &m));
+        RETURN_IF_ERROR(
+                decode_window_row(&src, h.has_prx, windows->empty(), prev_last, totals, &m));
         windows->push_back(m);
     }
     if (!src.eof()) {
@@ -394,14 +398,10 @@ Status decode_one_block(Slice block, const Header& h, uint64_t sb_last_docid, si
 
 // Decodes all window blocks pointed to by the super_block_dir.
 Status decode_all_blocks(Slice window_region, const Header& h, const std::vector<SbDirRow>& dir,
-                         std::vector<WindowMeta>* windows) {
+                         WindowTotals* totals, std::vector<WindowMeta>* windows) {
     windows->clear();
     windows->reserve(static_cast<size_t>(h.n));
     uint64_t prev_last = 0;
-    // DD/PRX running offsets chain across all super-blocks (not reset per
-    // block), so derived per-window offsets are continuous over the complete
-    // DD/PRX spans.
-    RunningOffsets run;
     for (const auto& r : dir) {
         if (r.block_off + r.block_len > window_region.size() ||
             r.block_off + r.block_len < r.block_off) {
@@ -413,39 +413,12 @@ Status decode_all_blocks(Slice window_region, const Header& h, const std::vector
         Slice block = window_region.subslice(static_cast<size_t>(r.block_off),
                                              static_cast<size_t>(r.block_len));
         RETURN_IF_ERROR(decode_one_block(block, h, r.last_docid, static_cast<size_t>(rows),
-                                         &prev_last, &run, windows));
+                                         &prev_last, totals, windows));
     }
     if (windows->size() != h.n) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "frq_prelude: decoded window count mismatch");
     }
-    return Status::OK();
-}
-
-// Sums the per-window dd on-disk lengths into the dd-block length, guarding the
-// running sum against u64 overflow. The dd_off
-// contiguity cross-checks the old prelude ran here are now tautological -- the
-// reader DERIVES dd_off as this prefix sum (decode_window_row),
-// so `m.dd_off == running-sum` holds by construction and is dropped. The
-// length-overflow guards and the returned block lengths are retained: they still
-// bounds the dd-block range the callers' in_bounds checks fetch against,
-// and mirror the same checked_add_u64 the offset derivation uses.
-Status validate_region_layout(const std::vector<WindowMeta>& windows, uint64_t* dd_block_len) {
-    uint64_t dd_expect = 0;
-    for (const WindowMeta& m : windows) {
-        // Raw regions carry uncomp_len == disk_len (derived, not stored); this
-        // guard stays as defensive documentation of that invariant.
-        if (m.dd_disk_len > m.dd_uncomp_len && !m.dd_zstd) {
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                    "frq_prelude: raw dd region length inconsistent");
-        }
-        if (dd_expect + m.dd_disk_len < dd_expect) {
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                    "frq_prelude: dd block length overflow");
-        }
-        dd_expect += m.dd_disk_len;
-    }
-    *dd_block_len = dd_expect;
     return Status::OK();
 }
 
@@ -536,7 +509,11 @@ Status FrqPreludeReader::open(Slice prelude, FrqPreludeReader* out) {
     for (const SbDirRow& r : rows) {
         out->sb_last_docid_.push_back(r.last_docid);
     }
-    RETURN_IF_ERROR(decode_all_blocks(window_region, h, rows, &out->windows_));
+    WindowTotals totals;
+    RETURN_IF_ERROR(decode_all_blocks(window_region, h, rows, &totals, &out->windows_));
+    out->dd_block_len_ = totals.dd;
+    out->prx_block_len_ = totals.prx;
+    out->total_doc_count_ = totals.docs;
     // Packed last_docid catalogue for the covering-window cursor (in-memory only;
     // byte-identical to each windows_[w].last_docid, never serialized).
     out->win_last_docid_.clear();
@@ -544,7 +521,7 @@ Status FrqPreludeReader::open(Slice prelude, FrqPreludeReader* out) {
     for (const WindowMeta& m : out->windows_) {
         out->win_last_docid_.push_back(m.last_docid);
     }
-    return validate_region_layout(out->windows_, &out->dd_block_len_);
+    return Status::OK();
 }
 
 Status FrqPreludeReader::window(uint32_t w, WindowMeta* out) const {

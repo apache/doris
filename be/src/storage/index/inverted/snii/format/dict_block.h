@@ -182,6 +182,10 @@ public:
     uint64_t frq_base() const { return frq_base_; }
     uint64_t prx_base() const { return prx_base_; }
     uint32_t n_entries() const { return n_entries_; }
+    // Whether the block's first entry, which is always an anchor, holds `term`.
+    bool first_term_is(std::string_view term) const {
+        return !anchor_terms_.empty() && anchor_terms_.front() == term;
+    }
 
     // Resident heap held beyond sizeof(*this): the anchor_offsets_ / anchor_terms_
     // vector buffers plus each non-SSO anchor term's heap allocation. block_ is a

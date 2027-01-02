@@ -50,12 +50,7 @@ inline constexpr uint8_t kDdZstd = 1u << 0;
 inline constexpr uint8_t kKnownBits = kDdZstd;
 } // namespace frq_win_mode
 
-// Absolute, decoded metadata for one window (as the reader exposes it). The dd /
-// dd region locators are offsets within the dd-block. dd_off/prx_off are DERIVED by the
-// reader as running prefix sums of the disk/prx lengths (they are no longer stored
-// per row; see the header layout note) -- these public members are unchanged and
-// still populated, just by derivation. The reader derives the dd-block length from
-// the last window's dd_off + dd_disk_len.
+// The reader derives each window's DD and PRX offsets from the preceding lengths.
 struct WindowMeta {
     uint32_t last_docid = 0; // absolute last docid in the window
     uint64_t win_base = 0;   // absolute last docid of the previous window (0 for w==0)
@@ -118,6 +113,9 @@ public:
     // Total on-disk byte length of the dd-block (== sum of dd_disk_len; the docs-only
     // prefix after the prelude). 0 when there are no windows.
     uint64_t dd_block_len() const { return dd_block_len_; }
+    uint64_t prx_block_len() const { return prx_block_len_; }
+    uint64_t total_doc_count() const { return total_doc_count_; }
+
     // Returns the absolute WindowMeta for window w. Out-of-range => InvalidArgument.
     Status window(uint32_t w, WindowMeta* out) const;
 
@@ -149,6 +147,8 @@ private:
     uint32_t group_size_ = 1;
     uint32_t n_super_ = 0;
     uint64_t dd_block_len_ = 0;
+    uint64_t prx_block_len_ = 0;
+    uint64_t total_doc_count_ = 0;
     // Absolute last docid at each super-block boundary (size n_super_).
     std::vector<uint64_t> sb_last_docid_;
     // All windows decoded with absolute fields, in term order (size N).

@@ -170,9 +170,13 @@ Status SniiSegmentReader::open(io::FileReader* const reader, SniiSegmentReader* 
 
     format::MetadataDirectory directory;
     RETURN_IF_ERROR(format::MetadataDirectory::decode(Slice(directory_bytes), &directory));
+    // Text metadata groups follow every text section, so the first one ends the physical area.
+    // Blob entries carry no metadata group.
+    uint64_t metadata_area_begin = tail.directory_offset;
     for (const auto& entry : directory.entries()) {
         if (entry.kind == format::LogicalIndexKind::kInverted) {
             RETURN_IF_ERROR(validate_metadata_group(entry, tail.directory_offset));
+            metadata_area_begin = std::min(metadata_area_begin, entry.core_metadata.offset);
         } else {
             RETURN_IF_ERROR(validate_blob_files(entry, tail.directory_offset));
         }
@@ -180,6 +184,7 @@ Status SniiSegmentReader::open(io::FileReader* const reader, SniiSegmentReader* 
 
     out->reader_ = reader;
     out->directory_offset_ = tail.directory_offset;
+    out->metadata_area_begin_ = metadata_area_begin;
     out->directory_ = std::move(directory);
     return Status::OK();
 }
@@ -219,9 +224,10 @@ Status SniiSegmentReader::open_index(uint64_t index_id, std::string_view suffix,
     RETURN_IF_ERROR(reader_->read_at(entry->core_metadata.offset, group_length, &group));
     DORIS_CHECK_EQ(group.size(), group_length);
     const Slice bytes(group);
-    return LogicalIndexReader::open(
-            reader_, bytes.subslice(0, core_length), bytes.subslice(core_length, sti_length),
-            bytes.subslice(core_length + sti_length, dbd_length), out, open_mode);
+    return LogicalIndexReader::open(reader_, bytes.subslice(0, core_length),
+                                    bytes.subslice(core_length, sti_length),
+                                    bytes.subslice(core_length + sti_length, dbd_length),
+                                    metadata_area_begin_, out, open_mode);
 }
 
 // Loads one kept logical index into *out and extends *physical_prefix_end to
@@ -230,7 +236,6 @@ Status SniiSegmentReader::open_index(uint64_t index_id, std::string_view suffix,
 // physical area, or a doc-count disagreement with the segment.
 Status SniiSegmentReader::load_inherited_index(const LogicalIndexKey& key,
                                                uint64_t segment_doc_count,
-                                               uint64_t metadata_area_begin,
                                                InheritedLogicalIndex* const out,
                                                uint64_t* const physical_prefix_end) const {
     const format::LogicalIndexMetadataRef* entry = nullptr;
@@ -260,14 +265,11 @@ Status SniiSegmentReader::load_inherited_index(const LogicalIndexKey& key,
     out->section_refs = core.section_refs;
     out->doc_count = core.stats.doc_count;
 
+    RETURN_IF_ERROR(check_section_refs(core.section_refs, metadata_area_begin_));
     for (const format::RegionRef& region :
          {core.section_refs.dict_region, core.section_refs.posting_region, core.section_refs.norms,
           core.section_refs.null_bitmap, core.section_refs.bsbf, core.section_refs.sparse_norms,
           core.section_refs.dict_gram_summary}) {
-        if (region.offset > metadata_area_begin ||
-            region.length > metadata_area_begin - region.offset) {
-            return corrupted("segment: inherited section reference is outside the physical area");
-        }
         *physical_prefix_end = std::max(*physical_prefix_end, region.offset + region.length);
     }
     return Status::OK();
@@ -294,13 +296,6 @@ Status SniiSegmentReader::prepare_rewrite_snapshot(const std::vector<LogicalInde
     format::BootstrapHeader bootstrap;
     RETURN_IF_ERROR(format::decode_bootstrap_header(Slice(bootstrap_bytes), &bootstrap));
 
-    // Metadata groups follow every physical section, so the first one marks the end
-    // of the physical area. Sections must live strictly before it.
-    uint64_t metadata_area_begin = directory_offset_;
-    for (const auto& entry : directory_.entries()) {
-        metadata_area_begin = std::min(metadata_area_begin, entry.core_metadata.offset);
-    }
-
     // The bootstrap header is part of every inherited prefix, even when the kept
     // indexes reference no section at all.
     uint64_t physical_prefix_end = format::kBootstrapHeaderSize;
@@ -314,8 +309,7 @@ Status SniiSegmentReader::prepare_rewrite_snapshot(const std::vector<LogicalInde
             }
         }
         InheritedLogicalIndex kept;
-        RETURN_IF_ERROR(load_inherited_index(key, segment_doc_count, metadata_area_begin, &kept,
-                                             &physical_prefix_end));
+        RETURN_IF_ERROR(load_inherited_index(key, segment_doc_count, &kept, &physical_prefix_end));
         inherited.push_back(std::move(kept));
     }
 

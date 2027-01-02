@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
 #include <functional>
@@ -22,8 +23,10 @@
 
 #include "common/status.h"
 #include "core/data_type/data_type_number.h"
+#include "exprs/score_runtime.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/virtual_slot_ref.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/index_query_context.h"
 #include "storage/index/inverted/query/scoring/collection_similarity.h"
@@ -49,9 +52,9 @@ namespace {
 // A test VExpr that returns a configurable Status from evaluate_inverted_index.
 class MockEvalExpr : public VExpr {
 public:
-    MockEvalExpr() {
+    explicit MockEvalExpr(TExprNodeType::type node_type = TExprNodeType::MATCH_PRED) {
         _data_type = std::make_shared<DataTypeUInt8>();
-        set_node_type(TExprNodeType::MATCH_PRED);
+        set_node_type(node_type);
     }
 
     void set_evaluate_status(Status st) { _eval_status = std::move(st); }
@@ -108,11 +111,9 @@ std::shared_ptr<Segment> make_stub_segment(uint32_t num_rows,
     return seg;
 }
 
-// Helper to create a VExprContext with a MockEvalExpr root.
-VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = true) {
-    auto expr = std::make_shared<MockEvalExpr>();
-    expr->set_evaluate_status(std::move(eval_status));
-    auto ctx = std::make_shared<VExprContext>(expr);
+// Helper to create a VExprContext with the given root.
+VExprContextSPtr make_ctx(VExprSPtr root, bool with_index_context) {
+    auto ctx = std::make_shared<VExprContext>(std::move(root));
     if (with_index_context) {
         std::vector<std::unique_ptr<IndexIterator>> index_iters;
         std::vector<IndexFieldNameAndTypePair> storage_types;
@@ -124,6 +125,31 @@ VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = tru
         ctx->set_index_context(index_ctx);
     }
     return ctx;
+}
+
+// Helper to create a VExprContext with a MockEvalExpr root.
+VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = true,
+                               TExprNodeType::type node_type = TExprNodeType::MATCH_PRED) {
+    auto expr = std::make_shared<MockEvalExpr>(node_type);
+    expr->set_evaluate_status(std::move(eval_status));
+    return make_ctx(expr, with_index_context);
+}
+
+// A virtual slot whose column is the value of `virtual_expr`.
+VExprSPtr make_virtual_slot(VExprSPtr virtual_expr) {
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::BOOLEAN);
+    TTypeNode type_node;
+    type_node.type = TTypeNodeType::SCALAR;
+    type_node.__set_scalar_type(scalar_type);
+    TExprNode node;
+    node.node_type = TExprNodeType::VIRTUAL_SLOT_REF;
+    node.type.types.push_back(type_node);
+    node.num_children = 0;
+    node.slot_ref.slot_id = -1;
+    auto slot = std::make_shared<VirtualSlotRef>(node);
+    slot->set_virtual_column_expr(std::move(virtual_expr));
+    return slot;
 }
 
 } // namespace
@@ -146,6 +172,14 @@ protected:
         _runtime_state.set_query_options(query_options);
 
         _iter->_opts.runtime_state = &_runtime_state;
+    }
+
+    // Sets the scan up as _init_index_iterators does for a query that reads score().
+    void enable_scoring() {
+        _iter->_score_runtime = ScoreRuntime::create_shared(nullptr, /*asc=*/false, /*limit=*/0);
+        _iter->_index_query_context = std::make_shared<IndexQueryContext>();
+        _iter->_index_query_context->collection_similarity =
+                std::make_shared<CollectionSimilarity>();
     }
 
     std::shared_ptr<Segment> _segment;
@@ -291,6 +325,64 @@ TEST_F(SegmentIteratorApplyIndexExprTest, multiple_virtual_columns_error_stops_i
 // Empty virtual_column_exprs should just succeed.
 TEST_F(SegmentIteratorApplyIndexExprTest, empty_virtual_columns_ok) {
     EXPECT_TRUE(_iter->_apply_index_expr().ok());
+}
+
+// Row evaluation gives a row no BM25 score. A scored scan whose MATCH fails on a corrupt index
+// must fail, or its rows would score 0 and a score() range or top-n would drop or misorder them.
+TEST_F(SegmentIteratorApplyIndexExprTest, scored_match_on_corrupt_index_fails) {
+    enable_scoring();
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_mock_ctx(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("corrupted")));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 0);
+}
+
+// The MATCH under a compound predicate adds its scores just the same.
+TEST_F(SegmentIteratorApplyIndexExprTest, scored_compound_with_match_on_corrupt_index_fails) {
+    enable_scoring();
+    auto ctx = make_mock_ctx(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("corrupted"),
+                             /*with_index_context=*/true, TExprNodeType::COMPOUND_PRED);
+    ctx->root()->add_child(std::make_shared<MockEvalExpr>(TExprNodeType::MATCH_PRED));
+    _iter->_common_expr_ctxs_push_down.push_back(ctx);
+    Status st = _iter->_apply_index_expr();
+    EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 0);
+}
+
+// Without score(), row evaluation answers a MATCH on a corrupt index exactly.
+TEST_F(SegmentIteratorApplyIndexExprTest, unscored_match_on_corrupt_index_downgrades) {
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_mock_ctx(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("corrupted")));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
+}
+
+// A conjunct on a virtual column evaluates the MATCH that defines the column.
+TEST_F(SegmentIteratorApplyIndexExprTest, scored_virtual_slot_with_match_on_corrupt_index_fails) {
+    enable_scoring();
+    auto match = std::make_shared<MockEvalExpr>(TExprNodeType::MATCH_PRED);
+    match->set_evaluate_status(
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("corrupted"));
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_ctx(make_virtual_slot(match), /*with_index_context=*/true));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 0);
+}
+
+// A conjunct without MATCH loses no score on the rows, so a scored scan still evaluates it
+// there when its index is corrupt.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       scored_scan_downgrades_a_corrupt_conjunct_without_scores) {
+    enable_scoring();
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_mock_ctx(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("corrupted"),
+                          /*with_index_context=*/true, TExprNodeType::BINARY_PRED));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
 }
 
 } // namespace doris::segment_v2

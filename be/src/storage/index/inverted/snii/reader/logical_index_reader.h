@@ -65,6 +65,10 @@ class NormsPodReader;
 class NullBitmapReader;
 } // namespace doris::snii::format
 
+namespace roaring {
+class Roaring;
+} // namespace roaring
+
 namespace doris::snii::reader {
 
 // Forward-declared: this widely-included header only names DictBlockCache* and
@@ -110,8 +114,10 @@ public:
 
     // Parses one mandatory Core/STI/DBD metadata group and binds the reader to
     // file_reader. The reader retains decoded state, not the input byte slices.
+    // Every section the Core references must end at or before `sections_end`, where
+    // the container's metadata begins.
     static Status open(io::FileReader* file_reader, Slice core_frame, Slice sti_blob,
-                       Slice dbd_blob, LogicalIndexReader* out,
+                       Slice dbd_blob, uint64_t sections_end, LogicalIndexReader* out,
                        LogicalIndexOpenMode open_mode = LogicalIndexOpenMode::kQuery);
 
     // Resolves term to a DictEntry. *found=false when the term is absent (XFilter
@@ -286,6 +292,9 @@ public:
     Status read_null_docids(std::vector<uint32_t>* out,
                             const NullDocidsDecodeReservation& reserve_decode =
                                     NullDocidsDecodeReservation()) const;
+    // Reads the NULL rows into *out with the checks read_null_docids() makes. An index
+    // without the section leaves *out empty.
+    Status read_null_bitmap(roaring::Roaring* out) const;
     Status null_docids_scan_memory(NullDocidsScanMemory* out) const;
     size_t memory_usage() const;
 
@@ -305,6 +314,13 @@ private:
     // no section, which is valid only when it counts no NULL row.
     Status open_null_bitmap(const NullDocidsDecodeReservation& reserve_decode,
                             format::NullBitmapReader* out, bool* present) const;
+    // The last NULL row must lie in the document domain.
+    Status check_last_null_row(uint32_t last_null_row) const;
+    // A DICT block must be the one its directory entry names: it holds the recorded entry count
+    // and starts with the sampled term of its ordinal. Another valid block passes its own
+    // checksum, and a lookup in it misses terms that exist.
+    Status check_dict_block(uint32_t ordinal, const format::BlockRef& ref,
+                            const format::DictBlockReader& block) const;
     io::FileReader* reader_ = nullptr;
     format::IndexTier tier_ = format::IndexTier::kT1;
     bool has_positions_ = false;
@@ -374,5 +390,9 @@ private:
 // Test-only instrumentation seam: the number of DICT blocks visit_prefix_terms has opened since
 // the process started, so a test can assert that the gram summary skipped the rest.
 uint64_t prefix_walk_block_count();
+
+// Checks that every section a Core references ends at or before `sections_end`, where the
+// container's metadata begins. A section past it would read metadata or another index's bytes.
+Status check_section_refs(const format::SectionRefs& sections, uint64_t sections_end);
 
 } // namespace doris::snii::reader

@@ -35,14 +35,6 @@ namespace doris::snii::compaction {
 
 namespace {
 
-Status checked_add(uint64_t lhs, uint64_t rhs, const char* message, uint64_t* out) {
-    if (rhs > std::numeric_limits<uint64_t>::max() - lhs) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(message);
-    }
-    *out = lhs + rhs;
-    return Status::OK();
-}
-
 Status posting_corruption(const char* message, uint32_t source_ordinal) {
     return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
             "posting_cursor: {} (src_ord={})", message, source_ordinal);
@@ -521,44 +513,10 @@ Status SniiPostingCursor::prepare_windowed() {
                                   source_ordinal_);
     }
 
-    uint64_t encoded_frq_len = 0;
-    RETURN_IF_ERROR(checked_add(entry_.prelude_len, workspace_->prelude.dd_block_len(),
-                                "posting_cursor: windowed frq length overflow", &encoded_frq_len));
-    if (encoded_frq_len != entry_.frq_len) {
-        return posting_corruption("windowed dd block does not tile entry", source_ordinal_);
-    }
-
-    uint64_t dd_bytes = 0;
-    uint64_t prx_bytes = 0;
-    uint64_t docs = 0;
-    uint32_t previous_last_docid = 0;
-    bool has_previous_window = false;
-    for (uint32_t window = 0; window < workspace_->prelude.n_windows(); ++window) {
-        format::WindowMeta meta;
-        RETURN_IF_ERROR(workspace_->prelude.window(window, &meta));
-        if (meta.doc_count == 0 || meta.dd_off != dd_bytes || meta.prx_off != prx_bytes) {
-            return posting_corruption("non-contiguous window metadata", source_ordinal_);
-        }
-        if ((!has_previous_window && meta.win_base != 0) ||
-            (has_previous_window &&
-             (meta.win_base != previous_last_docid || meta.last_docid <= previous_last_docid))) {
-            return posting_corruption("invalid window docid chain", source_ordinal_);
-        }
-        if (meta.last_docid >= index_->stats().doc_count) {
-            return posting_corruption("window last docid outside index", source_ordinal_);
-        }
-        RETURN_IF_ERROR(checked_add(dd_bytes, meta.dd_disk_len,
-                                    "posting_cursor: window dd bytes overflow", &dd_bytes));
-        RETURN_IF_ERROR(checked_add(prx_bytes, meta.prx_len,
-                                    "posting_cursor: window prx bytes overflow", &prx_bytes));
-        RETURN_IF_ERROR(checked_add(docs, meta.doc_count,
-                                    "posting_cursor: window doc count overflow", &docs));
-        previous_last_docid = meta.last_docid;
-        has_previous_window = true;
-    }
-    if (dd_bytes != workspace_->prelude.dd_block_len() || prx_bytes != entry_.prx_len ||
-        docs != entry_.df) {
-        return posting_corruption("window directory totals mismatch", source_ordinal_);
+    if (Status status = reader::check_window_directory(workspace_->prelude, entry_,
+                                                       index_->stats().doc_count);
+        !status.ok()) {
+        return status.append(fmt::format(" (src_ord={})", source_ordinal_));
     }
     return Status::OK();
 }
@@ -692,9 +650,10 @@ Status SniiPostingCursor::load_flat_chunk() {
     if (term_has_positions_) {
         RETURN_IF_ERROR(decode_prx(prx_bytes, &prx_shape));
     }
-    if (workspace_->docids.size() != entry_.df || workspace_->docids.empty() ||
-        workspace_->docids.back() >= index_->stats().doc_count) {
-        return posting_corruption("decoded docids differ from flat entry shape", source_ordinal_);
+    if (Status status =
+                reader::check_flat_docids(workspace_->docids, entry_, index_->stats().doc_count);
+        !status.ok()) {
+        return status.append(fmt::format(" (src_ord={})", source_ordinal_));
     }
     if (term_has_positions_ &&
         (prx_shape.total_docs != entry_.df ||
@@ -744,10 +703,9 @@ Status SniiPostingCursor::load_windowed_chunk() {
     if (term_has_positions_) {
         RETURN_IF_ERROR(decode_prx(prx_bytes, &prx_shape));
     }
-    if (workspace_->docids.size() != meta.doc_count || workspace_->docids.empty() ||
-        workspace_->docids.back() != meta.last_docid ||
-        (next_window_ != 0 && workspace_->docids.front() <= meta.win_base)) {
-        return posting_corruption("window docid shape or last docid mismatch", source_ordinal_);
+    if (Status status = reader::check_window_docids(workspace_->docids, meta, next_window_);
+        !status.ok()) {
+        return status.append(fmt::format(" (src_ord={})", source_ordinal_));
     }
     if (term_has_positions_ &&
         (prx_shape.total_docs != meta.doc_count ||

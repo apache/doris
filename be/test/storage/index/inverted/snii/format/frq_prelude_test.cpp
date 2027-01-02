@@ -317,18 +317,37 @@ TEST(SniiFrqPrelude, RejectsWindowDocCountThatDoesNotFitU32) {
     EXPECT_TRUE(s.is<doris::ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
 }
 
-// The reader reports dd_block_len as the sum of per-window region disk lengths.
-TEST(SniiFrqPrelude, BlockLengthsAreRegionSums) {
-    FrqPreludeColumns cols = MakeColumns(/*n=*/6, /*group_size=*/4, /*stride=*/256, true);
+TEST(SniiFrqPrelude, RejectsEmptyWindow) {
+    auto cols = MakeColumns(/*n=*/3, /*group_size=*/2, /*stride=*/10, false);
+    cols.windows[1].doc_count = 0;
     ByteSink sink;
     ASSERT_TRUE(build_frq_prelude(cols, &sink).ok());
     FrqPreludeReader reader;
-    ASSERT_TRUE(FrqPreludeReader::open(sink.view(), &reader).ok());
-    uint64_t dd_sum = 0;
-    for (const auto& m : cols.windows) {
-        dd_sum += m.dd_disk_len;
+    EXPECT_TRUE(FrqPreludeReader::open(sink.view(), &reader)
+                        .is<doris::ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
+}
+
+TEST(SniiFrqPrelude, TotalsSpanSuperBlocksAndResetOnReopen) {
+    FrqPreludeReader reader;
+    for (auto cols : {MakeColumns(6, 4, 256, true), MakeColumns(3, 2, 10, false),
+                      MakeColumns(0, 4, 10, false)}) {
+        uint64_t docs = 0;
+        uint64_t dd = 0;
+        uint64_t prx = 0;
+        for (auto& window : cols.windows) {
+            // A gap makes the row count differ from the width of the window.
+            --window.doc_count;
+            docs += window.doc_count;
+            dd += window.dd_disk_len;
+            prx += window.prx_len;
+        }
+        ByteSink sink;
+        ASSERT_TRUE(build_frq_prelude(cols, &sink).ok());
+        ASSERT_TRUE(FrqPreludeReader::open(sink.view(), &reader).ok());
+        EXPECT_EQ(reader.dd_block_len(), dd);
+        EXPECT_EQ(reader.prx_block_len(), prx);
+        EXPECT_EQ(reader.total_doc_count(), docs);
     }
-    EXPECT_EQ(reader.dd_block_len(), dd_sum);
 }
 
 // CRC corruption inside the header / super_block_dir is detected by open().

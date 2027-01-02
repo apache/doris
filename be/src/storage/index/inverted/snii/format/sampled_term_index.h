@@ -75,6 +75,11 @@ public:
     Status locate(std::string_view target, bool* maybe_present, uint32_t* block_ordinal) const;
 
     uint32_t n_blocks() const { return static_cast<uint32_t>(sample_terms_.size()); }
+    // The first term of DICT block `ordinal`, as the writer sampled it.
+    const std::string& sample_term(uint32_t ordinal) const {
+        DCHECK_LT(ordinal, sample_terms_.size());
+        return sample_terms_[ordinal];
+    }
 
     // Resident heap held beyond sizeof(*this): the sample_terms_ vector buffer
     // plus each non-SSO term's heap allocation. Summed into

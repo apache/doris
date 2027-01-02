@@ -48,7 +48,6 @@
 #include "storage/index/inverted/query/exec/term_pattern.h"
 #include "storage/index/inverted/query/logical/gram/gram_query.h"
 #include "storage/index/inverted/query/logical/gram/regex_gram_compiler.h"
-#include "storage/index/inverted/snii/format/null_bitmap.h"
 #include "storage/index/inverted/snii/query/count_query.h"
 #include "storage/index/inverted/snii/query/gram_boolean_query.h"
 #include "storage/index/inverted/snii/query/internal/plain_term_routing.h"
@@ -390,17 +389,10 @@ Status SniiIndexReader::_read_snii_null_bitmap(
         RETURN_IF_ERROR(_get_logical_reader(context, &searcher_cache_handle, &uncached_reader,
                                             &logical_reader));
     }
+    // Checked against the Core statistics and the document domain before it is cached.
     auto null_bitmap = std::make_shared<roaring::Roaring>();
-    const auto& ref = logical_reader->section_refs().null_bitmap;
-    if (ref.length > 0) {
-        std::vector<uint8_t> bytes;
-        RETURN_IF_ERROR(logical_reader->reader()->read_at(ref.offset, ref.length, &bytes));
-        ::doris::snii::format::NullBitmapReader reader;
-        RETURN_IF_ERROR(::doris::snii::format::NullBitmapReader::open(::doris::snii::Slice(bytes),
-                                                                      &reader));
-        reader.copy_to(null_bitmap.get());
-        null_bitmap->runOptimize();
-    }
+    RETURN_IF_ERROR(logical_reader->read_null_bitmap(null_bitmap.get()));
+    null_bitmap->runOptimize();
     cache->insert(cache_key, null_bitmap, cache_handle);
     return Status::OK();
 }
