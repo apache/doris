@@ -306,7 +306,7 @@ add_self_as_backend_with_no_tls()
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
-    if [[ $add_status -ne 0 ]]; then
+    if [[ $add_status -ne 0 ]] && ! already_registered "$add_result"; then
         log_stderr "[error] add backend failed with status $add_status."
         return $add_status
     fi
@@ -323,7 +323,7 @@ add_self_as_backend_with_tls()
         add_status=$?
     fi
     log_stderr "[info] add backend result: $add_result"
-    if [[ $add_status -ne 0 ]]; then
+    if [[ $add_status -ne 0 ]] && ! already_registered "$add_result"; then
         log_stderr "[error] add backend failed with status $add_status."
         return $add_status
     fi

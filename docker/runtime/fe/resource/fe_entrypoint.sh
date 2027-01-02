@@ -39,6 +39,8 @@ FE_MASTER=
 POD_INDEX=
 # probe interval: 2 seconds
 PROBE_INTERVAL=2
+# how long to repeat a membership query, for example during an election: 60 seconds
+PROBE_TIMEOUT=60
 # timeout for fqdn ready check.
 DNS_READY_TIMEOUT=${DNS_READY_TIMEOUT:-120}
 # interval for fqdn ready check.
