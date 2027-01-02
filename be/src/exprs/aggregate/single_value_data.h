@@ -17,7 +17,10 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #include "common/cast_set.h"
 #include "common/compare.h"
@@ -32,6 +35,7 @@
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/types.h"
+#include "util/unaligned.h"
 
 namespace doris {
 
@@ -55,6 +59,7 @@ private:
     ValueType value {};
 
 public:
+    using FixedBase = SingleValueDataFixed<T>;
     using ColVecType = typename PrimitiveTypeTraits<T>::ColumnType;
     static constexpr bool NeedCheckColumnType = true;
 
@@ -62,6 +67,49 @@ public:
     bool has() const { return has_value; }
 
     static constexpr bool UsesFixedLengthStateSerialization = true;
+
+    // Byte storage keeps the value at offset 1 even for class types such as Decimal128.
+    // Never bind an unaligned field to a ValueType reference.
+    struct Packed {
+        bool has_value;
+        uint8_t value[sizeof(ValueType)];
+    };
+
+    void unpack(const Packed& src) {
+        has_value = src.has_value;
+        if (has_value) {
+            value = unaligned_load<ValueType>(src.value);
+        }
+    }
+
+    static void write_serialized_slot(Self& dst, bool has, const ValueType& v) {
+        static_assert(std::is_trivially_copyable_v<Self>);
+        // Old readers expect aligned slots. Clear padding and any stale value after reset.
+        std::memset(static_cast<void*>(&dst), 0, sizeof(Self));
+        dst.has_value = has;
+        if (has) {
+            dst.value = v;
+        }
+    }
+
+    static void write_serialized_slot(Packed& dst, bool has, const ValueType& v) {
+        dst.has_value = has;
+        if (has) {
+            unaligned_store<ValueType>(dst.value, v);
+        } else {
+            std::memset(dst.value, 0, sizeof(dst.value));
+        }
+    }
+
+    template <typename Slot>
+    void serialize_to_slot(Slot& dst) const {
+        write_serialized_slot(dst, has_value, value);
+    }
+
+    template <typename Slot>
+    static void serialize_row_to_slot(Slot& dst, const IColumn& column, size_t row_num) {
+        write_serialized_slot(dst, true, _value_at(column, row_num));
+    }
 
     void set_value_to_min() { value = Compare::min_value<ValueType>(); }
 
@@ -350,12 +398,25 @@ public:
         if (!has()) {
             return;
         }
-        auto size_bytes = data_type->get_uncompressed_serialized_bytes(*_value, be_exec_version);
-        buf.write_binary(size_bytes);
-        buf.resize(size_bytes);
-        auto* p = data_type->serialize(*_value, buf.data(), be_exec_version);
-        DCHECK_EQ(p, buf.data() + size_bytes);
-        buf.add_offset(size_bytes);
+        const auto max_serialized_bytes = cast_set<size_t>(
+                data_type->get_uncompressed_serialized_bytes(*_value, be_exec_version));
+        buf.resize(sizeof(int64_t) + max_serialized_bytes);
+        auto* serialized_data = buf.data() + sizeof(int64_t);
+        const char* end = nullptr;
+        try {
+            end = data_type->serialize(*_value, serialized_data, be_exec_version);
+        } catch (...) {
+            buf.resize(0);
+            throw;
+        }
+        const ptrdiff_t written = end - serialized_data;
+        DORIS_CHECK_GE(written, 0);
+        DORIS_CHECK_LE(static_cast<size_t>(written), max_serialized_bytes);
+        const auto serialized_bytes = cast_set<int64_t>(written);
+        std::memcpy(buf.data(), &serialized_bytes, sizeof(serialized_bytes));
+        const auto frame_bytes = sizeof(serialized_bytes) + cast_set<size_t>(serialized_bytes);
+        buf.resize(frame_bytes);
+        buf.add_offset(frame_bytes);
     }
 
     void read(BufferReadable& buf, const DataTypePtr& data_type, int be_exec_version, Arena&) {
@@ -367,11 +428,16 @@ public:
         }
         int64_t size = 0;
         buf.read_binary(size);
+        DORIS_CHECK_GE(size, 0);
         auto value = data_type->create_column();
         value->reserve(1);
-        const auto* p = data_type->deserialize(buf.data(), &value, be_exec_version);
-        DCHECK_EQ(p, buf.data() + size);
-        buf.add_offset(size);
+        const auto* begin = buf.data();
+        const auto* p = data_type->deserialize(begin, &value, be_exec_version);
+        // Older writers framed the upper-bound byte count from get_uncompressed_serialized_bytes,
+        // which can exceed the compressed bytes consumed by deserialize.
+        DCHECK_GE(p - begin, 0);
+        DCHECK_LE(p - begin, size);
+        buf.add_offset(cast_set<size_t>(size));
         _value = std::move(value);
     }
 

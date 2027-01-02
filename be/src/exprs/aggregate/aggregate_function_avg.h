@@ -21,8 +21,9 @@
 #pragma once
 
 #include <glog/logging.h>
-#include <string.h>
 
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -40,6 +41,8 @@
 #include "core/types.h"
 #include "core/value/decimalv2_value.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/fixed_aggregate_state_column.h"
+#include "util/unaligned.h"
 
 namespace doris {
 class Arena;
@@ -74,7 +77,37 @@ struct AggregateFunctionAvgData {
     ResultType sum {};
     UInt64 count = 0;
 
-    AggregateFunctionAvgData& operator=(const AggregateFunctionAvgData<T>& src) = default;
+    static void write_serialized_slot(AggregateFunctionAvgData& dst, const ResultType& sum_val,
+                                      UInt64 count_val) {
+        static_assert(std::is_trivially_copyable_v<AggregateFunctionAvgData>);
+        // Zero the full fixed-length slot before populating fields so trailing alignment padding
+        // (e.g. 8 bytes after count for 16-byte-aligned ResultType) is never left uninitialized.
+        std::memset(static_cast<void*>(&dst), 0, sizeof(AggregateFunctionAvgData));
+        dst.sum = sum_val;
+        dst.count = count_val;
+    }
+
+    // A 128-bit sum followed by an eight-byte count takes 24 bytes. The next
+    // sum can be only eight-byte aligned, so access both fields as bytes.
+    struct Packed {
+        uint8_t sum[sizeof(ResultType)];
+        uint8_t count[sizeof(UInt64)];
+    };
+
+    static void write_serialized_slot(Packed& dst, const ResultType& sum_val, UInt64 count_val) {
+        unaligned_store<ResultType>(dst.sum, sum_val);
+        unaligned_store<UInt64>(dst.count, count_val);
+    }
+
+    void unpack(const Packed& src) {
+        sum = unaligned_load<ResultType>(src.sum);
+        count = unaligned_load<UInt64>(src.count);
+    }
+
+    template <typename Slot>
+    void serialize_to_slot(Slot& dst) const {
+        write_serialized_slot(dst, sum, count);
+    }
 
     template <typename ResultT>
     ResultT result(ResultType multiplier) const {
@@ -140,6 +173,12 @@ class AggregateFunctionAvg<T, TResult, Data> final
         : public IAggregateFunctionDataHelper<Data, AggregateFunctionAvg<T, TResult, Data>>,
           UnaryExpression,
           NullableAggregateFunction {
+    using StateColumn = FixedAggregateStateColumn<Data>;
+
+    size_t serialized_size() const {
+        return StateColumn::slot_size(this->version, this->is_agg_state);
+    }
+
 public:
     using ResultType = typename PrimitiveTypeTraits<TResult>::CppType;
     using ResultDataType = typename PrimitiveTypeTraits<TResult>::DataType;
@@ -253,14 +292,9 @@ public:
 
     void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
                              MutableColumnPtr& dst, const size_t num_rows) const override {
-        auto& col = assert_cast<ColumnFixedLengthObject&>(*dst);
-        col.set_item_size(sizeof(Data));
-        col.resize(num_rows);
-        auto* data = col.get_data().data();
-        for (size_t i = 0; i != num_rows; ++i) {
-            *reinterpret_cast<Data*>(&data[sizeof(Data) * i]) =
-                    *reinterpret_cast<Data*>(places[i] + offset);
-        }
+        StateColumn::write(*dst, 0, num_rows, serialized_size(), [&](auto& slot, size_t i) {
+            this->data(places[i] + offset).serialize_to_slot(slot);
+        });
     }
 
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
@@ -287,47 +321,36 @@ public:
                                                          MutableColumnPtr& dst, size_t num_rows,
                                                          const UInt8* null_map) const {
         auto* src_data = assert_cast<const ColVecType&>(*columns[0]).get_data().data();
-        auto& dst_col = assert_cast<ColumnFixedLengthObject&>(*dst);
-        dst_col.set_item_size(sizeof(Data));
-        dst_col.resize(num_rows);
-        auto* data = dst_col.get_data().data();
-        for (size_t i = 0; i != num_rows; ++i) {
-            auto& state = *reinterpret_cast<Data*>(&data[sizeof(Data) * i]);
+        StateColumn::write(*dst, 0, num_rows, serialized_size(), [&](auto& slot, size_t i) {
             if constexpr (has_null_map) {
                 if (null_map[i]) {
-                    // Clear both fields when reusing output. NULL with a hidden value
-                    // of 7 contributes (sum=0, count=0), not a sample with value zero.
-                    state.sum = {};
-                    state.count = 0;
-                    continue;
+                    // A NULL row with a hidden value of 7 contributes (sum=0, count=0).
+                    Data::write_serialized_slot(slot, {}, 0);
+                    return;
                 }
             }
-            // Without a map, every row contributes one value and needs no NULL check.
-            state.sum = typename Data::ResultType(src_data[i]);
-            state.count = 1;
-        }
+            Data::write_serialized_slot(slot, typename Data::ResultType(src_data[i]), 1);
+        });
     }
 
     void deserialize_from_column_row(AggregateDataPtr __restrict place, const IColumn& column,
                                      size_t row, Arena&) const override {
         DCHECK_LT(row, column.size());
-        const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
-        const auto* data = reinterpret_cast<const Data*>(col.get_data().data());
-        this->data(place) = data[row];
+        StateColumn::read(column, [&](auto load) { this->data(place) = load(row); });
     }
 
     NO_SANITIZE_UNDEFINED void deserialize_and_merge_from_column_range(
             AggregateDataPtr __restrict place, const IColumn& column, size_t begin, size_t end,
             Arena&) const override {
-        ALLOW_FP_REASSOCIATION
-        DCHECK(end <= column.size() && begin <= end)
-                << ", begin:" << begin << ", end:" << end << ", column.size():" << column.size();
-        auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
-        auto* data = reinterpret_cast<const Data*>(col.get_data().data());
-        for (size_t i = begin; i <= end; ++i) {
-            this->data(place).sum += data[i].sum;
-            this->data(place).count += data[i].count;
-        }
+        DCHECK(begin <= end && end < column.size());
+        StateColumn::read(column, [&](auto load) NO_SANITIZE_UNDEFINED {
+            ALLOW_FP_REASSOCIATION
+            for (size_t i = begin; i <= end; ++i) {
+                const auto& state = load(i);
+                this->data(place).sum += state.sum;
+                this->data(place).count += state.count;
+            }
+        });
     }
 
     bool needs_deserialize_and_merge_scratch() const override { return false; }
@@ -335,9 +358,7 @@ public:
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
-        const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
-        const auto* data = col.get_data().data();
-        this->merge_vec(places, offset, AggregateDataPtr(data), arena, num_rows);
+        StateColumn::template merge_vec<false>(*this, places, offset, *column, arena, num_rows);
     }
 
     template <bool selected, typename MarkValid>
@@ -345,31 +366,24 @@ public:
                                                  const IColumn& column, const UInt8* null_map,
                                                  Arena& arena, size_t rows,
                                                  const MarkValid& mark_valid) const {
-        const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
-        this->template merge_vec_with_null_map<selected>(
-                places, offset, reinterpret_cast<ConstAggregateDataPtr>(col.get_data().data()),
-                null_map, arena, rows, mark_valid);
+        StateColumn::template merge_vec<selected>(*this, places, offset, column, arena, rows,
+                                                  null_map, mark_valid);
     }
 
     void deserialize_and_merge_vec_selected(const AggregateDataPtr* places, size_t offset,
                                             AggregateDataPtr rhs, const IColumn* column,
                                             Arena& arena, const size_t num_rows) const override {
-        const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
-        const auto* data = col.get_data().data();
-        this->merge_vec_selected(places, offset, AggregateDataPtr(data), arena, num_rows);
+        StateColumn::template merge_vec<true>(*this, places, offset, *column, arena, num_rows);
     }
 
     void serialize_without_key_to_column(ConstAggregateDataPtr __restrict place,
                                          IColumn& to) const override {
-        auto& col = assert_cast<ColumnFixedLengthObject&>(to);
-        col.set_item_size(sizeof(Data));
-        size_t old_size = col.size();
-        col.resize(old_size + 1);
-        *(reinterpret_cast<Data*>(col.get_data().data()) + old_size) = this->data(place);
+        StateColumn::write(to, to.size(), 1, serialized_size(),
+                           [&](auto& slot, size_t) { this->data(place).serialize_to_slot(slot); });
     }
 
     MutableColumnPtr create_serialize_column() const override {
-        return ColumnFixedLengthObject::create(sizeof(Data));
+        return ColumnFixedLengthObject::create(serialized_size());
     }
 
     DataTypePtr get_serialized_type() const override {

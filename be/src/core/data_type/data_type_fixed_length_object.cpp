@@ -27,6 +27,7 @@
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/pod_array.h"
 #include "core/types.h"
 
 namespace doris {
@@ -56,9 +57,18 @@ char* DataTypeFixedLengthObject::serialize(const IColumn& column, char* buf,
             return buf + mem_size;
         } else {
             // Throw exception if mem_size is large than UINT32_MAX
-            auto encode_size = streamvbyte_encode(reinterpret_cast<const uint32_t*>(origin_data),
-                                                  cast_set<UInt32>(upper_int32(mem_size)),
-                                                  (uint8_t*)(buf + sizeof(size_t)));
+            const auto words = cast_set<UInt32>(upper_int32(mem_size));
+            const auto* input = reinterpret_cast<const UInt32*>(origin_data);
+            // StreamVByte reads whole words. For 17 packed LARGEINT rows, bytes 289..291
+            // are outside the column and can contain stale data after a resize.
+            PaddedPODArray<UInt32> padded;
+            if (mem_size % sizeof(UInt32) != 0) {
+                padded.resize(words);
+                padded.back() = 0;
+                memcpy(padded.data(), origin_data, mem_size);
+                input = padded.data();
+            }
+            auto encode_size = streamvbyte_encode(input, words, (uint8_t*)(buf + sizeof(size_t)));
             unaligned_store<size_t>(buf, encode_size);
             buf += sizeof(size_t);
             return buf + encode_size;
