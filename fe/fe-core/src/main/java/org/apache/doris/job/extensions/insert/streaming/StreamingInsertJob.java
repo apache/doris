@@ -207,7 +207,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     @SerializedName("bbe")
     private volatile long boundBackendId;
 
-    // previous task ended abnormally (or FE restarted), next dispatch must rebuild the cdc reader
+    // Rebuild the CDC reader after failures, FE restart or changes to reader settings.
     @Getter
     @Setter
     private transient volatile boolean needRebuildReader = true;
@@ -620,6 +620,12 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
             // update source properties
             if (mergedSourceProperties != null) {
+                Map<String, String> changes = alterJobCommand.getSourceProperties();
+                if (changes.containsKey(DataSourceConfigKeys.EVENT_PARSER_THREADS)
+                        || changes.containsKey(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY)
+                        || changes.containsKey(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES)) {
+                    needRebuildReader = true;
+                }
                 this.sourceProperties = mergedSourceProperties;
                 this.convertedSourceProperties = newConvertedSourceProperties;
                 logParts.add("source properties: " + maskedForLog(alterJobCommand.getSourceProperties()));

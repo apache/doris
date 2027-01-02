@@ -216,6 +216,16 @@ final class CdcClientWriteHarness implements AutoCloseable {
         return this;
     }
 
+    CdcClientWriteHarness withBinlogOptions(
+            int eventParserThreads, int queueCapacity, boolean parseOnlyIncludedTables) {
+        config.put(DataSourceConfigKeys.EVENT_PARSER_THREADS, Integer.toString(eventParserThreads));
+        config.put(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, Integer.toString(queueCapacity));
+        config.put(
+                DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES,
+                Boolean.toString(parseOnlyIncludedTables));
+        return this;
+    }
+
     private JobBaseConfig baseConfig() {
         return new JobBaseConfig(jobId, dataSource, config, null);
     }
@@ -446,7 +456,7 @@ final class CdcClientWriteHarness implements AutoCloseable {
         return MAPPER.readValue(offsetStr, new TypeReference<List<Map<String, String>>>() {});
     }
 
-    private WriteRecordRequest buildRequest(Map<String, Object> meta) {
+    WriteRecordRequest buildRequest(Map<String, Object> meta) {
         WriteRecordRequest req = new WriteRecordRequest();
         req.setJobId(jobId);
         req.setDataSource(dataSource);
@@ -496,11 +506,16 @@ final class CdcClientWriteHarness implements AutoCloseable {
 
     @Override
     public void close() {
-        SourceReader reader = Env.getCurrentEnv().getReaderIfPresent(jobId);
-        if (reader != null) {
-            reader.close(baseConfig());
+        Env env = Env.getCurrentEnv();
+        try {
+            SourceReader reader = env.getReaderIfPresent(jobId);
+            if (reader != null) {
+                reader.close(baseConfig());
+            }
+        } finally {
+            env.close(jobId);
+            coordinator.closeJobStreamLoad(jobId);
         }
-        Env.getCurrentEnv().close(jobId);
     }
 
     private static Map<String, Object> toMap(SnapshotSplit split) {

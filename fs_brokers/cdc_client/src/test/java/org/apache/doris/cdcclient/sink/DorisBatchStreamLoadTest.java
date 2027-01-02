@@ -17,7 +17,11 @@
 
 package org.apache.doris.cdcclient.sink;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,17 +29,21 @@ import org.apache.doris.cdcclient.common.Env;
 import org.apache.doris.cdcclient.exception.StreamLoadException;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -140,6 +148,32 @@ class DorisBatchStreamLoadTest {
         } finally {
             env.setBackendHttpPort(previousPort);
             server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void onlyShutdownMayInterruptIdleLoaderWithoutFailure(boolean shutdown) throws Exception {
+        String jobId = "interrupt-" + shutdown;
+        DorisBatchStreamLoad loader = new DorisBatchStreamLoad(jobId, "test_db");
+        try {
+            Thread worker = Thread.getAllStackTraces().keySet().stream()
+                    .filter(t -> t.getName().endsWith("-stream-load-executor-" + jobId + "-1"))
+                    .findFirst().orElseThrow();
+            await().atMost(Duration.ofSeconds(5)).until(() -> worker.getState() == Thread.State.TIMED_WAITING);
+            AtomicReference<?> failure = (AtomicReference<?>) FieldUtils.readField(loader, "exception", true);
+            if (shutdown) {
+                loader.close();
+                worker.join(5000);
+                assertFalse(worker.isAlive());
+                assertNull(failure.get());
+            } else {
+                worker.interrupt();
+                await().atMost(Duration.ofSeconds(5)).untilAsserted(
+                        () -> assertInstanceOf(InterruptedException.class, failure.get()));
+            }
+        } finally {
+            loader.close();
         }
     }
 

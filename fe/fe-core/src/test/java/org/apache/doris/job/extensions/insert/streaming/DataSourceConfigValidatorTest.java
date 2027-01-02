@@ -32,6 +32,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class DataSourceConfigValidatorTest {
@@ -57,6 +58,42 @@ public class DataSourceConfigValidatorTest {
                                 Map.of(DataSourceConfigKeys.SCHEMA_CHANGE_BEHAVIOR, value), source.name()));
                 Assertions.assertTrue(exception.getMessage().contains(DataSourceConfigKeys.SCHEMA_CHANGE_BEHAVIOR));
             }
+        }
+    }
+
+    @Test
+    public void testMySqlBinlogOptions() {
+        Map<String, String> input = Map.of(DataSourceConfigKeys.EVENT_PARSER_THREADS, "4",
+                DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "TRUE");
+        DataSourceConfigValidator.validateSource(input, "mysql");
+        for (String source : List.of("postgres", "oceanbase")) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> DataSourceConfigValidator.validateSource(input, source));
+        }
+        DataSourceConfigValidator.validateSource(Map.of(DataSourceConfigKeys.EVENT_PARSER_THREADS, "64"), "mysql");
+        for (String value : List.of("-1", "0", "65", "x", "2147483648")) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> DataSourceConfigValidator.validateSource(
+                    Map.of(DataSourceConfigKeys.EVENT_PARSER_THREADS, value), "mysql"));
+        }
+        Assertions.assertThrows(IllegalArgumentException.class, () -> DataSourceConfigValidator.validateSource(
+                Map.of(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "yes"), "mysql"));
+    }
+
+    @Test
+    public void testEventParserQueueCapacity() {
+        String key = DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY;
+        for (String value : List.of("1", "256", "65536")) {
+            DataSourceConfigValidator.validateSource(Map.of(key, value), "mysql");
+        }
+        for (String value : List.of("-1", "0", "65537", "2147483648", "x", "")) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> DataSourceConfigValidator.validateSource(Map.of(key, value), "mysql"));
+            Assertions.assertTrue(error.getMessage().contains(key));
+            Assertions.assertTrue(error.getMessage().contains("1 to 65536"));
+        }
+        for (String source : List.of("postgres", "oceanbase")) {
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> DataSourceConfigValidator.validateSource(Map.of(key, "32"), source));
         }
     }
 

@@ -99,6 +99,26 @@ public class StreamingInsertJobOffsetPersistenceTest {
     }
 
     @Test
+    public void testAlterMySqlBinlogSettingsRebuildsReader() throws Exception {
+        TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1017L);
+        job.setJobStatus(JobStatus.PAUSED);
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.MYSQL);
+        Deencapsulation.setField(job, "sourceProperties", Map.of(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:mysql://127.0.0.1:3306/source_db", DataSourceConfigKeys.INCLUDE_TABLES, "retained"));
+        try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
+            utilities.when(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.anyMap()))
+                    .thenAnswer(invocation -> new HashMap<>(invocation.<Map<String, String>>getArgument(1)));
+            for (Map<String, String> change : List.of(Map.of(DataSourceConfigKeys.EVENT_PARSER_THREADS, "4"),
+                    Map.of(DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY, "32"),
+                    Map.of(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, "true"))) {
+                job.setNeedRebuildReader(false);
+                job.alterJob(new AlterJobCommand("test_job", Map.of(), null, "mysql", null, change, Map.of()));
+                Assertions.assertTrue(job.isNeedRebuildReader());
+            }
+        }
+    }
+
+    @Test
     public void testAlterTablesAndPropertiesUsesMergedConfiguration() throws Exception {
         SourceOffsetProvider provider = Mockito.mock(SourceOffsetProvider.class);
         Mockito.when(provider.getPersistInfo()).thenReturn("updated-state");

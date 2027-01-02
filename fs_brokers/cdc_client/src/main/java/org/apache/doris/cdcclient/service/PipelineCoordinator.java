@@ -24,6 +24,7 @@ import org.apache.doris.cdcclient.exception.StreamException;
 import org.apache.doris.cdcclient.model.response.RecordWithMeta;
 import org.apache.doris.cdcclient.sink.DorisBatchStreamLoad;
 import org.apache.doris.cdcclient.source.deserialize.DeserializeResult;
+import org.apache.doris.cdcclient.source.reader.AbstractCdcSourceReader.ReaderReleasedException;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
 import org.apache.doris.cdcclient.source.reader.SplitReadResult;
 import org.apache.doris.cdcclient.utils.ConfigUtil;
@@ -539,6 +540,13 @@ public class PipelineCoordinator {
             // 1. submit split async
             readResult = sourceReader.prepareAndSubmitSplit(writeRecordRequest);
             batchStreamLoad = getOrCreateBatchStreamLoad(writeRecordRequest);
+            if (batchStreamLoad == null) {
+                LOG.info(
+                        "Skip write for job {} task {}: reader released or taken over before Stream Load",
+                        writeRecordRequest.getJobId(),
+                        writeRecordRequest.getTaskId());
+                return;
+            }
 
             isSnapshotSplit = sourceReader.isSnapshotSplit(readResult.getSplit());
             long startTime = System.currentTimeMillis();
@@ -703,6 +711,12 @@ public class PipelineCoordinator {
                     writeRecordRequest.getJobId(),
                     writeRecordRequest.getTaskId());
 
+        } catch (ReaderReleasedException e) {
+            // PAUSE detaches the reader before release, even if polling has already started.
+            if (Env.getCurrentEnv()
+                    .isOwner(writeRecordRequest.getJobId(), writeRecordRequest.getTaskId())) {
+                throw e;
+            }
         } finally {
             stillOwner =
                     Env.getCurrentEnv()
@@ -718,6 +732,7 @@ public class PipelineCoordinator {
             }
         }
         if (!stillOwner) {
+            taskProgressMap.remove(writeRecordRequest.getTaskId());
             LOG.info(
                     "Skip commit for job {} task {}: reader released or taken over",
                     writeRecordRequest.getJobId(),
@@ -869,6 +884,11 @@ public class PipelineCoordinator {
 
     private synchronized DorisBatchStreamLoad getOrCreateBatchStreamLoad(
             WriteRecordRequest writeRecordRequest) {
+        // A paused task must not reset a successor's loader after submitting its split.
+        if (!Env.getCurrentEnv()
+                .isOwner(writeRecordRequest.getJobId(), writeRecordRequest.getTaskId())) {
+            return null;
+        }
         DorisBatchStreamLoad batchStreamLoad =
                 batchStreamLoadMap.computeIfAbsent(
                         writeRecordRequest.getJobId(),

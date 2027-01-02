@@ -6,6 +6,12 @@
 
 package io.debezium.connector.mysql;
 
+import org.apache.doris.cdcclient.source.reader.mysql.debezium.FilteringRowsDeserializer;
+import org.apache.doris.cdcclient.source.reader.mysql.debezium.MySqlConvertedRowEmitter;
+import org.apache.doris.cdcclient.source.reader.mysql.debezium.MySqlParallelEventProcessor.EventWrapper;
+import org.apache.doris.cdcclient.source.reader.mysql.debezium.MySqlParallelEventProcessor;
+import org.apache.doris.job.cdc.DataSourceConfigKeys;
+
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.BinaryLogClient.LifecycleListener;
 import com.github.shyiko.mysql.binlog.event.DeleteRowsEventData;
@@ -44,6 +50,7 @@ import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.TableId;
+import io.debezium.relational.TableSchema;
 import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
@@ -61,6 +68,7 @@ import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
@@ -87,17 +95,21 @@ import static io.debezium.util.Strings.isNullOrEmpty;
 /**
  * Copied from FlinkCDC project(3.6.0).
  *
- * <p>Line 1207: log binlog reader connection attempts at DEBUG level.
+ * <p>Line 1349: log binlog reader connection attempts at DEBUG level.
  *
- * <p>Lines 246 and 435: read the OceanBase heartbeat flag and exclude heartbeat events
+ * <p>Lines 263 and 507: read the OceanBase heartbeat flag and exclude heartbeat events
  * from restart event counting.
  *
- * <p>Lines 254-258: use the Debezium progress heartbeat for the MySQL protocol
+ * <p>Lines 270-275: use the Debezium progress heartbeat for the MySQL protocol
  * heartbeat, capped by the keepalive-safe interval.
  *
- * <p>Lines 327-330: read the reader's internal PolarDB flag and register a
+ * <p>Lines 363-366: read the reader's internal PolarDB flag and register a
  * connection-scoped TABLE_MAP decoder for tag-12 VECTOR metadata; the default retains MySQL's
  * metadata format.
+ *
+ * <p>Lines 281-415 and 1071: share TABLE_MAP metadata and optionally skip excluded row payloads.
+ * Lines 1031-1049 and 1252-1277: publish worker results through the original ordered handlers.
+ * Lines 1427-1429: delegate queue diagnostics to the parallel processor.
  */
 public class MySqlStreamingChangeEventSource
         implements StreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
@@ -121,6 +133,12 @@ public class MySqlStreamingChangeEventSource
     private final EventProcessingFailureHandlingMode inconsistentSchemaHandlingMode;
     private final boolean excludeHeartbeatFromEventCount;
 
+    private final int eventParserThreads;
+    private final int eventParserQueueCapacity;
+    private final FilteringRowsDeserializer rowFilter;
+    // Only the publisher accesses this field while invoking the original event handlers.
+    private EventWrapper currentEventWrapper;
+
     private int startingRowNumber = 0;
     private long initialEventsToSkip = 0L;
     private boolean skipEvent = false;
@@ -137,7 +155,7 @@ public class MySqlStreamingChangeEventSource
     private final EventDispatcher<MySqlPartition, TableId> eventDispatcher;
     private final ErrorHandler errorHandler;
 
-    @SingleThreadAccess("binlog client thread")
+    @SingleThreadAccess("binlog client thread or ordered publisher")
     private Instant eventTimestamp;
 
     /** Describe binlog position. */
@@ -262,9 +280,30 @@ public class MySqlStreamingChangeEventSource
         gtidDmlSourceFilter =
                 filterDmlEventsByGtidSource ? connectorConfig.gtidSourceFilter() : null;
 
-        // Set up the event deserializer with additional type(s) ...
+        // EventBuffer may rewind and replay a transaction on the reader thread.
+        int requestedThreads = configuration.getInteger(DataSourceConfigKeys.EVENT_PARSER_THREADS, 1);
+        int bufferSize = connectorConfig.bufferSizeForStreamingChangeEventSource();
+        eventParserThreads = bufferSize == 0 ? requestedThreads : 1;
+        eventParserQueueCapacity =
+                Integer.parseInt(
+                        configuration.getString(
+                                DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY,
+                                DataSourceConfigKeys.EVENT_PARSER_QUEUE_CAPACITY_DEFAULT));
+        if (requestedThreads > 1 && bufferSize > 0) {
+            LOGGER.warn(
+                    "Using serial binlog conversion for server_id={} because binlog.buffer.size={}"
+                            + " overrides event_parser_threads={}",
+                    client.getServerId(), bufferSize, requestedThreads);
+        }
+        boolean parseOnlyIncludedTables =
+                configuration.getBoolean(DataSourceConfigKeys.PARSE_ONLY_INCLUDED_TABLES, false);
+        rowFilter =
+                parseOnlyIncludedTables || isParallelConversionEnabled()
+                        ? new FilteringRowsDeserializer(
+                                connectorConfig.getTableFilters().dataCollectionFilter()::isIncluded)
+                        : null;
         final Map<Long, TableMapEventData> tableMapEventByTableId =
-                new HashMap<Long, TableMapEventData>();
+                rowFilter == null ? new HashMap<>() : rowFilter.tableMapEvents();
         EventDeserializer eventDeserializer =
                 new EventDeserializer() {
                     @Override
@@ -277,8 +316,12 @@ public class MySqlStreamingChangeEventSource
                             // number for our custom deserializers ...
                             if (event.getHeader().getEventType() == EventType.TABLE_MAP) {
                                 TableMapEventData tableMapEvent = event.getData();
-                                tableMapEventByTableId.put(
-                                        tableMapEvent.getTableId(), tableMapEvent);
+                                if (rowFilter == null) {
+                                    tableMapEventByTableId.put(
+                                            tableMapEvent.getTableId(), tableMapEvent);
+                                } else {
+                                    rowFilter.updateTableMapping(tableMapEvent);
+                                }
                             }
 
                             // DBZ-5126 Clean cache on rotate event to prevent it from growing
@@ -351,7 +394,43 @@ public class MySqlStreamingChangeEventSource
                 EventType.EXT_DELETE_ROWS,
                 new RowDeserializers.DeleteRowsDeserializer(tableMapEventByTableId)
                         .setMayContainExtraInformation(true));
+        if (parseOnlyIncludedTables) {
+            rowFilter.wrapRowDeserializers(eventDeserializer);
+        }
         client.setEventDeserializer(eventDeserializer);
+    }
+
+    boolean isParallelConversionEnabled() {
+        return eventParserThreads > 1;
+    }
+
+    private TableSchema getConversionSchema(EventData data) {
+        long tableNumber;
+        if (data instanceof WriteRowsEventData insert) {
+            tableNumber = insert.getTableId();
+        } else if (data instanceof UpdateRowsEventData update) {
+            tableNumber = update.getTableId();
+        } else if (data instanceof DeleteRowsEventData delete) {
+            tableNumber = delete.getTableId();
+        } else {
+            return null;
+        }
+
+        TableId table = rowFilter.includedTable(tableNumber);
+        // A DDL barrier can change the schema without changing the subscription.
+        return table == null ? null : taskContext.getSchema().schemaFor(table);
+    }
+
+    private void publishEvent(
+            MySqlPartition partition, MySqlOffsetContext offset, EventWrapper wrapper) {
+        currentEventWrapper = wrapper;
+        try {
+            // Preserve the split reader's event filter and the original offset handling.
+            handleEvent(partition, offset, wrapper.getEvent());
+            onEvent(offset, wrapper.getEvent());
+        } finally {
+            currentEventWrapper = null;
+        }
     }
 
     protected void onEvent(MySqlOffsetContext offsetContext, Event event) {
@@ -446,6 +525,9 @@ public class MySqlStreamingChangeEventSource
                 skipEvent = initialEventsToSkip > 0;
             }
         } catch (RuntimeException e) {
+            if (isParallelConversionEnabled()) {
+                throw e;
+            }
             // There was an error in the event handler, so propagate the failure to Kafka Connect
             // ...
             logStreamingSourceState();
@@ -458,6 +540,9 @@ public class MySqlStreamingChangeEventSource
             LOGGER.info(
                     "Error processing binlog event, and propagating to Kafka Connect so it stops this connector. Future binlog events read before connector is shutdown will be ignored.");
         } catch (InterruptedException e) {
+            if (isParallelConversionEnabled()) {
+                throw new DebeziumException("Interrupted publishing a binlog event", e);
+            }
             // Most likely because this reader was stopped and our thread was interrupted ...
             Thread.currentThread().interrupt();
             eventHandlers.clear();
@@ -704,6 +789,9 @@ public class MySqlStreamingChangeEventSource
                         });
             }
         } catch (InterruptedException e) {
+            if (isParallelConversionEnabled()) {
+                throw e;
+            }
             LOGGER.info("Processing interrupted");
         }
     }
@@ -832,10 +920,20 @@ public class MySqlStreamingChangeEventSource
                                             ((DeleteRowsEventData) eventData).getTableId());
                 }
             }
-            LOGGER.trace("Filtered {} event for {}", event.getHeader().getEventType(), tableId);
-            metrics.onFilteredEvent(partition, "source = " + tableId, operation);
-            eventDispatcher.dispatchFilteredEvent(partition, offsetContext);
+            dispatchFilteredEvent(partition, offsetContext, event, tableId, operation);
         }
+    }
+
+    private void dispatchFilteredEvent(
+            MySqlPartition partition,
+            MySqlOffsetContext offsetContext,
+            Event event,
+            TableId tableId,
+            Operation operation)
+            throws InterruptedException {
+        LOGGER.trace("Filtered {} event for {}", event.getHeader().getEventType(), tableId);
+        metrics.onFilteredEvent(partition, "source = " + tableId, operation);
+        eventDispatcher.dispatchFilteredEvent(partition, offsetContext);
     }
 
     private void informAboutUnknownTableIfRequired(
@@ -869,10 +967,9 @@ public class MySqlStreamingChangeEventSource
                         eventDispatcher.dispatchDataChangeEvent(
                                 partition,
                                 tableId,
-                                new MySqlChangeRecordEmitter(
+                                rowEmitter(
                                         partition,
                                         offsetContext,
-                                        clock,
                                         Operation.CREATE,
                                         null,
                                         row)));
@@ -900,10 +997,9 @@ public class MySqlStreamingChangeEventSource
                         eventDispatcher.dispatchDataChangeEvent(
                                 partition,
                                 tableId,
-                                new MySqlChangeRecordEmitter(
+                                rowEmitter(
                                         partition,
                                         offsetContext,
-                                        clock,
                                         Operation.UPDATE,
                                         row.getKey(),
                                         row.getValue())));
@@ -931,13 +1027,33 @@ public class MySqlStreamingChangeEventSource
                         eventDispatcher.dispatchDataChangeEvent(
                                 partition,
                                 tableId,
-                                new MySqlChangeRecordEmitter(
+                                rowEmitter(
                                         partition,
                                         offsetContext,
-                                        clock,
                                         Operation.DELETE,
                                         row,
                                         null)));
+    }
+
+    private MySqlChangeRecordEmitter rowEmitter(
+            MySqlPartition partition,
+            MySqlOffsetContext offset,
+            Operation operation,
+            Serializable[] before,
+            Serializable[] after) {
+        if (currentEventWrapper == null || currentEventWrapper.getTableSchema() == null) {
+            return new MySqlChangeRecordEmitter(partition, offset, clock, operation, before, after);
+        }
+        // The original event index accounts for rows skipped when resuming mid-event.
+        int rowIndex = offset.getSource().getCurrentRowNumber();
+        return new MySqlConvertedRowEmitter(
+                partition,
+                offset,
+                clock,
+                operation,
+                before,
+                after,
+                currentEventWrapper.getConvertedRow(rowIndex));
     }
 
     private <T extends EventData, U> void handleChange(
@@ -959,12 +1075,25 @@ public class MySqlStreamingChangeEventSource
             LOGGER.debug("Skipping DML event because this GTID source is filtered: {}", event);
             return;
         }
+        if (event.getData() instanceof FilteringRowsDeserializer.FilteredRowsEventData filtered) {
+            dispatchFilteredEvent(partition, offsetContext, event, filtered.table(), operation);
+            // The restart row belongs to this event only, even when its rows were filtered.
+            startingRowNumber = 0;
+            return;
+        }
         final T data = unwrapData(event);
         final TableId tableId = tableIdProvider.getTableId(data);
         final List<U> rows = rowsProvider.getRows(data);
         String changeType = operation.name();
 
-        if (tableId != null && taskContext.getSchema().schemaFor(tableId) != null) {
+        TableSchema schema = tableId == null ? null : taskContext.getSchema().schemaFor(tableId);
+        TableSchema conversionSchema =
+                currentEventWrapper == null ? null : currentEventWrapper.getTableSchema();
+        if (conversionSchema != null && conversionSchema != schema) {
+            throw new DebeziumException(
+                    "Table mapping changed during conversion of " + conversionSchema.id());
+        }
+        if (schema != null) {
             int count = 0;
             int numRows = rows.size();
             if (startingRowNumber < numRows) {
@@ -1126,7 +1255,18 @@ public class MySqlStreamingChangeEventSource
         }
 
         BinaryLogClient.EventListener listener;
-        if (connectorConfig.bufferSizeForStreamingChangeEventSource() == 0) {
+        MySqlParallelEventProcessor processor = null;
+        if (isParallelConversionEnabled()) {
+            // Only the ordered publisher advances the streaming offset context.
+            processor =
+                    new MySqlParallelEventProcessor(
+                            eventParserThreads,
+                            eventParserQueueCapacity,
+                            this::getConversionSchema,
+                            wrapper -> publishEvent(partition, effectiveOffsetContext, wrapper),
+                            this::handleParallelFailure);
+            listener = processor::submitEvent;
+        } else if (connectorConfig.bufferSizeForStreamingChangeEventSource() == 0) {
             listener = (event) -> handleEvent(partition, effectiveOffsetContext, event);
         } else {
             EventBuffer buffer =
@@ -1138,8 +1278,10 @@ public class MySqlStreamingChangeEventSource
         }
         client.registerEventListener(listener);
 
-        client.registerLifecycleListener(new ReaderThreadLifecycleListener(effectiveOffsetContext));
-        client.registerEventListener((event) -> onEvent(effectiveOffsetContext, event));
+        client.registerLifecycleListener(new ReaderThreadLifecycleListener());
+        if (processor == null) {
+            client.registerEventListener((event) -> onEvent(effectiveOffsetContext, event));
+        }
         if (LOGGER.isDebugEnabled()) {
             client.registerEventListener((event) -> logEvent(effectiveOffsetContext, event));
         }
@@ -1201,6 +1343,12 @@ public class MySqlStreamingChangeEventSource
         try {
             // Start the log reader, which starts background threads ...
             if (context.isRunning()) {
+                if (processor != null) {
+                    processor.start();
+                    LOGGER.info(
+                            "Started MySQL binlog conversion for server_id={} with {} workers",
+                            client.getServerId(), eventParserThreads);
+                }
                 long timeout = connectorConfig.getConnectionTimeout().toMillis();
                 long started = clock.currentTimeInMillis();
                 try {
@@ -1274,10 +1422,16 @@ public class MySqlStreamingChangeEventSource
                             e);
                 }
             }
-            while (context.isRunning()) {
+            while (context.isRunning() && (processor == null || !processor.isStopped())) {
                 Thread.sleep(100);
+                if (processor != null) {
+                    processor.sampleAndLogQueues(client.getServerId(), clock);
+                }
             }
         } finally {
+            if (processor != null) {
+                processor.close();
+            }
             try {
                 client.disconnect();
             } catch (Exception e) {
@@ -1367,6 +1521,15 @@ public class MySqlStreamingChangeEventSource
         }
 
         return null;
+    }
+
+    private void handleParallelFailure(Throwable failure) {
+        logStreamingSourceState();
+        errorHandler.setProducerThrowable(
+                new DebeziumException(
+                        "Error processing a parallel MySQL binlog event for server_id="
+                                + client.getServerId(),
+                        failure));
     }
 
     private void logStreamingSourceState() {
@@ -1526,12 +1689,6 @@ public class MySqlStreamingChangeEventSource
 
     /** LifecycleListener for Reader Thread. */
     protected final class ReaderThreadLifecycleListener implements LifecycleListener {
-        private final MySqlOffsetContext offsetContext;
-
-        ReaderThreadLifecycleListener(MySqlOffsetContext offsetContext) {
-            this.offsetContext = offsetContext;
-        }
-
         @Override
         public void onDisconnect(BinaryLogClient client) {
             if (LOGGER.isInfoEnabled()) {
@@ -1556,15 +1713,27 @@ public class MySqlStreamingChangeEventSource
 
         @Override
         public void onConnect(BinaryLogClient client) {
+            // Rebuild table-number mappings from TABLE_MAP events on the new connection.
+            if (rowFilter != null) {
+                rowFilter.clear();
+            }
             // Set up the MDC logging context for this thread ...
             taskContext.configureLoggingContext("binlog");
 
-            // The event row number will be used when processing the first event ...
-            LOGGER.info(
-                    "Connected to MySQL binlog at {}:{}, starting at {}",
-                    connectorConfig.hostname(),
-                    connectorConfig.port(),
-                    offsetContext);
+            // Keep the client position in cdc-client.log without reading the publisher's offset.
+            if (LOGGER.isInfoEnabled()) {
+                // GTID auto-positioning may not have a filename until the first ROTATE.
+                String filename = client.getBinlogFilename();
+                LOGGER.info(
+                        "Connected to MySQL binlog at {}:{}, server_id={}, client_binlog_file={},"
+                                + " client_binlog_position={}, client_gtid_set={}",
+                        connectorConfig.hostname(),
+                        connectorConfig.port(),
+                        client.getServerId(),
+                        isNullOrEmpty(filename) ? "unknown" : filename,
+                        client.getBinlogPosition(),
+                        client.getGtidSet());
+            }
         }
 
         @Override
