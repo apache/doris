@@ -29,6 +29,7 @@
 #include "benchmark_bit_pack.hpp"
 #include "benchmark_column_array_view.hpp"
 #include "benchmark_column_array_view_distance.hpp"
+#include "benchmark_column_executor.hpp"
 #include "benchmark_fastunion.hpp"
 #include "benchmark_file_cache_evict_scan.hpp"
 #include "benchmark_fmod.hpp"
