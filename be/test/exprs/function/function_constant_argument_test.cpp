@@ -125,6 +125,38 @@ protected:
     }
 };
 
+TEST_F(FunctionConstantArgumentTest, xpath_string_empty_paths_with_constant_xml) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto return_type = make_nullable(string_type);
+    const auto make_block = [&](const std::string& xml, const std::vector<std::string>& paths) {
+        Block block;
+        block.insert({ColumnConst::create(strings({xml}), paths.size()), string_type, "xml"});
+        block.insert({strings(paths), string_type, "path"});
+        return block;
+    };
+
+    auto empty = make_block("bad", {"", ""});
+    auto status = execute("xpath_string", empty, return_type, {nullptr, nullptr});
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    const auto& result = *empty.get_by_position(2).column;
+    ASSERT_EQ(result.size(), 2);
+    EXPECT_TRUE(result.is_null_at(0));
+    EXPECT_TRUE(result.is_null_at(1));
+
+    auto invalid = make_block("bad", {"", "/a"});
+    status = execute("xpath_string", invalid, return_type, {nullptr, nullptr});
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+
+    auto valid = make_block("<a>ok</a>", {"", "/a", "/a/text()"});
+    status = execute("xpath_string", valid, return_type, {nullptr, nullptr});
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    const auto& values = *valid.get_by_position(2).column;
+    ASSERT_EQ(values.size(), 3);
+    EXPECT_TRUE(values.is_null_at(0));
+    EXPECT_EQ(return_type->to_string(values, 1), "ok");
+    EXPECT_EQ(return_type->to_string(values, 2), "ok");
+}
+
 TEST_F(FunctionConstantArgumentTest, regexp_replace_options) {
     auto string_type = std::make_shared<DataTypeString>();
     auto return_type = make_nullable(string_type);
