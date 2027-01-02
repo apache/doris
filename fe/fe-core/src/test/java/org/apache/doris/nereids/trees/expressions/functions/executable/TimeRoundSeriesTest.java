@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions.functions.executable;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.TimeStampTzType;
@@ -27,6 +28,22 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class TimeRoundSeriesTest {
+    @Test
+    void testQuarterWithShiftedOrigin() {
+        DateV2Literal february = new DateV2Literal("2024-02-01");
+        DateV2Literal april = new DateV2Literal("2024-04-01");
+        Assertions.assertEquals(february, TimeRoundSeries.quarterFloor(april, february));
+        Assertions.assertEquals(new DateV2Literal("2024-05-01"), TimeRoundSeries.quarterCeil(april, february));
+
+        // The input can also precede the origin, including across a year boundary.
+        DateV2Literal earlier = new DateV2Literal("2023-02-01");
+        IntegerLiteral period = new IntegerLiteral(2);
+        Assertions.assertEquals(new DateV2Literal("2022-10-01"),
+                TimeRoundSeries.quarterFloor(earlier, period, april));
+        Assertions.assertEquals(new DateV2Literal("2023-04-01"),
+                TimeRoundSeries.quarterCeil(earlier, period, april));
+    }
+
     @Test
     void testTimestampTzCeilKeepsItsInstantBoundInOverlap() {
         ConnectContext context = new ConnectContext();

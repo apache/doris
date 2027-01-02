@@ -99,8 +99,10 @@ public class TimeRoundSeries {
                 break;
             }
             case QUARTER: {
-                diff = (dt.getYear() - start.getYear()) * 4 + (dt.getMonth() - start.getMonth()) / 3;
-                // For QUARTER, use same logic as MONTH to preserve month+day+time info for proper comparison
+                // Count calendar quarters before comparing positions within them. February and April
+                // are only two months apart, but they belong to different quarters.
+                diff = (dt.getYear() - start.getYear()) * 4
+                        + (dt.getMonth() - 1) / 3 - (start.getMonth() - 1) / 3;
                 trivialPart = (((dt.getMonth() - 1) % 3) * 100000000L + (dt.getValue() % 100000000L))
                         - (((start.getMonth() - 1) % 3) * 100000000L + (start.getValue() % 100000000L));
                 break;
