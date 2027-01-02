@@ -46,6 +46,8 @@ public class DropInfo implements Writable {
     private String indexName; // not used in equals and hashCode
     @SerializedName(value = "isView")
     private boolean isView = false;
+    @SerializedName(value = "isAsyncMv")
+    private boolean isAsyncMv = false;
     @SerializedName(value = "forceDrop")
     private boolean forceDrop = false;
     @SerializedName(value = "recycleTime")
@@ -113,6 +115,14 @@ public class DropInfo implements Writable {
         return this.isView;
     }
 
+    public boolean isAsyncMv() {
+        return this.isAsyncMv;
+    }
+
+    public void setAsyncMv(boolean isAsyncMv) {
+        this.isAsyncMv = isAsyncMv;
+    }
+
     public boolean isForceDrop() {
         return this.forceDrop;
     }
@@ -142,7 +152,8 @@ public class DropInfo implements Writable {
         DropInfo info = (DropInfo) obj;
 
         return (dbId == info.dbId) && (tableId == info.tableId) && (indexId == info.indexId)
-                && (isView == info.isView) && (forceDrop == info.forceDrop) && (recycleTime == info.recycleTime);
+                && (isView == info.isView) && (isAsyncMv == info.isAsyncMv)
+                && (forceDrop == info.forceDrop) && (recycleTime == info.recycleTime);
     }
 
     public String toJson() {
