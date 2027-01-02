@@ -23,6 +23,8 @@
 
 namespace doris::io {
 
+int inode_used_percentage(unsigned long long inode_total, unsigned long long inode_free);
+
 // How full the filesystem holding `path` is: (space used %, inodes used %), both rounded up as
 // df(1) rounds them. Returns statfs()'s result and fills `percent` only when that is 0.
 // BlockFileCache::check_disk_resource_limit() and check_need_evict_cache_in_advance() decide
