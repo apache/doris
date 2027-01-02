@@ -34,11 +34,8 @@ suite("agg_state_finalize_roll_up", "nonConcurrent") {
         sql """
             insert into agg_finalize_rollup_input values
                 (1, 1, -4), (1, 1, 3), (1, 2, -2), (1, 2, 7),
-                (2, 1, 5)
+                (2, 1, 5), (2, 2, null), (3, 1, null)
         """
-        // TODO: Restore these all-NULL groups when MV AGG_STATE columns accept SQL NULL.
-        // COMBINE and UNION return NULL for both groups, so all four MV refreshes fail.
-        // sql "insert into agg_finalize_rollup_input values (2, 2, null), (3, 1, null)"
         // Make the finer-group MV cheaper than scanning the base table so the test executes its rollup.
         sql """
             insert into agg_finalize_rollup_input
@@ -49,7 +46,7 @@ suite("agg_state_finalize_roll_up", "nonConcurrent") {
         // cardinalities so CBO chooses the rollup independently of report timing.
         sql """
             alter table agg_finalize_rollup_input modify column k
-            set stats ('row_count'='500', 'ndv'='2')
+            set stats ('row_count'='700', 'ndv'='3')
         """
 
         String combinedQuery = """
@@ -87,7 +84,7 @@ suite("agg_state_finalize_roll_up", "nonConcurrent") {
         """)
         sql """
             alter table finalize_sum_mv modify column k
-            set stats ('row_count'='3', 'ndv'='2')
+            set stats ('row_count'='5', 'ndv'='3')
         """
         mv_rewrite_success(combinedQuery, "finalize_sum_mv")
         mv_rewrite_success(plainQuery, "finalize_sum_mv")
@@ -101,7 +98,7 @@ suite("agg_state_finalize_roll_up", "nonConcurrent") {
         """)
         sql """
             alter table finalize_union_mv modify column k
-            set stats ('row_count'='3', 'ndv'='2')
+            set stats ('row_count'='5', 'ndv'='3')
         """
         String mergeQuery = """
             select k, sum_merge(sum_state(v))

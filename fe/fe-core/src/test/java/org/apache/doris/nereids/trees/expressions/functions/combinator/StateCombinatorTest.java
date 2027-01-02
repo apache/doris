@@ -26,7 +26,10 @@ import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.PercentileReservoir;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.AggStateType;
@@ -131,6 +134,22 @@ class StateCombinatorTest {
                     .analyze("select cast(max_state(null) as agg_state<max(int " + nullable + ")>)")
                     .rewrite();
         }
+    }
+
+    @Test
+    void testStateCastNullabilityBeforeRewrite() {
+        DoubleLiteral value = new DoubleLiteral(7);
+        StateCombinator sum = StateCombinator.create(new Sum(value));
+        StateCombinator nullableSum = StateCombinator.create(new Sum(new Nullable(value)));
+        Cast widened = new Cast(sum, nullableSum.getDataType());
+        Assertions.assertTrue(widened.nullable());
+        Assertions.assertEquals(widened.nullable(), ConvertAggStateCast.convert(widened).child().nullable());
+        Assertions.assertTrue(new Cast(nullableSum, sum.getDataType()).nullable());
+        Assertions.assertFalse(new Cast(sum, sum.getDataType()).nullable());
+
+        StateCombinator count = StateCombinator.create(new Count(value));
+        StateCombinator nullableInputCount = StateCombinator.create(new Count(new Nullable(value)));
+        Assertions.assertFalse(new Cast(count, nullableInputCount.getDataType()).nullable());
     }
 
     @Test

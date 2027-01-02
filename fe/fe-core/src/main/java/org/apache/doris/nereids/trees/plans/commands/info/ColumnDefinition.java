@@ -541,6 +541,15 @@ public class ColumnDefinition {
                 if (!SessionVariable.enableAggState()) {
                     throw new AnalysisException("agg state not enable, need set enable_agg_state=true");
                 }
+                // A single stored value must survive an implicit UNION unchanged. For example,
+                // COUNT_UNION turns a SQL NULL into a zero state when merging RANDOM buckets.
+                if (keysType == KeysType.AGG_KEYS && type instanceof AggStateType
+                        && !((AggStateType) type).isResultNullable()) {
+                    if (nullableSpecified && isNullable) {
+                        throw new AnalysisException(type.toSql() + " requires NOT NULL for GENERIC column " + name);
+                    }
+                    isNullable = false;
+                }
             }
         } else if (aggType == null && isOlap && !isKey) {
             Preconditions.checkState(keysType != null, "keysType is null");

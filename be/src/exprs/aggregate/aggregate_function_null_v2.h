@@ -315,7 +315,14 @@ public:
         assert_cast<const Derived*>(this)->prepare_streaming_columns(
                 columns, num_rows, [&](const IColumn** nested_columns, const UInt8* null_map) {
                     record_streaming_null_inputs(null_map, num_rows);
-                    VectorBufferWriter writer(assert_cast<ColumnString&>(*dst));
+                    // STATE returns the same validity as one-row COMBINE. Keep writing the
+                    // historical flag and payload even for a SQL NULL, e.g. SUM_STATE(NULL).
+                    auto* nullable = check_and_get_column<ColumnNullable>(*dst);
+                    if (nullable) {
+                        nullable->get_null_map_data().assign(null_map, null_map + num_rows);
+                    }
+                    auto& values = nullable ? nullable->get_nested_column() : *dst;
+                    VectorBufferWriter writer(assert_cast<ColumnString&>(values));
                     AlignedAggregateData storage(this->size_of_data(), this->align_of_data());
                     auto* place = storage.data();
                     Arena row_arena;

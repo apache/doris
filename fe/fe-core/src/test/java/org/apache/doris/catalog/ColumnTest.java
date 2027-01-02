@@ -71,6 +71,18 @@ public class ColumnTest {
     }
 
     @Test
+    public void testAggStateColumnNullability() {
+        AggStateType type = new AggStateType("sum", true, List.of(Type.INT), List.of(false), Type.BIGINT);
+        for (boolean nullable : List.of(true, false)) {
+            Column column = new Column("s", type, false, AggregateType.GENERIC, nullable, null, "");
+            TColumn thrift = ColumnToThrift.toThrift(column);
+            Assertions.assertEquals(nullable, thrift.isIsAllowNull());
+            Assertions.assertFalse(thrift.getChildrenColumn().get(0).isIsAllowNull());
+            Assertions.assertTrue(thrift.isResultIsNullable());
+        }
+    }
+
+    @Test
     public void testSchemaChangeDefaultExpressionSerialization() throws Exception {
         Column column = new Column("ts", Type.TIMESTAMP_NS, false, null, true,
                 "CURRENT_TIMESTAMP(9)", "", true, null, 1,

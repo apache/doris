@@ -34,6 +34,7 @@
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/types.h"
 #include "io/fs/file_writer.h"
 #include "storage/index/bloom_filter/bloom_filter_index_writer.h"
@@ -312,7 +313,7 @@ Status ColumnWriter::create_agg_state_writer(const ColumnWriterOptions& opts,
                                              const TabletColumn* column,
                                              io::FileWriter* file_writer,
                                              std::unique_ptr<ColumnWriter>* writer) {
-    auto data_type = DataTypeFactory::instance().create_data_type(*column);
+    auto data_type = remove_nullable(DataTypeFactory::instance().create_data_type(*column));
     const auto* agg_state_type = assert_cast<const DataTypeAggState*>(data_type.get());
     auto type = agg_state_type->get_serialized_type()->get_primitive_type();
     // INVALID_TYPE has no storage conversion and is refused below with the other unsupported
@@ -417,7 +418,8 @@ ScalarColumnWriter::ScalarColumnWriter(const ColumnWriterOptions& opts, TabletCo
     // An AGG_STATE column stores what its aggregate function serialises to: strings as VARCHAR,
     // bitmaps as BITMAP and fixed-length objects through AGG_STATE's own layout.
     if (_storage_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
-        const auto data_type = DataTypeFactory::instance().create_data_type(*get_column());
+        const auto data_type =
+                remove_nullable(DataTypeFactory::instance().create_data_type(*get_column()));
         const auto type = assert_cast<const DataTypeAggState*>(data_type.get())
                                   ->get_serialized_type()
                                   ->get_primitive_type();

@@ -46,8 +46,7 @@ suite("test_agg_state_union_nullable") {
                 from numbers("number"="3") where number * number = 5
             ) t group by k
         """)
-        // A SQL NULL state and SUM_STATE(NULL) have different representations.
-        // Both must be ignored, including when every value in a group is missing.
+        // Ignore NULL states from both IF and SUM_STATE, including groups with no values.
         "order_qt_grouped_${phase}"("""
             select ${hint} k, sum(v),
                    sum_union(sum_state(v)) is null, sum_finalize(sum_union(sum_state(v))),

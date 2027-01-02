@@ -468,7 +468,7 @@ Status ColumnReader::create_agg_state(const ColumnReaderOptions& opts, const Col
         return Status::OK();
     }
 
-    auto data_type = DataTypeFactory::instance().create_data_type(meta);
+    auto data_type = remove_nullable(DataTypeFactory::instance().create_data_type(meta));
     const auto* agg_state_type = assert_cast<const DataTypeAggState*>(data_type.get());
     agg_state_type->check_function_compatibility(opts.be_exec_version);
     auto type = agg_state_type->get_serialized_type()->get_primitive_type();

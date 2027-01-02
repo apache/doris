@@ -75,7 +75,7 @@ class MergeCombinatorTest {
     void testNullablePayload() {
         Sum sum = new Sum(new SlotReference("v", IntegerType.INSTANCE, true));
         StateCombinator state = StateCombinator.create(sum);
-        Assertions.assertFalse(state.nullable());
+        Assertions.assertTrue(state.nullable());
         Assertions.assertTrue(new MergeCombinator(ImmutableList.of(state), sum).nullable());
     }
 

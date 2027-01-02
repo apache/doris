@@ -41,11 +41,13 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exec/common/hex.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
+#include "exprs/aggregate/helpers.h"
 #include "storage/index/index_writer.h" // IndexColumnWriter::check_support_*_index
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
@@ -694,11 +696,17 @@ bool TabletColumn::is_row_store_column() const {
 
 AggregateFunctionPtr TabletColumn::get_aggregate_function_union(DataTypePtr type,
                                                                 int current_be_exec_version) const {
-    const auto* state_type = assert_cast<const DataTypeAggState*>(type.get());
+    const auto input = remove_nullable(type);
+    const auto* state_type = assert_cast<const DataTypeAggState*>(input.get());
     BeExecVersionManager::check_function_compatibility(
             current_be_exec_version, _be_exec_version,
             state_type->get_nested_function()->get_name());
-    return AggregateStateUnion::create(state_type->get_nested_function(), {type}, type);
+    // Older writers can store a present but empty SUM state. Skip only SQL NULLs
+    // so compaction preserves the original column's nullability for those rows.
+    const AggregateFunctionAttr attr {.column_names = {},
+                                      .be_exec_version = current_be_exec_version};
+    return creator_without_type::create_unary_arguments<AggregateStateUnion>(
+            {type}, type->is_nullable(), attr, state_type->get_nested_function(), input);
 }
 
 AggregateFunctionPtr TabletColumn::get_aggregate_function(std::string suffix,

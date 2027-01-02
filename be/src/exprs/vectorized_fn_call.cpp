@@ -204,17 +204,15 @@ Status VectorizedFnCall::prepare(RuntimeState* state, const RowDescriptor& desc,
         }
 
         if (match_suffix(_fn.name.function_name, AGG_STATE_SUFFIX)) {
-            if (_data_type->is_nullable()) {
-                return Status::InternalError("State function's return type must be not nullable");
-            }
-            if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
+            const auto state_type = remove_nullable(_data_type);
+            if (state_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
                         "State function's return type must be agg_state but get {}",
                         _data_type->get_family_name());
             }
             _function = FunctionAggState::create(
                     argument_types, _data_type,
-                    assert_cast<const DataTypeAggState*>(_data_type.get())->get_nested_function());
+                    assert_cast<const DataTypeAggState*>(state_type.get())->get_nested_function());
         } else if (match_suffix(_fn.name.function_name, AGG_FINALIZE_SUFFIX)) {
             RETURN_IF_ERROR(create_agg_state_finalize_function(
                     _fn.name.function_name, argument_types, _data_type, _function));
