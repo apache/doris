@@ -470,7 +470,12 @@ public abstract class Tablet {
         // 1. alive replicas are not enough
         int aliveBackendsNum = aliveBeIds.size();
         if (alive < replicationNum && replicas.size() >= aliveBackendsNum
-                && aliveBackendsNum >= replicationNum && replicationNum > 1) {
+                && aliveBackendsNum >= replicationNum && replicationNum > 1
+                // An offline replica does not occupy a live backend. For a paired tablet, deleting
+                // it first can block forever because deletion itself requires a complete new pair.
+                && (!hasChangelogTabletId() || aliveBeIds.stream().noneMatch(beId ->
+                        getReplicaByBackendId(beId) == null
+                                && systemInfoService.checkBackendScheduleAvailable(beId)))) {
             // there is no enough backend for us to create a new replica, so we have to delete an existing replica,
             // so there can be available backend for us to create a new replica.
             // And if there is only one replica, we will not handle it(maybe need human interference)
