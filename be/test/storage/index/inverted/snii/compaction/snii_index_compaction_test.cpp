@@ -24,15 +24,18 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "storage/index/inverted/query/exec/term_pattern.h"
 #include "storage/index/inverted/snii/compaction/posting_run_merger.h"
 #include "storage/index/inverted/snii/format/norms_pod.h"
 #include "storage/index/inverted/snii/io/file_writer.h"
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
+#include "storage/index/inverted/snii/reader/snii_index_source.h"
 #include "storage/index/inverted/snii/reader/snii_segment_reader.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/index/inverted/snii/snii_query_test_util.h"
@@ -53,6 +56,7 @@ using writer::SniiIndexInput;
 using writer::SniiStreamedIndexSession;
 using writer::TermPostings;
 using writer::MemoryReporter;
+namespace index_query = doris::index_query;
 namespace inverted_index = doris::segment_v2::inverted_index;
 
 constexpr uint64_t kIndexId = 41;
@@ -249,6 +253,27 @@ std::vector<MergedPostingCopy> merge_posting_oracle(
         return std::pair(lhs.destination, lhs.docid) < std::pair(rhs.destination, rhs.docid);
     });
     return output;
+}
+
+// The terms of `index` that hold `literal`, found by walking its dictionary. *blocks_visited is the
+// number of dictionary blocks the walk opened.
+std::vector<std::string> terms_containing(const reader::LogicalIndexReader& index,
+                                          std::string_view literal, uint64_t* blocks_visited) {
+    reader::SniiIndexSource source(index);
+    std::vector<std::string> terms;
+    const auto walk = [&](std::string_view text) {
+        index_query::TermPattern pattern;
+        assert_ok(index_query::TermPattern::create(index_query::TermPatternKind::kContains, text,
+                                                   &pattern));
+        assert_ok(source.expand_terms(pattern, /*max_expansions=*/0, &terms));
+    };
+    // The first walk of a source also opens a block to look for internal terms.
+    walk("zqzqz");
+    EXPECT_TRUE(terms.empty());
+    const uint64_t before = reader::prefix_walk_block_count();
+    walk(literal);
+    *blocks_visited = reader::prefix_walk_block_count() - before;
+    return terms;
 }
 
 std::vector<TermPostings> source_zero_terms() {
@@ -853,6 +878,158 @@ TEST(SniiIndexCompactionTest, NormsMergeReclaimsResidentDictBeforeLargePlainTerm
     format::NormsPodReader norms;
     assert_ok(merged_index.open_norms(&norms));
     EXPECT_EQ(norms.encoded_norm(0), 255U);
+}
+
+// The merge's own buffers come from the same hard limit as the optional gram summary, so every limit
+// that is enough for a merge without the summary must also be enough for the merge with it.
+TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
+    constexpr uint32_t kDocs = 3000;
+    // Rows of both destinations hold every short term, so each destination writes a summary.
+    std::vector<PostingDoc> short_docs;
+    for (uint32_t i = 0; i < 40; ++i) {
+        short_docs.push_back({.docid = i * 70 + i % 7, .positions = {i % 7, 9 + i * 13 % 200}});
+    }
+    std::vector<PostingDoc> long_docs;
+    for (uint32_t docid = 0; docid < kDocs; ++docid) {
+        long_docs.push_back({.docid = docid, .positions = {docid % 5, 9 + docid % 200, 300}});
+    }
+    const std::vector<TermPostings> source_terms = {
+            make_term("cache", short_docs), make_term("mcached", short_docs),
+            make_term("memory", short_docs), make_term("zzzz", long_docs)};
+    std::array<OpenedIndex, 2> sources;
+    for (OpenedIndex& source : sources) {
+        build_index(make_input(kDocs, /*null_docids=*/ {}, source_terms), &source,
+                    reader::LogicalIndexOpenMode::kCompaction);
+    }
+    RowIdConversionMap conversion(sources.size());
+    for (uint32_t source = 0; source < sources.size(); ++source) {
+        for (uint32_t docid = 0; docid < kDocs; ++docid) {
+            conversion[source].emplace_back(docid / (kDocs / 2), docid % (kDocs / 2) * 2 + source);
+        }
+    }
+    const std::vector<uint32_t> destination_rows = {kDocs, kDocs};
+    auto validated = make_validated_conversion(&conversion, {kDocs, kDocs}, destination_rows);
+    ASSERT_NE(validated, nullptr);
+
+    const auto merge = [&](uint64_t left, bool with_summary,
+                           std::array<OpenedIndex, 2>* outputs) -> Status {
+        constexpr uint64_t kCap = uint64_t {1} << 40;
+        auto reporter = std::make_shared<MemoryReporter>(nullptr, kCap);
+        MemoryReporter::Reservation taken = reporter->make_reservation();
+        RETURN_IF_ERROR(taken.set_bytes(kCap - left));
+        std::unique_ptr<SniiPlainT2MergePlan> plan;
+        RETURN_IF_ERROR(SniiPlainT2MergePlan::prepare(
+                {&sources[0].index, &sources[1].index}, *validated, {},
+                sources.size() * SniiPlainT2MergePlan::kMinReadAheadBudgetPerSource, reporter,
+                &plan));
+        std::array<std::unique_ptr<SniiCompoundWriter>, 2> compounds;
+        std::array<SniiStreamedIndexSession*, 2> sessions = {nullptr, nullptr};
+        for (size_t i = 0; i < compounds.size(); ++i) {
+            compounds[i] = std::make_unique<SniiCompoundWriter>(&(*outputs)[i].file);
+            SniiIndexInput input = make_input(destination_rows[i], {}, {});
+            input.config = plan->destination_index_config();
+            input.target_dict_block_bytes = 64;
+            input.dict_gram_summary = with_summary;
+            input.mem_reporter = reporter.get();
+            RETURN_IF_ERROR(compounds[i]->begin_streamed_index(std::move(input), &sessions[i]));
+        }
+        RETURN_IF_ERROR(plan->execute(sessions));
+        for (const auto& compound : compounds) {
+            RETURN_IF_ERROR(compound->finish());
+        }
+        // Read the dictionary from the file, where a summary saves reads.
+        ScopedEnv on_demand("SNII_DICT_RESIDENT_MAX", "0");
+        for (OpenedIndex& output : *outputs) {
+            RETURN_IF_ERROR(reader::SniiSegmentReader::open(&output.file, &output.segment));
+            RETURN_IF_ERROR(output.segment.open_index(kIndexId, kIndexSuffix, &output.index));
+        }
+        return Status::OK();
+    };
+
+    // Decodes the postings of destination `i` and compares them with the source rows.
+    const auto expect_postings = [&](OpenedIndex* output, uint32_t i) {
+        RowIdConversionMap identity(1);
+        for (uint32_t docid = 0; docid < kDocs; ++docid) {
+            identity[0].emplace_back(i, docid);
+        }
+        std::vector<uint32_t> rows(2, 0);
+        rows[i] = kDocs;
+        auto unchanged = make_validated_conversion(&identity, {kDocs}, rows);
+        ASSERT_NE(unchanged, nullptr);
+        for (const auto& [term, docs] :
+             {std::pair("memory", &short_docs), std::pair("zzzz", &long_docs)}) {
+            SCOPED_TRACE(term);
+            MergedRunHarness harness;
+            ASSERT_NO_FATAL_FAILURE(
+                    assert_ok(make_merged_run_harness({output}, term, unchanged.get(), &harness)));
+            compaction::MergedPostingRuns runs(std::move(harness.cursors),
+                                               /*retain_positions=*/true, rows,
+                                               /*destination_doc_lengths=*/ {});
+            ASSERT_NO_FATAL_FAILURE(assert_ok(runs.init()));
+            std::vector<MergedPostingCopy> decoded;
+            assert_ok(drain_merged_runs(&runs, /*max_run_docs=*/512, &decoded));
+            std::vector<MergedPostingCopy> wanted =
+                    merge_posting_oracle({*docs, *docs}, conversion);
+            std::erase_if(wanted, [i](const auto& doc) { return doc.destination != i; });
+            EXPECT_EQ(decoded, wanted);
+        }
+    };
+    // Many limits give the same bytes, so each distinct result is decoded once.
+    std::array<std::set<std::array<std::vector<uint8_t>, 2>>, 2> decoded_results;
+    const auto expect_content = [&](std::array<OpenedIndex, 2>* outputs) {
+        for (uint32_t i = 0; i < outputs->size(); ++i) {
+            SCOPED_TRACE(i);
+            OpenedIndex& output = (*outputs)[i];
+            const format::SectionRefs& refs = output.index.section_refs();
+            if (decoded_results[i]
+                        .insert({copy_region(output.file, refs.posting_region),
+                                 copy_region(output.file, refs.dict_region)})
+                        .second) {
+                expect_postings(&output, i);
+            }
+            uint64_t visited = 0;
+            EXPECT_EQ(terms_containing(output.index, "cache", &visited),
+                      (std::vector<std::string> {"cache", "mcached"}));
+            // A summary skips the blocks of the other terms.
+            EXPECT_EQ(visited,
+                      refs.dict_gram_summary.length > 0 ? 2 : output.index.n_dict_blocks());
+        }
+    };
+
+    uint32_t fit_without = 0;
+    std::array<uint32_t, 2> kept = {0, 0};
+    std::array<uint32_t, 2> dropped = {0, 0};
+    for (uint64_t left = 4096; left <= 768 * 1024; left += 4096) {
+        SCOPED_TRACE(left);
+        std::array<OpenedIndex, 2> plain;
+        const Status without = merge(left, /*with_summary=*/false, &plain);
+        std::array<OpenedIndex, 2> summarized;
+        const Status with = merge(left, /*with_summary=*/true, &summarized);
+        if (without.ok()) {
+            ++fit_without;
+            EXPECT_TRUE(with.ok()) << with;
+            expect_content(&plain);
+            for (const OpenedIndex& output : plain) {
+                EXPECT_EQ(output.index.section_refs().dict_gram_summary.length, 0U);
+            }
+        } else {
+            EXPECT_TRUE(without.is<doris::ErrorCode::MEM_LIMIT_EXCEEDED>()) << without;
+        }
+        if (!with.ok()) {
+            EXPECT_TRUE(with.is<doris::ErrorCode::MEM_LIMIT_EXCEEDED>()) << with;
+            continue;
+        }
+        expect_content(&summarized);
+        for (size_t i = 0; i < summarized.size(); ++i) {
+            ++(summarized[i].index.section_refs().dict_gram_summary.length > 0 ? kept[i]
+                                                                               : dropped[i]);
+        }
+    }
+    EXPECT_GT(fit_without, 0U);
+    for (size_t i = 0; i < kept.size(); ++i) {
+        EXPECT_GT(kept[i], 0U) << i;
+        EXPECT_GT(dropped[i], 0U) << i;
+    }
 }
 
 TEST(SniiIndexCompactionTest, DecodesWindowedSourceAndReencodesEachDestination) {
