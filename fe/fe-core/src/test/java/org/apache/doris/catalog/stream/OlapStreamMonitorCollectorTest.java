@@ -1186,14 +1186,14 @@ class OlapStreamMonitorCollectorTest {
             // Round 5 (t=175s) completes 606 cleanly.
             Assertions.assertTrue(expRotRes.get(606L).sampledSuccessfully());
 
-            // 5. Fallback non-outage failure + MAX_QPS_LIMIT skips failedStreams when choosing resumeAtStream.
-            Config.cloud_table_stream_create_partition_batch_size = 2;
-            OlapTableStream sFail = mockCloudStream(701L, "s_fail", smallBase, baseInfo, false);
-            OlapTableStream sRate = mockCloudStream(702L, "s_rate", smallBase, baseInfo, false);
-            OlapTableStream sTail = mockCloudStream(703L, "s_tail", smallBase, baseInfo, false);
-            Mockito.when(db.getTable(701L)).thenReturn(Optional.of(sFail));
-            Mockito.when(db.getTable(702L)).thenReturn(Optional.of(sRate));
-            Mockito.when(db.getTable(703L)).thenReturn(Optional.of(sTail));
+            // 5. Fallback non-outage failure + MAX_QPS_LIMIT skips failedStreams (non-zero index 1) for resumeAtStream.
+            Config.cloud_table_stream_create_partition_batch_size = 3;
+            OlapTableStream sOk = mockCloudStream(701L, "s_ok", smallBase, baseInfo, false);
+            OlapTableStream sFail = mockCloudStream(702L, "s_fail", smallBase, baseInfo, false);
+            OlapTableStream sRate = mockCloudStream(703L, "s_rate", smallBase, baseInfo, false);
+            Mockito.when(db.getTable(701L)).thenReturn(Optional.of(sOk));
+            Mockito.when(db.getTable(702L)).thenReturn(Optional.of(sFail));
+            Mockito.when(db.getTable(703L)).thenReturn(Optional.of(sRate));
             Mockito.when(manager.copyDbStreamMap())
                     .thenReturn(Map.of(1L, new LinkedHashSet<>(List.of(701L, 702L, 703L))));
             StreamPendingAgeTracker fallbackTracker = new StreamPendingAgeTracker();
@@ -1206,12 +1206,18 @@ class OlapStreamMonitorCollectorTest {
                 }
                 Cloud.TableStreamIdentityPB id = req.keySet().iterator().next();
                 if (id.getStreamId() == 701L) {
-                    throw new UserException("stream 701 non-outage error");
+                    return Map.of(id, Map.of(10L, Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                            .setPartitionId(10L)
+                            .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                            .setOffsetTso(baseOffset).setEndTso(baseOffset).setVisibleVersion(2).build()));
+                }
+                if (id.getStreamId() == 702L) {
+                    throw new UserException("stream 702 non-outage error");
                 }
                 throw new CloudTableStreamReadStateHelper.MetaServiceStatusException(
-                        Cloud.MetaServiceCode.MAX_QPS_LIMIT, "rate limited on 702");
+                        Cloud.MetaServiceCode.MAX_QPS_LIMIT, "rate limited on 703");
             });
-            Assertions.assertEquals(1, fallbackTracker.getNextCloudStreamIndex());
+            Assertions.assertEquals(2, fallbackTracker.getNextCloudStreamIndex());
         } finally {
             Config.cloud_unique_id = previousCloudId;
             Config.cloud_table_stream_create_partition_batch_size = previousBatchSize;
