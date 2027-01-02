@@ -265,6 +265,13 @@ public:
     // last available concurrency slot.
     std::mutex& transfer_lock() { return _transfer_lock; }
 
+    // A running task will publish a result, and consuming a result retries scheduling.
+    // Pending scanners alone cannot wake the operator.
+    bool has_outstanding_scan_tasks(const std::unique_lock<std::mutex>& transfer_lock) const {
+        DORIS_CHECK(transfer_lock.owns_lock());
+        return _in_flight_tasks_num > 0 || !_completed_tasks.empty();
+    }
+
     // One Context submission represents many pending scanners in the ThreadPool scheduler.
     // Keeping this separate from scanner execution prevents duplicate runnables from accumulating.
     bool is_context_queued(const std::unique_lock<std::mutex>& transfer_lock) const;
@@ -283,9 +290,8 @@ public:
 
     // Return whether a Context worker can currently admit one pending scanner. This check has no
     // side effects, so the scheduler can avoid submitting a runnable that would immediately exit.
-    // It always admits one scanner when nothing is progressing so the operator can be woken, and it
-    // holds the Context at max(1, _min_scan_concurrency) while the scheduler pool has no slack,
-    // like _get_margin() on the TaskExecutor path. The caller must hold _transfer_lock.
+    // A context with no outstanding work admits one scanner to wake the operator.
+    // The caller must hold _transfer_lock.
     bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const;
 
     // Atomically check whether this context can start another scan task, move one task from
@@ -386,10 +392,12 @@ protected:
 
     ScannerScheduler* _scanner_scheduler = nullptr;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency_of_scan_scheduler = 0;
-    // The overall target of our system is to make full utilization of the resources.
-    // At the same time, we dont want too many tasks are queued by scheduler, that is not necessary.
-    // Each scan operator can submit _max_scan_concurrency scanner to scheduelr if scheduler has enough resource.
-    // So that for a single query, we can make sure it could make full utilization of the resource.
+    // Cache the serial flag at init. Adaptive ThreadPool workers bypass the configured
+    // maximum and cannot consult the parent operator after it closes.
+    bool _should_run_serial = false;
+    bool _exceeds_column_reader_limit(int32_t scanners) const;
+
+    // Fixed limit for non-adaptive scans and the TaskExecutor path.
     int32_t _max_scan_concurrency = 0;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency = 1;
 
@@ -410,7 +418,7 @@ protected:
     void _adjust_scan_mem_limit(int64_t old_scanner_mem_bytes, int64_t new_scanner_mem_bytes);
 
     // Calculate available scanner count for adaptive scheduling
-    int _available_pickup_scanner_count();
+    int _available_pickup_scanner_count(bool is_task_executor);
 
     // TODO: Add implementation of runtime_info_feed_back
     // adaptive scan concurrency related end

@@ -142,13 +142,17 @@ void ScannerContext::_adjust_scan_mem_limit(int64_t old_value, int64_t new_value
             debug_string(), new_scan_mem_limit, old_value, new_value);
 }
 
-int ScannerContext::_available_pickup_scanner_count() {
+int ScannerContext::_available_pickup_scanner_count(bool is_task_executor) {
     if (!_enable_adaptive_scanners) {
         return _max_scan_concurrency;
     }
 
     int max_scanners = _scanner_mem_limiter->available_scanner_count(_ins_idx);
-    max_scanners = std::min(max_scanners, _max_scan_concurrency);
+    // TaskExecutor keeps the configured cap. ThreadPool uses the instance's full
+    // memory-based allocation, subject to the serial and column reader checks at admission.
+    if (is_task_executor) {
+        max_scanners = std::min(max_scanners, _max_scan_concurrency);
+    }
     if (_ins_idx == 0) {
         // Adjust memory limit via memory share arbitrator
         _adjust_scan_mem_limit(_scanner_mem_limiter->get_arb_scanner_mem_bytes(),
@@ -170,8 +174,7 @@ int ScannerContext::_available_pickup_scanner_count() {
     // the whole ceiling. Clamping the previous value into [minimum, ceiling] instead never raises
     // it above the minimum, since expected_scanners starts at zero, so every scan would keep a
     // single scanner however much memory there is. The ceiling still wins over the minimum, and a
-    // scheduler without slack still holds the Context at its minimum in _get_margin() and
-    // can_admit_scan_task().
+    // TaskExecutor without slack still holds the Context at its minimum in _get_margin().
     scanners = max_scanners;
     VLOG_DEBUG << fmt::format(
             "_available_pickup_scanner_count. context = {}, old_scanners = {}, scanners = {}",
@@ -239,29 +242,30 @@ Status ScannerContext::init() {
         }
     }
 
-    // when user not specify scan_thread_num, so we can try downgrade _max_thread_num.
-    // becaue we found in a table with 5k columns, column reader may ocuppy too much memory.
-    // you can refer https://github.com/apache/doris/issues/35340 for details.
-    const int32_t max_column_reader_num = _state->max_column_reader_num();
-
-    if (_max_scan_concurrency != 1 && max_column_reader_num > 0) {
-        int32_t scan_column_num = cast_set<int32_t>(_output_tuple_desc->slots().size());
-        int32_t current_column_num = scan_column_num * _max_scan_concurrency;
-        if (current_column_num > max_column_reader_num) {
-            int32_t new_max_thread_num = max_column_reader_num / scan_column_num;
-            new_max_thread_num = new_max_thread_num <= 0 ? 1 : new_max_thread_num;
-            if (new_max_thread_num < _max_scan_concurrency) {
-                int32_t origin_max_thread_num = _max_scan_concurrency;
-                _max_scan_concurrency = new_max_thread_num;
-                LOG(INFO) << "downgrade query:" << print_id(_state->query_id())
-                          << " scan's max_thread_num from " << origin_max_thread_num << " to "
-                          << _max_scan_concurrency << ",column num: " << scan_column_num
-                          << ", max_column_reader_num: " << max_column_reader_num;
-            }
-        }
+    const bool adaptive_thread_pool =
+            _enable_adaptive_scanners &&
+            dynamic_cast<ThreadPoolSimplifiedScanScheduler*>(_scanner_scheduler) != nullptr;
+    int32_t max_concurrency = _max_scan_concurrency;
+    if (adaptive_thread_pool) {
+        // The profile reports how many scanners exist after serial and column-reader
+        // restrictions. This value is not an admission limit for adaptive workers.
+        _should_run_serial = _local_state->should_run_serial();
+        max_concurrency = _should_run_serial ? 1 : cast_set<int32_t>(_all_scanners.size());
+    }
+    if (max_concurrency > 1 && _exceeds_column_reader_limit(max_concurrency)) {
+        const auto columns = cast_set<int32_t>(_output_tuple_desc->slots().size());
+        const int32_t reduced = std::max(1, _state->max_column_reader_num() / columns);
+        LOG(INFO) << "downgrade query:" << print_id(_state->query_id())
+                  << " scan's max_thread_num from " << max_concurrency << " to " << reduced
+                  << ",column num: " << columns
+                  << ", max_column_reader_num: " << _state->max_column_reader_num();
+        max_concurrency = reduced;
+    }
+    if (!adaptive_thread_pool) {
+        _max_scan_concurrency = max_concurrency;
     }
 
-    COUNTER_SET(_local_state->_max_scan_concurrency, (int64_t)_max_scan_concurrency);
+    COUNTER_SET(_local_state->_max_scan_concurrency, (int64_t)max_concurrency);
     COUNTER_SET(_local_state->_min_scan_concurrency, (int64_t)_min_scan_concurrency);
 
     std::unique_lock<std::mutex> l(_transfer_lock);
@@ -639,49 +643,41 @@ void ScannerContext::push_pending_scan_task(std::shared_ptr<ScanTask> scan_task,
     }
 }
 
+bool ScannerContext::_exceeds_column_reader_limit(int32_t scanners) const {
+    // Wide scans can use substantial memory in column readers independently of the size of
+    // their output blocks (https://github.com/apache/doris/issues/35340).
+    const int32_t max_readers = _state->max_column_reader_num();
+    return max_readers > 0 &&
+           int64_t {scanners} * cast_set<int32_t>(_output_tuple_desc->slots().size()) > max_readers;
+}
+
 bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const {
     DORIS_CHECK(transfer_lock.owns_lock());
-    if (done() || _pending_tasks.empty()) {
+    if (done() || !_process_status.ok() || _pending_tasks.empty()) {
         return false;
     }
 
-    int32_t effective_max_concurrency = _max_scan_concurrency;
+    const int32_t occupied = cast_set<int32_t>(_completed_tasks.size()) + _in_flight_tasks_num;
+    // A zero allocation still needs one worker to publish a result and wake the operator.
+    if (occupied == 0) {
+        return true;
+    }
+    if (low_memory_mode() && occupied >= low_memory_mode_scanners()) {
+        return false;
+    }
     if (_enable_adaptive_scanners) {
-        // expected_scanners is the adaptive ceiling as refreshed by _available_pickup_scanner_count().
-        // Zero is a real allocation: MemLimiter::available_scanner_count() hands nothing to a later
-        // instance when the node-wide scanner budget is smaller than the operator parallelism. It
-        // is not a "not initialized" marker, so it must not fall back to _max_scan_concurrency;
-        // the escape below still lets one task make progress.
-        effective_max_concurrency = _adaptive_processor->expected_scanners;
-    }
-    if (low_memory_mode()) {
-        effective_max_concurrency = std::min(effective_max_concurrency, low_memory_mode_scanners());
-    }
-    // Mirror the scheduler-wide budget of _get_margin(): once the pool has no slack, a Context is
-    // held at its minimum outstanding scanners instead of ramping to its maximum. Both counters are
-    // read here under _transfer_lock exactly as the TaskExecutor path reads them.
-    if (_scanner_scheduler->get_active_threads() + _scanner_scheduler->get_queue_size() >=
-        _min_scan_concurrency_of_scan_scheduler) {
-        effective_max_concurrency =
-                std::min(effective_max_concurrency, std::max(1, _min_scan_concurrency));
+        return occupied < _adaptive_processor->expected_scanners && !_should_run_serial &&
+               !_exceeds_column_reader_limit(occupied + 1);
     }
 
-    // Completed blocks still occupy a concurrency slot until the operator consumes them. Counting
-    // both collections prevents a fast producer from exceeding the per-Context scanner limit.
-    const int32_t current_concurrency =
-            cast_set<int32_t>(_completed_tasks.size()) + _in_flight_tasks_num;
-    // Keep one task progressing even if an adaptive limit reaches zero. Otherwise no worker can
-    // publish a result and wake the operator to make another scheduling decision.
-    return current_concurrency == 0 || current_concurrency < effective_max_concurrency;
+    return occupied < _max_scan_concurrency;
 }
 
 std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
         const std::unique_lock<std::mutex>& transfer_lock) {
     if (_enable_adaptive_scanners) {
-        // Refresh expected_scanners and feed current block estimates back to the memory limiter,
-        // exactly as _get_margin() does on the TaskExecutor path. can_admit_scan_task() only reads
-        // the cached value, so ThreadPool admission would otherwise never apply adaptive limits.
-        static_cast<void>(_available_pickup_scanner_count());
+        // The queued callback only observed the cached allocation. Refresh it at pickup.
+        static_cast<void>(_available_pickup_scanner_count(/*is_task_executor=*/false));
     }
     if (!can_admit_scan_task(transfer_lock)) {
         VLOG_DEBUG << fmt::format(
@@ -727,7 +723,7 @@ void ScannerContext::reestimated_block_mem_bytes(int64_t num) {
 int32_t ScannerContext::_get_margin(std::unique_lock<std::mutex>& transfer_lock,
                                     std::unique_lock<std::shared_mutex>& scheduler_lock) {
     // Get effective max concurrency considering adaptive scheduling
-    int32_t effective_max_concurrency = _available_pickup_scanner_count();
+    int32_t effective_max_concurrency = _available_pickup_scanner_count(/*is_task_executor=*/true);
     DCHECK_LE(effective_max_concurrency, _max_scan_concurrency);
 
     // margin_1 is used to ensure each scan operator could have at least _min_scan_concurrency scan tasks.

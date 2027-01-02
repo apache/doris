@@ -67,13 +67,21 @@ Status ThreadPoolSimplifiedScanScheduler::schedule_scan_task(
 
     // ThreadPool::submit_func() may return an error after retaining the runnable. Set the marker
     // before submission so either outcome is safe: a retained callback clears it, while a truly
-    // rejected callback leaves a terminal Context that no longer needs rescheduling.
+    // rejected callback is handled below.
     scanner_ctx->set_context_queued(true, transfer_lock);
     Status status =
             _scan_thread_pool->submit_func([this, scanner_ctx] { _run_context(scanner_ctx); });
     if (status.ok()) {
         VLOG_DEBUG << "submit context runnable to scanner pool " << _sched_name << ", "
                    << scanner_ctx->debug_string();
+        return Status::OK();
+    }
+    // A full pool rejects the callback without retaining it. In either scan mode, consuming
+    // an outstanding result can retry the submission. Without that wakeup the query would
+    // stall, so an initial submission or a retry after the last result must fail immediately.
+    if (status.is<ErrorCode::SERVICE_UNAVAILABLE>() && !_is_stop &&
+        scanner_ctx->has_outstanding_scan_tasks(transfer_lock)) {
+        scanner_ctx->set_context_queued(false, transfer_lock);
         return Status::OK();
     }
     Status failure =
