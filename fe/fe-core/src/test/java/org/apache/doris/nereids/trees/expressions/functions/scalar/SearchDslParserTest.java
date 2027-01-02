@@ -27,6 +27,8 @@ import org.apache.doris.analysis.SearchDslParser.QsPlan;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.stream.Collectors;
+
 /**
  * Unit tests for SearchDslParser
  */
@@ -1437,30 +1439,68 @@ public class SearchDslParserTest {
 
     @Test
     public void testMultiFieldExplicitFieldInFieldsListBestFields() {
-        // Same test as above but with best_fields type
-        String dsl = "title:music AND content:history";
-        String options = "{\"mode\": \"standard\", \"fields\": [\"title\", \"content\"], \"type\": \"best_fields\"}";
-        QsPlan plan = SearchDslParser.parseDsl(dsl, options);
+        // Same test as above but with best_fields type: no clause takes a field from the list,
+        // so the query is kept once instead of once per field.
+        Assertions.assertEquals("AND(title:music, content:history)",
+                bestFields("title:music AND content:history"));
+        Assertions.assertEquals("title:music", bestFields("title:music"));
+        Assertions.assertEquals("NOT(title:music)", bestFields("NOT title:music"));
+        Assertions.assertEquals("OR(title:rock, title:jazz)", bestFields("title:(rock OR jazz)"));
+        Assertions.assertEquals("*", bestFields("*"));
+    }
 
-        Assertions.assertNotNull(plan);
-        // best_fields wraps in OR for multi-field, but explicit fields should be preserved in each copy
-        QsNode root = plan.getRoot();
-        Assertions.assertEquals(QsClauseType.OR, root.getType());
-        Assertions.assertEquals(2, root.getChildren().size());
+    @Test
+    public void testMultiFieldBestFieldsKeepsExplicitClauseOnce() {
+        Assertions.assertEquals("OR(title:apple, OR(title:pear, content:pear))",
+                bestFields("title:apple OR pear"));
+        Assertions.assertEquals("AND(tag:x, OR(title:pear, content:pear))",
+                bestFields("tag:x AND pear"));
+        // The bare terms still have to match within one field.
+        Assertions.assertEquals("AND(tag:x, OR(AND(title:pear, title:plum), AND(content:pear, content:plum)))",
+                bestFields("pear AND tag:x AND plum"));
+        Assertions.assertEquals("OR(AND(tag:x, OR(title:pear, content:pear)), OR(title:plum, content:plum))",
+                bestFields("(tag:x AND pear) OR plum"));
+        Assertions.assertEquals("AND(tag:x, OR(title:apple, OR(title:pear, content:pear)))",
+                bestFields("tag:x AND (title:apple OR pear)"));
+        // The same rows as NOT title:pear OR NOT content:pear, which would add a score.
+        Assertions.assertEquals("AND(tag:x, NOT(AND(title:pear, content:pear)))",
+                bestFields("tag:x AND NOT pear"));
+        Assertions.assertEquals("AND(tag:x, NOT(AND(OR(title:pear, title:plum), OR(content:pear, content:plum))))",
+                bestFields("tag:x AND NOT pear AND NOT plum"));
+        Assertions.assertEquals("AND(tag:x, OR(AND(title:pear, NOT(title:plum)), AND(content:pear, NOT(content:plum))))",
+                bestFields("tag:x AND pear AND NOT plum"));
+        // Parentheses around a nested AND change nothing.
+        Assertions.assertEquals("AND(tag:x, OR(AND(title:pear, title:plum), AND(content:pear, content:plum)))",
+                bestFields("pear AND (tag:x AND plum)"));
+        Assertions.assertEquals("AND(tag:x, tag:y, OR(AND(title:pear, title:plum), AND(content:pear, content:plum)))",
+                bestFields("(tag:x AND pear) AND (tag:y AND plum)"));
+        Assertions.assertEquals("NOT(AND(AND(tag:x, title:pear), AND(tag:x, content:pear)))",
+                bestFields("NOT (tag:x AND pear)"));
+        // Keeping tag:x once here would change which rows match.
+        Assertions.assertEquals("OR(AND(OR(tag:x, title:pear), title:plum), AND(OR(tag:x, content:pear), content:plum))",
+                bestFields("(tag:x OR pear) AND plum"));
+        // "*" takes no field from the list either.
+        Assertions.assertEquals("AND(*, NOT(AND(title:pear, content:pear)))", bestFields("* AND NOT pear"));
+        // Without explicit clauses the whole query is copied.
+        Assertions.assertEquals("OR(OR(title:pear, title:plum), OR(content:pear, content:plum))",
+                bestFields("pear OR plum"));
+    }
 
-        // Each OR branch should have AND(title:music, content:history) - both explicit fields preserved
-        for (QsNode branch : root.getChildren()) {
-            Assertions.assertEquals(QsClauseType.AND, branch.getType());
-            Assertions.assertEquals(2, branch.getChildren().size());
+    // Parses with fields [title, content] and best_fields, and prints the tree as TYPE(children).
+    private static String bestFields(String dsl) {
+        return describe(SearchDslParser.parseDsl(dsl,
+                "{\"mode\": \"standard\", \"fields\": [\"title\", \"content\"], \"type\": \"best_fields\"}").getRoot());
+    }
 
-            QsNode titleNode = branch.getChildren().get(0);
-            Assertions.assertEquals("title", titleNode.getField());
-            Assertions.assertEquals("music", titleNode.getValue());
-
-            QsNode contentNode = branch.getChildren().get(1);
-            Assertions.assertEquals("content", contentNode.getField());
-            Assertions.assertEquals("history", contentNode.getValue());
+    private static String describe(QsNode node) {
+        if (node.getType() == QsClauseType.MATCH_ALL_DOCS) {
+            return "*";
         }
+        if (node.getChildren() == null || node.getChildren().isEmpty()) {
+            return node.getField() + ":" + node.getValue();
+        }
+        return node.getType() + node.getChildren().stream().map(SearchDslParserTest::describe)
+                .collect(Collectors.joining(", ", "(", ")"));
     }
 
     @Test

@@ -33,9 +33,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
 /**
@@ -1421,7 +1424,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
      * Transforms AST nodes with bareQuery (using placeholder field) into proper multi-field queries.
      * Supports two strategies:
      * - cross_fields: each term expands to (field1:term OR field2:term)
-     * - best_fields: entire query copied per field, joined with OR
+     * - best_fields: query copied per field, joined with OR
      */
     private static class MultiFieldExpander {
 
@@ -1458,6 +1461,8 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
          * Entire query is copied for each field, joined with OR.
          * Example: "hello AND world" with fields=[title,content] becomes
          *   (title:hello AND title:world) OR (content:hello AND content:world)
+         * Clauses that name their own field are kept once, outside the copies.
+         * Example: "tag:x AND hello" becomes tag:x AND (title:hello OR content:hello)
          *
          * @param root The AST root node
          * @param fields List of fields to expand across
@@ -1471,16 +1476,88 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
                 return setFieldOnLeaves(root, fields.get(0), fields);
             }
 
-            // Non-lucene mode (used by parseDslMultiFieldMode for multi_match semantics):
-            // Copy entire AST per field, join with OR.
-            // Example: "hello AND world" with fields=[title,content] becomes
-            //   (title:hello AND title:world) OR (content:hello AND content:world)
-            List<QsNode> fieldTrees = new ArrayList<>();
-            for (String field : fields) {
-                QsNode copy = deepCopyWithField(root, field, fields);
-                fieldTrees.add(copy);
+            return expandNodeBestFields(root, fields);
+        }
+
+        /**
+         * Copy a node per field, joined with OR. A clause that takes no field from the list is the same
+         * in every copy and would add its score once per copy, so it is kept once instead.
+         */
+        private static QsNode expandNodeBestFields(QsNode node, List<String> fields) {
+            if (!anyLeaf(node, MultiFieldExpander::takesFieldFromList)) {
+                return deepCopyWithField(node, fields.get(0), fields);
             }
-            return new QsNode(QsClauseType.OR, fieldTrees);
+            boolean mixed = anyLeaf(node, leaf -> !takesFieldFromList(leaf));
+            if (mixed && node.getType() == QsClauseType.OR) {
+                return withChildren(node, node.getChildren().stream()
+                        .map(child -> expandNodeBestFields(child, fields))
+                        .collect(Collectors.toList()));
+            }
+            if (mixed && node.getType() == QsClauseType.NOT) {
+                return notInEveryField(node.getChildren(), fields);
+            }
+            if (mixed && node.getType() == QsClauseType.AND) {
+                List<QsNode> clauses = andClauses(node).collect(Collectors.toList());
+                Map<Boolean, List<QsNode>> children = clauses.stream().collect(Collectors.partitioningBy(
+                        child -> anyLeaf(child, MultiFieldExpander::takesFieldFromList)));
+                List<QsNode> perField = children.get(true);
+                if (perField.size() < clauses.size()) {
+                    List<QsNode> expanded = children.get(false).stream()
+                            .map(child -> expandNodeBestFields(child, fields))
+                            .collect(Collectors.toCollection(ArrayList::new));
+                    if (perField.stream().allMatch(child -> child.getType() == QsClauseType.NOT)) {
+                        expanded.add(notInEveryField(perField.stream()
+                                .flatMap(child -> child.getChildren().stream()).collect(Collectors.toList()), fields));
+                    } else {
+                        // The remaining clauses still have to match within one field.
+                        expanded.add(expandNodeBestFields(
+                                perField.size() == 1 ? perField.get(0) : withChildren(node, perField), fields));
+                    }
+                    return withChildren(node, expanded);
+                }
+            }
+            return new QsNode(QsClauseType.OR, copyPerField(node, fields));
+        }
+
+        /** The clauses of an AND, including those of an AND nested in it: "a AND (b AND c)" has three. */
+        private static Stream<QsNode> andClauses(QsNode node) {
+            return node.getType() == QsClauseType.AND
+                    ? node.getChildren().stream().flatMap(MultiFieldExpander::andClauses) : Stream.of(node);
+        }
+
+        /**
+         * The same rows as an OR of the negated copies. That OR would add a constant score per copy,
+         * so negate the AND of the copies instead.
+         */
+        private static QsNode notInEveryField(List<QsNode> excluded, List<String> fields) {
+            QsNode any = excluded.size() == 1 ? excluded.get(0) : new QsNode(QsClauseType.OR, excluded);
+            return new QsNode(QsClauseType.NOT, Collections.singletonList(
+                    new QsNode(QsClauseType.AND, copyPerField(any, fields))));
+        }
+
+        private static List<QsNode> copyPerField(QsNode node, List<String> fields) {
+            return fields.stream().map(field -> deepCopyWithField(node, field, fields)).collect(Collectors.toList());
+        }
+
+        private static boolean takesFieldFromList(QsNode leaf) {
+            return !leaf.isExplicitField() && leaf.getType() != QsClauseType.MATCH_ALL_DOCS;
+        }
+
+        private static boolean anyLeaf(QsNode node, Predicate<QsNode> condition) {
+            return isLeafNode(node) ? condition.test(node)
+                    : node.getChildren().stream().anyMatch(child -> anyLeaf(child, condition));
+        }
+
+        private static QsNode withChildren(QsNode node, List<QsNode> children) {
+            return new QsNode(
+                    node.getType(),
+                    node.getField(),
+                    node.getValue(),
+                    children,
+                    node.getOccur(),
+                    node.getMinimumShouldMatch(),
+                    node.getNestedPath()
+            );
         }
 
         /**
