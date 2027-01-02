@@ -61,6 +61,9 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
         // translate function to nereids
         for (ImmutableList<Function> functions : name2Function.values()) {
             for (Function function : functions) {
+                // Doris 2.1/3.0/3.1 persisted the session default database on global function names.
+                // Clear that legacy database on image load so unqualified DROP and SHOW CREATE match.
+                clearLegacyDatabase(function.getFunctionName());
                 try {
                     FunctionUtil.translateToNereids(null, function);
                 } catch (Exception e) {
@@ -89,6 +92,7 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
     public synchronized void replayAddFunction(Function function) {
         try {
             function.setGlobal(true);
+            clearLegacyDatabase(function.getFunctionName());
             FunctionUtil.addFunctionImpl(function, false, true, name2Function);
             FunctionUtil.translateToNereids(null, function);
         } catch (UserException e) {
@@ -113,11 +117,21 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
 
     public synchronized void replayDropFunction(FunctionSearchDesc functionSearchDesc) {
         try {
+            clearLegacyDatabase(functionSearchDesc.getName());
             FunctionUtil.dropFunctionImpl(functionSearchDesc, true, name2Function);
             FunctionUtil.dropFromNereids(null, functionSearchDesc);
         } catch (UserException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Global functions are identified by unqualified name and signature. A database left on the
+     * name by a 2.1/3.0/3.1 image or journal makes unqualified lookups and drops miss the function,
+     * and makes replayed legacy drops miss the normalized entry.
+     */
+    private static void clearLegacyDatabase(FunctionName functionName) {
+        functionName.setDb(null);
     }
 
     public synchronized Function getFunction(FunctionSearchDesc function) throws AnalysisException {
