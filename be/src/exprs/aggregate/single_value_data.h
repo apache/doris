@@ -18,10 +18,13 @@
 #pragma once
 
 #include <cstring>
+#include <optional>
+#include <type_traits>
 
 #include "common/cast_set.h"
 #include "common/compare.h"
 #include "common/logging.h"
+#include "core/arena.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_decimal.h"
@@ -34,8 +37,6 @@
 #include "core/types.h"
 
 namespace doris {
-
-class Arena;
 
 /// Stores one fixed-size scalar value directly in the aggregate state.
 template <PrimitiveType T>
@@ -150,14 +151,19 @@ public:
     }
 };
 
-/// Stores short strings inline and allocates a separate buffer for long strings.
-struct SingleValueDataString {
+/// Retains one string per group for MIN, MAX or ANY_VALUE. On 64-bit platforms the
+/// 64-byte state holds 48 bytes inline. Longer values use a power-of-two buffer
+/// owned by the state or, when use_arena is true, by the execution arena.
+template <bool use_arena>
+struct SingleValueDataStringImpl {
 private:
-    using Self = SingleValueDataString;
-    // Keep the signed 32-bit size because -1 represents an empty state in the serialized format.
-    Int32 size = -1;    /// -1 indicates that there is no value.
-    Int32 capacity = 0; /// power of two or zero
-    DorisUniqueBufferPtr<char> large_data;
+    using Self = SingleValueDataStringImpl;
+    // The same signed length is written on the wire. -1 means no value, 0 an empty string.
+    Int32 size = -1;
+    // Only size selects the active buffer. A short value can leave large_data available
+    // for reuse, e.g. lengths 60 -> 10 -> 55 need just one 64-byte allocation.
+    UInt32 capacity = 0;
+    std::conditional_t<use_arena, char*, DorisUniqueBufferPtr<char>> large_data {};
 
 public:
     static constexpr Int32 AUTOMATIC_STORAGE_SIZE = 64;
@@ -171,8 +177,6 @@ public:
     using ColVecType = ColumnString;
     static constexpr bool NeedCheckColumnType = true;
 
-    ~SingleValueDataString() = default;
-
     static constexpr bool UsesFixedLengthStateSerialization = false;
 
     bool has() const { return size >= 0; }
@@ -183,31 +187,49 @@ private:
                 row_num);
     }
 
-    const char* _data() const {
-        return size <= MAX_SMALL_STRING_SIZE ? small_data : large_data.get();
+    static std::optional<StringRef> _read_candidate(BufferReadable& buf) {
+        // The nullable wrapper skips NULL rows before merge. Every candidate here
+        // starts with an Int32 length, including an empty string.
+        Int32 rhs_size;
+        buf.read_binary(rhs_size);
+        if (rhs_size < 0) {
+            return std::nullopt;
+        }
+        // Borrow the bytes for comparison. Only _set copies a retained candidate.
+        return buf.read(rhs_size);
     }
+
+    char* _large_data() const {
+        if constexpr (use_arena) {
+            return large_data;
+        } else {
+            return large_data.get();
+        }
+    }
+
+    const char* _data() const { return size <= MAX_SMALL_STRING_SIZE ? small_data : _large_data(); }
 
     StringRef _value() const { return StringRef(_data(), size); }
 
-    void _set(StringRef source) {
-        Int32 value_size = cast_set<Int32>(source.size);
-        if (value_size <= MAX_SMALL_STRING_SIZE) {
-            /// Don't free large_data here.
-            size = value_size;
-
-            if (size > 0) {
-                memcpy(small_data, source.data, size);
+    void _set(StringRef source, Arena& arena) {
+        const auto value_size = cast_set<Int32>(source.size);
+        char* dst = small_data;
+        if (value_size > MAX_SMALL_STRING_SIZE) {
+            if (capacity < source.size) {
+                const auto next = cast_set<UInt32>(round_up_to_power_of_two_or_zero(source.size));
+                if constexpr (use_arena) {
+                    large_data = arena.alloc(next);
+                } else {
+                    large_data = DorisUniqueBufferPtr<char>(next);
+                }
+                capacity = next;
             }
-        } else {
-            if (capacity < value_size) {
-                /// Don't free large_data here.
-                capacity = (Int32)round_up_to_power_of_two_or_zero(value_size);
-                large_data = DorisUniqueBufferPtr<char>(capacity);
-            }
-
-            size = value_size;
-            memcpy(large_data.get(), source.data, size);
+            dst = _large_data();
         }
+        if (value_size > 0) {
+            memcpy(dst, source.data, source.size);
+        }
+        size = value_size;
     }
 
 public:
@@ -219,10 +241,12 @@ public:
         }
     }
 
+    // Reset releases an owned buffer. Arena storage is reclaimed by the caller,
+    // so discard the pointer and its capacity before the next group.
     void reset() {
         size = -1;
         capacity = 0;
-        large_data.reset();
+        large_data = nullptr;
     }
 
     void write(BufferWritable& buf, const DataTypePtr&, int) const {
@@ -232,39 +256,45 @@ public:
         }
     }
 
-    void read(BufferReadable& buf, const DataTypePtr&, int, Arena&) {
+    void read(BufferReadable& buf, const DataTypePtr&, int, Arena& arena) {
         Int32 rhs_size;
         buf.read_binary(rhs_size);
-
-        if (rhs_size >= 0) {
-            if (rhs_size <= MAX_SMALL_STRING_SIZE) {
-                /// Don't free large_data here.
-
-                size = rhs_size;
-
-                if (size > 0) {
-                    buf.read(small_data, size);
-                }
-            } else {
-                if (capacity < rhs_size) {
-                    capacity = (Int32)round_up_to_power_of_two_or_zero(rhs_size);
-                    large_data = DorisUniqueBufferPtr<char>(capacity);
-                }
-
-                size = rhs_size;
-                buf.read(large_data.get(), size);
-            }
-        } else {
-            /// Don't free large_data here.
+        if (rhs_size < 0) {
             size = rhs_size;
+        } else {
+            _set(buf.read(rhs_size), arena);
         }
     }
 
-    void set(const IColumn& column, size_t row_num, Arena&) { _set(_value_at(column, row_num)); }
+    void set_if_empty(BufferReadable& buf, Arena& arena) {
+        // Consume the serialized value even when this group already has a result.
+        auto candidate = _read_candidate(buf);
+        if (candidate && !has()) {
+            _set(*candidate, arena);
+        }
+    }
 
-    void set(const Self& to, Arena&) {
+    void set_if_smaller(BufferReadable& buf, Arena& arena) {
+        auto candidate = _read_candidate(buf);
+        if (candidate && (!has() || *candidate < _value())) {
+            _set(*candidate, arena);
+        }
+    }
+
+    void set_if_greater(BufferReadable& buf, Arena& arena) {
+        auto candidate = _read_candidate(buf);
+        if (candidate && (!has() || *candidate > _value())) {
+            _set(*candidate, arena);
+        }
+    }
+
+    void set(const IColumn& column, size_t row_num, Arena& arena) {
+        _set(_value_at(column, row_num), arena);
+    }
+
+    void set(const Self& to, Arena& arena) {
         DORIS_CHECK(to.has());
-        _set(to._value());
+        _set(to._value(), arena);
     }
 
     bool set_if_smaller(const IColumn& column, size_t row_num, Arena& arena) {
@@ -309,6 +339,11 @@ public:
     bool is_equal_to(const Self& to) const { return has() && to.has() && _value() == to._value(); }
 };
 
+using SingleValueDataString = SingleValueDataStringImpl<false>;
+using SingleValueDataStringArena = SingleValueDataStringImpl<true>;
+static_assert(std::is_trivially_destructible_v<SingleValueDataStringArena>);
+static_assert(sizeof(SingleValueDataStringArena) ==
+              SingleValueDataStringArena::AUTOMATIC_STORAGE_SIZE);
 static_assert(sizeof(SingleValueDataString) == SingleValueDataString::AUTOMATIC_STORAGE_SIZE);
 
 /// Owns a materialized one-row column for values without a dedicated representation above.

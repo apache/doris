@@ -136,44 +136,6 @@ inline bool memequalSSE2Wide(const char* p1, const char* p2, size_t size) {
 
 #endif
 
-// Compare two strings using sse4.2 intrinsics if they are available. This code assumes
-// that the trivial cases are already handled (i.e. one string is empty).
-// Returns:
-//   < 0 if s1 < s2
-//   0 if s1 == s2
-//   > 0 if s1 > s2
-// The SSE code path is just under 2x faster than the non-sse code path.
-//   - s1/n1: ptr/len for the first string
-//   - s2/n2: ptr/len for the second string
-//   - len: min(n1, n2) - this can be more cheaply passed in by the caller
-inline int64_t string_compare(const char* s1, int64_t n1, const char* s2, int64_t n2, int64_t len) {
-    DCHECK_EQ(len, std::min(n1, n2));
-#if defined(__SSE4_2__) || defined(__aarch64__)
-    while (len >= sse_util::CHARS_PER_128_BIT_REGISTER) {
-        __m128i xmm0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1));
-        __m128i xmm1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s2));
-        int chars_match = _mm_cmpestri(xmm0, sse_util::CHARS_PER_128_BIT_REGISTER, xmm1,
-                                       sse_util::CHARS_PER_128_BIT_REGISTER, sse_util::STRCMP_MODE);
-        if (chars_match != sse_util::CHARS_PER_128_BIT_REGISTER) {
-            return (unsigned char)s1[chars_match] - (unsigned char)s2[chars_match];
-        }
-        len -= sse_util::CHARS_PER_128_BIT_REGISTER;
-        s1 += sse_util::CHARS_PER_128_BIT_REGISTER;
-        s2 += sse_util::CHARS_PER_128_BIT_REGISTER;
-    }
-#endif
-    unsigned char u1, u2;
-    while (len-- > 0) {
-        u1 = (unsigned char)*s1++;
-        u2 = (unsigned char)*s2++;
-        if (u1 != u2) {
-            return u1 - u2;
-        }
-    }
-
-    return n1 - n2;
-}
-
 } // unnamed namespace
 
 /// The thing to avoid creating strings to find substrings in the hash table.
@@ -238,22 +200,15 @@ struct StringRef {
     // this == other: 0
     // this > other: 1
     int compare(const StringRef& other) const {
-        int64_t l = std::min(size, other.size);
-
-        if (l == 0) {
-            if (size == other.size) {
-                return 0;
-            } else if (size == 0) {
-                return -1;
-            } else {
-                DCHECK_EQ(other.size, 0);
-                return 1;
+        const size_t len = std::min(size, other.size);
+        // An empty StringRef may have a null data pointer.
+        if (len != 0) {
+            const int cmp = memcmp(data, other.data, len);
+            if (cmp != 0) {
+                return (cmp > 0) - (cmp < 0);
             }
         }
-
-        // string_compare doesn't have sign result
-        int64_t cmp_result = string_compare(this->data, this->size, other.data, other.size, l);
-        return (cmp_result > 0) - (cmp_result < 0);
+        return (size > other.size) - (size < other.size);
     }
 
     void replace(const char* ptr, int len) {

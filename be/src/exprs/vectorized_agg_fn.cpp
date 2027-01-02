@@ -274,6 +274,8 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
+                     .can_allocate_state_in_arena =
+                             !_is_window_function && !is_foreach && _sort_description.empty(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,

@@ -129,6 +129,8 @@ public:
     AggregateFunctionPtr get_nested(const std::string& name, const DataTypes& argument_types,
                                     const DataTypePtr& result_type, const bool result_is_nullable,
                                     int be_version, AggregateFunctionAttr attr = {}) {
+        // A wrapper can supply its own temporary arena to the nested function.
+        attr.can_allocate_state_in_arena = false;
         // The wrapper has already passed top-level compatibility checks. Nested lookup still
         // needs versioned alternative routing, but must not reapply direct-function restrictions.
         return get_impl(name, argument_types, result_type, result_is_nullable, be_version,

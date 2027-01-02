@@ -74,6 +74,8 @@ struct AggregateFunctionMaxData : public Data {
 
     void change_if_better(const Self& to, Arena& arena) { this->set_if_greater(to, arena); }
 
+    void merge_serialized(BufferReadable& buf, Arena& arena) { this->set_if_greater(buf, arena); }
+
     void reset() {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
             this->set_value_to_min();
@@ -96,6 +98,8 @@ struct AggregateFunctionMinData : Data {
         this->set_if_smaller(column, row_num, arena);
     }
     void change_if_better(const Self& to, Arena& arena) { this->set_if_smaller(to, arena); }
+
+    void merge_serialized(BufferReadable& buf, Arena& arena) { this->set_if_smaller(buf, arena); }
 
     void reset() {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
@@ -128,6 +132,8 @@ struct AggregateFunctionAnyData : Data {
             this->set(to, arena);
         }
     }
+
+    void merge_serialized(BufferReadable& buf, Arena& arena) { this->set_if_empty(buf, arena); }
 };
 
 template <typename Data>
@@ -137,6 +143,24 @@ private:
     const DataTypePtr& _data_type;
     using Base = IAggregateFunctionDataHelper<Data, AggregateFunctionsSingleValue<Data>>;
     using IAggregateFunction::argument_types;
+
+    static constexpr bool is_string = std::is_base_of_v<SingleValueDataString, Data> ||
+                                      std::is_base_of_v<SingleValueDataStringArena, Data>;
+
+    template <bool selected>
+    void merge_string_batch(const AggregateDataPtr* places, size_t offset, const IColumn& column,
+                            Arena& arena, size_t num_rows) const {
+        const auto& strings = assert_cast<const ColumnString&>(column);
+        for (size_t i = 0; i < num_rows; ++i) {
+            if constexpr (selected) {
+                if (!places[i]) {
+                    continue;
+                }
+            }
+            VectorBufferReader reader(strings.get_data_at(i));
+            this->data(places[i] + offset).merge_serialized(reader, arena);
+        }
+    }
 
 public:
     AggregateFunctionsSingleValue(const DataTypes& arguments)
@@ -253,6 +277,15 @@ public:
         }
     }
 
+    void deserialize_and_merge(AggregateDataPtr __restrict place, AggregateDataPtr __restrict rhs,
+                               BufferReadable& buf, Arena& arena) const override {
+        if constexpr (is_string) {
+            this->data(place).merge_serialized(buf, arena);
+        } else {
+            Base::deserialize_and_merge(place, rhs, buf, arena);
+        }
+    }
+
     void deserialize_and_merge_from_column_range(AggregateDataPtr __restrict place,
                                                  const IColumn& column, size_t begin, size_t end,
                                                  Arena& arena) const override {
@@ -264,13 +297,19 @@ public:
             for (size_t i = begin; i <= end; ++i) {
                 this->data(place).change_if_better(data[i], arena);
             }
+        } else if constexpr (is_string) {
+            const auto& strings = assert_cast<const ColumnString&>(column);
+            for (size_t i = begin; i <= end; ++i) {
+                VectorBufferReader reader(strings.get_data_at(i));
+                this->data(place).merge_serialized(reader, arena);
+            }
         } else {
             Base::deserialize_and_merge_from_column_range(place, column, begin, end, arena);
         }
     }
 
     bool needs_deserialize_and_merge_scratch() const override {
-        return !Data::UsesFixedLengthStateSerialization;
+        return !Data::UsesFixedLengthStateSerialization && !is_string;
     }
 
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
@@ -280,6 +319,8 @@ public:
             const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
             const auto* data = col.get_data().data();
             this->merge_vec(places, offset, AggregateDataPtr(data), arena, num_rows);
+        } else if constexpr (is_string) {
+            merge_string_batch<false>(places, offset, *column, arena, num_rows);
         } else {
             this->deserialize_vec(rhs, assert_cast<const ColumnString*>(column), arena, num_rows);
             DEFER({ this->destroy_vec(rhs, num_rows); });
@@ -294,6 +335,8 @@ public:
             const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
             const auto* data = col.get_data().data();
             this->merge_vec_selected(places, offset, AggregateDataPtr(data), arena, num_rows);
+        } else if constexpr (is_string) {
+            merge_string_batch<true>(places, offset, *column, arena, num_rows);
         } else {
             // Nullable partials and selected-out destinations may have no readable payload.
             // The generic selected reader skips them before constructing or decoding a state.
