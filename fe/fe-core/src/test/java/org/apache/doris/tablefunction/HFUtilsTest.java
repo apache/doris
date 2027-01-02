@@ -20,8 +20,18 @@ package org.apache.doris.tablefunction;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.tablefunction.HFUtils.ParsedHFUrl;
 
+import org.apache.http.HttpVersion;
+import org.apache.http.client.ResponseHandler;
+import org.apache.http.client.methods.HttpGet;
+import org.apache.http.entity.ContentType;
+import org.apache.http.entity.StringEntity;
+import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.impl.client.HttpClientBuilder;
+import org.apache.http.message.BasicHttpResponse;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.List;
 
@@ -364,9 +374,6 @@ public class HFUtilsTest {
 
         String globUrl2 = "hf://datasets/user/repo/path/*.csv";
         Assertions.assertTrue(HFUtils.isValidGlobUrl(globUrl2));
-
-        // Note: Real glob expansion tests would require actual HuggingFace API calls
-        // The actual expansion will fail without real API access, but URL parsing works
     }
 
     @Test
@@ -402,8 +409,38 @@ public class HFUtilsTest {
 
         ParsedHFUrl parsed = HFUtils.parseHfUrl("hf://datasets/fka/awesome-chatgpt-prompts/blob/main/prompts.csv");
         Assertions.assertEquals("/prompts.csv", parsed.getPath());
+    }
 
-        res = HFUtils.expandGlob("hf://datasets/fka/awesome-chatgpt-prompts/blob/main/*");
+    @Test
+    public void testGlobExpansionWithTreeResponse() throws Exception {
+        BasicHttpResponse response = new BasicHttpResponse(HttpVersion.HTTP_1_1, 200, "OK");
+        response.setEntity(new StringEntity("""
+                [
+                  {"type": "file", "path": ".gitattributes"},
+                  {"type": "file", "path": "README.md"},
+                  {"type": "file", "path": "prompts.csv"},
+                  {"type": "directory", "path": "data"}
+                ]
+                """, ContentType.APPLICATION_JSON));
+
+        CloseableHttpClient client = Mockito.mock(CloseableHttpClient.class);
+        Mockito.when(client.execute(Mockito.any(HttpGet.class), Mockito.<ResponseHandler<String>>any()))
+                .thenAnswer(invocation -> {
+                    HttpGet request = invocation.getArgument(0);
+                    Assertions.assertEquals("/api/datasets/fka/awesome-chatgpt-prompts/tree/main",
+                            request.getURI().getPath());
+                    ResponseHandler<String> handler = invocation.getArgument(1);
+                    return handler.handleResponse(response);
+                });
+
+        List<String> res;
+        try (MockedStatic<HttpClientBuilder> factory = Mockito.mockStatic(HttpClientBuilder.class)) {
+            HttpClientBuilder builder = Mockito.mock(HttpClientBuilder.class, Mockito.RETURNS_SELF);
+            factory.when(HttpClientBuilder::create).thenReturn(builder);
+            Mockito.when(builder.build()).thenReturn(client);
+            res = HFUtils.expandGlob("hf://datasets/fka/awesome-chatgpt-prompts/blob/main/*");
+        }
+        Mockito.verify(client).execute(Mockito.any(HttpGet.class), Mockito.<ResponseHandler<String>>any());
         Assertions.assertEquals(3, res.size());
         Assertions.assertTrue(res.contains(
                 "https://huggingface.co/datasets/fka/awesome-chatgpt-prompts/resolve/main/prompts.csv"));
