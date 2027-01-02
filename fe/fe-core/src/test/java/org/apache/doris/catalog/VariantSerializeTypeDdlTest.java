@@ -18,7 +18,9 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.nereids.StatementContext;
@@ -33,6 +35,12 @@ import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.persist.CreateTableInfo;
+import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
+import org.apache.doris.persist.TableAddOrDropColumnsInfo;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.proto.OlapFile.VariantSerializeTypePB;
 import org.apache.doris.thrift.TVariantSerializeType;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -42,7 +50,13 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
 
 /**
@@ -68,6 +82,79 @@ public class VariantSerializeTypeDdlTest extends TestWithFeService {
         Assertions.assertEquals(TVariantSerializeType.V2, column.getVariantSerializeType());
         column.setType(((VariantType) column.getType()).withSerializeType(TVariantSerializeType.V1));
         return table;
+    }
+
+    @Test
+    public void testOldJournalDefaultsVariantSerializeTypeToV1() throws Exception {
+        OlapTable table = createTableWithOldColumn("t_old_journal_variant");
+        OlapTable restored = readLegacyCreateTableJournal(table);
+        assertStorageSerializeType(restored.getColumn("v"), TVariantSerializeType.V1,
+                VariantSerializeTypePB.VARIANT_SERIALIZE_V1);
+        Assertions.assertNull(restored.getColumn("new_v"));
+    }
+
+    @Test
+    public void testAddColumnJournalReplayKeepsOldAndNewVariantSerializeTypes() throws Exception {
+        OlapTable table = createTableWithOldColumn("t_add_column_journal_variant");
+        OlapTable legacyTable = readLegacyCreateTableJournal(table);
+        String sql = "ALTER TABLE t_add_column_journal_variant ADD COLUMN new_v " + COUNT_ZERO;
+        alterTableSync(sql);
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("variant_serialize_type");
+        TableAddOrDropColumnsInfo info = new TableAddOrDropColumnsInfo(
+                sql, db.getId(), table.getId(), table.getBaseIndexId(),
+                Collections.singletonMap(table.getBaseIndexId(),
+                        new LinkedList<>(table.getSchemaByIndexId(table.getBaseIndexId()))),
+                Collections.singletonMap(legacyTable.getBaseIndexId(),
+                        legacyTable.getSchemaByIndexId(legacyTable.getBaseIndexId())),
+                table.getIndexNameToId(), table.getIndexes(), Env.getCurrentEnv().getNextId());
+        JournalEntity journal = new JournalEntity();
+        journal.setOpCode(OperationType.OP_MODIFY_TABLE_LIGHT_SCHEMA_CHANGE);
+        journal.setData(info);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            journal.write(out);
+        }
+        JournalEntity restoredJournal = new JournalEntity();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            restoredJournal.readFields(in);
+        }
+
+        // Replay the post-upgrade ADD COLUMN record against the table loaded from the old journal.
+        db.unregisterTable(table.getId());
+        Assertions.assertTrue(db.registerTable(legacyTable));
+        Assertions.assertNull(legacyTable.getColumn("new_v"));
+        EditLog.loadJournal(Env.getCurrentEnv(), 1L, restoredJournal);
+        assertStorageSerializeType(legacyTable.getColumn("v"), TVariantSerializeType.V1,
+                VariantSerializeTypePB.VARIANT_SERIALIZE_V1);
+        assertStorageSerializeType(legacyTable.getColumn("new_v"), TVariantSerializeType.V2,
+                VariantSerializeTypePB.VARIANT_SERIALIZE_V2);
+    }
+
+    private OlapTable readLegacyCreateTableJournal(OlapTable table) throws Exception {
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("variant_serialize_type");
+        String json = GsonUtils.GSON.toJson(new CreateTableInfo(db.getFullName(), db.getId(), table));
+        String v1 = "\"variantSerializeType\":\"V1\"";
+        Assertions.assertTrue(json.contains(v1));
+        // The old record predates this field and contains no post-upgrade V2 column.
+        String oldJson = json.replace("," + v1, "").replace(v1 + ",", "");
+        Assertions.assertFalse(oldJson.contains("variantSerializeType"));
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            Text.writeString(out, oldJson);
+        }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            return (OlapTable) CreateTableInfo.read(in).getTable();
+        }
+    }
+
+    private void assertStorageSerializeType(Column column, TVariantSerializeType thrift,
+            VariantSerializeTypePB proto) throws Exception {
+        Assertions.assertEquals(0, column.getVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(thrift, column.getVariantSerializeType());
+        Assertions.assertEquals(thrift, ColumnToThrift.toThrift(column).getVariantSerializeType());
+        Assertions.assertEquals(proto,
+                ColumnToProtobuf.toPb(column, Collections.emptySet(), Collections.emptyList())
+                        .getVariantSerializeType());
     }
 
     @Test
