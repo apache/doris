@@ -31,6 +31,7 @@ import org.apache.hadoop.hive.serde2.objectinspector.StructObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.DateObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.TimestampObjectInspector;
 import org.apache.hadoop.io.BytesWritable;
+import org.apache.hadoop.io.IntWritable;
 import org.apache.hadoop.io.LongWritable;
 import org.apache.hadoop.io.Text;
 
@@ -219,6 +220,15 @@ public class HadoopHudiColumnValue implements ColumnValue {
 
     @Override
     public BigDecimal getDecimal() {
+        // Parquet INT32/INT64 decimals lose their decimal logical type in HoodieAvroParquetReader
+        // (AvroSchemaConverter maps them to INT/LONG), arriving as unscaled IntWritable/LongWritable
+        // while the Hive inspector still expects HiveDecimalWritable.
+        if (fieldData instanceof LongWritable) {
+            return BigDecimal.valueOf(((LongWritable) fieldData).get(), dorisType.getScale());
+        }
+        if (fieldData instanceof IntWritable) {
+            return BigDecimal.valueOf(((IntWritable) fieldData).get(), dorisType.getScale());
+        }
         return ((HiveDecimal) inspectObject()).bigDecimalValue();
     }
 
