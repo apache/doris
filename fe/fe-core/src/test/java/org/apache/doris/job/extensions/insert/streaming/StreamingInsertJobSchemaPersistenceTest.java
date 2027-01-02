@@ -423,7 +423,7 @@ public class StreamingInsertJobSchemaPersistenceTest {
     private static class NoopTask extends StreamingMultiTblTask {
         NoopTask() {
             super(9001L, 1001L, null, null, null, null, null,
-                    new StreamingJobProperties(new HashMap<>()), null, null);
+                    new StreamingJobProperties(new HashMap<>()), null);
             Deencapsulation.setField(this, "status", TaskStatus.RUNNING);
         }
 

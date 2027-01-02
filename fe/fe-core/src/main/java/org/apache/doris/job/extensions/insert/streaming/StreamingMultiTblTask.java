@@ -37,7 +37,6 @@ import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.offset.SourceOffsetProvider;
 import org.apache.doris.job.offset.jdbc.JdbcOffset;
 import org.apache.doris.job.offset.jdbc.JdbcSourceOffsetProvider;
-import org.apache.doris.job.util.StreamingJobUtils;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
 import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.InternalService.PRequestCdcClientResult;
@@ -79,12 +78,12 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
     private Map<String, String> targetProperties;
     private String targetDb;
     private StreamingJobProperties jobProperties;
-    private String cloudCluster;
     private long scannedRows = 0L;
     private long loadBytes = 0L;
     private long filteredRows = 0L;
     private long loadedRows = 0L;
     private volatile long runningBackendId;
+    private transient boolean snapshotPhase;
     private Backend runningBackend;
     long lastScannedRows = -1;
     long lastProgressMs = 0;
@@ -97,8 +96,7 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
             String targetDb,
             Map<String, String> targetProperties,
             StreamingJobProperties jobProperties,
-            UserIdentity userIdentity,
-            String cloudCluster) {
+            UserIdentity userIdentity) {
         super(jobId, taskId, userIdentity);
         this.noRetry = true;
         this.dataSourceType = dataSourceType;
@@ -107,7 +105,6 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
         this.targetProperties = targetProperties;
         this.jobProperties = jobProperties;
         this.targetDb = targetDb;
-        this.cloudCluster = cloudCluster;
     }
 
     @Override
@@ -119,9 +116,16 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
         this.startTimeMs = System.currentTimeMillis();
         this.lastProgressMs = this.startTimeMs;
         this.status = TaskStatus.RUNNING;
-        boolean snapshotPhase = offsetProvider.isSnapshotPhase();
-        this.runningBackend = resolveBackend(snapshotPhase);
-        this.runningBackendId = runningBackend.getId();
+        StreamingInsertJob job = getStreamingJob();
+        snapshotPhase = offsetProvider.isSnapshotPhase();
+        boolean assigned = snapshotPhase ? job.resolveSnapshotBackend(this) : job.resolveBoundBackend(this);
+        if (!assigned) {
+            log.info("Skip backend assignment for potentially stale streaming task {} in job {} "
+                            + "(job status {}, task status {}, canceled {})",
+                    getTaskId(), getJobId(), job.getJobStatus(), getStatus(), getIsCanceled().get());
+            cancel(false);
+            return;
+        }
         if (snapshotPhase) {
             int maxParallelism = Math.max(1, Config.streaming_cdc_max_snapshot_parallelism);
             int autoParallelism = Math.max(1, runningBackend.getCputCores() / 4);
@@ -141,6 +145,16 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
         }
         this.runningOffset = offsetProvider.getNextOffset(null, this.sourceProperties);
         log.info("streaming multi task {} get running offset: {}", taskId, runningOffset.toString());
+    }
+
+    boolean isRunning() {
+        return status == TaskStatus.RUNNING && !getIsCanceled().get();
+    }
+
+    void assignBackend(Backend backend) {
+        runningBackend = backend;
+        // Publish the phase before another worker observes the assignment.
+        runningBackendId = backend.getId();
     }
 
     @Override
@@ -205,14 +219,6 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
             log.error("Send write request failed: ", ex);
             throw new JobException(ex);
         }
-    }
-
-    private Backend resolveBackend(boolean snapshotPhase) throws JobException {
-        // Snapshot phase keeps per-round selection; binlog phase binds to a fixed BE for reuse.
-        if (snapshotPhase) {
-            return StreamingJobUtils.selectBackend(cloudCluster);
-        }
-        return getStreamingJob().resolveBoundBackend();
     }
 
     // Fail loud on a dropped/wrong-type job rather than return null and risk a downstream NPE.

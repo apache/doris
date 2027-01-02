@@ -37,7 +37,7 @@ public class StreamingMultiTblTaskTimeoutTest {
         StreamingJobProperties props = Mockito.mock(StreamingJobProperties.class);
         Mockito.when(props.getMaxIntervalSecond()).thenReturn(intervalSec);
         StreamingMultiTblTask t = new StreamingMultiTblTask(
-                1L, 1L, null, null, null, "db", null, props, null, null);
+                1L, 1L, null, null, null, "db", null, props, null);
         long now = System.currentTimeMillis();
         t.startTimeMs = now - lastProgressMsAgo;
         t.lastProgressMs = t.startTimeMs;

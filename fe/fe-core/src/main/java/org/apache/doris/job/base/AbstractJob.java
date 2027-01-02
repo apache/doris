@@ -71,7 +71,7 @@ public abstract class AbstractJob<T extends AbstractTask, C> implements Job<T, C
     private String jobName;
 
     @SerializedName(value = "js")
-    private JobStatus jobStatus;
+    private volatile JobStatus jobStatus;
 
     @SerializedName(value = "cdb")
     private String currentDbName;

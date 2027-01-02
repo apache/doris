@@ -204,6 +204,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private List<String> syncTables;
 
     // Incremental(binlog) phase: bound BE for reader reuse; <=0 = unbound (replay-safe default).
+    @Getter
     @SerializedName("bbe")
     private volatile long boundBackendId;
 
@@ -893,19 +894,67 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private AbstractStreamingTask createStreamingMultiTblTask() throws JobException {
         return new StreamingMultiTblTask(getJobId(), Env.getCurrentEnv().getNextId(), dataSourceType,
                 offsetProvider, getConvertedSourceProperties(), targetDb, targetProperties, jobProperties,
-                getCreateUser(), cloudCluster);
+                getCreateUser());
     }
 
-    // Binlog phase: prefer the bound BE in selectBackend; rebind + persist on change.
-    public Backend resolveBoundBackend() throws JobException {
-        Backend selected = StreamingJobUtils.selectBackend(cloudCluster, boundBackendId);
-        if (selected.getId() != boundBackendId) {
-            log.info("bind job {} to backend {} (was {})", getJobId(), selected.getId(), boundBackendId);
-            boundBackendId = selected.getId();
-            logUpdateOperation();
+    private CdcReaderBackendSelector getBackendSelector() {
+        return Env.getCurrentEnv().getJobManager().getCdcReaderBackendSelector();
+    }
+
+    // A pending job can be dropped without canceling its task during backend lookup.
+    private boolean isCurrentRunningTask(StreamingMultiTblTask task) {
+        return runningStreamTask == task && task.isRunning() && isActive()
+                && Env.getCurrentEnv().getJobManager().getJob(getJobId()) == this;
+    }
+
+    boolean resolveSnapshotBackend(StreamingMultiTblTask task) throws JobException {
+        List<Backend> candidates = StreamingJobUtils.getCandidateBackends(cloudCluster);
+        readLock();
+        try {
+            if (!isCurrentRunningTask(task)) {
+                return false;
+            }
+            CdcReaderBackendSelector selector = getBackendSelector();
+            synchronized (selector) {
+                Backend backend = selector.selectBackend(candidates, true);
+                task.assignBackend(backend);
+            }
+            return true;
+        } finally {
+            readUnlock();
         }
-        offsetProvider.setBoundBackendId(boundBackendId);
-        return selected;
+    }
+
+    boolean resolveBoundBackend(StreamingMultiTblTask task) throws JobException {
+        long previousBinding = boundBackendId;
+        Backend backend = StreamingJobUtils.getAvailableBoundBackend(cloudCluster, previousBinding);
+        List<Backend> candidates = backend == null
+                ? StreamingJobUtils.getCandidateBackends(cloudCluster) : List.of();
+
+        writeLock();
+        try {
+            if (!isCurrentRunningTask(task)) {
+                return false;
+            }
+
+            if (backend == null) {
+                CdcReaderBackendSelector selector = getBackendSelector();
+                synchronized (selector) {
+                    backend = selector.selectBackend(candidates, false);
+                    boundBackendId = backend.getId();
+                }
+            }
+
+            task.assignBackend(backend);
+            if (backend.getId() != previousBinding) {
+                log.info("bind job {} to backend {} (was {})", getJobId(), backend.getId(), previousBinding);
+                logUpdateOperation();
+            }
+            offsetProvider.setBoundBackendId(boundBackendId);
+            return true;
+        } finally {
+            writeUnlock();
+        }
     }
 
     private Map<String, String> getConvertedSourceProperties() throws JobException {
@@ -1030,8 +1079,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         }
     }
 
-    private boolean isActive() {
-        return JobStatus.PENDING.equals(getJobStatus()) || JobStatus.RUNNING.equals(getJobStatus());
+    boolean isActive() {
+        return JobStatus.isRunning(getJobStatus());
     }
 
     public void clearRunningStreamTask(JobStatus newJobStatus) {

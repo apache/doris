@@ -34,7 +34,7 @@ public class StreamingInsertJobLateCallbackTest {
     private static StreamingMultiTblTask newTask(long taskId, TaskStatus initialStatus) {
         StreamingJobProperties jobProps = new StreamingJobProperties(new HashMap<>());
         StreamingMultiTblTask task = new StreamingMultiTblTask(
-                0L, taskId, null, null, null, null, null, jobProps, null, null);
+                0L, taskId, null, null, null, null, null, jobProps, null);
         Deencapsulation.setField(task, "status", initialStatus);
         return task;
     }

@@ -74,6 +74,7 @@ import com.google.common.collect.ImmutableMap;
 import lombok.extern.log4j.Log4j2;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringSubstitutor;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -87,6 +88,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 @Log4j2
@@ -123,8 +125,6 @@ public class StreamingJobUtils {
             "DELETE FROM " + FULL_QUALIFIED_META_TBL_NAME + " WHERE job_id='%s'";
 
     private static final ObjectMapper objectMapper = new ObjectMapper();
-
-    private static int lastSelectedBackendIndex = 0;
 
     public static void createMetaTableIfNotExist() throws Exception {
         Optional<Database> optionalDatabase =
@@ -314,54 +314,60 @@ public class StreamingJobUtils {
         return selectBackend(cloudCluster, -1);
     }
 
-    // Prefer preferredBackendId if it is in the cluster's available BEs (also enforces cloud group).
     public static Backend selectBackend(String cloudCluster, long preferredBackendId) throws JobException {
-        if (Config.isCloudMode() && StringUtils.isNotEmpty(cloudCluster)) {
-            List<Backend> bes = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
-                    .getBackendsByClusterName(cloudCluster)
-                    .stream()
-                    .filter(Backend::isLoadAvailable)
-                    .filter(backend -> !backend.isDecommissioned() && !backend.isDecommissioning())
+        Backend preferred = getAvailableBoundBackend(cloudCluster, preferredBackendId);
+        if (preferred != null) {
+            return preferred;
+        }
+        List<Backend> candidates = getCandidateBackends(cloudCluster);
+        return candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
+    }
+
+    @Nullable
+    public static Backend getAvailableBoundBackend(String cloudCluster, long backendId) {
+        if (backendId <= 0) {
+            return null;
+        }
+        if (hasCloudCluster(cloudCluster)) {
+            return ((CloudSystemInfoService) Env.getCurrentSystemInfo())
+                    .getBackendsByClusterName(cloudCluster).stream()
+                    .filter(backend -> backend.getId() == backendId)
+                    .filter(StreamingJobUtils::isAvailableCloudBackend)
+                    .findFirst().orElse(null);
+        }
+        // Check the binding before the selection policy samples one BE per host.
+        Backend bound = Env.getCurrentSystemInfo().getBackend(backendId);
+        return bound != null && bound.isLoadAvailable() ? bound : null;
+    }
+
+    public static List<Backend> getCandidateBackends(String cloudCluster) throws JobException {
+        if (hasCloudCluster(cloudCluster)) {
+            List<Backend> backends = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
+                    .getBackendsByClusterName(cloudCluster).stream()
+                    .filter(StreamingJobUtils::isAvailableCloudBackend)
                     .collect(Collectors.toList());
-            if (bes.isEmpty()) {
+            if (backends.isEmpty()) {
                 throw new JobException(SystemInfoService.NO_BACKEND_LOAD_AVAILABLE_MSG
                         + ", compute_group: " + cloudCluster);
             }
-            if (preferredBackendId > 0) {
-                for (Backend be : bes) {
-                    if (be.getId() == preferredBackendId) {
-                        return be;
-                    }
-                }
-            }
-            int idx = getLastSelectedBackendIndexAndUpdate();
-            return bes.get(Math.floorMod(idx, bes.size()));
+            return backends;
         }
-
-        if (preferredBackendId > 0) {
-            Backend bound = Env.getCurrentSystemInfo().getBackend(preferredBackendId);
-            if (bound != null && bound.isLoadAvailable()) {
-                return bound;
-            }
-        }
-        BeSelectionPolicy policy = new BeSelectionPolicy.Builder()
-                .setEnableRoundRobin(true).needLoadAvailable().build();
-        policy.nextRoundRobinIndex = getLastSelectedBackendIndexAndUpdate();
-        List<Long> backendIds = Env.getCurrentSystemInfo().selectBackendIdsByPolicy(policy, 1);
-        if (backendIds.isEmpty()) {
+        BeSelectionPolicy policy = new BeSelectionPolicy.Builder().needLoadAvailable().build();
+        SystemInfoService systemInfo = Env.getCurrentSystemInfo();
+        List<Long> ids = systemInfo.selectBackendIdsByPolicy(policy, -1);
+        List<Backend> backends = systemInfo.getBackends(ids);
+        if (backends.isEmpty()) {
             throw new JobException(SystemInfoService.NO_BACKEND_LOAD_AVAILABLE_MSG + ", policy: " + policy);
         }
-        Backend backend = Env.getCurrentSystemInfo().getBackend(backendIds.get(0));
-        if (backend == null) {
-            throw new JobException(SystemInfoService.NO_BACKEND_LOAD_AVAILABLE_MSG + ", policy: " + policy);
-        }
-        return backend;
+        return backends;
     }
 
-    private static synchronized int getLastSelectedBackendIndexAndUpdate() {
-        int index = lastSelectedBackendIndex;
-        lastSelectedBackendIndex = (index >= Integer.MAX_VALUE - 1) ? 0 : index + 1;
-        return index;
+    private static boolean hasCloudCluster(String cloudCluster) {
+        return Config.isCloudMode() && StringUtils.isNotEmpty(cloudCluster);
+    }
+
+    private static boolean isAvailableCloudBackend(Backend backend) {
+        return backend.isLoadAvailable() && !backend.isDecommissioned() && !backend.isDecommissioning();
     }
 
     /**
