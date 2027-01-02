@@ -29,11 +29,37 @@
 #include <future>
 #include <thread>
 
+#include "common/config.h"
 #include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/tdigest.h"
 
 namespace doris {
+
+TEST(QuantileStateTest, SharedDigestSurvivesFailedFirstRead) {
+    ScopedInitThreadContext context;
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "quantile read");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    QuantileState source;
+    for (int i = 0; i < 4096; ++i) {
+        source.add_value(i);
+    }
+    QuantileState alias = source;
+    Status st;
+    const auto original = config::mem_alloc_fault_probability;
+    test::set_config(config::mem_alloc_fault_probability, 1.0);
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION((void)alias.get_serialized_size(), st);
+    test::set_config(config::mem_alloc_fault_probability, original);
+    ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code());
+    EXPECT_EQ(alias._tdigest_ptr, source._tdigest_ptr);
+    EXPECT_DOUBLE_EQ(0, source.get_value_by_percentile(0));
+    EXPECT_DOUBLE_EQ(4095, source.get_value_by_percentile(1));
+    EXPECT_EQ(4096, source._mutable_tdigest().total_weight());
+}
 
 TEST(QuantileStateTest, SharedDigestWritesDoNotChangeSource) {
     QuantileState source;

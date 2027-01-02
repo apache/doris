@@ -23,6 +23,7 @@
 #include "cloud/config.h"
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset.h"
@@ -79,6 +80,14 @@ Status QueryCache::insert(const CacheKey& key, int64_t version, CacheResult& res
         return Status::OK();
     }
 
+    // A column copy shares native digests. Even a fully compressed holder
+    // could be freed by a different query after eviction. Serialized states
+    // have independent storage and remain eligible.
+    for (const auto& block : res) {
+        if (QuantileState::has_digest(*block)) {
+            return Status::OK();
+        }
+    }
     CacheResult cache_result;
     for (auto& block_data : res) {
         cache_result.emplace_back(Block::create_unique())->swap(block_data->clone_empty());

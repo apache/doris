@@ -36,7 +36,10 @@
 #include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "common/object_pool.h"
+#include "core/column/column_complex.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/exchange/vdata_stream_recvr.h"
@@ -49,6 +52,7 @@
 #include "load/group_commit/wal/wal_file_reader.h"
 #include "load/group_commit/wal/wal_writer.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "service/brpc.h"
@@ -476,6 +480,208 @@ TEST_F(WalReaderWriterTest, LateEosPreservesWalFailure) {
     EXPECT_TRUE(queue.finish_wal_load(id, 100, waiter, mgr).is<ErrorCode::IO_ERROR>());
     EXPECT_FALSE(waiter->result.has_value());
     mgr.stop();
+}
+
+static std::shared_ptr<Block> make_wal_quantile_block(int samples) {
+    QuantileState value;
+    for (int i = 0; i < samples; ++i) {
+        value.add_value(i);
+    }
+    auto column = ColumnQuantileState::create();
+    column->insert_value(std::move(value));
+    auto block = Block::create_shared();
+    block->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    return block;
+}
+
+TEST_F(WalReaderWriterTest, SkipsDigestPreparationForTerminalQueues) {
+    ScopedInitThreadContext context;
+    RuntimeState state;
+    std::string label = "digest_rejected";
+    std::vector<TSlotDescriptor> slots;
+    auto make_queue = [&] {
+        return wal_reader_writer_test::make_wal_queue(
+                _s_test_data_path, label, slots,
+                std::make_unique<wal_reader_writer_test::FakeWalFile>(nullptr));
+    };
+    UniqueId id(0, 1);
+    int compressions = 0;
+    wal_reader_writer_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "QuantileState::before_compress", [&](auto&&) { ++compressions; }, &guard);
+
+    // Prove that the input reaches the compression hook when preparation is allowed.
+    ASSERT_TRUE(QuantileState::prepare_for_serialization(*make_wal_quantile_block(4096)).ok());
+    ASSERT_EQ(1, compressions);
+    compressions = 0;
+
+    auto check_rejected = [&](LoadBlockQueue& queue, const std::string& reason) {
+        auto pending = make_wal_quantile_block(4096);
+        size_t end = 0;
+        auto st = queue.add_block(&state, pending, true, id, &end);
+        EXPECT_TRUE(st.is<ErrorCode::CANCELLED>()) << st;
+        EXPECT_NE(std::string::npos, st.to_string().find(reason)) << st;
+        EXPECT_EQ(0, end);
+        EXPECT_TRUE(queue._block_queue.empty());
+        EXPECT_EQ(0, compressions);
+    };
+
+    auto failed = make_queue();
+    failed->cancel(Status::IOError("earlier WAL error"));
+    check_rejected(*failed, "earlier WAL error");
+    ASSERT_TRUE(failed->close_wal().ok());
+
+    auto closed = make_queue();
+    ASSERT_TRUE(closed->close_wal().ok());
+    check_rejected(*closed, "WAL is closing");
+
+    auto active = make_queue();
+    state.cancel(Status::Cancelled("producer stopped"));
+    check_rejected(*active, "producer stopped");
+    ASSERT_TRUE(active->close_wal().ok());
+}
+
+static void check_wal_progress_during_compression(bool prior_block) {
+    ScopedInitThreadContext context;
+    RuntimeState state;
+    std::string label = "digest_progress";
+    std::vector<TSlotDescriptor> slots;
+    auto queue = wal_reader_writer_test::make_wal_queue(
+            WalReaderWriterTest::_s_test_data_path, label, slots,
+            std::make_unique<wal_reader_writer_test::FakeWalFile>(nullptr), false, 1 << 20);
+    GroupCommitMgr mgr(nullptr);
+    UniqueId a(0, 1), b(0, 2);
+    for (auto id : {a, b}) {
+        ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    }
+    size_t end_a = 0, end_b = 0;
+    ASSERT_TRUE(queue->add_block(&state, make_wal_quantile_block(1), true, a, &end_a).ok());
+    if (prior_block) {
+        ASSERT_TRUE(queue->add_block(&state, make_wal_quantile_block(1), true, b, &end_b).ok());
+    }
+    const auto before = queue->_v_wal_writer->bytes_appended();
+    const auto previous_end = end_b;
+    // Hold B at the allocation site, where a process memory check can wait for GC.
+    auto pending = make_wal_quantile_block(4096);
+    const auto timeout = std::chrono::seconds(5);
+    std::promise<void> compressing, resume;
+    auto resumed = resume.get_future();
+    wal_reader_writer_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "QuantileState::before_compress",
+            [&](auto&&) {
+                compressing.set_value();
+                EXPECT_EQ(std::future_status::ready, resumed.wait_for(timeout));
+            },
+            &guard);
+    auto producer = std::async(std::launch::async, [&] {
+        ScopedInitThreadContext producer_context;
+        RuntimeState producer_state;
+        return queue->add_block(&producer_state, pending, true, b, &end_b);
+    });
+    {
+        Defer release([&] { resume.set_value(); });
+        ASSERT_EQ(std::future_status::ready, compressing.get_future().wait_for(timeout));
+        Block out;
+        bool found = false, eos = false;
+        auto dep = std::make_shared<Dependency>(0, 0, label);
+        ASSERT_TRUE(queue->get_block(&state, &out, &found, &eos, dep).ok());
+        EXPECT_TRUE(found);
+        EXPECT_EQ(1, out.rows());
+        EXPECT_FALSE(eos);
+        auto waiter = std::make_shared<WalSyncWaiter>();
+        waiter->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
+        ASSERT_TRUE(queue->finish_wal_load(a, end_a, waiter, mgr).ok());
+        mgr.stop();
+        ASSERT_TRUE(waiter->result.has_value());
+        EXPECT_TRUE(waiter->result->ok());
+        EXPECT_TRUE(waiter->finish_dep->ready());
+        // Cancellation during preparation must win over publishing B.
+        queue->cancel(Status::Cancelled("stopped during compression"));
+    }
+    EXPECT_TRUE(producer.get().is<ErrorCode::CANCELLED>());
+    EXPECT_EQ(previous_end, end_b);
+    EXPECT_EQ(before, queue->_v_wal_writer->bytes_appended());
+    EXPECT_TRUE(queue->_block_queue.empty());
+    EXPECT_TRUE(queue->close_wal().ok());
+}
+
+DORIS_TEST_CONFIG(WalReaderWriterTest, DigestCompressionAllowsReadAndSync) {
+    config::group_commit_wal_sync_before_ack = true;
+}
+
+TEST_F(WalReaderWriterTest, DigestCompressionAllowsReadAndSync) {
+    ASSERT_NO_FATAL_FAILURE(check_wal_progress_during_compression(false));
+    ASSERT_NO_FATAL_FAILURE(check_wal_progress_during_compression(true));
+}
+
+// Hold A's successful sync open while B reaches WAL serialization with pending samples.
+// Only B's first block can fail locally: later blocks already have rows in this transaction.
+static void check_digest_wal_failure(bool prior_block) {
+    ScopedInitThreadContext context;
+    RuntimeState state;
+    std::string label = "digest_prepare";
+    std::vector<TSlotDescriptor> slots;
+    std::promise<void> in_sync, release_sync;
+    const auto timeout = std::chrono::seconds(5);
+    auto queue = wal_reader_writer_test::make_wal_queue(
+            WalReaderWriterTest::_s_test_data_path, label, slots,
+            std::make_unique<wal_reader_writer_test::FakeWalFile>([&] {
+                in_sync.set_value();
+                EXPECT_EQ(std::future_status::ready, release_sync.get_future().wait_for(timeout));
+                return Status::OK();
+            }),
+            false, 1 << 20);
+    GroupCommitMgr mgr(nullptr);
+    UniqueId a(0, 1), b(0, 2);
+    for (auto id : {a, b}) {
+        ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    }
+    size_t end_a = 0, end_b = 0;
+    ASSERT_TRUE(queue->add_block(&state, make_wal_quantile_block(1), true, a, &end_a).ok());
+    if (prior_block) {
+        ASSERT_TRUE(queue->add_block(&state, make_wal_quantile_block(1), true, b, &end_b).ok());
+    }
+    const auto before = queue->_v_wal_writer->bytes_appended();
+    auto waiter = std::make_shared<WalSyncWaiter>();
+    waiter->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
+    ASSERT_TRUE(queue->finish_wal_load(a, end_a, waiter, mgr).ok());
+    ASSERT_EQ(std::future_status::ready, in_sync.get_future().wait_for(timeout));
+
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, label);
+    tracker->set_enable_check_limit(true);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto block = make_wal_quantile_block(4096);
+        tracker->set_limit(tracker->consumption() + 1024);
+        auto st = queue->add_block(&state, block, true, b, &end_b);
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code()) << st;
+    }
+    EXPECT_TRUE(queue->remove_load_id(b).ok());
+    release_sync.set_value();
+    mgr.stop();
+    EXPECT_EQ(before, queue->_v_wal_writer->bytes_appended());
+    ASSERT_TRUE(waiter->result.has_value());
+    if (prior_block) {
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, waiter->result->code());
+    } else {
+        EXPECT_TRUE(waiter->result->ok()) << *waiter->result;
+    }
+    EXPECT_EQ(!prior_block, queue->status.ok());
+    EXPECT_EQ(prior_block ? 0 : 1, queue->_block_queue.size());
+    EXPECT_TRUE(queue->close_wal().ok());
+}
+
+DORIS_TEST_CONFIG(WalReaderWriterTest, DigestPreparationFailureRespectsPublishedRows) {
+    config::group_commit_wal_sync_before_ack = true;
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(WalReaderWriterTest, DigestPreparationFailureRespectsPublishedRows) {
+    ASSERT_NO_FATAL_FAILURE(check_digest_wal_failure(false));
+    ASSERT_NO_FATAL_FAILURE(check_digest_wal_failure(true));
 }
 
 TEST_F(WalReaderWriterTest, SupersededSyncAfterAppendFailureDoesNotCountSuccess) {

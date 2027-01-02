@@ -29,6 +29,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/cluster_info.h"
@@ -83,18 +84,45 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
         }
     });
     std::unique_lock l(mutex);
-    RETURN_IF_ERROR(status);
-    if (_wal_closing) {
-        return Status::Cancelled("group commit WAL is closing");
+    auto check_can_append = [&]() -> Status {
+        RETURN_IF_ERROR(status);
+        if (_wal_closing) {
+            return Status::Cancelled("group commit WAL is closing");
+        }
+        RETURN_IF_CANCELLED(runtime_state);
+        return Status::OK();
+    };
+    // A producer woken by cancellation should not wait for GC compressing a rejected batch.
+    RETURN_IF_ERROR(check_can_append());
+    const bool needs_wal = write_wal || config::group_commit_wait_replay_wal_finish;
+    Status prepare_status;
+    if (needs_wal && block->rows() > 0) {
+        // Keep the queue available for reads and completed fsync acknowledgements.
+        l.unlock();
+        prepare_status = QuantileState::prepare_for_serialization(*block);
+        l.lock();
+        // Cancellation or WAL close during preparation must win over its result.
+        RETURN_IF_ERROR(check_can_append());
     }
-    if (UNLIKELY(runtime_state->is_cancelled())) {
-        return runtime_state->cancel_reason();
-    }
-    RETURN_IF_ERROR(status);
     LOG(INFO) << "query_id: " << print_id(runtime_state->query_id())
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block", DBUG_BLOCK);
     if (block->rows() > 0) {
+        auto fail_wal = [&](const Status& st) {
+            WakeupDeps wakeups;
+            _fail_wal_sync(st, wakeups);
+            l.unlock();
+            _notify_wal_waiters(wakeups);
+            return st;
+        };
+        if (!prepare_status.ok()) {
+            // Only a known zero offset proves that this producer has no earlier
+            // records. Otherwise preserve the group failure path used by write_wal.
+            if (load_wal_end_offset != nullptr && *load_wal_end_offset == 0) {
+                return prepare_status;
+            }
+            return fail_wal(prepare_status);
+        }
         if (!config::group_commit_wait_replay_wal_finish) {
             _block_queue.emplace_back(block);
             _data_bytes += block->bytes();
@@ -107,14 +135,10 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                        << ". txn_id=" << txn_id << ", label=" << label
                        << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
         }
-        if (write_wal || config::group_commit_wait_replay_wal_finish) {
+        if (needs_wal) {
             auto st = _v_wal_writer->write_wal(block.get());
             if (!st.ok()) {
-                WakeupDeps wakeups;
-                _fail_wal_sync(st, wakeups);
-                l.unlock();
-                _notify_wal_waiters(wakeups);
-                return st;
+                return fail_wal(st);
             }
             _wal_appended_offset = _v_wal_writer->bytes_appended();
             if (load_wal_end_offset) {

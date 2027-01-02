@@ -435,6 +435,8 @@ protected:
 
     // build a _cur_mutable_block and push into _pending_blocks. when not building, this block is empty.
     std::unique_ptr<MutableBlock> _cur_mutable_block;
+    // The current block is append-only. Rows before this offset contain no digest.
+    size_t _digest_checked_rows = 0;
     std::shared_ptr<PTabletWriterAddBlockRequest> _cur_add_block_request;
 
     using AddBlockReq =

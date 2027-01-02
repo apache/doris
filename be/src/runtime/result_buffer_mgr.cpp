@@ -93,7 +93,12 @@ Status ResultBufferMgr::create_sender(const TUniqueId& unique_id, int buffer_siz
 
     {
         std::unique_lock<std::shared_mutex> wlock(_buffer_map_lock);
-        _buffer_map.insert(std::make_pair(unique_id, control_block));
+        // Another instance may have registered the same id during construction.
+        // Do not hand out an unregistered buffer that can outlive the manager.
+        if (!_buffer_map.emplace(unique_id, control_block).second) {
+            return Status::InternalError("ResultBlockBuffer already exist, id={}",
+                                         print_id(unique_id));
+        }
         if (arrow_flight) {
             _arrow_flight_query_buffers[state->query_id()].insert(unique_id);
         }

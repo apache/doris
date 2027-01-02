@@ -61,7 +61,7 @@ public:
     using ResultType = Block;
     ArrowFlightResultBlockBuffer(TUniqueId id, RuntimeState* state,
                                  std::shared_ptr<arrow::Schema> schema, int buffer_size);
-    ~ArrowFlightResultBlockBuffer() override = default;
+    ~ArrowFlightResultBlockBuffer() override;
     // A timed wait may return OK with no block and eos=false; the caller must retry.
     Status get_arrow_batch(std::shared_ptr<Block>* result, bool* eos);
     void cancel_query(const Status& reason);

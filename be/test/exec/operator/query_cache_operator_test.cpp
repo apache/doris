@@ -26,12 +26,15 @@
 #include "common/config.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/operator/cache_sink_operator.h"
 #include "exec/operator/cache_source_operator.h"
@@ -207,6 +210,48 @@ TEST_F(QueryCacheOperatorTest, test_no_hit_cache1) {
     // in contrast to test_no_hit_cache2 where the over-limit entry is
     // dropped and the count stays 0.
     EXPECT_FALSE(source_local_state->_need_insert_cache);
+}
+
+TEST_F(QueryCacheOperatorTest, DigestDropsStagedPrefixBeforeEos) {
+    sink = std::make_unique<CacheSinkOperatorX>();
+    TQueryCacheParam param;
+    param.node_id = 0;
+    param.digest = "quantile-prefix";
+    param.output_slot_mapping[0] = 0;
+    param.tablet_to_range.insert({42, "test"});
+    param.entry_max_bytes = 1024 * 1024;
+    param.entry_max_rows = 1000;
+    source = std::make_unique<CacheSourceOperatorX>(
+            &pool, 0, 0, param, std::make_shared<QueryCacheRuntime>(param, query_cache));
+    auto type = std::make_shared<DataTypeQuantileState>();
+    child_op->set_mock_row_desc(std::make_unique<MockRowDescriptor>(DataTypes {type}, &pool));
+    ASSERT_TRUE(source->set_child(child_op));
+    ASSERT_NO_FATAL_FAILURE(create_local_state());
+    ASSERT_TRUE(source_local_state->_need_insert_cache);
+
+    // The same column stores small states inline and larger ones in a digest.
+    for (int n : {1, 4096, 2}) {
+        QuantileState value;
+        for (int i = 0; i < n; ++i) {
+            value.add_value(i);
+        }
+        auto column = ColumnQuantileState::create();
+        column->insert_value(std::move(value));
+        Block input;
+        input.insert({std::move(column), type, "q"});
+        ASSERT_TRUE(sink->sink(state.get(), &input, n == 2).ok());
+        Block output;
+        bool eos = false;
+        ASSERT_TRUE(source->get_block(state.get(), &output, &eos).ok());
+        EXPECT_EQ(n == 2, eos);
+        ASSERT_EQ(1, output.rows());
+        const auto& col =
+                assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+        EXPECT_DOUBLE_EQ(n - 1, col.get_element(0).get_value_by_percentile(1));
+        EXPECT_EQ(n == 1, source_local_state->_need_insert_cache);
+        EXPECT_EQ(n == 1 ? 1 : 0, source_local_state->_local_cache_blocks.size());
+    }
+    EXPECT_EQ(0, query_cache->get_element_count());
 }
 
 TEST_F(QueryCacheOperatorTest, FilePayloadMissCommitAndRepeatedHit) {

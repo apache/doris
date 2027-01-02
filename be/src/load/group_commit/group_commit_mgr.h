@@ -82,6 +82,8 @@ public:
               _group_commit_data_bytes(group_commit_data_bytes),
               _all_block_queues_bytes(all_block_queues_bytes) {};
 
+    // When supplied, load_wal_end_offset starts at zero and follows one producer
+    // across calls. A successful WAL append advances it to the end of the record.
     Status add_block(RuntimeState* runtime_state, std::shared_ptr<Block> block, bool write_wal,
                      UniqueId& load_id, size_t* load_wal_end_offset = nullptr);
     Status get_block(RuntimeState* runtime_state, Block* block, bool* find_block, bool* eos,

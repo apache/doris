@@ -17,22 +17,166 @@
 
 #include "exec/operator/group_commit_block_sink_operator.h"
 
+#include <gen_cpp/data.pb.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
 #include "exec/sink/vtablet_block_convertor.h"
+#include "exec/sink/writer/vwal_writer.h"
+#include "io/fs/local_file_system.h"
+#include "load/group_commit/wal/wal_file_reader.h"
+#include "load/group_commit/wal/wal_writer.h"
+#include "runtime/thread_context.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/tdigest.h"
 
 namespace doris {
+
+DORIS_TEST_SUITE_CONFIG(GroupCommitDigestTest) {
+    config::group_commit_queue_mem_limit = 1;
+}
+
+class GroupCommitDigestTest : public testing::Test {
+protected:
+    void enqueue(bool write_wal) {
+        ASSERT_TRUE(queue.add_load_id(id, dep).ok());
+        QuantileState value;
+        for (int i = 0; i < 4096; ++i) {
+            value.add_value(i);
+        }
+        source = value._tdigest_ptr;
+        auto column = ColumnQuantileState::create();
+        // Materializing a constant produces several rows sharing one digest.
+        column->insert_value(value);
+        column->insert_value(std::move(value));
+        auto input = Block::create_shared();
+        input->insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+        const auto native_bytes = input->bytes();
+        ASSERT_TRUE(queue.add_block(&state, std::move(input), write_wal, id).ok());
+        EXPECT_EQ(native_bytes, bytes->load());
+        EXPECT_FALSE(dep->ready());
+        EXPECT_FALSE(source.expired());
+    }
+
+    void dequeue(Block& output) {
+        bool found = false;
+        bool eos = false;
+        ASSERT_TRUE(queue.get_block(&state, &output, &found, &eos, dep).ok());
+        ASSERT_TRUE(found);
+        EXPECT_FALSE(eos);
+        EXPECT_TRUE(dep->ready());
+        EXPECT_EQ(0, bytes->load());
+        ASSERT_EQ(2, output.rows());
+        const auto& result =
+                assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+        EXPECT_EQ(source.lock(), result.get_element(0)._tdigest_ptr);
+        EXPECT_EQ(result.get_element(0)._tdigest_ptr, result.get_element(1)._tdigest_ptr);
+    }
+
+    ScopedInitThreadContext context;
+    RuntimeState state;
+    std::string label = "quantile";
+    UniqueId id {0, 1};
+    std::shared_ptr<std::atomic_size_t> bytes = std::make_shared<std::atomic_size_t>(0);
+    std::vector<TSlotDescriptor> slots;
+    LoadBlockQueue queue {UniqueId(), label, 1, 0, 1, bytes, false, 60000, 1};
+    std::shared_ptr<Dependency> dep = std::make_shared<Dependency>(0, 0, label, true);
+    std::weak_ptr<void> source;
+};
+
+TEST_F(GroupCommitDigestTest, NativeQueuePreservesSharedPendingDigest) {
+    ASSERT_NO_FATAL_FAILURE(enqueue(false));
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(dequeue(output));
+    const auto& result = assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+    // A synchronous load can merge the pending run with another tablet input.
+    // For 0..4095 and the even numbers 0..8190, early compression changes P75.
+    QuantileState actual = result.get_element(0);
+    EXPECT_EQ(4096, actual._mutable_tdigest().unprocessed().size());
+    QuantileState expected;
+    QuantileState tail;
+    for (int i = 0; i < 4096; ++i) {
+        expected.add_value(i);
+        tail.add_value(2 * i);
+    }
+    actual.merge(tail);
+    expected.merge(tail);
+    for (float q : {0.1F, 0.5F, 0.75F, 0.9F, 1.0F}) {
+        EXPECT_DOUBLE_EQ(expected.get_value_by_percentile(q), actual.get_value_by_percentile(q));
+    }
+    EXPECT_DOUBLE_EQ(4095, result.get_element(0).get_value_by_percentile(1));
+}
+
+TEST_F(GroupCommitDigestTest, CancelReleasesQueuedDigest) {
+    ASSERT_NO_FATAL_FAILURE(enqueue(false));
+    queue.cancel(Status::Cancelled("end"));
+    EXPECT_TRUE(source.expired());
+    EXPECT_TRUE(dep->ready());
+    EXPECT_EQ(0, bytes->load());
+}
+
+TEST_F(GroupCommitDigestTest, NativeQueueMatchesWalRecord) {
+    test::ScopedTempDirectory dir("group_commit_digest");
+    // WalFileReader extracts the database and table IDs from the last two directories.
+    const auto table_dir = dir.path() / "1" / "1";
+    std::filesystem::create_directories(table_dir);
+    const auto path = (table_dir / "digest.wal").string();
+    auto writer = std::make_shared<WalWriter>(path);
+    ASSERT_TRUE(writer->init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(writer->append_header("0").ok());
+    queue._v_wal_writer = std::make_shared<VWalWriter>(1, 1, 1, label, nullptr, slots,
+                                                       BeExecVersionManager::get_newest_version());
+    queue._v_wal_writer->_wal_writer = writer;
+    ASSERT_NO_FATAL_FAILURE(enqueue(true));
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(dequeue(output));
+    ASSERT_TRUE(queue.close_wal().ok());
+
+    WalFileReader reader(path);
+    ASSERT_TRUE(reader.init().ok());
+    uint32_t version = 0;
+    std::string column_ids;
+    ASSERT_TRUE(reader.read_header(version, column_ids).ok());
+    PBlock record;
+    ASSERT_TRUE(reader.read_block(record).ok());
+    ASSERT_TRUE(reader.finalize().ok());
+    Block replay;
+    size_t uncompressed_bytes = 0;
+    int64_t decompress_time = 0;
+    ASSERT_TRUE(replay.deserialize(record, &uncompressed_bytes, &decompress_time).ok());
+    ASSERT_EQ(output.rows(), replay.rows());
+    const auto& local = assert_cast<const ColumnQuantileState&>(*output.get_by_position(0).column);
+    const auto& restored =
+            assert_cast<const ColumnQuantileState&>(*replay.get_by_position(0).column);
+    // Check before any percentile read or serialization can compress the local digest.
+    QuantileState probe = local.get_element(0);
+    EXPECT_TRUE(probe._mutable_tdigest().unprocessed().empty());
+    for (size_t i = 0; i < output.rows(); ++i) {
+        EXPECT_DOUBLE_EQ(local.get_element(i).get_value_by_percentile(0.75F),
+                         restored.get_element(i).get_value_by_percentile(0.75F));
+    }
+}
 
 DORIS_TEST_CONFIG(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
     config::group_commit_wal_sync_before_ack = false;

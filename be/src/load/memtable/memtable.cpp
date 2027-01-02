@@ -30,6 +30,7 @@
 #include "common/config.h"
 #include "core/column/column.h"
 #include "core/column/column_vector.h"
+#include "core/value/quantile_state.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "load/delta_writer/delta_writer_context.h"
@@ -281,8 +282,12 @@ Status MemTable::insert(const Block* input_block, const TabletAddRowsPayload& ro
 
     auto num_rows = row_idxs.size();
     size_t cursor_in_mutableblock = _input_mutable_block.rows();
+    // MemTableWriter discards the whole table on either failure. Truncating
+    // unrelated columns can allocate again (e.g. materializing a shredded VARIANT).
     RETURN_IF_ERROR(_input_mutable_block.add_rows(input_block, row_idxs.data(),
                                                   row_idxs.data() + num_rows, &_column_offset));
+    RETURN_IF_CATCH_EXCEPTION(
+            QuantileState::detach_digests(_input_mutable_block, cursor_in_mutableblock));
     if (_need_lsn && _row_lsn_col_pos >= 0) {
         auto lsn_column = ColumnInt64::create();
         lsn_column->get_data().assign(allocated_lsns.begin(), allocated_lsns.end());

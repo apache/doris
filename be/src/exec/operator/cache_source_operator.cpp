@@ -23,6 +23,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/thread_context.h"
@@ -310,6 +311,12 @@ Status CacheSourceOperatorX::get_block_impl(RuntimeState* state, Block* block, b
         }
 
         auto& output_block = queue_block.block;
+        // A native digest can outlive its producer in the cache. Abandon the
+        // entire entry, including any staged prefix, before retaining this batch.
+        if (local_state._need_insert_cache && QuantileState::has_digest(*output_block)) {
+            local_state._local_cache_blocks.clear();
+            local_state._need_insert_cache = false;
+        }
         if (local_state._need_insert_cache) {
             if (need_clone_empty) {
                 *block = output_block->clone_empty();

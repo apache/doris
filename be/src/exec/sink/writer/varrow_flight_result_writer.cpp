@@ -25,6 +25,7 @@
 
 #include "common/cast_set.h"
 #include "core/block/block.h"
+#include "core/value/quantile_state.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
@@ -122,6 +123,16 @@ ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, Runtime
     _compressed_bytes_counter = ADD_COUNTER(&_profile, "CompressedBytes", TUnit::BYTES);
 }
 
+ArrowFlightResultBlockBuffer::~ArrowFlightResultBlockBuffer() {
+    // A completed sender can outlive the timeout worker with unread batches.
+    // The base destructor drops the tracker before the queue. Release only the
+    // data here, without notifying dependencies or calling into a stopped query.
+    if (!_result_batch_queue.empty()) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
+        _result_batch_queue.clear();
+    }
+}
+
 void ArrowFlightResultBlockBuffer::cancel_query(const Status& reason) {
     cancel(reason);
     // The result buffer can be keyed by a fragment instance id rather than the query id.
@@ -203,6 +214,19 @@ void VArrowFlightResultWriter::_init_profile() {
     _bytes_sent_counter = ADD_COUNTER(_parent_profile, "BytesSent", TUnit::BYTES);
 }
 
+// Copy each distinct digest under the result tracker while the producer still
+// owns the originals. Finish compression before add_batch takes the queue lock.
+static Status prepare_flight_batch(const Block& input, std::shared_ptr<Block>& owned) {
+    RETURN_IF_CATCH_EXCEPTION({
+        MutableBlock batch(input.clone_empty());
+        RETURN_IF_ERROR(batch.merge_ignore_overflow(input));
+        QuantileState::detach_digests(batch, 0, /*clear_nulls=*/true);
+        owned = Block::create_shared();
+        owned->swap(batch.to_block());
+        return QuantileState::prepare_for_serialization(*owned);
+    });
+}
+
 Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) {
     SCOPED_TIMER(_append_row_batch_timer);
     Status status = Status::OK();
@@ -224,11 +248,12 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
 
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_sinker->mem_tracker());
-        std::unique_ptr<MutableBlock> mutable_block =
-                MutableBlock::create_unique(block.clone_empty());
-        RETURN_IF_ERROR(mutable_block->merge_ignore_overflow(std::move(block)));
-        std::shared_ptr<Block> output_block = Block::create_shared();
-        output_block->swap(mutable_block->to_block());
+        std::shared_ptr<Block> output_block;
+        status = prepare_flight_batch(block, output_block);
+        if (!status.ok()) {
+            _sinker->cancel(status);
+            return status;
+        }
 
         auto num_rows = output_block->rows();
         // arrow::RecordBatch without `nbytes()` in C++
