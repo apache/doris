@@ -54,6 +54,7 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -121,6 +122,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
     private String baseIndexName;
     private KeysType mvKeysType;
     private OriginStatement originStatement;
+    private List<Expression> definitionExprs;
 
     public CreateMaterializedViewCommand(boolean ifNotExists, TableNameInfo name, LogicalPlan logicalPlan,
                                          Map<String, String> properties) {
@@ -195,6 +197,14 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
     }
 
     /**
+     * Checks that apply only when a new view is created. validate() also runs when FE loads existing views,
+     * where an error would lose their data.
+     */
+    public void checkNewDefinition() {
+        definitionExprs.forEach(Match::checkQueryIsConstant);
+    }
+
+    /**
      * validate
      *
      * @param ctx ConnectContext
@@ -208,6 +218,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         planValidator.validate(result.first, result.second);
         mvColumnItemList = planValidator.context.selectItems;
         whereClauseItem = planValidator.context.filterItem;
+        definitionExprs = planValidator.context.definitionExprs;
         mvKeysType = planValidator.context.keysType;
         dbName = planValidator.context.dbName;
         baseIndexName = planValidator.context.baseIndexName;
@@ -245,6 +256,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         public String dbName;
         public String baseIndexName;
         public KeysType keysType;
+        public final List<Expression> definitionExprs = new ArrayList<>();
         private final PlanTranslatorContext planTranslatorContext;
         private Map<ExprId, Expression> groupByExprs;
         private List<NamedExpression> orderByExprs;
@@ -344,6 +356,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                 if (!context.exprReplaceMap.isEmpty()) {
                     predicate = ExpressionUtils.replace(predicate, context.exprReplaceMap);
                 }
+                context.definitionExprs.add(predicate);
                 try {
                     Expr defineExpr = translateToLegacyExpr(predicate, context.planTranslatorContext);
                     context.filterItem = new MVColumnItem(
@@ -493,6 +506,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                     throw new AnalysisException(String.format(
                             "The materialized view contain constant expr is disallowed, expr: %s", expr));
                 }
+                context.definitionExprs.add(expr);
                 Expression ignoreCastExpr = expr instanceof Cast ? ((Cast) expr).child() : expr;
                 if (!(ignoreCastExpr instanceof SlotReference || ignoreCastExpr instanceof BinaryArithmetic
                         || ignoreCastExpr instanceof BoundFunction)) {

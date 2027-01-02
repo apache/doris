@@ -51,6 +51,7 @@ import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
 import org.roaringbitmap.RoaringBitmap;
 
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -61,12 +62,18 @@ public class CheckAfterRewrite extends OneAnalysisRuleFactory {
 
     @Override
     public Rule build() {
-        return any().then(plan -> {
+        return any().thenApply(ctx -> {
+            Plan plan = ctx.root;
             checkAllSlotReferenceFromChildren(plan);
             checkUnexpectedExpression(plan);
             checkMetricTypeIsUsedCorrectly(plan);
             CheckAnalysis.checkKeyTypes(plan);
             checkMatchIsUsedCorrectly(plan);
+            try {
+                checkMatchQueryIsConstant(plan);
+            } catch (AnalysisException e) {
+                ctx.statementContext.reportStoredQueryError(e);
+            }
             return null;
         }).toRule(RuleType.CHECK_ANALYSIS);
     }
@@ -224,5 +231,12 @@ public class CheckAfterRewrite extends OneAnalysisRuleFactory {
                 }
             }
         }
+    }
+
+    private void checkMatchQueryIsConstant(Plan plan) {
+        // A projected MATCH can be a virtual column of the scan, which getExpressions() leaves out.
+        List<? extends Expression> expressions = plan instanceof LogicalOlapScan
+                ? ((LogicalOlapScan) plan).getVirtualColumns() : plan.getExpressions();
+        expressions.forEach(Match::checkQueryIsConstant);
     }
 }

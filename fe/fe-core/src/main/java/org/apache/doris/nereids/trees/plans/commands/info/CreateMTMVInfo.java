@@ -363,10 +363,16 @@ public class CreateMTMVInfo extends CreateTableInfo {
      */
     public void analyzeQuery(ConnectContext ctx) throws UserException {
         checkUserSpecifiedKeysForIvm();
-        MTMVAnalyzeQueryInfo mtmvAnalyzeQueryInfo = MTMVPlanUtil.analyzeQuery(ctx, this.mvProperties,
-                this.mvPartitionDefinition, this.distribution, this.simpleColumnDefinitions, this.properties, this.keys,
-                this.logicalQuery, isEnableIvm() ? Optional.of(IvmRewriteContext.create(tableNameInfo.getTbl()))
-                        : Optional.empty());
+        ctx.getStatementContext().setDeferStoredQueryError(isIfNotExists());
+        MTMVAnalyzeQueryInfo mtmvAnalyzeQueryInfo;
+        try {
+            mtmvAnalyzeQueryInfo = MTMVPlanUtil.analyzeQuery(ctx, this.mvProperties,
+                    this.mvPartitionDefinition, this.distribution, this.simpleColumnDefinitions, this.properties,
+                    this.keys, this.logicalQuery,
+                    isEnableIvm() ? Optional.of(IvmRewriteContext.create(tableNameInfo.getTbl())) : Optional.empty());
+        } finally {
+            setDefinitionError(ctx.getStatementContext().takeStoredQueryError());
+        }
         if (isEnableIvm()) {
             validateIvmStreamPrerequisites(mtmvAnalyzeQueryInfo.getRelation());
         }

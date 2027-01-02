@@ -438,6 +438,9 @@ public class StatementContext implements Closeable {
     private boolean partialLoadDictionary = false; // really used partial load.
 
     private boolean prepareStage = false;
+    // Set while CREATE ... IF NOT EXISTS plans its query: an error in it matters only if the object is created.
+    private boolean deferStoredQueryError = false;
+    private AnalysisException storedQueryError;
 
     // this record the tmp plan in RBO for later pre materialized view rewrite
     private final List<Plan> tmpPlanForMvRewrite = new ArrayList<>();
@@ -2679,6 +2682,26 @@ public class StatementContext implements Closeable {
 
     public boolean isPrepareStage() {
         return prepareStage;
+    }
+
+    public void setDeferStoredQueryError(boolean deferStoredQueryError) {
+        this.deferStoredQueryError = deferStoredQueryError;
+    }
+
+    /** Throws the error, or keeps it for takeStoredQueryError(). */
+    public void reportStoredQueryError(AnalysisException error) {
+        if (!deferStoredQueryError) {
+            throw error;
+        }
+        storedQueryError = error;
+    }
+
+    /** Ends the deferral and returns the error kept meanwhile, or null. */
+    public AnalysisException takeStoredQueryError() {
+        AnalysisException error = storedQueryError;
+        storedQueryError = null;
+        deferStoredQueryError = false;
+        return error;
     }
 
     public LogicalCTEProducer<? extends Plan> getCteProducerByCteId(CTEId id) {

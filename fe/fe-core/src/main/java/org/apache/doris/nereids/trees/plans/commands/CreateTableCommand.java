@@ -183,6 +183,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             }
         };
         ctx.getStatementContext().getPlannerHooks().add(captureAnalyzedHook);
+        ctx.getStatementContext().setDeferStoredQueryError(createTableInfo.isIfNotExists());
         Plan plan;
         try {
             // must disable constant folding by be, because be constant folding may return wrong type
@@ -190,6 +191,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             plan = planner.planWithLock(new UnboundResultSink<>(query), PhysicalProperties.ANY, ExplainLevel.NONE);
         } finally {
             ctx.getStatementContext().getPlannerHooks().remove(captureAnalyzedHook);
+            createTableInfo.setDefinitionError(ctx.getStatementContext().takeStoredQueryError());
         }
         if (ctasCols == null) {
             // we should analyze the plan firstly to get the columns' name.
