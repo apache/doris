@@ -85,6 +85,24 @@ public class LoadCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testS3LoadPreservesPathStyle() {
+        String loadSql = "LOAD LABEL path_style_load ("
+                + " DATA INFILE('s3://test-bucket/nested/data.csv') INTO TABLE customer"
+                + ") WITH S3 ("
+                + " 's3.endpoint' = 'http://127.0.0.1:9000', 's3.region' = 'us-east-1',"
+                + " 's3.access_key' = 'ak', 's3.secret_key' = 'sk', 'use_path_style' = 'true')";
+
+        LoadCommand command = (LoadCommand) new NereidsParser().parseSingle(loadSql);
+        BrokerDesc broker = command.getBrokerDesc();
+        Assertions.assertEquals(TFileType.FILE_S3, broker.getFileType());
+        Assertions.assertEquals(List.of("s3://test-bucket/nested/data.csv"),
+                command.getDataDescriptions().get(0).getFilePaths());
+        Map<String, String> backend = broker.getBackendConfigProperties();
+        Assertions.assertEquals("http://127.0.0.1:9000", backend.get("AWS_ENDPOINT"));
+        Assertions.assertEquals("true", backend.get("use_path_style"));
+    }
+
+    @Test
     public void testGcpNativeCredentialForS3Load() {
         String loadSql = "LOAD LABEL gcp_native_load("
                 + " DATA INFILE(\"gs://load-bucket/customer\")"
