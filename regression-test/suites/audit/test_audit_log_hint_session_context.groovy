@@ -15,65 +15,35 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// A session variable changed by a per-query SET_VAR hint is temporary: it is reverted in
-// StmtExecutor.execute()'s finally block. The audit log is built afterwards (in auditAfterExec),
-// so without a pre-revert snapshot the hint value never reaches changed_variables. This case
-// verifies that a per-query SET_VAR(session_context=...) is recorded in the audit log's
-// changed_variables. The value is quoted so the hint parser keeps the ':' in the value.
+// StmtExecutor restores SET_VAR values before audit logging. Verify that the audit row
+// retains the session_context that was in effect during the query.
 suite("test_audit_log_hint_session_context", "nonConcurrent") {
-    try {
-        sql "set global enable_audit_plugin = true"
-    } catch (Exception e) {
-        log.warn("skip this case, because " + e.getMessage())
-        assertTrue(e.getMessage().toUpperCase().contains("ADMIN"))
-        return
-    }
-
-    def tbl = "audit_hint_session_context"
-    sql "drop table if exists ${tbl}"
-    sql """
-        CREATE TABLE `${tbl}` (`id` bigint) ENGINE=OLAP
-        DUPLICATE KEY(`id`)
-        DISTRIBUTED BY HASH(`id`) BUCKETS 1
-        PROPERTIES ("replication_allocation" = "tag.location.default: 1")
+    setGlobalVarTemporary([enable_audit_plugin: true, audit_plugin_max_sql_length: 2097152]) {
+        sql "drop table if exists audit_hint_session_context"
+        sql """
+            CREATE TABLE audit_hint_session_context (`id` bigint) ENGINE=OLAP
+            DUPLICATE KEY(`id`)
+            DISTRIBUTED BY HASH(`id`) BUCKETS 1
+            PROPERTIES ("replication_allocation" = "tag.location.default: 1")
         """
-    sql "insert into ${tbl} values (1)"
+        sql "insert into audit_hint_session_context values (1)"
 
-    // unique markers so the exact statement can be located in the audit log
-    def hintTrace = "trace_id:hint_sc_7F3A2B"
-    def stmtMarker = "audit_hint_sc_marker_7F3A2B"
+        // A SQL cache hit bypasses hint parsing.
+        sql "set enable_sql_cache = false"
+        String hintTrace = "trace_id:hint_sc_${UUID.randomUUID()}"
+        sql """select /*+ SET_VAR(session_context="${hintTrace}") */ id from audit_hint_session_context"""
+        def queryId = sql("select last_query_id()")[0][0]
 
-    sql "truncate table __internal_schema.audit_log"
-
-    // per-query SET_VAR hint sets session_context for this statement only
-    sql """select /*+ SET_VAR(session_context="${hintTrace}") */ id, '${stmtMarker}' as marker from ${tbl}"""
-
-    Thread.sleep(6000)
-    sql """call flush_audit_log()"""
-
-    // The hint query's audit row must carry session_context in changed_variables. Match by the
-    // marker AND the exact session_context value: the polling query below is itself audited and
-    // its statement text also contains the marker, but it sets no session_context. Picking a
-    // single row via "order by time desc limit 1" could therefore land on such a self-row (whose
-    // session_context is null) depending on audit-flush ordering, which is flaky. Counting rows
-    // whose session_context equals the expected value excludes those self-rows entirely.
-    def retry = 60
-    def query = """select count(*) from __internal_schema.audit_log
-                   where stmt like '%${stmtMarker}%'
-                   and ELEMENT_AT(changed_variables, 'session_context') = '${hintTrace}'"""
-    def found = (sql "${query}")[0][0] as long
-    while (found == 0) {
-        if (retry-- < 0) {
-            throw new RuntimeException("audit_log row for the hint query with the expected "
-                    + "session_context was not found")
+        // Wait for the row independently of the value so a missing hint fails immediately.
+        def query = """select element_at(changed_variables, 'session_context')
+                       from __internal_schema.audit_log where query_id = '${queryId}'"""
+        def rows = []
+        for (int retry = 0; retry < 60 && rows.isEmpty(); retry++) {
+            sleep(3000)
+            sql "call flush_audit_log()"
+            rows = sql query
         }
-        sleep(3000)
-        sql """call flush_audit_log()"""
-        found = (sql "${query}")[0][0] as long
+        assertFalse(rows.isEmpty(), "No audit_log row for query ${queryId}")
+        assertEquals(hintTrace, rows[0][0], "Unexpected session_context for query ${queryId}")
     }
-
-    // The per-query SET_VAR hint session_context must be visible in changed_variables.
-    assertTrue(found >= 1)
-
-    sql "set global enable_audit_plugin = false"
 }
