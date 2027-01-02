@@ -94,8 +94,6 @@ public class Coalesce extends ScalarFunction implements CustomSignature, NeedSes
                             commonType.get(), stringLiteral.getDataType(), false, true);
                     if (!commonType.isPresent()) {
                         SearchSignature.throwCanNotFoundFunctionException(this.getName(), getArguments());
-                    } else {
-                        break;
                     }
                 }
             }
