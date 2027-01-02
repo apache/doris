@@ -62,6 +62,8 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -290,6 +292,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         ? null : tracked.retainLease();
                 this.table = loaded;
                 try {
+                    validateWriteUuid(loaded, catalogFlavor);
                     IcebergEncryptionRead.checkWrite(loaded);
                     IcebergEncryptionRead.checkRestWrite(loaded, catalogFlavor, context);
                     validateBoundWriteGeneration(ctx, loaded);
@@ -300,6 +303,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                     }
                     applyBeginGuards(ctx, tableName);
                     Transaction opened = openTransaction(loaded, ctx.isOverwrite());
+                    validateWriteUuid(opened.table(), catalogFlavor);
                     IcebergEncryptionRead.checkWrite(opened.table());
                     IcebergEncryptionRead.checkRestWrite(opened.table(), catalogFlavor, context);
                     // BaseTable.newTransaction refreshes metadata. Fence that second load too, closing the
@@ -355,12 +359,26 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
     }
 
+    static void validateWriteUuid(Table candidate, String catalogFlavor) {
+        boolean rest = IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor);
+        if ((rest || IcebergCatalogProperties.TYPE_HADOOP.equals(catalogFlavor))
+                && candidate instanceof HasTableOperations) {
+            TableMetadata metadata = ((HasTableOperations) candidate).operations().current();
+            // REST commits require a UUID. Hadoop catalogs can reuse a numbered metadata path
+            // for another table between the last identity check and the final rename.
+            if (metadata.formatVersion() == 1 && metadata.uuid() == null) {
+                throw new DorisConnectorException("Iceberg " + (rest ? "REST" : "Hadoop")
+                        + " format v1 writes require a table UUID");
+            }
+        }
+    }
+
     private static void validateBoundWriteGeneration(IcebergWriteContext ctx, Table loaded) {
         String boundIdentity = ctx.getBoundWriteMetadataIdentity();
         // Reject a same-name replacement before opening its SDK transaction; the replacement must never
         // become the conflict baseline for a plan whose rows and defaults were bound against the old UUID.
         if (boundIdentity != null
-                && !boundIdentity.equals(IcebergWritePlanProvider.writeMetadataIdentity(loaded))) {
+                && !IcebergWritePlanProvider.matchesWriteMetadataIdentity(loaded, boundIdentity)) {
             throw new IllegalArgumentException(
                     "Iceberg write metadata changed after the write was bound; retry the statement");
         }
@@ -431,6 +449,22 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         writeSchemaContext.validateCurrentSchema(table, writeOperation == WriteOperation.OVERWRITE);
     }
 
+    static final class MetadataDeleteSnapshotChangedException extends ValidationException {
+        MetadataDeleteSnapshotChangedException(String tableName) {
+            super("Table %s changed since the metadata delete preflight; retry the statement", tableName);
+        }
+    }
+
+    static final class PrecommitWriteValidationException extends DorisConnectorException implements CleanableFailure {
+        PrecommitWriteValidationException(String message) {
+            super(message);
+        }
+
+        PrecommitWriteValidationException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /**
      * Revalidates pinned writer metadata at the final Iceberg metadata CAS, including each retry after a
      * concurrent commit causes the SDK transaction to refresh and replay its pending updates.
@@ -473,7 +507,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         @Override
         public TableMetadata refresh() {
-            TableMetadata refreshed = delegate.refresh();
+            TableMetadata refreshed = refreshBeforeCommit();
             IcebergEncryptionRead.checkWrite(refreshed);
             checkFormat(refreshed);
             checkRequiredSnapshot(refreshed);
@@ -489,7 +523,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             if (writeSchemaContext != null || boundWriteMetadataIdentity != null || requiredSnapshotId != null) {
                 // Context-free rewrites reuse the SDK's refresh/CAS retry; these extra fences need current metadata.
                 TableMetadata refreshedMetadata = Preconditions.checkNotNull(
-                        delegate.refresh(), "Iceberg table %s no longer exists", tableName);
+                        refreshBeforeCommit(), "Iceberg table %s no longer exists", tableName);
                 IcebergEncryptionRead.checkWrite(refreshedMetadata);
                 checkFormat(refreshedMetadata);
                 String metadataFileLocation = Preconditions.checkNotNull(
@@ -497,8 +531,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         "Iceberg table %s has no current metadata file", tableName);
                 // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
                 // the table-identity fence observe the replacement UUID instead of trusting a cached object.
-                TableMetadata currentMetadata =
-                        TableMetadataParser.read(delegate.io(), metadataFileLocation);
+                TableMetadata currentMetadata = readCurrentMetadata(metadataFileLocation);
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 checkFormat(currentMetadata);
                 Table currentTable = new BaseTable(
@@ -506,18 +539,55 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                                 currentMetadata, delegate.io(), delegate.locationProvider()),
                         tableName);
                 if (writeSchemaContext != null) {
-                    writeSchemaContext.validateCurrentSchema(
-                            currentTable, requireCurrentPartitionSpec);
+                    try {
+                        writeSchemaContext.validateCurrentSchema(currentTable, requireCurrentPartitionSpec);
+                    } catch (DorisConnectorException e) {
+                        // A definite precommit refusal must let Iceberg clean staged manifests on retry.
+                        throw new PrecommitWriteValidationException(e.getMessage(), e);
+                    }
                 }
                 if (boundWriteMetadataIdentity != null
-                        && !boundWriteMetadataIdentity.equals(
-                                IcebergWritePlanProvider.writeMetadataIdentity(currentTable))) {
-                    throw new DorisConnectorException(
+                        && !IcebergWritePlanProvider.matchesWriteMetadataIdentity(currentTable,
+                                boundWriteMetadataIdentity)) {
+                    throw new PrecommitWriteValidationException(
                             "Iceberg write metadata changed after the write was bound; retry the statement");
                 }
                 checkRequiredSnapshot(currentMetadata);
             }
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+        }
+
+        private TableMetadata refreshBeforeCommit() {
+            try {
+                TableMetadata refreshed = delegate.refresh();
+                if (refreshed == null && admittedFormat == 1 && requiredSnapshotId != null) {
+                    throw new PrecommitWriteValidationException(
+                            "Iceberg table disappeared before metadata delete; retry the statement");
+                }
+                return refreshed;
+            } catch (RuntimeException e) {
+                if (admittedFormat != 1 || requiredSnapshotId == null || e instanceof CleanableFailure
+                        || e instanceof CommitStateUnknownException) {
+                    throw e;
+                }
+                // A pre-publication refresh refusal must release staged manifests before the caller retries.
+                throw new PrecommitWriteValidationException(
+                        "Iceberg table could not refresh before metadata delete; retry the statement", e);
+            }
+        }
+
+        private TableMetadata readCurrentMetadata(String metadataFileLocation) {
+            try {
+                return TableMetadataParser.read(delegate.io(), metadataFileLocation);
+            } catch (RuntimeException e) {
+                if (admittedFormat != 1 || requiredSnapshotId == null || e instanceof CleanableFailure
+                        || e instanceof CommitStateUnknownException) {
+                    throw e;
+                }
+                // A lost metadata file before publication is retryable and must release staged manifests.
+                throw new PrecommitWriteValidationException(
+                        "Iceberg metadata disappeared before metadata delete; retry the statement", e);
+            }
         }
 
         private void checkFormat(TableMetadata metadata) {
@@ -535,6 +605,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             }
             Snapshot current = metadata.currentSnapshot();
             if (current == null || current.snapshotId() != requiredSnapshotId) {
+                // V1 has no row-level fallback; report a retryable conflict instead of a predicate error.
+                if (admittedFormat == 1) {
+                    throw new MetadataDeleteSnapshotChangedException(tableName);
+                }
                 throw new ValidationException(
                         "Table %s changed since the metadata delete preflight; retry the statement", tableName);
             }
@@ -609,6 +683,11 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             if (table instanceof HasTableOperations) {
                 int formatVersion = ((HasTableOperations) table).operations().current().formatVersion();
                 if (formatVersion < 2) {
+                    if (op == WriteOperation.DELETE) {
+                        // A metadata DELETE may remove whole files, but v1 cannot write row deletes.
+                        throw new IllegalArgumentException(
+                                "Iceberg format v1 DELETE requires a whole-file predicate");
+                    }
                     throw new IllegalArgumentException("Iceberg table " + tableName
                             + " must have format version 2 or higher for position deletes");
                 }

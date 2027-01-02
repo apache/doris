@@ -87,6 +87,18 @@ final class IcebergStatementScope {
         return ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName) != null;
     }
 
+    /** Returns an already owned frozen read view without loading or retaining another table. */
+    static Table readTableIfPresent(ConnectorSession session, String dbName, String tableName) {
+        Object value = ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName);
+        if (value instanceof TrackedTable) {
+            return ((TrackedTable) value).table();
+        }
+        if (value instanceof ScopedBorrow) {
+            return ((ScopedBorrow) value).table;
+        }
+        return value instanceof Table ? (Table) value : null;
+    }
+
     /**
      * Loads and freezes the iceberg {@link Table} for {@code db.tbl} once per statement. The frozen operations
      * prevent another statement's write refresh from changing the metadata generation after slots are bound.

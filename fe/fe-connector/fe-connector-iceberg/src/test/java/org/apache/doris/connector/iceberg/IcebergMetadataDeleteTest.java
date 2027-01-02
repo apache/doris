@@ -20,9 +20,15 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorNot;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import com.google.common.collect.Iterables;
 import org.apache.iceberg.BaseTable;
@@ -36,6 +42,8 @@ import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.Metrics;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -44,8 +52,13 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.transforms.Transforms;
+import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -55,6 +68,9 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -220,19 +236,420 @@ public class IcebergMetadataDeleteTest {
     }
 
     @Test
-    public void v1TableKeepsTheFormatVersionContract() {
+    public void v1WholeFileDeleteAndPartialMatchBoundary() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        long snapshotBefore = table.currentSnapshot().snapshotId();
+        Assertions.assertDoesNotThrow(() -> metadata(catalog).validateRowLevelDmlMode(
+                SESSION, HANDLE, WriteOperation.DELETE));
+
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.empty(), null, () -> false);
+
+        Assertions.assertEquals(OptionalLong.of(10L), deleted);
+        Assertions.assertTrue(dataFilePaths(reload(catalog)).isEmpty());
+        Assertions.assertNotEquals(snapshotBefore, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void v1ConcurrentSnapshotAfterDeletePreflightReportsRetry() {
+        for (String version : List.of("1", "2")) {
+            InMemoryCatalog catalog = freshCatalog();
+            PartitionSpec spec = PartitionSpec.unpartitioned();
+            Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", version));
+            table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+            AtomicInteger checks = new AtomicInteger();
+            // The fourth poll is after the delete snapshot is staged, immediately before the remote commit.
+            java.util.function.BooleanSupplier concurrentAppend = () -> {
+                if (checks.incrementAndGet() == 4) {
+                    reload(catalog).newAppend()
+                            .appendFile(dataFile(spec, "s3://b/db1/t1/b.parquet", 5L)).commit();
+                }
+                return false;
+            };
+            if ("1".equals(version)) {
+                org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                        org.apache.doris.connector.spi.DorisConnectorException.class,
+                        () -> metadata(catalog).deleteUsingMetadata(
+                                SESSION, HANDLE, Optional.empty(), null, concurrentAppend));
+                Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+            } else {
+                Assertions.assertFalse(metadata(catalog).deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), null, concurrentAppend).isPresent());
+            }
+            Assertions.assertEquals(4, checks.get());
+            Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet", "s3://b/db1/t1/b.parquet"),
+                    dataFilePaths(reload(catalog)));
+        }
+    }
+
+    @Test
+    public void v1ConcurrentSnapshotBeforeRefreshReportsRetry() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        AtomicInteger checks = new AtomicInteger();
+        // The second poll follows the initial whole-file proof and precedes the fresh metadata load.
+        java.util.function.BooleanSupplier concurrentAppend = () -> {
+            if (checks.incrementAndGet() == 2) {
+                reload(catalog).newAppend()
+                        .appendFile(dataFile(spec, "s3://b/db1/t1/b.parquet", 5L)).commit();
+            }
+            return false;
+        };
+        org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                org.apache.doris.connector.spi.DorisConnectorException.class,
+                () -> metadata(catalog).deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), null, concurrentAppend));
+        Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+        Assertions.assertEquals(2, checks.get());
+        Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet", "s3://b/db1/t1/b.parquet"),
+                dataFilePaths(reload(catalog)));
+    }
+
+    @Test
+    public void v1MetadataChangeAfterStagingIsCleanable() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        long baseSnapshot = table.currentSnapshot().snapshotId();
+        String boundIdentity = IcebergWritePlanProvider.writeMetadataIdentity(table);
+        AtomicInteger checks = new AtomicInteger();
+        java.util.function.BooleanSupplier changeMode = () -> {
+            if (checks.incrementAndGet() == 4) {
+                reload(catalog).updateProperties().set(TableProperties.UPDATE_MODE, "merge-on-read").commit();
+            }
+            return false;
+        };
+
+        org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                org.apache.doris.connector.spi.DorisConnectorException.class,
+                () -> metadata(catalog).deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), boundIdentity, changeMode));
+        Assertions.assertInstanceOf(org.apache.iceberg.exceptions.CleanableFailure.class, error);
+        Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+        Assertions.assertEquals(4, checks.get());
+        Assertions.assertEquals(baseSnapshot, reload(catalog).currentSnapshot().snapshotId());
+        Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet"), dataFilePaths(reload(catalog)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1", "2", "3"})
+    public void v1RestRefreshFailureAfterStagingIsCleanable(int failAt) {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        String boundIdentity = IcebergWritePlanProvider.writeMetadataIdentity(table);
+        TableOperations delegate = ((HasTableOperations) table).operations();
+        String metadataFileLocation = delegate.current().metadataFileLocation();
+        AtomicInteger polls = new AtomicInteger();
+        AtomicInteger refreshes = new AtomicInteger();
+        FileIO originalIo = delegate.io();
+        FileIO failingIo = (FileIO) Proxy.newProxyInstance(FileIO.class.getClassLoader(),
+                new Class<?>[] {FileIO.class}, (proxy, method, arguments) -> {
+                    if (failAt == 3 && polls.get() >= 4 && method.getName().equals("newInputFile")
+                            && metadataFileLocation.equals(arguments[0])) {
+                        throw new NotFoundException("Metadata file expired");
+                    }
+                    try {
+                        return method.invoke(originalIo, arguments);
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+        TableOperations failingRefresh = (TableOperations) Proxy.newProxyInstance(
+                TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
+                (proxy, method, arguments) -> {
+                    if (method.getName().equals("io")) {
+                        return failingIo;
+                    }
+                    if (method.getName().equals("refresh") && polls.get() >= 4
+                            && refreshes.incrementAndGet() == failAt) {
+                        throw new IllegalStateException("Table UUID does not match");
+                    }
+                    try {
+                        return method.invoke(delegate, arguments);
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = new BaseTable(failingRefresh, "v1_refresh");
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "rest")),
+                new RecordingConnectorContext());
+        // The fourth poll is after manifests are staged and before the SDK's precommit refreshes.
+        org.apache.doris.connector.spi.DorisConnectorException error = Assertions.assertThrows(
+                org.apache.doris.connector.spi.DorisConnectorException.class,
+                () -> metadata.deleteUsingMetadata(SESSION, HANDLE, Optional.empty(), boundIdentity,
+                        () -> {
+                            polls.incrementAndGet();
+                            return false;
+                        }));
+        Assertions.assertInstanceOf(org.apache.iceberg.exceptions.CleanableFailure.class, error);
+        Class<?> expectedCause = failAt == 3 ? NotFoundException.class : IllegalStateException.class;
+        Assertions.assertInstanceOf(expectedCause, error.getCause());
+        Assertions.assertTrue(error.getMessage().contains("retry the statement"), error.getMessage());
+        Assertions.assertEquals(failAt == 3 ? 2 : failAt, refreshes.get());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+        Assertions.assertEquals(List.of("s3://b/db1/t1/a.parquet"), dataFilePaths(reload(catalog)));
+    }
+
+    @Test
+    public void v1PartialFileDeleteReportsUnsupportedPredicateWithoutCommit() {
         InMemoryCatalog catalog = freshCatalog();
         PartitionSpec spec = PartitionSpec.unpartitioned();
         Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
         table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/a.parquet", 10L)).commit();
         long snapshotBefore = table.currentSnapshot().snapshotId();
 
-        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(
-                SESSION, HANDLE, Optional.empty(), null, () -> false);
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                new ConnectorComparison(ConnectorComparison.Operator.GT,
+                        new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                        ConnectorLiteral.ofLong(5L))), null, () -> false);
 
-        Assertions.assertFalse(deleted.isPresent(),
-                "v1 tables must fall back so the row-level path keeps rejecting row-level deletes");
+        Assertions.assertFalse(deleted.isPresent());
         Assertions.assertEquals(snapshotBefore, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"LT,false", "LE,false", "LT,true"})
+    public void v1RangeDeleteRespectsNullIdentityPartition(ConnectorComparison.Operator op, boolean includeNull)
+            throws IOException {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            Schema schema = new Schema(Types.NestedField.optional(1, "p", Types.IntegerType.get()));
+            PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+            Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+            String nullPath = "memory:///data/null.parquet";
+            DataFile nullFile = DataFiles.builder(spec).withPath(nullPath).withFileSizeInBytes(1024)
+                    .withPartition(new PartitionData(spec.partitionType())).withRecordCount(2)
+                    .withFormat(FileFormat.PARQUET).build();
+            // A shared manifest forces Iceberg to evaluate the predicate against the NULL partition too.
+            table.newAppend().appendFile(nullFile)
+                    .appendFile(partitionedDataFile(spec, "memory:///data/one.parquet", 1L, "p=1")).commit();
+            Assertions.assertEquals(1, table.currentSnapshot().dataManifests(table.io()).size());
+            ConnectorColumnRef column = new ConnectorColumnRef("p", ConnectorType.of("INT"));
+            ConnectorExpression predicate = new ConnectorComparison(op, column, ConnectorLiteral.ofInt(2));
+            if (includeNull) {
+                predicate = new ConnectorOr(List.of(predicate, new ConnectorIsNull(column, false)));
+            }
+            OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(predicate),
+                    null, () -> false);
+            Assertions.assertEquals(OptionalLong.of(includeNull ? 3L : 1L), deleted);
+            Assertions.assertEquals(includeNull ? List.of() : List.of(nullPath), dataFilePaths(reload(catalog)));
+        }
+    }
+
+    @Test
+    public void v1NumericTruncateCannotProveWholeFileAtSignedMinimum() {
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).truncate("id", 10).build();
+        Table table = catalog.createTable(TABLE_ID, SCHEMA, spec, props("format-version", "1"));
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, Transforms.<Integer>truncate(10).bind(Types.IntegerType.get())
+                .apply(Integer.MIN_VALUE));
+        DataFile file = DataFiles.builder(spec).withPath("s3://b/db1/t1/min.parquet")
+                .withPartition(partition).withFileSizeInBytes(1024).withRecordCount(1)
+                .withFormat(FileFormat.PARQUET).build();
+        table.newAppend().appendFile(file).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        // The strict projection may select the signed-minimum partition for an impossible positive predicate.
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                new ConnectorComparison(ConnectorComparison.Operator.GE,
+                        new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(0))),
+                null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void v1PreEpochDayCannotProveWholeFile() {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "ts", Types.TimestampType.withoutZone()));
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.builderFor(schema).day("ts").build();
+        Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, Transforms.<Long>day().bind(Types.TimestampType.withoutZone())
+                .apply(-129600000000L));
+        DataFile file = DataFiles.builder(spec).withPath("s3://b/db1/t1/pre-epoch.parquet")
+                .withPartition(partition).withFileSizeInBytes(1024).withRecordCount(2)
+                .withFormat(FileFormat.PARQUET).build();
+        table.newAppend().appendFile(file).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        // A pre-epoch day transform can place rows on both sides of a midnight predicate in one file.
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                new ConnectorComparison(ConnectorComparison.Operator.LT,
+                        new ConnectorColumnRef("ts", ConnectorType.of("DATETIMEV2", 0, 6)),
+                        ConnectorLiteral.ofDatetime(LocalDateTime.of(1969, 12, 31, 0, 0)))),
+                null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void v1LocalTimestampBoundsDoNotProveOrcRowsAcrossDstGap() {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "ts", Types.TimestampType.withoutZone()));
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+        long skippedLocalTime = LocalDateTime.of(2024, 3, 10, 2, 30).toEpochSecond(java.time.ZoneOffset.UTC)
+                * 1_000_000L;
+        Map<Integer, ByteBuffer> bounds = Map.of(2,
+                Conversions.toByteBuffer(Types.TimestampType.withoutZone(), skippedLocalTime));
+        DataFile file = DataFiles.builder(spec).withPath("s3://b/db1/t1/dst.orc")
+                .withFileSizeInBytes(1024).withRecordCount(1).withFormat(FileFormat.ORC)
+                .withMetrics(new Metrics(1L, null, Map.of(2, 1L), Map.of(2, 0L), null, bounds, bounds)).build();
+        table.newAppend().appendFile(file).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        // ORC interprets local timestamps in the session zone, where this wall-clock hour never existed.
+        ConnectorColumnRef ts = new ConnectorColumnRef("ts", ConnectorType.of("DATETIMEV2", 0, 6));
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(new FakeSession("America/New_York"),
+                HANDLE, Optional.of(new ConnectorAnd(List.of(
+                        new ConnectorComparison(ConnectorComparison.Operator.GE, ts,
+                                ConnectorLiteral.ofDatetime(LocalDateTime.of(2024, 3, 10, 2, 0))),
+                        new ConnectorComparison(ConnectorComparison.Operator.LT, ts,
+                                ConnectorLiteral.ofDatetime(LocalDateTime.of(2024, 3, 10, 3, 0)))))),
+                null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DATEV2", "DATETIMEV2", "TIMESTAMPTZ"})
+    public void v1TemporalBoundsCannotProveRowsOutsideDorisRange(String typeName) {
+        boolean date = "DATEV2".equals(typeName);
+        Type type = date ? Types.DateType.get() : "TIMESTAMPTZ".equals(typeName)
+                ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone();
+        Schema schema = new Schema(Types.NestedField.optional(1, "d", type));
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+        // Physical values 2020-01-01 and 10000-01-01 have zero nulls, but Doris reads the latter as NULL.
+        ByteBuffer lower = date ? Conversions.toByteBuffer(type, 18262)
+                : Conversions.toByteBuffer(type, 1577836800000000L);
+        ByteBuffer upper = date ? Conversions.toByteBuffer(type, 2932897)
+                : Conversions.toByteBuffer(type, 253402300800000000L);
+        DataFile file = DataFiles.builder(spec).withPath("s3://b/db1/t1/dates.parquet")
+                .withFileSizeInBytes(1024).withRecordCount(2).withFormat(FileFormat.PARQUET)
+                .withMetrics(new Metrics(2L, null, Map.of(1, 2L), Map.of(1, 0L), null,
+                        Map.of(1, lower), Map.of(1, upper))).build();
+        table.newAppend().appendFile(file).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        ConnectorType columnType = date ? ConnectorType.of(typeName) : ConnectorType.of(typeName, 0, 6);
+        ConnectorLiteral cutoff = date ? ConnectorLiteral.ofDate(LocalDate.of(2000, 1, 1))
+                : new ConnectorLiteral(columnType, LocalDateTime.of(2000, 1, 1, 0, 0));
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                new ConnectorComparison(ConnectorComparison.Operator.GE,
+                        new ConnectorColumnRef("d", columnType), cutoff)), null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+    }
+
+    @Test
+    public void v1RequiredDateIsNotNullCannotBeFoldedBeforeCheckingTheColumn() {
+        Schema schema = new Schema(Types.NestedField.required(1, "d", Types.DateType.get()));
+        InMemoryCatalog catalog = freshCatalog();
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DATEV2"));
+        ConnectorNot predicate = new ConnectorNot(new ConnectorIsNull(d, false));
+        Assertions.assertEquals(OptionalLong.of(0L), metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.of(predicate), null, () -> false));
+        table.newAppend().appendFile(dataFile(spec, "s3://b/db1/t1/required.parquet", 2L)).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE,
+                Optional.of(predicate), null, () -> false);
+        Assertions.assertFalse(deleted.isPresent());
+        Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+        Assertions.assertEquals(OptionalLong.of(2L), metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.empty(), null, () -> false));
+    }
+
+    @Test
+    public void v1NullableMetricsRequireExplicitNullCount() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "b", Types.IntegerType.get()));
+        for (boolean knownZeroNulls : List.of(false, true)) {
+            InMemoryCatalog catalog = freshCatalog();
+            PartitionSpec spec = PartitionSpec.unpartitioned();
+            Table table = catalog.createTable(TABLE_ID, schema, spec, props("format-version", "1"));
+            Map<Integer, Long> nullCounts = knownZeroNulls ? Map.of(1, 0L, 2, 0L) : Map.of(2, 0L);
+            Map<Integer, ByteBuffer> bounds = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 7));
+            DataFile file = DataFiles.builder(spec).withPath("s3://b/db1/t1/nullable.parquet")
+                    .withFileSizeInBytes(1024).withRecordCount(2).withFormat(FileFormat.PARQUET)
+                    .withMetrics(new Metrics(2L, null, Map.of(1, 2L, 2, 2L), nullCounts, null, bounds, bounds))
+                    .build();
+            table.newAppend().appendFile(file).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            // An absent count for optional id leaves room for hidden NULL rows despite matching value bounds.
+            OptionalLong deleted = metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.of(
+                    new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                            new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(7))),
+                    null, () -> false);
+            if (knownZeroNulls) {
+                Assertions.assertEquals(OptionalLong.of(2L), deleted);
+                Assertions.assertTrue(dataFilePaths(reload(catalog)).isEmpty());
+            } else {
+                Assertions.assertFalse(deleted.isPresent());
+                Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+            }
+        }
+    }
+
+    @Test
+    public void emptyV1DeleteHonorsCancellationAfterValidation() {
+        InMemoryCatalog catalog = freshCatalog();
+        catalog.createTable(TABLE_ID, SCHEMA, PartitionSpec.unpartitioned(), props("format-version", "1"));
+        Assertions.assertEquals(OptionalLong.of(0L), metadata(catalog).deleteUsingMetadata(
+                SESSION, HANDLE, Optional.empty(), null, () -> false));
+
+        AtomicInteger checks = new AtomicInteger();
+        Assertions.assertFalse(metadata(catalog).deleteUsingMetadata(SESSION, HANDLE, Optional.empty(),
+                null, () -> checks.incrementAndGet() >= 2).isPresent());
+        Assertions.assertEquals(2, checks.get());
+        Assertions.assertNull(reload(catalog).currentSnapshot());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hadoop,1", "hadoop,2", "hms,1"})
+    public void onlyHadoopV1RejectsWholeFileDelete(String flavor, String version) throws IOException {
+        try (InMemoryCatalog catalog = freshCatalog()) {
+            PartitionSpec spec = PartitionSpec.unpartitioned();
+            Table table = catalog.createTable(TABLE_ID, SCHEMA, spec,
+                    props("format-version", version, TableProperties.DELETE_MODE, "merge-on-read"));
+            table.newAppend().appendFile(dataFile(spec, "memory:///data.parquet", 2L)).commit();
+            long snapshot = table.currentSnapshot().snapshotId();
+            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+            ops.table = table;
+            IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", flavor)),
+                    new RecordingConnectorContext());
+
+            if ("hadoop".equals(flavor) && "1".equals(version)) {
+                org.apache.doris.connector.spi.DorisConnectorException admission = Assertions.assertThrows(
+                        org.apache.doris.connector.spi.DorisConnectorException.class,
+                        () -> metadata.validateRowLevelDmlMode(SESSION, HANDLE, WriteOperation.DELETE));
+                Assertions.assertTrue(admission.getMessage().contains("Hadoop catalog"), admission.getMessage());
+                org.apache.doris.connector.spi.DorisConnectorException execution = Assertions.assertThrows(
+                        org.apache.doris.connector.spi.DorisConnectorException.class,
+                        () -> metadata.deleteUsingMetadata(SESSION, HANDLE, Optional.empty(), null, () -> false));
+                Assertions.assertTrue(execution.getMessage().contains("Hadoop catalog"), execution.getMessage());
+                Assertions.assertEquals(snapshot, reload(catalog).currentSnapshot().snapshotId());
+            } else {
+                metadata.validateRowLevelDmlMode(SESSION, HANDLE, WriteOperation.DELETE);
+                Assertions.assertEquals(OptionalLong.of(2L), metadata.deleteUsingMetadata(
+                        SESSION, HANDLE, Optional.empty(), null, () -> false));
+                Assertions.assertTrue(dataFilePaths(reload(catalog)).isEmpty());
+            }
+        }
     }
 
     private static IcebergConnectorMetadata metadata(InMemoryCatalog catalog) {

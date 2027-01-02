@@ -52,7 +52,9 @@ import org.apache.doris.thrift.TIcebergWriteType;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TSortField;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -62,6 +64,7 @@ import org.apache.iceberg.SortDirection;
 import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types.NestedField;
@@ -392,7 +395,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         }
         // The FE sort/distribution and Iceberg file metadata must come from one generation; otherwise
         // beginWrite's refresh can silently stamp files with a sort order or partition spec they did not use.
-        if (!boundIdentity.equals(writeMetadataIdentity(table))) {
+        if (!matchesWriteMetadataIdentity(table, boundIdentity)) {
             throw new DorisConnectorException(
                     "Iceberg write metadata changed after the write was bound; retry the statement");
         }
@@ -590,15 +593,57 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
 
     @Override
     public String getWriteMetadataIdentity(ConnectorSession session, ConnectorTableHandle tableHandle) {
-        return writeMetadataIdentity(resolveTable(session, (IcebergTableHandle) tableHandle));
+        IcebergTableHandle handle = (IcebergTableHandle) tableHandle;
+        Table readTable = IcebergStatementScope.readTableIfPresent(
+                session, handle.getDbName(), handle.getTableName());
+        Table writeTable = resolveTable(session, handle);
+        String writeIdentity = writeMetadataIdentity(writeTable);
+        // Either side may be v1 after a replacement; a metadata DELETE must target the table read by the plan.
+        if (readTable != null && (IcebergWriterHelper.getFormatVersion(readTable) == 1
+                || IcebergWriterHelper.getFormatVersion(writeTable) == 1)
+                && !matchesWriteMetadataIdentity(writeTable, writeMetadataIdentity(readTable))) {
+            throw new DorisConnectorException("Iceberg table changed after read planning");
+        }
+        return writeIdentity;
     }
 
     static String writeMetadataIdentity(Table table) {
+        TableMetadata metadata = table instanceof BaseTable
+                ? ((BaseTable) table).operations().current() : null;
+        boolean legacy = metadata != null && metadata.uuid() == null;
+        return writeMetadataIdentity(table, legacy,
+                legacy ? metadata.metadataFileLocation() : null,
+                legacy ? metadata.lastUpdatedMillis() : null);
+    }
+
+    static boolean matchesWriteMetadataIdentity(Table table, String boundIdentity) {
+        if (boundIdentity.equals(writeMetadataIdentity(table))) {
+            return true;
+        }
+        if (!(table instanceof HasTableOperations)) {
+            return false;
+        }
+        TableMetadata metadata = ((HasTableOperations) table).operations().current();
+        if (metadata.formatVersion() != 1) {
+            return false;
+        }
+        // A retained metadata ancestor proves continuity across snapshot-only commits, even if UUID was assigned.
+        return metadata.previousFiles().stream().anyMatch(entry -> boundIdentity.equals(
+                writeMetadataIdentity(table, true, entry.file(), entry.timestampMillis())));
+    }
+
+    private static String writeMetadataIdentity(Table table, boolean legacy, String legacyFile, Long legacyTime) {
         StringBuilder identity = new StringBuilder();
         // UUID and schema id make this a table-generation fence, not just a physical-layout signature. They
         // reject same-name recreation and every schema commit before a stale bound output can reach the sink.
         appendMetadataToken(identity, "uuid");
-        appendMetadataToken(identity, tableUuid(table));
+        appendMetadataToken(identity, legacy ? null : tableUuid(table));
+        if (legacy) {
+            // UUID-less v1 tables can share a schema; metadata location and time fence same-name replacement.
+            appendMetadataToken(identity, "legacy-metadata");
+            appendMetadataToken(identity, legacyFile);
+            appendMetadataToken(identity, legacyTime);
+        }
         appendMetadataToken(identity, "schema");
         appendMetadataToken(identity, table.schema().schemaId());
         appendMetadataToken(identity, "format");
@@ -643,6 +688,10 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     private static Object tableUuid(Table table) {
+        // Legacy v1 metadata can have no UUID; BaseTable.uuid() throws on that metadata.
+        if (table instanceof BaseTable && ((BaseTable) table).operations().current().uuid() == null) {
+            return null;
+        }
         try {
             return table.uuid();
         } catch (UnsupportedOperationException e) {

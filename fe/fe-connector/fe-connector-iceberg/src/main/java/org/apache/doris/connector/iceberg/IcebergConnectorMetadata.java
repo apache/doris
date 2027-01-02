@@ -57,6 +57,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
@@ -99,12 +100,16 @@ import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.And;
+import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.StrictMetricsEvaluator;
+import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Type;
@@ -2378,10 +2383,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * Rejects row-level DML on iceberg copy-on-write tables (Doris only supports merge-on-read deletes /
      * deletion vectors). Reads the per-operation write-mode property ({@code write.delete.mode} /
      * {@code write.update.mode} / {@code write.merge.mode}, using the SDK's {@code copy-on-write} defaults)
-     * and throws if it resolves to {@code copy-on-write}. Mirrors the legacy fe-resident
-     * {@code IcebergDmlCommandUtils.checkNotCopyOnWrite}, but the message — and the iceberg property knowledge —
-     * now lives in the connector. {@code op} values other than DELETE/UPDATE/MERGE are not row-level DML and
-     * return without loading the table.
+     * and throws if it resolves to {@code copy-on-write}. Outside Hadoop catalogs, DELETE on a v1 table with
+     * a UUID can still remove whole files through metadata. Partial-file predicates cannot trigger v1 row writes.
+     * Mirrors the legacy fe-resident {@code IcebergDmlCommandUtils.checkNotCopyOnWrite}, but the message and
+     * iceberg property knowledge now live in the connector. {@code op} values other than
+     * DELETE/UPDATE/MERGE return without loading the table.
      */
     @Override
     public void validateRowLevelDmlMode(ConnectorSession session, ConnectorTableHandle handle, WriteOperation op) {
@@ -2411,11 +2417,29 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         Table table = loadTableForWriteValidation(session, (IcebergTableHandle) handle);
         IcebergWriterHelper.validateWriteFormat(table);
         String mode = table.properties().getOrDefault(modeProperty, defaultMode);
-        if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode)) {
+        // v1 can remove whole files through metadata even when its default mode is copy-on-write.
+        boolean v1Delete = op == WriteOperation.DELETE && table instanceof BaseTable
+                && ((BaseTable) table).operations().current().formatVersion() == 1;
+        if (v1Delete) {
+            validateV1DeleteTarget((BaseTable) table);
+        }
+        if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode) && !v1Delete) {
             throw new DorisConnectorException(String.format(
                     "Doris does not support %s on Iceberg copy-on-write tables. "
                             + "Set table property '%s' to 'merge-on-read'.",
                     operationLabel, modeProperty));
+        }
+    }
+
+    private void validateV1DeleteTarget(BaseTable table) {
+        // Without a UUID, a same-name replacement cannot be detected before metadata deletion.
+        if (table.operations().current().uuid() == null) {
+            throw new DorisConnectorException(
+                    "Iceberg format v1 DELETE requires a table UUID for whole-file metadata deletion");
+        }
+        // HadoopCatalog can reuse numbered metadata paths after DROP/CREATE. Its final rename cannot check the UUID.
+        if (IcebergCatalogProperties.TYPE_HADOOP.equals(catalogProps.getFlavor())) {
+            throw new DorisConnectorException("Iceberg format v1 DELETE is not supported on Hadoop catalogs");
         }
     }
 
@@ -2437,13 +2461,15 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      *
      * <p>Anything that cannot be proven returns empty and the engine runs the ordinary row-level delete; a
      * {@link ValidationException} raised at commit (the table moved between the check and the commit, so a
-     * candidate file is no longer fully matched) does the same, because nothing was committed.</p>
+     * candidate file is no longer fully matched) does the same for v2 and later. V1 reports a retryable snapshot
+     * conflict because it has no row-level fallback.</p>
      *
      * <p>The returned row count is iceberg's {@code deleted-records} summary minus the rows that the delete
      * files removed with those data files had already hidden (mirroring Trino's {@code executeDelete}), i.e. the
      * rows this statement deleted. As in the engines above, the commit applies the predicate to the table's
-     * current state: rows concurrently appended into a deleted partition are deleted as well, whereas a
-     * row-level Doris DELETE would only delete the rows it scanned.</p>
+     * current state for v2 and later: rows concurrently appended into a deleted partition can be deleted as
+     * well, whereas a row-level Doris DELETE would only delete the rows it scanned. V1 requires its proved
+     * snapshot to remain current.</p>
      */
     @Override
     public OptionalLong deleteUsingMetadata(ConnectorSession session, ConnectorTableHandle handle,
@@ -2458,6 +2484,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     iceHandle.getDbName(), iceHandle.getTableName(),
                     table -> deleteUsingMetadata(table, session, predicate,
                             boundWriteMetadataIdentity, isCancelled)));
+        } catch (IcebergConnectorTransaction.MetadataDeleteSnapshotChangedException e) {
+            throw new DorisConnectorException(e.getMessage(), e);
+        } catch (IcebergConnectorTransaction.PrecommitWriteValidationException e) {
+            throw e;
         } catch (ValidationException e) {
             // A racing writer turned a candidate file into a partial match (or another writer already removed
             // it): nothing was committed, so the row-level path still produces the right result.
@@ -2477,12 +2507,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
         }
-        if (!(table instanceof BaseTable)
-                || ((BaseTable) table).operations().current().formatVersion() < 2) {
-            // A v1 table has no row-level delete contract (the row-level path fails with
-            // "must have format version 2 or higher for position deletes"); keep that behavior.
+        if (!(table instanceof BaseTable)) {
             return OptionalLong.empty();
         }
+        boolean formatV1 = ((BaseTable) table).operations().current().formatVersion() == 1;
+        if (formatV1) {
+            validateV1DeleteTarget((BaseTable) table);
+        }
+        // Iceberg v1 can remove complete files but cannot write position deletes for partial files.
         // This fast path bypasses beginWrite; reject encrypted targets before planning IO or the REST policy.
         IcebergEncryptionRead.checkWrite(table);
         IcebergWriterHelper.validateWriteFormat(table);
@@ -2497,7 +2529,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         Snapshot base = table.currentSnapshot();
         if (base == null) {
-            // Nothing to delete; leave the empty-table path to the row-level plan.
+            // Validation may have taken time; cancellation must still win over an empty-table success.
+            return formatV1 && !isCancelled.getAsBoolean() ? OptionalLong.of(0L) : OptionalLong.empty();
+        }
+        // Doris can decode out-of-range dates and timestamps as NULL despite zero physical nulls.
+        // Inspect the original predicate because Iceberg can fold IS NOT NULL on a required field to true.
+        if (formatV1 && predicate.isPresent() && referencesTemporalColumn(table.schema(), predicate.get())) {
             return OptionalLong.empty();
         }
         // Candidate planning and delete-manifest reads fan out onto Iceberg's shared worker pool, which needs the
@@ -2509,7 +2546,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             LOG.info("Skipping metadata delete of {}: the table already carries delete files.", table.name());
             return OptionalLong.empty();
         }
-        if (!matchesWholeFilesOnly(scanTable, deleteExpr) || isCancelled.getAsBoolean()) {
+        if (formatV1) {
+            deleteExpr = guardV1RangeNulls(deleteExpr);
+        }
+        if (!matchesWholeFilesOnly(scanTable, deleteExpr, formatV1) || isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
         }
         // The load above is a metadata snapshot; re-read it immediately before committing so a drop/recreate or
@@ -2518,6 +2558,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         table.refresh();
         validateBoundWriteGeneration(table, boundWriteMetadataIdentity);
         Snapshot refreshed = table.currentSnapshot();
+        // A v1 row-level fallback cannot safely recover when proof was made against an earlier snapshot.
+        if (formatV1 && (refreshed == null || refreshed.snapshotId() != base.snapshotId())) {
+            throw new IcebergConnectorTransaction.MetadataDeleteSnapshotChangedException(table.name());
+        }
         if (refreshed == null || hasLiveDeleteFiles(scanTable, refreshed)) {
             return OptionalLong.empty();
         }
@@ -2527,7 +2571,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // worker-pool manifest work, and its table view keeps the metadata it committed, so currentSnapshot()
         // below is this delete's own snapshot even if another writer committed meanwhile. The bound identity
         // and required snapshot fence the final CAS and every retry replay: a concurrent commit aborts the
-        // metadata delete (the row-level fallback then reports an exact affected-row count).
+        // metadata delete (v1 reports a retryable conflict; later versions can use row-level fallback).
         Transaction transaction = IcebergConnectorTransaction.openTransaction(
                 table, context, null, false, boundWriteMetadataIdentity, refreshedSnapshotId);
         IcebergSchemaUtils.validateNoUnknownForWrite(transaction.table().schema());
@@ -2616,6 +2660,38 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         return combined;
     }
 
+    private static Expression guardV1RangeNulls(Expression expression) {
+        // Iceberg orders NULL identity partitions before a range bound. Guard the comparison itself
+        // so it cannot match NULL, while a separate OR ... IS NULL branch can still select that file.
+        if (expression instanceof And) {
+            And and = (And) expression;
+            return Expressions.and(guardV1RangeNulls(and.left()), guardV1RangeNulls(and.right()));
+        }
+        if (expression instanceof Or) {
+            Or or = (Or) expression;
+            return Expressions.or(guardV1RangeNulls(or.left()), guardV1RangeNulls(or.right()));
+        }
+        switch (expression.op()) {
+            case LT:
+            case LT_EQ:
+            case GT:
+            case GT_EQ:
+                return Expressions.and(Expressions.notNull(((UnboundPredicate<?>) expression).ref()), expression);
+            default:
+                return expression;
+        }
+    }
+
+    private static boolean referencesTemporalColumn(Schema schema, ConnectorExpression expression) {
+        if (expression instanceof ConnectorColumnRef) {
+            String name = ((ConnectorColumnRef) expression).getColumnName();
+            Types.NestedField field = schema.caseInsensitiveFindField(name);
+            return field != null && (field.type().typeId() == Type.TypeID.DATE
+                    || field.type().typeId() == Type.TypeID.TIMESTAMP);
+        }
+        return expression.getChildren().stream().anyMatch(child -> referencesTemporalColumn(schema, child));
+    }
+
     /** Null-safe lowering guard for the destructive path; see {@link #wholeFileDeleteExpression}. */
     private static boolean isExactDeletePredicate(ConnectorExpression expression) {
         if (expression instanceof ConnectorNot) {
@@ -2650,8 +2726,18 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * run — must satisfy its own spec's strict partition projection or the strict metrics evaluator.
      *
      */
-    private static boolean matchesWholeFilesOnly(Table table, Expression deleteExpr) {
+    private static boolean matchesWholeFilesOnly(Table table, Expression deleteExpr, boolean formatV1) {
         boolean caseSensitive = false;
+        Set<Integer> referenced = formatV1
+                ? Binder.boundReferences(table.schema().asStruct(), deleteExpr, caseSensitive)
+                : Collections.emptySet();
+        if (formatV1) {
+            // Iceberg strict projections can overstate whole-file coverage for transformed values at boundaries.
+            if (table.specs().values().stream().flatMap(spec -> spec.fields().stream())
+                    .anyMatch(field -> referenced.contains(field.sourceId()) && !field.transform().isIdentity())) {
+                return false;
+            }
+        }
         if (ExpressionUtil.selectsPartitions(deleteExpr, table, caseSensitive)) {
             return true;
         }
@@ -2669,8 +2755,15 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 PartitionSpec spec = task.spec();
                 Evaluator evaluator = evaluators.computeIfAbsent(spec.specId(), specId -> new Evaluator(
                         spec.partitionType(), Projections.strict(spec, caseSensitive).project(deleteExpr)));
-                if (!evaluator.eval(file.partition()) && !metricsEvaluator.eval(file)) {
-                    return false;
+                if (!evaluator.eval(file.partition())) {
+                    // Missing null counts cannot prove a nullable field has no hidden rows in a v1 file.
+                    if (formatV1 && referenced.stream().anyMatch(id -> table.schema().findField(id).isOptional()
+                            && (file.nullValueCounts() == null || file.nullValueCounts().get(id) == null))) {
+                        return false;
+                    }
+                    if (!metricsEvaluator.eval(file)) {
+                        return false;
+                    }
                 }
             }
             return true;

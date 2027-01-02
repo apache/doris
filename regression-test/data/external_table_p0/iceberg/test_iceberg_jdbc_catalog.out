@@ -250,6 +250,9 @@ true	true
 1
 2
 
+-- !postgresql_v1_whole_file_deleted --
+0
+
 -- !postgresql_cow_unchanged --
 1
 2
@@ -481,6 +484,9 @@ true	true
 -- !mysql_v1_unchanged --
 1
 2
+
+-- !mysql_v1_whole_file_deleted --
+0
 
 -- !mysql_cow_unchanged --
 1

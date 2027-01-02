@@ -73,6 +73,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
@@ -84,6 +85,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -93,6 +95,8 @@ import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.inmemory.InMemoryFileIO;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
@@ -106,6 +110,8 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -1058,18 +1064,124 @@ public class IcebergWritePlanProviderTest {
                 new MutableMetadataOperations(v1Metadata(pinnedFile, 1234L, null, 0L));
         Assertions.assertNull(operations.current().uuid());
         Table table = new BaseTable(operations, "db1.v1_table");
+        String originalIdentity = IcebergWritePlanProvider.writeMetadataIdentity(table);
         IcebergWriteSchemaContext writeContext = IcebergWriteSchemaContext.create(
                 table, "db1.v1_table", Optional.empty(), false, false);
         Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
 
-        operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 2345L,
+        operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 1234L,
                 pinnedFile, 1234L);
+        Assertions.assertNotEquals(originalIdentity, IcebergWritePlanProvider.writeMetadataIdentity(table));
+        Assertions.assertTrue(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
         Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
 
+        operations.metadata = operations.metadata.withUUID();
+        Assertions.assertNotNull(operations.metadata.uuid());
+        Assertions.assertTrue(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
+        Assertions.assertDoesNotThrow(() -> writeContext.validateCurrentSchema(table, false));
+
+        operations.metadata = v1Metadata("file:///tmp/v1_table/metadata/v2.metadata.json", 1234L,
+                pinnedFile, 3456L);
+        Assertions.assertFalse(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
+
         operations.metadata = v1Metadata(pinnedFile, 3456L, null, 0L);
+        Assertions.assertNotEquals(originalIdentity, IcebergWritePlanProvider.writeMetadataIdentity(table));
+        Assertions.assertFalse(IcebergWritePlanProvider.matchesWriteMetadataIdentity(table, originalIdentity));
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
                 () -> writeContext.validateCurrentSchema(table, false));
         Assertions.assertTrue(ex.getMessage().contains("identity changed"), ex.getMessage());
+    }
+
+    @Test
+    public void uuidlessV1SnapshotAdvancePassesBeginAndCommitFences() throws Exception {
+        String metadataFile = "memory:///v1-ancestor-" + UUID.randomUUID() + "/v1.metadata.json";
+        TableMetadataParser.overwrite(v1Metadata(metadataFile, 1234L, null, 0L),
+                new InMemoryFileIO().newOutputFile(metadataFile));
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "v1_ancestor");
+        Table original = catalog.registerTable(id, metadataFile);
+        Assertions.assertNull(((HasTableOperations) original).operations().current().uuid());
+        String boundIdentity = IcebergWritePlanProvider.writeMetadataIdentity(original);
+        IcebergWriteSchemaContext schemaContext = IcebergWriteSchemaContext.create(
+                original, "db1.v1_ancestor", Optional.empty(), false, false);
+        DataFile first = DataFiles.builder(original.spec()).withPath("memory:///data/v1-first.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        catalog.loadTable(id).newAppend().appendFile(first).commit();
+        Table advanced = catalog.loadTable(id);
+        Assertions.assertNotNull(((HasTableOperations) advanced).operations().current().uuid());
+        Assertions.assertTrue(IcebergWritePlanProvider.matchesWriteMetadataIdentity(advanced, boundIdentity));
+
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = advanced;
+        RecordingConnectorContext context = contextWithStorage();
+        IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, ops, context);
+        txn.beginWrite(new WriteSession(txn), "db1", "v1_ancestor",
+                new IcebergWriteContext(WriteOperation.INSERT, false, Collections.emptyMap(), Optional.empty(),
+                        -1L, false, schemaContext, boundIdentity));
+        Assertions.assertNotNull(txn.getTransaction());
+        DataFile second = DataFiles.builder(advanced.spec()).withPath("memory:///data/v1-second.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        txn.getTransaction().newAppend().appendFile(second).commit();
+        Assertions.assertDoesNotThrow(() -> txn.getTransaction().commitTransaction());
+
+        Transaction fenced = IcebergConnectorTransaction.openTransaction(catalog.loadTable(id), context,
+                schemaContext, false, boundIdentity, null);
+        DataFile third = DataFiles.builder(advanced.spec()).withPath("memory:///data/v1-third.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        fenced.newAppend().appendFile(third).commit();
+        Assertions.assertDoesNotThrow(fenced::commitTransaction);
+        int count = 0;
+        try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
+            for (FileScanTask task : tasks) {
+                Assertions.assertNotNull(task.file());
+                count++;
+            }
+        }
+        Assertions.assertEquals(3, count);
+    }
+
+    @Test
+    public void uuidlessV1DeleteIsRejectedAtModeValidation() {
+        Table table = new BaseTable(new MutableMetadataOperations(
+                v1Metadata("file:///tmp/v1_table/metadata/v1.metadata.json", 1234L, null, 0L)), "db1.v1_table");
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(NON_REST_PROPS), contextWithStorage());
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.validateRowLevelDmlMode(null,
+                        new IcebergTableHandle("db1", "v1_table"), WriteOperation.DELETE));
+        Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"rest,false", "hadoop,false", "rest,true", "hadoop,true"})
+    public void uuidlessV1WriteFailsBeforeStaging(String flavor, boolean loseUuidOnRefresh) {
+        TableMetadata legacy = v1Metadata("memory:///v1_table/metadata/v1.metadata.json", 1234L, null, 0L);
+        TableMetadata withUuid = legacy.withUUID();
+        Assertions.assertNull(legacy.uuid());
+        Assertions.assertNotNull(withUuid.uuid());
+        // Make exactly one load lack a UUID so neither check can mask a missing check on the other load.
+        MutableMetadataOperations operations = new MutableMetadataOperations(loseUuidOnRefresh ? withUuid : legacy);
+        operations.onRefresh = loseUuidOnRefresh ? legacy : withUuid;
+        Table table = new BaseTable(operations, "db1.v1_table");
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        RecordingConnectorContext context = contextWithStorage();
+        IcebergConnectorTransaction transaction = new IcebergConnectorTransaction(42L, ops, context,
+                null, flavor);
+        WriteSession session = new WriteSession(transaction);
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> transaction.beginWrite(session, "db1", "v1_table",
+                        new IcebergWriteContext(WriteOperation.INSERT, false, Collections.emptyMap(),
+                                Optional.empty())));
+        Assertions.assertTrue(error.getMessage().contains("table UUID"), error.getMessage());
+        Assertions.assertNull(transaction.getTransaction());
+        Assertions.assertSame(legacy, operations.current());
+        Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(
+                table, IcebergCatalogProperties.TYPE_HMS));
+        operations.metadata = withUuid;
+        Assertions.assertDoesNotThrow(() -> IcebergConnectorTransaction.validateWriteUuid(table, flavor));
     }
 
     /** V1 metadata without a table UUID, as written before Iceberg assigned one to every table. */
@@ -2073,6 +2185,74 @@ public class IcebergWritePlanProviderTest {
 
         Assertions.assertNotEquals(v2Identity, provider.getWriteMetadataIdentity(session, handle),
                 "format version changes the physical write schema and must change the generation fence");
+    }
+
+    @Test
+    public void v1WriteIdentityRejectsFreshV2TableAfterFrozenRead() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier identifier = TableIdentifier.of("db1", "t1");
+        Table original = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+        RecordingConnectorContext context = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = original;
+        IcebergWritePlanProvider provider = new IcebergWritePlanProvider(
+                IcebergCatalogProperties.of(NON_REST_PROPS), ops, context);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, context));
+        IcebergStatementScope.sharedTable(session, "db1", "t1", () -> original);
+
+        original.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
+        ops.table = catalog.loadTable(identifier);
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getWriteMetadataIdentity(session, new IcebergTableHandle("db1", "t1")));
+        Assertions.assertTrue(error.getMessage().contains("changed after read planning"), error.getMessage());
+    }
+
+    @Test
+    public void v1WriteIdentityRejectsSameNameReplacementAfterFrozenRead() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier identifier = TableIdentifier.of("db1", "t1");
+        Table original = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+        RecordingConnectorContext context = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = original;
+        IcebergWritePlanProvider provider = new IcebergWritePlanProvider(
+                IcebergCatalogProperties.of(NON_REST_PROPS), ops, context);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, context));
+        IcebergStatementScope.sharedTable(session, "db1", "t1", () -> original);
+
+        catalog.dropTable(identifier, false);
+        ops.table = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getWriteMetadataIdentity(session, new IcebergTableHandle("db1", "t1")));
+        Assertions.assertTrue(error.getMessage().contains("changed after read planning"), error.getMessage());
+    }
+
+    @Test
+    public void v1WriteIdentityRejectsV2ReadReplacedByV1Writer() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier identifier = TableIdentifier.of("db1", "t1");
+        Table original = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "2"));
+        RecordingConnectorContext context = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = original;
+        IcebergWritePlanProvider provider = new IcebergWritePlanProvider(
+                IcebergCatalogProperties.of(NON_REST_PROPS), ops, context);
+        WriteSession session = new WriteSession(new IcebergConnectorTransaction(42L, ops, context));
+        IcebergStatementScope.sharedTable(session, "db1", "t1", () -> original);
+
+        catalog.dropTable(identifier, false);
+        ops.table = catalog.createTable(identifier, SCHEMA, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "1"));
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.getWriteMetadataIdentity(session, new IcebergTableHandle("db1", "t1")));
+        Assertions.assertTrue(error.getMessage().contains("changed after read planning"), error.getMessage());
     }
 
     @Test
@@ -3432,6 +3612,7 @@ public class IcebergWritePlanProviderTest {
     /** Table operations over replaceable metadata, so a test can advance or replace a table without a catalog. */
     private static final class MutableMetadataOperations implements TableOperations {
         private TableMetadata metadata;
+        private TableMetadata onRefresh;
 
         MutableMetadataOperations(TableMetadata metadata) {
             this.metadata = metadata;
@@ -3444,6 +3625,9 @@ public class IcebergWritePlanProviderTest {
 
         @Override
         public TableMetadata refresh() {
+            if (onRefresh != null) {
+                metadata = onRefresh;
+            }
             return metadata;
         }
 

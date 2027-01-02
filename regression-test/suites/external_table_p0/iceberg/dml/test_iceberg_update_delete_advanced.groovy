@@ -83,16 +83,20 @@ suite("test_iceberg_update_delete_advanced", "p0,external,iceberg,external_docke
                 "write.merge.mode" = "merge-on-read"
             )
         """
-        sql """INSERT INTO ${v1TableName} VALUES (1, 'A')"""
-        
+        sql """INSERT INTO ${v1TableName} VALUES (1, 'A'), (2, 'B')"""
         test {
             sql """DELETE FROM ${v1TableName} WHERE id = 1"""
-            exception "must have format version 2 or higher for position deletes"
+            exception "Iceberg format v1 DELETE requires a whole-file predicate"
         }
+        def q_v1_partial = "order_qt_${format}_v1_after_partial"
+        "${q_v1_partial}" "SELECT id, name FROM ${v1TableName} ORDER BY id"
         test {
             sql """UPDATE ${v1TableName} SET name = 'B' WHERE id = 1"""
             exception "must have format version 2 or higher for position deletes"
         }
+        sql "DELETE FROM ${v1TableName}"
+        def q_v1_whole = "qt_${format}_v1_after_whole"
+        "${q_v1_whole}" "SELECT id FROM ${v1TableName}"
         sql """drop table if exists ${v1TableName}"""
 
         // 2. Error handling for copy-on-write tables
