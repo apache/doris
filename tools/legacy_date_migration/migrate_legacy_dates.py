@@ -44,9 +44,15 @@ def convert_array(array, visible=None):
         early = pc.and_(pc.greater_equal(days, -719527), pc.less_equal(days, -719469))
         return pc.if_else(early, pc.subtract(days, pa.scalar(1, pa.int32())), days).cast(pa.date32())
     if pa.types.is_struct(data_type):
-        return pa.StructArray.from_arrays(
-            [convert_array(array.field(i), visible) for i in range(data_type.num_fields)],
-            fields=list(data_type), mask=array.is_null())
+        children = []
+        for i, field in enumerate(data_type):
+            child = convert_array(array.field(i), visible)
+            if not field.nullable and pa.types.is_date32(field.type):
+                # Parquet requires a physical value even under a null struct.
+                # Fill only hidden slots, leaving visible dates subject to validation.
+                child = pc.if_else(visible, child, pa.scalar(0, pa.date32()))
+            children.append(child)
+        return pa.StructArray.from_arrays(children, fields=list(data_type), mask=array.is_null())
     if pa.types.is_list(data_type) or pa.types.is_large_list(data_type):
         start, end = array.offsets[0].as_py(), array.offsets[-1].as_py()
         raw_values = array.values.slice(start, end - start)

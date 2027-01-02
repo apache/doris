@@ -73,6 +73,26 @@ class LegacyDateMigrationTest(unittest.TestCase):
                 # The visible second row is identical to converting it independently.
                 self.assertEqual(result.slice(1), convert_array(array.slice(1)))
 
+    def test_required_date_under_null_struct_in_parquet(self):
+        fields = [pa.field('d', pa.date32(), nullable=False), pa.field('optional', pa.date32())]
+        values = pa.StructArray.from_arrays(
+            [pa.array([0, -719527, 19723], pa.date32()),
+             pa.array([0, None, -719469], pa.date32())],
+            fields=fields, mask=pa.array([True, False, False]))
+        table = pa.table({'s': values})
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'legacy.parquet'
+            output = Path(directory) / 'converted.parquet'
+            parquet.write_table(table, source)
+            migrate(source, output, 'parquet', confirmed_legacy=True)
+            result = parquet.read_table(output)
+            self.assertTrue(result.schema.equals(table.schema, check_metadata=True))
+            struct = result['s'].combine_chunks()
+            self.assertEqual([True, False, False], struct.is_null().to_pylist())
+            required, optional = struct.flatten()
+            self.assertEqual([None, -719528, 19723], required.cast(pa.int32()).to_pylist())
+            self.assertEqual([None, None, -719470], optional.cast(pa.int32()).to_pylist())
+
     def test_unused_dictionary_values_are_not_validated(self):
         dictionary = pa.array([-719527] + [2147483647] * 199, pa.date32())
         array = pa.DictionaryArray.from_arrays(pa.array([0, None], pa.int8()), dictionary)
