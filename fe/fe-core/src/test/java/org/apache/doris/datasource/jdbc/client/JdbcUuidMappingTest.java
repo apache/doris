@@ -37,6 +37,15 @@ public class JdbcUuidMappingTest {
     }
 
     @Test
+    public void postgresArrayWithoutDeclaredDimensionsKeepsItsArrayType() throws Exception {
+        JdbcPostgreSQLClient postgres = Mockito.mock(JdbcPostgreSQLClient.class, Mockito.CALLS_REAL_METHODS);
+        Type array = ArrayType.create(Type.UUID, true);
+        Assert.assertEquals(array, postgres.jdbcTypeToDoris(field("_uuid", Types.ARRAY, 0)));
+        Assert.assertEquals(array, postgres.jdbcTypeToDoris(field("_uuid", Types.ARRAY, 1)));
+        Assert.assertEquals(Type.UNSUPPORTED, postgres.jdbcTypeToDoris(field("_unknown", Types.ARRAY, 0)));
+    }
+
+    @Test
     public void nativeUuidAndNestedArrays() throws Exception {
         JdbcMySQLClient mysql = Mockito.mock(JdbcMySQLClient.class, Mockito.CALLS_REAL_METHODS);
         Assert.assertEquals(Type.UUID, mysql.jdbcTypeToDoris(field("uuid", Types.OTHER, 0)));
