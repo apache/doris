@@ -292,8 +292,8 @@ under the License.
         <commons-validator.version>1.9.0</commons-validator.version>
         <gson.version>2.10.1</gson.version>
         <guava.version>33.2.1-jre</guava.version>
-        <!-- Keep Jackson 2 aligned on the LTS maintenance release fixing CVE-2026-110879. -->
-        <jackson.version>2.21.8</jackson.version>
+        <!-- 2.21 is the line of Jackson 2 with long-term support: keep it on the latest release, which has the security fixes. -->
+        <jackson.version>2.21.10</jackson.version>
         <javassist.version>3.18.2-GA</javassist.version>
         <javax.servlet-api.version>3.1.0</javax.servlet-api.version>
         <!-- Spring Framework 7 and Jetty EE11 require Jakarta Servlet 6.1. -->
