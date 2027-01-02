@@ -1589,7 +1589,7 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = INSERT_MAX_FILTER_RATIO, needForward = true)
     public double insertMaxFilterRatio = 1.0;
 
-    @VarAttrDef.VarAttr(name = ENABLE_ODBC_TRANSCATION)
+    @VarAttrDef.VarAttr(name = ENABLE_ODBC_TRANSCATION, needForward = true)
     public boolean enableOdbcTransaction = false;
 
     @VarAttrDef.VarAttr(

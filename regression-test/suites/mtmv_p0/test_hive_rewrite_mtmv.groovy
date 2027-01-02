@@ -21,6 +21,8 @@ suite("test_hive_rewrite_mtmv", "p0,external,hive,external_docker,external_docke
         logger.info("diable Hive test.")
         return;
     }
+    // ANALYZE and SET STATS run on the leader. Explain against the same FE's statistics cache.
+    context.reconnectToMasterFe()
     String suiteName = "test_hive_rewrite_mtmv"
     String catalogName = "${suiteName}_catalog"
     String mvName = "${suiteName}_mv"
@@ -35,7 +37,9 @@ suite("test_hive_rewrite_mtmv", "p0,external,hive,external_docker,external_docke
             'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hms_port}'
         );"""
         sql """analyze table ${catalogName}.`default`.mtmv_base1 with sync"""
-        sql """alter table ${catalogName}.`default`.mtmv_base1 modify column part_col set stats ('row_count'='6');"""
+        sql """alter table ${catalogName}.`default`.mtmv_base1 modify column part_col set stats
+                ('row_count'='6', 'ndv'='2', 'num_nulls'='0', 'min_value'='20230101',
+                 'max_value'='20230102', 'data_size'='24');"""
 
         sql """drop materialized view if exists ${mvName};"""
         sql """
@@ -62,7 +66,7 @@ suite("test_hive_rewrite_mtmv", "p0,external,hive,external_docker,external_docke
         def explainOnePartition = sql """ explain  ${mvSql} """
         logger.info("explainOnePartition: " + explainOnePartition.toString())
         assertTrue(explainOnePartition.toString().contains("VUNION"))
-        assertTrue(explainOnePartition.toString().contains("part_col[#4] = 20230102"))
+        assertTrue((explainOnePartition.toString() =~ /part_col\[#\d+\] = 20230102/).find())
         order_qt_refresh_one_partition_rewrite "${mvSql}"
 
         mv_rewrite_success("${mvSql}", "${mvName}")

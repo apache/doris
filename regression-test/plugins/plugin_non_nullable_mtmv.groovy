@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.suite.Suite
 
-Suite.metaClass.checkNonNullableMvRewrite = { String source, columns, String mv ->
+Suite.metaClass.checkNonNullableMvRewrite = { String source, columns, String mv, boolean prependKey = false ->
     Suite suite = delegate as Suite
     List<String> names = columns instanceof List ? columns : [columns]
     String projection = names.collect { "`${it}`" }.join(", ")
@@ -33,12 +33,14 @@ Suite.metaClass.checkNonNullableMvRewrite = { String source, columns, String mv 
         def expected = suite.sql("SELECT ${projection} FROM ${source} ORDER BY 1")
         suite.assertFalse(expected.isEmpty(), "The source fixture must exercise materialized rows")
         suite.sql("DROP MATERIALIZED VIEW IF EXISTS ${mv}")
+        // A leading STRING becomes VARCHAR when used as an MV key. Keep its original type for rewrite.
+        String mvProjection = prependKey ? "1 AS mv_key, ${asserted}" : asserted
         suite.sql("""
             CREATE MATERIALIZED VIEW ${mv}
             BUILD DEFERRED REFRESH COMPLETE ON MANUAL
             DISTRIBUTED BY RANDOM BUCKETS 1
             PROPERTIES ("replication_num" = "1", "grace_period" = "3600000")
-            AS SELECT ${asserted} FROM ${source}
+            AS SELECT ${mvProjection} FROM ${source}
         """)
         if (names.contains("vec")) {
             suite.sql("""CREATE INDEX ${mv}_ann ON ${mv}(vec) USING ANN

@@ -381,6 +381,14 @@ CachedRemoteFileReader::AsyncReadPlan CachedRemoteFileReader::_build_async_read_
     return plan;
 }
 
+// Only retain progress for ranges that survive remote fallback. Inflight buffers
+// contribute user bytes but no disk hits. Cache metrics use complete block sizes.
+struct CachedRemoteFileReader::AsyncReadProgress {
+    size_t bytes {0};
+    size_t disk_hits {0};
+    size_t disk_bytes {0};
+};
+
 // Copy one block available from inflight memory or cache. DOWNLOADING blocks outside the remote
 // span retain the existing wait semantics. Any race or read failure asks the caller to replace the
 // whole planned request with one remote read instead of incrementally repairing the range.
@@ -388,14 +396,13 @@ bool CachedRemoteFileReader::_materialize_async_block(const AsyncReadPlan& plan,
                                                       size_t user_offset, Slice result,
                                                       const CacheContext& cache_context,
                                                       ReadStatistics& stats,
-                                                      size_t* materialized_bytes,
+                                                      AsyncReadProgress& progress,
                                                       bool* need_self_heal) {
     DORIS_CHECK(block_index < plan.blocks.size());
     const auto& read_block = plan.blocks[block_index];
     DORIS_CHECK(read_block.source != AsyncReadBlock::Source::REMOTE);
     DORIS_CHECK(user_offset <= plan.user_left);
     DORIS_CHECK(plan.user_right - user_offset < result.size);
-    DORIS_CHECK(materialized_bytes != nullptr);
     DORIS_CHECK(need_self_heal != nullptr);
 
     const size_t copy_left = std::max(read_block.range.left, plan.user_left);
@@ -413,7 +420,7 @@ bool CachedRemoteFileReader::_materialize_async_block(const AsyncReadPlan& plan,
         const size_t entry_offset = copy_left - entry->buffer_offset;
         DORIS_CHECK(entry_offset + copy_size <= entry->buffer_size);
         entry->buffer->copy_to(entry_offset, copy_size, result.data + result_offset);
-        *materialized_bytes += copy_size;
+        progress.bytes += copy_size;
         return true;
     }
 
@@ -462,7 +469,9 @@ bool CachedRemoteFileReader::_materialize_async_block(const AsyncReadPlan& plan,
     }
 
     _cache->touch_probe_block_if_cached(file_block, cache_context);
-    *materialized_bytes += copy_size;
+    progress.bytes += copy_size;
+    ++progress.disk_hits;
+    progress.disk_bytes += file_block->range().size();
     return true;
 }
 
@@ -471,18 +480,17 @@ bool CachedRemoteFileReader::_materialize_async_block(const AsyncReadPlan& plan,
 bool CachedRemoteFileReader::_materialize_async_cached_sides(
         const AsyncReadPlan& plan, size_t user_offset, Slice result,
         const CacheContext& cache_context, ReadStatistics& stats,
-        SourceReadBreakdown& source_read_breakdown, size_t* indirect_read_bytes,
+        SourceReadBreakdown& source_read_breakdown, AsyncReadProgress& progress,
         bool* need_self_heal) {
-    DORIS_CHECK(indirect_read_bytes != nullptr);
     DORIS_CHECK(need_self_heal != nullptr);
     DORIS_CHECK(plan.first_remote_block <= plan.blocks.size());
     DORIS_CHECK(plan.remote_block_count <= plan.blocks.size() - plan.first_remote_block);
 
-    size_t materialized_bytes = 0;
+    AsyncReadProgress sides;
     const auto materialize_range = [&](size_t begin, size_t end) {
         for (size_t index = begin; index < end; ++index) {
             if (!_materialize_async_block(plan, index, user_offset, result, cache_context, stats,
-                                          &materialized_bytes, need_self_heal)) {
+                                          sides, need_self_heal)) {
                 return false;
             }
         }
@@ -502,8 +510,8 @@ bool CachedRemoteFileReader::_materialize_async_cached_sides(
         }
     }
 
-    *indirect_read_bytes += materialized_bytes;
-    source_read_breakdown.local_bytes += materialized_bytes;
+    progress = sides;
+    source_read_breakdown.local_bytes += sides.bytes;
     return true;
 }
 
@@ -522,8 +530,7 @@ struct CachedRemoteFileReader::AsyncRemoteSpan {
 Status CachedRemoteFileReader::_read_async_remote_range(
         const AsyncReadPlan& plan, size_t user_offset, Slice result, bool need_self_heal,
         const IOContext* io_ctx, ReadStatistics& stats, SourceReadBreakdown& source_read_breakdown,
-        size_t* indirect_read_bytes, AsyncRemoteSpan* span) {
-    DORIS_CHECK(indirect_read_bytes != nullptr);
+        AsyncReadProgress& progress, AsyncRemoteSpan* span) {
     DORIS_CHECK(span != nullptr);
     DORIS_CHECK(plan.remote_block_count > 0);
     DORIS_CHECK(plan.first_remote_block < plan.blocks.size());
@@ -543,17 +550,18 @@ Status CachedRemoteFileReader::_read_async_remote_range(
     for (size_t index = plan.first_remote_block; index < remote_end; ++index) {
         all_misses = all_misses && plan.blocks[index].source == AsyncReadBlock::Source::REMOTE;
     }
-    size_t sparse_local_bytes = 0;
-    const bool sparse_peer =
-            _prepare_async_sparse_peer(plan, user_offset, result, io_ctx, stats, all_misses,
-                                       &sparse_local_bytes, &need_self_heal);
+    AsyncReadProgress middle;
+    const bool sparse_peer = _prepare_async_sparse_peer(plan, user_offset, result, io_ctx, stats,
+                                                        all_misses, middle, &need_self_heal);
     if (need_self_heal) {
         _cache->remove_if_cached_async(_cache_hash);
     }
     if (sparse_peer) {
-        return _read_async_sparse_peer_span(plan, user_offset, result, io_ctx, stats,
-                                            sparse_local_bytes, source_read_breakdown,
-                                            indirect_read_bytes, span);
+        // The sparse path keeps the local blocks even if peer falls back to storage.
+        progress.disk_hits += middle.disk_hits;
+        progress.disk_bytes += middle.disk_bytes;
+        return _read_async_sparse_peer_span(plan, user_offset, result, io_ctx, stats, middle.bytes,
+                                            source_read_breakdown, &progress.bytes, span);
     }
 
     // Peer fails the whole RPC when it misses any requested block, so a span that is not purely
@@ -582,7 +590,7 @@ Status CachedRemoteFileReader::_read_async_remote_range(
             DORIS_CHECK(copy_size <= remote_size - remote_buffer_offset);
             memcpy(result.data + result_offset, span->buffer.get() + remote_buffer_offset,
                    copy_size);
-            *indirect_read_bytes += copy_size;
+            progress.bytes += copy_size;
             source_read_breakdown.remote_bytes += copy_size;
         }
         return Status::OK();
@@ -594,7 +602,7 @@ Status CachedRemoteFileReader::_read_async_remote_range(
     size_t copied = 0;
     span->peer_blocks = take_peer_span(peer_result, remote_ranges, copy_left, copy_right,
                                        user_offset, result, &copied);
-    *indirect_read_bytes += copied;
+    progress.bytes += copied;
     source_read_breakdown.peer_bytes += copied;
     return Status::OK();
 }
@@ -603,11 +611,9 @@ Status CachedRemoteFileReader::_read_async_remote_range(
 // Without a candidate the local reads would be wasted before the storage read, so they are skipped
 // and a candidate fetch is started. Candidates may change before the read; that only falls back
 // to storage, as either path already can.
-bool CachedRemoteFileReader::_prepare_async_sparse_peer(const AsyncReadPlan& plan,
-                                                        size_t user_offset, Slice result,
-                                                        const IOContext* io_ctx,
-                                                        ReadStatistics& stats, bool all_misses,
-                                                        size_t* local_bytes, bool* need_self_heal) {
+bool CachedRemoteFileReader::_prepare_async_sparse_peer(
+        const AsyncReadPlan& plan, size_t user_offset, Slice result, const IOContext* io_ctx,
+        ReadStatistics& stats, bool all_misses, AsyncReadProgress& local, bool* need_self_heal) {
     if (!_should_read_from_peer(io_ctx)) {
         return false;
     }
@@ -620,7 +626,7 @@ bool CachedRemoteFileReader::_prepare_async_sparse_peer(const AsyncReadPlan& pla
         _fetch_peer_candidates_unless_cooldown();
         return false;
     }
-    if (!_materialize_async_span_hits(plan, user_offset, result, io_ctx, stats, local_bytes,
+    if (!_materialize_async_span_hits(plan, user_offset, result, io_ctx, stats, local,
                                       need_self_heal)) {
         g_async_peer_bypass_span_count << 1;
         return false;
@@ -635,7 +641,7 @@ bool CachedRemoteFileReader::_prepare_async_sparse_peer(const AsyncReadPlan& pla
 // NOLINTNEXTLINE(readability-make-member-function-const): calls non-const _materialize_async_block
 bool CachedRemoteFileReader::_materialize_async_span_hits(
         const AsyncReadPlan& plan, size_t user_offset, Slice result, const IOContext* io_ctx,
-        ReadStatistics& stats, size_t* local_bytes, bool* need_self_heal) {
+        ReadStatistics& stats, AsyncReadProgress& local, bool* need_self_heal) {
     const size_t remote_end = plan.first_remote_block + plan.remote_block_count;
     if (plan.whole_range_fallback ||
         std::any_of(plan.blocks.begin() + plan.first_remote_block, plan.blocks.begin() + remote_end,
@@ -648,8 +654,8 @@ bool CachedRemoteFileReader::_materialize_async_span_hits(
     cache_context.stats = &stats;
     for (size_t index = plan.first_remote_block; index < remote_end; ++index) {
         if (plan.blocks[index].source != AsyncReadBlock::Source::REMOTE &&
-            !_materialize_async_block(plan, index, user_offset, result, cache_context, stats,
-                                      local_bytes, need_self_heal)) {
+            !_materialize_async_block(plan, index, user_offset, result, cache_context, stats, local,
+                                      need_self_heal)) {
             return false;
         }
     }
@@ -836,11 +842,10 @@ Status CachedRemoteFileReader::_read_async_write_path(size_t offset, Slice resul
 
     CacheContext cache_context(io_ctx, _tablet_id);
     cache_context.stats = &stats;
-    size_t indirect_read_bytes = 0;
+    AsyncReadProgress progress;
     bool need_self_heal = false;
     if (!_materialize_async_cached_sides(plan, offset, result, cache_context, stats,
-                                         source_read_breakdown, &indirect_read_bytes,
-                                         &need_self_heal)) {
+                                         source_read_breakdown, progress, &need_self_heal)) {
         // A side race invalidates incremental materialization. Reread the whole aligned partition
         // remotely, but retain the original `submit_write` bits so only original probe misses are
         // published as async writes.
@@ -851,15 +856,18 @@ Status CachedRemoteFileReader::_read_async_write_path(size_t offset, Slice resul
     if (plan.remote_block_count > 0) {
         AsyncRemoteSpan remote_span;
         RETURN_IF_ERROR(_read_async_remote_range(plan, offset, result, need_self_heal, io_ctx,
-                                                 stats, source_read_breakdown, &indirect_read_bytes,
+                                                 stats, source_read_breakdown, progress,
                                                  &remote_span));
         SCOPED_RAW_TIMER(&stats.async_submit_write_timer);
         _submit_async_write_tasks(plan, remote_span, io_ctx, stats);
     }
 
-    DORIS_CHECK(indirect_read_bytes == bytes_req - already_read);
+    DORIS_CHECK(progress.bytes == bytes_req - already_read);
+    if (progress.disk_hits > 0) {
+        _cache->record_query_cache_hit(progress.disk_hits, progress.disk_bytes);
+    }
     *bytes_read = bytes_req;
-    g_read_cache_indirect_bytes << indirect_read_bytes;
+    g_read_cache_indirect_bytes << progress.bytes;
     g_read_cache_indirect_total_bytes << bytes_req;
     return Status::OK();
 }

@@ -131,6 +131,7 @@ protected:
 private:
     struct AsyncReadBlock;
     struct AsyncReadPlan;
+    struct AsyncReadProgress;
     struct AsyncRemoteSpan;
 
     enum class FileCacheReadType {
@@ -204,12 +205,12 @@ private:
     /// @param[out] result Destination buffer for the complete user request.
     /// @param[in] cache_context Context used only when a successful local read touches LRU.
     /// @param[in,out] stats Local-read timing counters.
-    /// @param[in,out] materialized_bytes User bytes copied from cache or inflight memory.
+    /// @param[in,out] progress Copied user bytes and disk hits for this local range.
     /// @param[in,out] need_self_heal Set when a cache file disappears during a local read.
     /// @return true when the block was copied; false when the caller should use remote fallback.
     bool _materialize_async_block(const AsyncReadPlan& plan, size_t block_index, size_t user_offset,
                                   Slice result, const CacheContext& cache_context,
-                                  ReadStatistics& stats, size_t* materialized_bytes,
+                                  ReadStatistics& stats, AsyncReadProgress& progress,
                                   bool* need_self_heal);
 
     /// Copy only blocks before the first and after the last REMOTE block. When no REMOTE block
@@ -221,14 +222,14 @@ private:
     /// @param[in] cache_context Context used for successful local-cache touches.
     /// @param[in,out] stats Local-read statistics.
     /// @param[in,out] source_read_breakdown Local bytes copied from the covered sides.
-    /// @param[in,out] indirect_read_bytes User bytes copied from the covered sides.
+    /// @param[in,out] progress Bytes and disk hits retained from both sides.
     /// @param[in,out] need_self_heal Whether a missing local cache file requires async cleanup.
     /// @return true when all selected cache/inflight blocks were copied; false on a race/read error.
     bool _materialize_async_cached_sides(const AsyncReadPlan& plan, size_t user_offset,
                                          Slice result, const CacheContext& cache_context,
                                          ReadStatistics& stats,
                                          SourceReadBreakdown& source_read_breakdown,
-                                         size_t* indirect_read_bytes, bool* need_self_heal);
+                                         AsyncReadProgress& progress, bool* need_self_heal);
 
     /// Read the planned middle span once and copy only its overlap with the unread user range.
     /// Peer is tried when every block in the span is a real cache miss, or, sparsely, when the
@@ -240,14 +241,14 @@ private:
     /// @param[in] io_ctx Context passed to remote storage.
     /// @param[in,out] stats Remote-read timing and source flags.
     /// @param[in,out] source_read_breakdown Remote user bytes copied from this span.
-    /// @param[in,out] indirect_read_bytes User bytes copied by the indirect path.
+    /// @param[in,out] progress Copied user bytes and retained disk hits.
     /// @param[out] span Full aligned middle-span payload retained for async tasks.
     /// @return OK on success; otherwise the remote-read error.
     Status _read_async_remote_range(const AsyncReadPlan& plan, size_t user_offset, Slice result,
                                     bool need_self_heal, const IOContext* io_ctx,
                                     ReadStatistics& stats,
                                     SourceReadBreakdown& source_read_breakdown,
-                                    size_t* indirect_read_bytes, AsyncRemoteSpan* span);
+                                    AsyncReadProgress& progress, AsyncRemoteSpan* span);
 
     /// Decide whether an eligible remote span is read sparsely from peer, count the decision, and
     /// start a candidate fetch when the tablet has no candidate.
@@ -257,12 +258,12 @@ private:
     /// @param[in] io_ctx Context deciding peer eligibility and cache admission accounting.
     /// @param[in,out] stats Local-read timing and counters.
     /// @param[in] all_misses Whether every block in the span is a real cache miss.
-    /// @param[out] local_bytes User bytes copied locally; meaningful only when true is returned.
+    /// @param[out] local Local bytes and disk hits retained only on success.
     /// @param[out] need_self_heal Set when a cached block is missing on disk.
     /// @return true when the span's hits were read locally and peer should get only the misses.
     bool _prepare_async_sparse_peer(const AsyncReadPlan& plan, size_t user_offset, Slice result,
                                     const IOContext* io_ctx, ReadStatistics& stats, bool all_misses,
-                                    size_t* local_bytes, bool* need_self_heal);
+                                    AsyncReadProgress& local, bool* need_self_heal);
 
     /// Copy the cached/inflight blocks inside the remote span so peer can serve only the misses.
     /// @param[in] plan Source plan containing the remote span.
@@ -270,13 +271,13 @@ private:
     /// @param[out] result Destination buffer for the complete user request.
     /// @param[in] io_ctx Context used for cache admission accounting.
     /// @param[in,out] stats Local-read timing and counters.
-    /// @param[out] local_bytes User bytes copied; meaningful only when true is returned.
+    /// @param[out] local Local bytes and disk hits retained only on success.
     /// @param[out] need_self_heal Set when a cached block is missing on disk.
     /// @return false when the span has a DOWNLOADING block, is the whole-range fallback, or a
     /// local read fails; the caller then rereads the span from storage.
     bool _materialize_async_span_hits(const AsyncReadPlan& plan, size_t user_offset, Slice result,
                                       const IOContext* io_ctx, ReadStatistics& stats,
-                                      size_t* local_bytes, bool* need_self_heal);
+                                      AsyncReadProgress& local, bool* need_self_heal);
 
     /// Read only the cache misses of a span whose other blocks were already copied locally: peer
     /// receives just the miss ranges, while a storage fallback still reads the whole span and
