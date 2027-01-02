@@ -18,13 +18,13 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "common/logging.h"
 #include "common/status.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/scan_operator.h"
-#include "exec/scan/split_source_connector.h"
 #include "format/format_common.h"
 
 namespace doris::format::parquet {
@@ -33,9 +33,9 @@ class ParquetProfileCache;
 
 namespace doris {
 class FileScannerV2;
-} // namespace doris
-
-namespace doris {
+class LakehouseFileSplitSource;
+class TFileRangeDesc;
+class TFileScanRangeParams;
 
 class FileScanOperatorX;
 class FileScanLocalState final : public ScanLocalState<FileScanLocalState> {
@@ -95,7 +95,7 @@ private:
     PushDownType _should_push_down_binary_predicate(
             VectorizedFnCall* fn_call, VExprContext* expr_ctx, Field& constant_val,
             const std::set<std::string> fn_name) const override;
-    std::shared_ptr<SplitSourceConnector> _split_source = nullptr;
+    std::shared_ptr<LakehouseFileSplitSource> _split_source = nullptr;
     std::unique_ptr<format::parquet::ParquetProfileCache> _parquet_profile_cache;
     int _max_scanners;
     TupleId _output_tuple_id = -1;

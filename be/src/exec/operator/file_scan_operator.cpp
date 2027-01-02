@@ -27,6 +27,7 @@
 #include "exec/operator/scan_operator.h"
 #include "exec/scan/file_scan_range_utils.h"
 #include "exec/scan/file_scanner_v2.h"
+#include "exec/scan/lakehouse_file_split_source.h"
 #include "exec/scan/scanner_context.h"
 #include "format/format_common.h"
 #include "format_v2/parquet/parquet_profile.h"
@@ -178,7 +179,7 @@ Status FileScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
     for (int i = 0; i < _max_scanners; ++i) {
         auto scanner = FileScannerV2::create_shared(state(), this, p._limit, _split_source,
                                                     _scanner_profile.get(), p._kv_cache.get(),
-                                                    &p._colname_to_slot_id);
+                                                    scan_params);
         RETURN_IF_ERROR(scanner->init(state()));
         scanners->push_back(std::move(scanner));
     }
@@ -220,7 +221,7 @@ void FileScanLocalState::set_scan_ranges(RuntimeState* state,
             RuntimeProfile::Counter* get_split_timer = ADD_TIMER(custom_profile(), "GetSplitTime");
 
             _max_scanners = calc_max_scanners(p.parallelism(state));
-            _split_source = std::make_shared<RemoteSplitSourceConnector>(
+            _split_source = std::make_shared<LakehouseRemoteFileSplitSource>(
                     state, get_split_timer, split_source.split_source_id, split_source.num_splits,
                     _max_scanners);
         }
@@ -229,7 +230,8 @@ void FileScanLocalState::set_scan_ranges(RuntimeState* state,
     if (!p._batch_split_mode) {
         _max_scanners = calc_max_scanners(p.parallelism(state));
         if (_split_source == nullptr) {
-            _split_source = std::make_shared<LocalSplitSourceConnector>(scan_ranges, _max_scanners);
+            _split_source =
+                    std::make_shared<LakehouseLocalFileSplitSource>(scan_ranges, _max_scanners);
         }
         // One FE columnar split can publish many format-local children after metadata planning.
         // Keep the requested scanner concurrency so those children do not run serially.

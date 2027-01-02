@@ -27,6 +27,7 @@
 
 #include "common/check.h"
 #include "gen_cpp/PlanNodes_types.h"
+#include "runtime/scan_split.h"
 
 namespace doris {
 
@@ -87,7 +88,9 @@ private:
 // BE-local scheduling envelope. It deliberately carries no Thrift fields: FE ranges remain the
 // source of table-format semantics, while generated physical children add only opaque metadata and
 // format-local subrange ids.
-struct FileScanSplit {
+struct FileScanSplit final : ScanSplit {
+    std::string debug_string() const override { return source_identity_range().path; }
+
     TFileRangeDesc range;
     std::shared_ptr<const TFileRangeDesc> source_range;
     int64_t start_offset = 0;
@@ -97,8 +100,6 @@ struct FileScanSplit {
     std::shared_ptr<ConditionCacheSplitContext> condition_cache_split_context;
     int64_t format_split_id = -1;
     int64_t format_split_id_end = -1;
-    bool is_source_split = false;
-    uint64_t source_split_id = 0;
     std::shared_ptr<SourceSplitProgress> source_progress;
 
     // GLOBAL_ROWID second-phase reads batch by the FE source mapping, while start_offset/size above
@@ -119,5 +120,7 @@ struct FileScanSplit {
         return materialized;
     }
 };
+
+using FileScanSplitSPtr = std::shared_ptr<FileScanSplit>;
 
 } // namespace doris
