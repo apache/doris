@@ -709,7 +709,6 @@ protected:
         bool has_positions = true;
         bool has_norms = true;
         bool is_analyzed = true;
-        bool single_term_normalizer = false;
     };
 
     Status stage_snii_fields_for_test(
@@ -718,8 +717,7 @@ protected:
         for (const auto& field : fields) {
             RETURN_IF_ERROR(statistics->admit_snii_scoring_segment(
                     field.field_name, field.index_doc_count, field.sum_total_term_freq,
-                    field.has_positions, field.has_norms, segment_accumulator, field.is_analyzed,
-                    field.single_term_normalizer));
+                    field.has_positions, field.has_norms, segment_accumulator, field.is_analyzed));
         }
         return Status::OK();
     }
@@ -1954,7 +1952,7 @@ TEST(TabletCollectionStatisticsTest, CollectsOnceAndCopiesToEveryCaller) {
             tablet_statistics.copy_to(nullptr, tablet_schema, {}, nullptr, nullptr, &second).ok());
 }
 
-// SNII scoring requires only positions and norms; statistics come directly from the stats block.
+// SNII statistics come directly from the stats block.
 TEST(CollectionStatisticsSniiScoringTest, ResolveUsesPhysicalDocAndTokenCounts) {
     auto result = resolve_snii_scoring_segment(3, 7, /*has_positions=*/true, /*has_norms=*/true);
 
@@ -1978,18 +1976,8 @@ TEST(CollectionStatisticsSniiScoringTest, ResolveRejectsSegmentWithoutNorms) {
     EXPECT_EQ(result.error().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
 }
 
-TEST(CollectionStatisticsSniiScoringTest, ResolveRejectsSegmentWithoutPositions) {
-    auto result = resolve_snii_scoring_segment(3, 7, /*has_positions=*/false, /*has_norms=*/true);
-
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
-}
-
-TEST(CollectionStatisticsSniiScoringTest, ResolveAcceptsSingleTermNormalizerWithoutPositions) {
-    auto result =
-            resolve_snii_scoring_segment(3, 2, /*has_positions=*/false,
-                                         /*has_norms=*/false,
-                                         /*is_analyzed=*/true, /*single_term_normalizer=*/true);
+TEST(CollectionStatisticsSniiScoringTest, ResolveAcceptsSegmentWithoutPositions) {
+    auto result = resolve_snii_scoring_segment(3, 2, /*has_positions=*/false, /*has_norms=*/false);
 
     ASSERT_TRUE(result.has_value()) << result.error();
     EXPECT_EQ(result->doc_count, 3U);
@@ -2945,10 +2933,8 @@ TEST_F(CollectionStatisticsTest, ExplicitNoneDoesNotSelectNormalizerIndexForScor
     EXPECT_TRUE(collect_infos.empty());
 }
 
-// L2: Index whose analyzer is set (should_analyzer returns true) but does
-// not declare "support_phrase=true". MockVExpr drives MATCH_PHRASE opcode,
-// so is_need_similarity_score returns false and the index is skipped.
-TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutSimilarityScore) {
+// An analyzed index scores MATCH_ANY whether or not it was built with support_phrase.
+TEST_F(CollectionStatisticsTest, CollectsTermsOfIndexWithoutPhraseSupport) {
     auto tablet_schema = std::make_shared<TabletSchema>();
 
     constexpr int32_t kColUid = 1350;
@@ -2964,8 +2950,8 @@ TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutSimilarityScore) {
     index_pb.set_index_type(IndexType::INVERTED);
     index_pb.add_col_unique_id(kColUid);
     auto* props = index_pb.mutable_properties();
-    (*props)["parser"] = "english"; // should_analyzer == true
-    // Intentionally omit "support_phrase" -> is_need_similarity_score == false
+    (*props)["parser"] = "english";
+    (*props)["support_phrase"] = "false";
     TabletIndex index;
     index.init_from_pb(index_pb);
     tablet_schema->append_index(std::move(index));
@@ -2974,6 +2960,7 @@ TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutSimilarityScore) {
     runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kColUid, "body", {});
 
     auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    match_expr->set_opcode(TExprOpcode::MATCH_ANY);
     auto slot_ref = std::make_shared<collection_statistics::MockVSlotRef>("body", SlotId(kSlotId));
     auto literal = std::make_shared<collection_statistics::MockVLiteral>("hello");
     match_expr->_children.push_back(slot_ref);
@@ -2984,7 +2971,8 @@ TEST_F(CollectionStatisticsTest, CollectSkipsIndexWithoutSimilarityScore) {
     auto status =
             collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
-    EXPECT_TRUE(collect_infos.empty());
+    ASSERT_EQ(collect_infos.size(), 1);
+    EXPECT_EQ(collect_infos.begin()->second.unique_terms, std::vector<std::string> {"hello"});
 }
 
 // A regexp scores a constant, so it collects no statistics even on an index whose MATCH_ANY does:

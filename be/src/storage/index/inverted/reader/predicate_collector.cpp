@@ -388,7 +388,7 @@ Status MatchPredicateCollector::collect(RuntimeState* state, const TabletSchemaS
     // a scalar filter, and the index selected for n is a BKD index that holds no terms: opening it
     // as a text index to count them would fail the query.
     if (!is_string_type(candidates.field_type) ||
-        !IndexReaderHelper::is_need_similarity_score(expr->op(), index_meta)) {
+        !IndexReaderHelper::is_need_similarity_score(expr->op())) {
         return Status::OK();
     }
     // A regexp scores a constant and reads no statistics. Its value is a pattern, not text, so

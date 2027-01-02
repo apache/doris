@@ -258,16 +258,15 @@ namespace collection_statistics_detail {
 Result<SniiScoringSegmentStats> resolve_snii_scoring_segment(uint64_t index_doc_count,
                                                              uint64_t sum_total_term_freq,
                                                              bool has_positions, bool has_norms,
-                                                             bool is_analyzed,
-                                                             bool single_term_normalizer) {
-    // Keywords and lowercase-only normalizers can omit both sections: a matched value
-    // contributes one term with unit frequency and length. Other analyzed sources need both.
-    if (is_analyzed && !single_term_normalizer && (!has_positions || !has_norms)) {
+                                                             bool is_analyzed) {
+    // Keyword indexes and indexes without positions never have norms: a term they match counts
+    // once, in a row of unit length.
+    if (is_analyzed && has_positions && !has_norms) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, false>(
-                "SNII scoring requires positions and norms; this segment was written without "
-                "positions or without norms. Norms are left out when the index sets \"norms\" = "
-                "\"false\" or, for a variant path without an explicit norms property, when "
-                "inverted_index_skip_norms_for_variant is on"));
+                "SNII scoring requires norms; this segment was written without norms. Norms are "
+                "left out when the index sets \"norms\" = \"false\" or, for a variant path "
+                "without an explicit norms property, when inverted_index_skip_norms_for_variant "
+                "is on"));
     }
     return SniiScoringSegmentStats {.doc_count = index_doc_count,
                                     .token_count = sum_total_term_freq};
@@ -773,8 +772,6 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
                     ws_field_name, segment_doc_count, scoring_stats.token_count,
                     scoring_stats.has_positions, scoring_stats.has_norms, &segment_accumulator,
                     segment_v2::inverted_index::InvertedIndexAnalyzer::should_analyzer(
-                            collect_info.index_meta->properties()),
-                    segment_v2::IndexReaderHelper::is_normalizer_only(
                             collect_info.index_meta->properties())));
 
             // The document frequency of a term in this segment, without its hidden rows.
@@ -884,11 +881,10 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
 Status CollectionStatistics::admit_snii_scoring_segment(
         const std::wstring& field_name, uint64_t index_doc_count, uint64_t sum_total_term_freq,
         bool has_positions, bool has_norms, SniiScoringSegmentAccumulator* segment_accumulator,
-        bool is_analyzed, bool single_term_normalizer) {
+        bool is_analyzed) {
     DORIS_CHECK(segment_accumulator != nullptr);
     auto segment_stats = collection_statistics_detail::resolve_snii_scoring_segment(
-            index_doc_count, sum_total_term_freq, has_positions, has_norms, is_analyzed,
-            single_term_normalizer);
+            index_doc_count, sum_total_term_freq, has_positions, has_norms, is_analyzed);
     if (!segment_stats.has_value()) {
         clear();
         return segment_stats.error();

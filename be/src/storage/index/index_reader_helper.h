@@ -103,12 +103,12 @@ public:
         return iter->get_reader(InvertedIndexReaderType::STRING_TYPE) != nullptr;
     }
 
-    // MATCH filters score analyzed phrase indexes and single-term normalizers.
-    static bool is_need_similarity_score(InvertedIndexQueryType query_type,
-                                         const TabletIndex* index_meta);
+    // Whether a MATCH of this type scores its rows. Every text index scores like SEARCH does:
+    // without positions a term counts once per row, as an Elasticsearch field that indexes
+    // only documents does.
+    static bool is_need_similarity_score(InvertedIndexQueryType query_type);
 
-    static bool is_need_similarity_score(TExprOpcode::type query_type,
-                                         const TabletIndex* index_meta);
+    static bool is_need_similarity_score(TExprOpcode::type query_type);
 };
 
 } // namespace doris::segment_v2
