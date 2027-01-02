@@ -431,7 +431,8 @@ public class Backend implements Writable {
             sb.append(", isDecommissioned=true, exclude it");
         } else if (isComputeNode()) {
             sb.append(", isComputeNode=true, exclude it");
-        } else if (!Config.disable_backend_black_list && !SimpleScheduler.isAvailable(this)) {
+        } else if (!Config.disable_backend_black_list && !SimpleScheduler.isBlacklistCheckDisabled()
+                && !SimpleScheduler.isAvailable(this)) {
             sb.append(", is in black list, exclude it");
         } else {
             sb.append(", hdd disks count={");

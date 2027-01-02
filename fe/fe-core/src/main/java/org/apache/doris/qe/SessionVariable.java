@@ -117,6 +117,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String PREFERRED_BACKEND_SELECTION_KEY = "preferred_backend_selection_key";
     public static final String BACKEND_SELECTION_MODE = "backend_selection_mode";
     public static final String ENABLE_LOAD_BACKEND_SELECTION = "enable_load_backend_selection";
+    public static final String DISABLE_BACKEND_BLACK_LIST = "disable_backend_black_list";
     public static final String AUTO_COMMIT = "autocommit";
     public static final String TX_ISOLATION = "tx_isolation";
     public static final String TX_READ_ONLY = "tx_read_only";
@@ -1352,6 +1353,13 @@ public class SessionVariable implements Serializable, Writable {
             description = "Whether optional backend selection policies may participate in load scheduling. "
                     + "The default policy is a no-op and does not change load behavior.")
     public boolean enableLoadBackendSelection = false;
+
+    @VarAttrDef.VarAttr(name = DISABLE_BACKEND_BLACK_LIST, flag = VarAttrDef.SESSION_ONLY, needForward = true,
+            description = "Whether to bypass backend blacklist checking for the current session. "
+                    + "When true, blacklisted backends that are still query-available may be selected for this "
+                    + "session without affecting global blacklist updates or other sessions. "
+                    + "Defaults to false.")
+    public boolean disableBackendBlackList = false;
 
     // this is used to make mysql client happy
     // autocommit is actually a boolean value, but @@autocommit is type of BIGINT.
@@ -4740,6 +4748,14 @@ public class SessionVariable implements Serializable, Writable {
 
     public boolean isEnableLoadBackendSelection() {
         return enableLoadBackendSelection;
+    }
+
+    public boolean isDisableBackendBlackList() {
+        return disableBackendBlackList;
+    }
+
+    public void setDisableBackendBlackList(boolean disableBackendBlackList) {
+        this.disableBackendBlackList = disableBackendBlackList;
     }
 
     public void setResourceGroup(String resourceGroup) {
