@@ -16,39 +16,66 @@
 // under the License.
 
 import com.amazonaws.services.s3.model.ListObjectsRequest
-import java.util.function.Supplier
 
 suite("test_cold_data_compaction", "nonConcurrent") {
-    def retryUntilTimeout = { int timeoutSecond, Supplier<Boolean> closure ->
+    def retryUntilTimeout = { int timeoutSecond, Closure check ->
         long start = System.currentTimeMillis()
         while (true) {
-            if (closure.get()) {
+            def (done, status) = check()
+            logger.info(status.toString())
+            if (done) {
                 return
-            } else {
-                if (System.currentTimeMillis() - start > timeoutSecond * 1000) {
-                    throw new RuntimeException("" +
-                            "Operation timeout, maybe you need to check " +
-                            "remove_unused_remote_files_interval_sec and " +
-                            "cold_data_compaction_interval_sec in be.conf")
-                } else {
-                    sleep(10_000)
-                }
             }
+            if (System.currentTimeMillis() - start > timeoutSecond * 1000L) {
+                throw new RuntimeException("Operation timeout after ${timeoutSecond}s: ${status}")
+            }
+            sleep(10_000)
         }
     }
 
-    def custoBeConfig = [
-        cold_data_compaction_score_threshold : 4
-    ]
+    // The cold compaction producer checks both limits with a 1 GiB reservation.
+    // Prefer another 512 MiB for growth while the rowsets are cooling down.
+    def memoryHeadroom = { be ->
+        def (rc, profile, err) = curl("GET", "http://${be.Host}:${be.HttpPort}/profile", null, 5, "", "", 1)
+        def (code, metrics, error) = curl("GET", "http://${be.Host}:${be.BrpcPort}/vars/meminfo_*", null, 5, "", "", 1)
+        def limit = { name ->
+            def match = profile =~ /${name}: ([0-9.]+)(?: (GB|MB|KB|B))?/
+            if (!match.find()) {
+                return null
+            }
+            def units = [GB: 1L << 30, MB: 1L << 20, KB: 1L << 10, B: 1L]
+            return (match.group(1).toBigDecimal() * units[match.group(2) ?: "B"]).longValue()
+        }
+        def used = metrics =~ /meminfo_process_memory_usage\s*:\s*(\d+)/
+        def available = metrics =~ /meminfo_sys_mem_avail\s*:\s*(-?\d+)/
+        def soft = limit("Soft Mem Limit")
+        def warning = limit("System Mem Available Warning Water Mark")
+        if (rc != 0 || code != 0 || soft == null || warning == null || !used.find() || !available.find()) {
+            logger.warn("Cannot read memory limits or usage on BE ${be.BackendId}: ${err} ${error}")
+            return null
+        }
+        return Math.min(soft - used.group(1).toLong(), available.group(1).toLong() - warning)
+    }
 
-    setBeConfigTemporary(custoBeConfig) {
-    String suffix = UUID.randomUUID().hashCode().abs().toString()
-    String s3Prefix = "regression/cold_data_compaction"
+    def candidates = []
+    retryUntilTimeout(3600) {
+        def backends = sql_return_maparray("show backends").findAll {
+            it.Alive.toString().toBoolean() && !it.SystemDecommissioned.toString().toBoolean() && it.NodeRole == "mix"
+        }
+        def headroom = backends.collectEntries { be -> [(be.BackendId): memoryHeadroom(be)] }
+        def eligible = backends.findAll { headroom[it.BackendId] != null && headroom[it.BackendId] > (1L << 30) }
+        candidates = eligible.findAll { headroom[it.BackendId] >= (1536L << 20) } ?: eligible
+        // Keep running the test on clusters without these metrics.
+        if (candidates.isEmpty()) {
+            candidates = backends.findAll { headroom[it.BackendId] == null }
+        }
+        return [!candidates.isEmpty(), "BE memory headroom (bytes): ${headroom}, candidates: ${candidates*.BackendId}"]
+    }
+
+    String suffix = UUID.randomUUID().toString().replace("-", "")
+    String s3Prefix = "regression/cold_data_compaction/${suffix}"
     multi_sql """
             DROP TABLE IF EXISTS t_recycle_in_s3;
-            DROP STORAGE POLICY IF EXISTS test_policy_${suffix};
-            DROP RESOURCE IF EXISTS 'remote_s3_${suffix}';
-
             CREATE RESOURCE "remote_s3_${suffix}"
             PROPERTIES
             (
@@ -68,94 +95,118 @@ suite("test_cold_data_compaction", "nonConcurrent") {
                 "storage_resource" = "remote_s3_${suffix}",
                 "cooldown_ttl" = "5"
             );
-            CREATE TABLE IF NOT EXISTS t_recycle_in_s3
+    """
+
+    // The FE does not consider compaction memory when placing a single replica.
+    // Only retry placement while the table is empty. Never retry a failed load.
+    def targetBe
+    String tabletId
+    for (int attempt = 1; attempt <= 20; attempt++) {
+        // Use a distinct schema per run so ALTER cannot change a later run's cached schema.
+        sql """
+            CREATE TABLE t_recycle_in_s3
             (
                 k1 BIGINT,
                 k2 LARGEINT,
-                v1 VARCHAR(2048)
+                v1_${suffix} VARCHAR(2048)
             )
             DISTRIBUTED BY HASH (k1) BUCKETS 1
             PROPERTIES(
                 "storage_policy" = "test_policy_${suffix}",
                 "disable_auto_compaction" = "true",
                 "replication_num" = "1"
-            );
+            )
         """
+        def tablets = sql_return_maparray("show tablets from t_recycle_in_s3")
+        assertEquals(1, tablets.size())
+        def tablet = tablets[0]
+        tabletId = tablet.TabletId
+        targetBe = candidates.find { it.BackendId == tablet.BackendId }
+        logger.info("Placement attempt ${attempt}: tablet ${tabletId}, BE ${tablet.BackendId}, selected=${targetBe != null}")
+        if (targetBe != null) {
+            break
+        }
+        sql "drop table t_recycle_in_s3 force"
+    }
+    assertTrue(targetBe != null, "Could not place tablet on a BE with enough memory: ${candidates*.BackendId}".toString())
 
-    // insert 5 RowSets
-    multi_sql """
-        insert into t_recycle_in_s3 values(1, 1, 'Tom');
-        insert into t_recycle_in_s3 values(2, 2, 'Jelly');
-        insert into t_recycle_in_s3 values(3, 3, 'Spike');
-        insert into t_recycle_in_s3 values(4, 4, 'Tyke');
-        insert into t_recycle_in_s3 values(5, 5, 'Tuffy');
-    """
-
-    // wait until files upload to S3
-    retryUntilTimeout(3600, {
-        def res = sql_return_maparray "show data from t_recycle_in_s3"
-        String size = ""
-        String remoteSize = ""
-        for (final def line in res) {
-            if ("t_recycle_in_s3".equals(line.TableName)) {
-                size = line.Size
-                remoteSize = line.RemoteSize
-                break
+    // INSERT VALUES can execute on a different BE. Send five independent loads to the replica.
+    ["Tom", "Jelly", "Spike", "Tyke", "Tuffy"].eachWithIndex { name, index ->
+        streamLoad {
+            table "t_recycle_in_s3"
+            directToBe targetBe.Host, targetBe.HttpPort as int
+            set "group_commit", "off_mode"
+            set "column_separator", ","
+            inputText "${index + 1},${index + 1},${name}\n"
+            check { result, exception, start, end ->
+                if (exception != null) {
+                    throw exception
+                }
+                def response = parseJson(result)
+                assertEquals("Success", response.Status)
+                assertEquals(1L, response.NumberTotalRows.toLong())
+                assertEquals(1L, response.NumberLoadedRows.toLong())
             }
         }
-        logger.info("waiting for data to be uploaded to S3: t_recycle_in_s3's local data size: ${size}, remote data size: ${remoteSize}")
-        return size.startsWith("0") && !remoteSize.startsWith("0")
-    })
-
-    String tabletId = sql_return_maparray("show tablets from t_recycle_in_s3")[0].TabletId
-
-    // get be http ip and port for tabletId
-    def tablets = sql_return_maparray("show tablets from t_recycle_in_s3")
-    def tablet = tablets.find { it.TabletId == tabletId }
-    def backendId = tablet.BackendId
-    def bes = sql_return_maparray("show backends")
-    def injectBe = bes.find { it.BackendId == backendId }
-    def (code, out, err) = be_show_tablet_status(injectBe.Host, injectBe.HttpPort, tabletId)
-    logger.info("Run show: code=" + code + ", out=" + out + ", err=" + err)
-
-    // check number of remote files
-    def filesBeforeCompaction = getS3Client().listObjects(
-            new ListObjectsRequest().withBucketName(getS3BucketName()).withPrefix(s3Prefix + "/data/${tabletId}")).getObjectSummaries()
-
-    // logout files
-    logger.info("Files in S3 before compaction:")
-    filesBeforeCompaction.each { file ->
-        logger.info(" - ${file.getKey()} (size: ${file.getSize()})")
-    }
-    // 5 RowSets + 1 meta
-    assertEquals(6, filesBeforeCompaction.size())
-
-    // trigger cold data compaction
-    sql """alter table t_recycle_in_s3 set ("disable_auto_compaction" = "false")"""
-    def v = get_be_param("disable_auto_compaction").values().toArray()[0].toString()
-    if ("true" == v) {
-        set_be_param("disable_auto_compaction", "false")
     }
 
-    // wait until compaction finish
-    retryUntilTimeout(3600, {
-        def filesAfterCompaction = getS3Client().listObjects(
-                new ListObjectsRequest().withBucketName(getS3BucketName()).withPrefix(s3Prefix+ "/data/${tabletId}")).getObjectSummaries()
-        logger.info("t_recycle_in_s3's remote file number is ${filesAfterCompaction.size()}")
-        // 1 RowSet + 1 meta
-        return filesAfterCompaction.size() == 2
-    })
+    def target = "tablet ${tabletId} on BE ${targetBe.BackendId}"
+    def s3 = getS3Client()
+    def listFiles = {
+        s3.listObjects(new ListObjectsRequest().withBucketName(getS3BucketName())
+                .withPrefix("${s3Prefix}/data/${tabletId}/")).getObjectSummaries()
+    }
+    def before
+    retryUntilTimeout(3600) {
+        def data = sql_return_maparray("show data from t_recycle_in_s3").find { it.TableName == "t_recycle_in_s3" }
+        boolean uploaded = data.Size.startsWith("0") && !data.RemoteSize.startsWith("0")
+        before = uploaded ? listFiles() : []
+        return [uploaded && before.size() >= 6,
+                "Waiting for S3 upload of ${target}: local size ${data.Size}, remote size ${data.RemoteSize}" +
+                (uploaded ? ", ${before.size()} files, expected 6" : "")]
+    }
+    def (code, status, err) = be_show_tablet_status(targetBe.Host, targetBe.HttpPort, tabletId)
+    logger.info("Tablet status before compaction for ${target}: code=${code}, out=${status}, err=${err}")
+    logger.info("Files before compaction for ${target}: ${before*.key}")
+    assertEquals(6, before.size())
+    assertEquals(5, before.count { it.key.endsWith(".dat") })
 
-    if ("true" == v) {
-        set_be_param("disable_auto_compaction", "true")
+    // Only change the replica's BE. Always restore its original values.
+    def (rc, out, error) = show_be_config(targetBe.Host, targetBe.HttpPort)
+    assertEquals(0, rc)
+    def config = parseJson(out)
+    def withBeConfig = { String key, String value, Closure action ->
+        String original = config.find { it[0] == key }[2]
+        if (original == value) {
+            action()
+            return
+        }
+        def update = { String newValue ->
+            def (result, body, message) = update_be_config(targetBe.Host, targetBe.HttpPort, key, newValue)
+            assertEquals(0, result)
+            assertEquals("OK", parseJson(body)[0].status)
+        }
+        try {
+            update(value)
+            action()
+        } finally {
+            update(original)
+        }
+    }
+    withBeConfig("disable_auto_compaction", "false") {
+        withBeConfig("cold_data_compaction_score_threshold", "4") {
+            sql """alter table t_recycle_in_s3 set ("disable_auto_compaction" = "false")"""
+            retryUntilTimeout(3600) {
+                def files = listFiles()
+                return [files.size() == 2,
+                        "Waiting for cold compaction and GC of ${target}: ${files.size()} files, expected 2"]
+            }
+        }
     }
 
     sql "drop table t_recycle_in_s3 force"
-    retryUntilTimeout(3600, {
-        def filesAfterDrop = getS3Client().listObjects(
-                new ListObjectsRequest().withBucketName(getS3BucketName()).withPrefix(s3Prefix+ "/data/${tabletId}")).getObjectSummaries()
-        logger.info("after drop t_recycle_in_s3, remote file number is ${filesAfterDrop.size()}")
-        return filesAfterDrop.size() == 0
-    })
+    retryUntilTimeout(3600) {
+        def files = listFiles()
+        return [files.isEmpty(), "Waiting for GC after dropping ${target}: ${files.size()} files, expected 0"]
     }
 }
