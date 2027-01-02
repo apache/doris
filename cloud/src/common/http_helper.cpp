@@ -403,6 +403,12 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
                               return process_recycle_job_info((RS*)s, c);
                           },
                   .role = HttpRole::RECYCLER}},
+                {"recycle_task_info",
+                 {.handler =
+                          [](void* s, brpc::Controller* c) {
+                              return process_recycle_task_info((RS*)s, c);
+                          },
+                  .role = HttpRole::RECYCLER}},
                 {"check_instance",
                  {.handler = [](void* s,
                                 brpc::Controller* c) { return process_check_instance((RS*)s, c); },
@@ -817,6 +823,30 @@ HttpResponse process_recycle_job_info(RecyclerServiceImpl* service, brpc::Contro
     MetaServiceCode code = MetaServiceCode::OK;
     std::string msg, key;
     job_recycle_key({*instance_id}, &key);
+    recycle_job_info(service->txn_kv(), *instance_id, key, code, msg);
+    return http_text_reply(code, msg, msg);
+}
+
+HttpResponse process_recycle_task_info(RecyclerServiceImpl* service, brpc::Controller* cntl) {
+    const auto& uri = cntl->http_request().uri();
+    const auto* instance_id = uri.GetQuery("instance_id");
+    if (!instance_id || instance_id->empty()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "no instance id");
+    }
+    const auto* task_name = uri.GetQuery("task_name");
+    if (!task_name || task_name->empty()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "no task name");
+    }
+    bool valid_task = std::ranges::any_of(
+            Recycler::kRecycleTasks,
+            [&](const Recycler::RecycleTaskDesc& desc) { return desc.name == *task_name; });
+    if (!valid_task) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                               fmt::format("unknown task name: {}", *task_name));
+    }
+    MetaServiceCode code = MetaServiceCode::OK;
+    std::string msg, key;
+    recycle_task_key({*instance_id, *task_name}, &key);
     recycle_job_info(service->txn_kv(), *instance_id, key, code, msg);
     return http_text_reply(code, msg, msg);
 }

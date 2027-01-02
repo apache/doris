@@ -41,6 +41,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -298,6 +299,12 @@ static inline void check_recycle_task(const std::string& instance_id, const std:
     return;
 }
 
+decltype(Recycler::kRecycleTasks) Recycler::kRecycleTasks = {{
+        {.type = Recycler::RecycleTaskType::RECYCLE_PACKED_FILES,
+         .name = "recycle_packed_files",
+         .run = &InstanceRecycler::recycle_packed_files},
+}};
+
 Recycler::Recycler(std::shared_ptr<TxnKv> txn_kv) : txn_kv_(std::move(txn_kv)) {
     ip_port_ = std::string(butil::my_ip_cstr()) + ":" + std::to_string(config::brpc_listen_port);
 
@@ -325,6 +332,21 @@ Recycler::~Recycler() {
     }
 }
 
+void Recycler::enqueue_recycle_tasks_locked(const InstanceInfoPB& instance) {
+    if (instance.status() != InstanceInfoPB::NORMAL) {
+        return;
+    }
+    for (const auto& task_desc : kRecycleTasks) {
+        auto idx = static_cast<size_t>(task_desc.type);
+        auto [_, task_success] =
+                pending_task_set_.emplace(instance.instance_id(), std::string(task_desc.name));
+        // skip task already in pending queue
+        if (task_success) {
+            pending_task_queue_[idx].push_back(instance);
+        }
+    }
+}
+
 void Recycler::instance_scanner_callback() {
     // sleep 60 seconds before scheduling for the launch procedure to complete:
     // some bad hdfs connection may cause some log to stdout stderr
@@ -346,6 +368,7 @@ void Recycler::instance_scanner_callback() {
                 std::lock_guard lock(mtx_);
                 for (auto& instance : instances) {
                     if (filter_out_instance(instance.instance_id())) continue;
+                    enqueue_recycle_tasks_locked(instance);
                     auto [_, success] = pending_instance_set_.insert(instance.instance_id());
                     // skip instance already in pending queue
                     if (success) {
@@ -353,6 +376,7 @@ void Recycler::instance_scanner_callback() {
                     }
                 }
                 pending_instance_cond_.notify_all();
+                pending_task_cond_.notify_all();
             }
         } else {
             LOG(WARNING) << "Skip recycler since enable_recycler is false";
@@ -474,6 +498,28 @@ void Recycler::lease_recycle_jobs() {
                 }
             }
         }
+        std::vector<std::pair<std::string, std::string>> recycling_tasks;
+        {
+            std::lock_guard lock(mtx_);
+            recycling_tasks.reserve(recycling_task_map_.size());
+            for (const auto& [entry_key, _] : recycling_task_map_) {
+                recycling_tasks.push_back(entry_key);
+            }
+        }
+        for (auto& entry_key : recycling_tasks) {
+            const auto& [instance_id, task_name] = entry_key;
+            std::string fdb_key;
+            recycle_task_key({instance_id, task_name}, &fdb_key);
+            int ret = lease_instance_recycle_job(txn_kv_.get(), fdb_key, instance_id, ip_port_,
+                                                 /*require_normal_instance=*/true);
+            if (ret == 1) {
+                std::lock_guard lock(mtx_);
+                if (auto it = recycling_task_map_.find(entry_key);
+                    it != recycling_task_map_.end()) {
+                    it->second->stop();
+                }
+            }
+        }
         {
             std::unique_lock lock(mtx_);
             notifier_.wait_for(lock,
@@ -493,10 +539,101 @@ void Recycler::check_recycle_tasks() {
         for (auto& entry : recycling_instance_map) {
             entry.second->check_recycle_tasks();
         }
+        std::map<std::pair<std::string, std::string>, std::shared_ptr<InstanceRecycler>>
+                recycling_task_map;
+        {
+            std::lock_guard lock(mtx_);
+            recycling_task_map = recycling_task_map_;
+        }
+        for (auto& entry : recycling_task_map) {
+            entry.second->check_recycle_tasks();
+        }
 
         std::unique_lock lock(mtx_);
         notifier_.wait_for(lock, std::chrono::seconds(config::check_recycle_task_interval_seconds),
                            [&]() { return stopped(); });
+    }
+}
+
+void Recycler::recycle_task_callback(RecycleTaskType task_type) {
+    auto task_idx = static_cast<size_t>(task_type);
+    DCHECK(task_idx < kRecycleTasks.size());
+    const auto& task_desc = kRecycleTasks[task_idx];
+    DCHECK(task_desc.type == task_type);
+    DCHECK(task_desc.run != nullptr);
+    std::string task_name(task_desc.name);
+    while (!stopped()) {
+        InstanceInfoPB instance;
+        {
+            std::unique_lock lock(mtx_);
+            pending_task_cond_.wait(
+                    lock, [&]() { return !pending_task_queue_[task_idx].empty() || stopped(); });
+            if (stopped()) {
+                return;
+            }
+            instance = std::move(pending_task_queue_[task_idx].front());
+            pending_task_queue_[task_idx].pop_front();
+            pending_task_set_.erase({instance.instance_id(), task_name});
+        }
+        const auto& instance_id = instance.instance_id();
+        {
+            std::lock_guard lock(mtx_);
+            // skip task in recycling
+            if (recycling_task_map_.count({instance_id, task_name})) continue;
+        }
+        if (!config::enable_recycler) {
+            LOG(WARNING) << "Skip recycle task=" << task_name << " instance_id=" << instance_id
+                         << " since enable_recycler is false";
+            continue;
+        }
+        auto instance_recycler = std::make_shared<InstanceRecycler>(
+                txn_kv_, instance, _thread_pool_group, txn_lazy_committer_);
+
+        if (int r = instance_recycler->init(); r != 0) {
+            LOG(WARNING) << "failed to init instance recycler, instance_id=" << instance_id
+                         << " task=" << task_name << " ret=" << r;
+            continue;
+        }
+        std::string fdb_key;
+        recycle_task_key({instance_id, task_name}, &fdb_key);
+        int64_t interval_seconds = config::recycle_interval_seconds;
+        if (task_type == RecycleTaskType::RECYCLE_PACKED_FILES) {
+            interval_seconds = config::recycle_packed_files_interval_seconds;
+        }
+        int ret = prepare_instance_recycle_job(txn_kv_.get(), fdb_key, instance_id, ip_port_,
+                                               interval_seconds * 1000,
+                                               /*require_normal_instance=*/true);
+        if (ret != 0) { // Prepare failed
+            LOG(WARNING) << "failed to prepare recycle task, instance_id=" << instance_id
+                         << " task=" << task_name << " ret=" << ret;
+            continue;
+        } else {
+            std::lock_guard lock(mtx_);
+            recycling_task_map_.emplace(std::make_pair(instance_id, task_name), instance_recycler);
+        }
+        if (stopped()) return;
+        LOG_WARNING("begin to recycle task").tag("instance_id", instance_id).tag("task", task_name);
+        auto ctime_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        ret = (instance_recycler.get()->*task_desc.run)();
+        // If instance recycler has been aborted, don't finish this job
+
+        if (!instance_recycler->stopped()) {
+            finish_instance_recycle_job(txn_kv_.get(), fdb_key, instance_id, ip_port_, ret == 0,
+                                        ctime_ms);
+        }
+        {
+            std::lock_guard lock(mtx_);
+            recycling_task_map_.erase(std::make_pair(instance_id, task_name));
+        }
+
+        auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+        auto elapsed_ms = now - ctime_ms;
+        LOG(INFO) << "recycle task done, instance_id=" << instance_id << " task=" << task_name
+                  << " ret=" << ret << " ctime_ms: " << ctime_ms << " now: " << now;
+        LOG_WARNING("finish recycle task")
+                .tag("instance_id", instance_id)
+                .tag("task", task_name)
+                .tag("cost_ms", elapsed_ms);
     }
 }
 
@@ -533,6 +670,11 @@ int Recycler::start(brpc::Server* server) {
     for (int i = 0; i < config::recycle_concurrency; ++i) {
         workers_.emplace_back([this] { recycle_callback(); });
     }
+    for (int i = 0; i < config::recycle_task_concurrency; ++i) {
+        for (const auto& task_desc : kRecycleTasks) {
+            workers_.emplace_back([this, type = task_desc.type] { recycle_task_callback(type); });
+        }
+    }
 
     workers_.emplace_back(std::mem_fn(&Recycler::lease_recycle_jobs), this);
     workers_.emplace_back(std::mem_fn(&Recycler::check_recycle_tasks), this);
@@ -561,15 +703,19 @@ int Recycler::start(brpc::Server* server) {
 }
 
 void Recycler::stop() {
-    stopped_ = true;
-    notifier_.notify_all();
-    pending_instance_cond_.notify_all();
     {
         std::lock_guard lock(mtx_);
+        stopped_ = true;
         for (auto& [_, recycler] : recycling_instance_map_) {
             recycler->stop();
         }
+        for (auto& [_, recycler] : recycling_task_map_) {
+            recycler->stop();
+        }
     }
+    notifier_.notify_all();
+    pending_instance_cond_.notify_all();
+    pending_task_cond_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
@@ -860,6 +1006,20 @@ int InstanceRecycler::do_recycle() {
         segment_metrics_context_.finish_report();
     };
     if (instance_info_.status() == InstanceInfoPB::DELETED) {
+        // Wait until no distributed recycle tasks are active before cleaning up the deleted
+        // instance's data and metadata, preventing concurrent races with in-flight tasks.
+        bool has_active_tasks = false;
+        if (!(instance_info_.has_recycle_state() &&
+              instance_info_.recycle_state() == INSTANCE_RECYCLE_STATE_CLEANUP_COMPLETED) &&
+            has_active_recycle_tasks(&has_active_tasks) != 0) {
+            LOG_WARNING("failed to check active recycle tasks").tag("instance_id", instance_id_);
+            return -1;
+        }
+        if (has_active_tasks) {
+            LOG_INFO("instance has active recycle tasks, skip recycling")
+                    .tag("instance_id", instance_id_);
+            return -1;
+        }
         int res = recycle_cluster_snapshots();
         if (res != 0) {
             return -1;
@@ -882,8 +1042,6 @@ int InstanceRecycler::do_recycle() {
                 .add(task_wrapper(
                         [this]() -> int { return InstanceRecycler::recycle_tmp_rowsets(); }))
                 .add(task_wrapper([this]() -> int { return InstanceRecycler::recycle_rowsets(); }))
-                .add(task_wrapper(
-                        [this]() -> int { return InstanceRecycler::recycle_packed_files(); }))
                 .add(task_wrapper(
                         [this]() { return InstanceRecycler::abort_timeout_txn(); },
                         [this]() { return InstanceRecycler::recycle_expired_txn_label(); }))
@@ -908,6 +1066,53 @@ int InstanceRecycler::do_recycle() {
     }
 }
 
+int InstanceRecycler::has_active_recycle_tasks(bool* any) {
+    *any = false;
+    std::string key0 = recycle_task_key({instance_id_, ""});
+    std::string key1 = recycle_task_key({instance_id_, "\xff"});
+
+    std::unique_ptr<Transaction> txn;
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG(WARNING) << "failed to create txn, instance_id=" << instance_id_ << " err=" << err;
+        return -1;
+    }
+
+    auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    std::unique_ptr<RangeGetIterator> it;
+    while (it == nullptr || it->more()) {
+        if (stopped()) {
+            return -1;
+        }
+        err = txn->get(key0, key1, &it);
+        if (err != TxnErrorCode::TXN_OK) {
+            LOG(WARNING) << "failed to get recycle tasks, instance_id=" << instance_id_
+                         << " err=" << err;
+            return -1;
+        }
+        while (it->has_next()) {
+            auto [k, v] = it->next();
+            if (!it->has_next()) key0 = k;
+
+            JobRecyclePB task_info;
+            if (!task_info.ParseFromArray(v.data(), v.size())) {
+                LOG(WARNING) << "malformed recycle task info, instance_id=" << instance_id_
+                             << " key=" << hex(k);
+                return -1;
+            }
+            if (task_info.status() == JobRecyclePB::BUSY && now < task_info.expiration_time_ms()) {
+                LOG(INFO) << "active recycle task exists, instance_id=" << instance_id_
+                          << " key=" << hex(k) << " host=" << task_info.ip_port()
+                          << " expiration=" << task_info.expiration_time_ms();
+                *any = true;
+                return 0;
+            }
+        }
+        key0.push_back('\x00');
+    }
+
+    return 0;
+}
 /**
 * 1. delete all remote data
 * 2. delete all kv
@@ -1125,6 +1330,9 @@ int InstanceRecycler::recycle_deleted_instance_metadata() {
     std::string start_job_tablet_key = job_tablet_key({instance_id_, 0, 0, 0, 0});
     std::string end_job_tablet_key = job_tablet_key({instance_id_, INT64_MAX, 0, 0, 0});
     txn->remove(start_job_tablet_key, end_job_tablet_key);
+    std::string start_recycle_task_key = recycle_task_key({instance_id_, ""});
+    std::string end_recycle_task_key = recycle_task_key({instance_id_, "\xff"});
+    txn->remove(start_recycle_task_key, end_recycle_task_key);
     StorageVaultKeyInfo key_info0 {instance_id_, ""};
     StorageVaultKeyInfo key_info1 {instance_id_, "\xff"};
     std::string start_vault_key = storage_vault_key(key_info0);
@@ -2275,8 +2483,8 @@ int InstanceRecycler::abort_job_for_related_rowset(int64_t tablet_id, const std:
     } else {
         // clang-format off
         LOG(INFO) << "there is no job for related rowset, recheck recycle rowset before deletion"
-                  << ", instance_id=" << instance_id_ 
-                  << ", tablet_id=" << tablet_idx.tablet_id() 
+                  << ", instance_id=" << instance_id_
+                  << ", tablet_id=" << tablet_idx.tablet_id()
                   << ", job_id=" << job_id
                   << ", rowset_id=" << rowset_id;
         // clang-format on

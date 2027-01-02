@@ -198,6 +198,10 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
 
 [[maybe_unused]] HttpResponse process_recycle_job_info(RecyclerServiceImpl* service,
                                                        brpc::Controller* cntl);
+
+[[maybe_unused]] HttpResponse process_recycle_task_info(RecyclerServiceImpl* service,
+                                                        brpc::Controller* cntl);
+
 [[maybe_unused]] HttpResponse process_check_instance(RecyclerServiceImpl* service,
                                                      brpc::Controller* cntl);
 

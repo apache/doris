@@ -4729,6 +4729,17 @@ TEST(RecyclerTest, recycle_deleted_instance) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
     }
 
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        JobRecyclePB task_info;
+        task_info.set_instance_id(instance_id);
+        task_info.set_status(JobRecyclePB::IDLE);
+        txn->put(recycle_task_key({instance_id, "recycle_packed_files"}),
+                 task_info.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
     ASSERT_EQ(0, recycler.recycle_deleted_instance());
     ASSERT_EQ(InstanceRecycleState::INSTANCE_RECYCLE_STATE_DATA_CLEANUP_PENDING,
               recycler.instance_info().recycle_state());
@@ -4825,6 +4836,12 @@ TEST(RecyclerTest, recycle_deleted_instance) {
     std::string end_copy_key = copy_key_prefix(instance_id + '\x00');
     ASSERT_EQ(txn->get(start_copy_key, end_copy_key, &it), TxnErrorCode::TXN_OK);
     ASSERT_EQ(it->size(), 0);
+
+    std::string start_recycle_task_key = recycle_task_key({instance_id, ""});
+    std::string end_recycle_task_key = recycle_task_key({instance_id, "\xff"});
+    ASSERT_EQ(txn->get(start_recycle_task_key, end_recycle_task_key, &it), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(it->size(), 0);
+
     for (int i = 0; i < 100; ++i) {
         int64_t tablet_id = tablet_id_base + i;
         check_delete_bitmap_keys_size(txn_kv.get(), tablet_id, 0);
@@ -12617,6 +12634,116 @@ TEST(RecyclerTest, delete_versioned_delete_bitmap_by_rowset) {
                 EXPECT_EQ(txn->get(key, &val), TxnErrorCode::TXN_KEY_NOT_FOUND);
             }
         }
+    }
+}
+
+TEST(RecyclerTest, process_recycle_task_info) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const auto& handlers = get_http_handlers();
+    auto it = handlers.find("recycle_task_info");
+    ASSERT_NE(it, handlers.end());
+    ASSERT_EQ(it->second.role, HttpRole::RECYCLER);
+    ASSERT_EQ(resolve_http_handler(it->second, ""), &it->second.handler);
+    ASSERT_EQ(resolve_http_handler(it->second, "v1"), &it->second.handler);
+    ASSERT_EQ(resolve_http_handler(it->second, "v2"), nullptr);
+
+    RecyclerServiceImpl service(txn_kv, nullptr, nullptr, nullptr);
+    const std::string inst_id = "inst_recycle_task_info";
+    const std::string task_name(
+            Recycler::kRecycleTasks[static_cast<size_t>(
+                                            Recycler::RecycleTaskType::RECYCLE_PACKED_FILES)]
+                    .name);
+
+    // Missing or invalid query parameters
+    for (const auto* query :
+         {"", "instance_id=", "task_name=recycle_packed_files",
+          "instance_id=&task_name=recycle_packed_files", "instance_id=inst_recycle_task_info",
+          "instance_id=inst_recycle_task_info&task_name=",
+          "instance_id=inst_recycle_task_info&task_name=unknown_task"}) {
+        brpc::Controller cntl;
+        cntl.http_request().uri() = std::string("/recycle_task_info?") + query;
+        EXPECT_EQ(process_recycle_task_info(&service, &cntl).status_code, 400) << query;
+    }
+
+    // Non-existent instance
+    {
+        brpc::Controller cntl;
+        cntl.http_request().uri() =
+                fmt::format("/recycle_task_info?instance_id={}&task_name={}", inst_id, task_name);
+        EXPECT_EQ(process_recycle_task_info(&service, &cntl).status_code, 500);
+    }
+
+    auto put_kv = [&](std::string_view k, const std::string& v) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(k, v);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    };
+
+    // Existing instance that has never run this task returns default IDLE info
+    {
+        InstanceInfoPB inst;
+        inst.set_instance_id(inst_id);
+        inst.set_status(InstanceInfoPB::NORMAL);
+        put_kv(instance_key({inst_id}), inst.SerializeAsString());
+
+        brpc::Controller cntl;
+        cntl.http_request().uri() =
+                fmt::format("/recycle_task_info?instance_id={}&task_name={}", inst_id, task_name);
+        auto resp = it->second.handler(&service, &cntl);
+        ASSERT_EQ(resp.status_code, 200) << resp.body;
+
+        JobRecyclePB parsed;
+        auto st = google::protobuf::util::JsonStringToMessage(resp.body, &parsed);
+        ASSERT_TRUE(st.ok()) << st.ToString() << ", body=" << resp.body;
+        EXPECT_EQ(parsed.instance_id(), inst_id);
+        EXPECT_EQ(parsed.status(), JobRecyclePB::IDLE);
+        EXPECT_EQ(parsed.last_ctime_ms(), 0);
+        EXPECT_EQ(parsed.last_finish_time_ms(), 0);
+    }
+
+    // Stored task job info is returned faithfully
+    std::string task_key;
+    recycle_task_key({inst_id, task_name}, &task_key);
+    {
+        JobRecyclePB expected;
+        expected.set_instance_id(inst_id);
+        expected.set_ip_port("127.0.0.1:5000");
+        expected.set_status(JobRecyclePB::BUSY);
+        expected.set_last_ctime_ms(1000);
+        expected.set_expiration_time_ms(61000);
+        expected.set_last_finish_time_ms(2000);
+        expected.set_last_success_time_ms(2000);
+        put_kv(task_key, expected.SerializeAsString());
+
+        brpc::Controller cntl;
+        cntl.http_request().uri() =
+                fmt::format("/recycle_task_info?instance_id={}&task_name={}", inst_id, task_name);
+        auto resp = process_recycle_task_info(&service, &cntl);
+        ASSERT_EQ(resp.status_code, 200) << resp.body;
+
+        JobRecyclePB parsed;
+        auto st = google::protobuf::util::JsonStringToMessage(resp.body, &parsed);
+        ASSERT_TRUE(st.ok()) << st.ToString() << ", body=" << resp.body;
+        EXPECT_EQ(parsed.instance_id(), expected.instance_id());
+        EXPECT_EQ(parsed.ip_port(), expected.ip_port());
+        EXPECT_EQ(parsed.status(), expected.status());
+        EXPECT_EQ(parsed.last_ctime_ms(), expected.last_ctime_ms());
+        EXPECT_EQ(parsed.expiration_time_ms(), expected.expiration_time_ms());
+        EXPECT_EQ(parsed.last_finish_time_ms(), expected.last_finish_time_ms());
+        EXPECT_EQ(parsed.last_success_time_ms(), expected.last_success_time_ms());
+    }
+
+    // Malformed value stored at recycle_task_key returns 400
+    {
+        put_kv(task_key, "\xff");
+
+        brpc::Controller cntl;
+        cntl.http_request().uri() =
+                fmt::format("/recycle_task_info?instance_id={}&task_name={}", inst_id, task_name);
+        EXPECT_EQ(process_recycle_task_info(&service, &cntl).status_code, 400);
     }
 }
 
