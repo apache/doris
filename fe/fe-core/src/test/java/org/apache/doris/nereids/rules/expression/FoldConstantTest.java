@@ -242,6 +242,28 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
     }
 
     @Test
+    void testNegativeZeroComparisonFold() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(
+                bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)
+        ));
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) = cast('0.0' as double)", "true");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) <> cast('0.0' as double)", "false");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) < cast('0.0' as double)", "false");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) <= cast('0.0' as double)", "true");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) > cast('0.0' as double)", "false");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) >= cast('0.0' as double)", "true");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) <=> cast('0.0' as double)", "true");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as double) in (cast('0.0' as double))", "true");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as float) = cast('0.0' as float)", "true");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as float) < cast('0.0' as float)", "false");
+        assertRewriteAfterTypeCoercion("cast('-0.0' as float) in (cast('0.0' as float))", "true");
+        assertRewriteAfterTypeCoercion(
+                "case when cast('-0.0' as double) = cast('0.0' as double) then 'eq' else 'ne' end", "'eq'");
+        assertRewriteAfterTypeCoercion("cast('-1.0' as double) < cast('0.0' as double)", "true");
+        assertRewriteAfterTypeCoercion("cast('1.0' as double) > cast('0.0' as double)", "true");
+    }
+
+    @Test
     void testLogicalFold() {
         executor = new ExpressionRuleExecutor(ImmutableList.of(
                 bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)

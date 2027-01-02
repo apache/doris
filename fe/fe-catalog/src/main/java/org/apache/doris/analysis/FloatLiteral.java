@@ -121,7 +121,11 @@ public class FloatLiteral extends NumericLiteralExpr {
         if (expr == MaxLiteral.MAX_VALUE) {
             return -1;
         }
-        return Double.compare(value, expr.getDoubleValue());
+        double other = expr.getDoubleValue();
+        if (value == other) {
+            return 0;
+        }
+        return Double.compare(value, other);
     }
 
     @Override
@@ -162,7 +166,7 @@ public class FloatLiteral extends NumericLiteralExpr {
 
     @Override
     public int hashCode() {
-        return 31 * super.hashCode() + Double.hashCode(value);
+        return 31 * super.hashCode() + Double.hashCode(value == 0.0 ? 0.0 : value);
     }
 
     private String timeStrFromFloat(double time) {

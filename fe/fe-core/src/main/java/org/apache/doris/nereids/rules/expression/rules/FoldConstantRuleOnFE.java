@@ -777,7 +777,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         }
         boolean isOptionContainsNull = false;
         for (Expression item : inPredicate.getOptions()) {
-            if (value.equals(item)) {
+            if (isEqualLiteral(value, item)) {
                 return BooleanLiteral.TRUE;
             } else if (item.isNullLiteral()) {
                 isOptionContainsNull = true;
@@ -786,6 +786,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         return isOptionContainsNull
                 ? NullLiteral.BOOLEAN_INSTANCE
                 : BooleanLiteral.FALSE;
+    }
+
+    private static boolean isEqualLiteral(Expression left, Expression right) {
+        if (left instanceof ComparableLiteral && right instanceof ComparableLiteral) {
+            return ((ComparableLiteral) left).compareTo((ComparableLiteral) right) == 0;
+        }
+        return left.equals(right);
     }
 
     @Override
