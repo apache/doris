@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.exploration.mv;
 
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
@@ -69,6 +70,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -169,7 +171,7 @@ public class MaterializedViewUtils {
         checkContext.getPartitionAndRefExpressionMap().put(columnExpr,
                 RelatedTableColumnInfo.of(columnExpr, null, true, false));
         materializedViewPlan.accept(PartitionIncrementChecker.INSTANCE, checkContext);
-        if (!checkPartitionRefExpression(checkContext.getPartitionAndRefExpressionMap().values())) {
+        if (!checkPartitionRefExpression(checkContext)) {
             return RelatedTableInfo.failWith(String.format(
                     "partition ref expressions is not consistent, partition ref expressions map is %s",
                     checkContext.getPartitionAndRefExpressionMap()));
@@ -205,16 +207,51 @@ public class MaterializedViewUtils {
     }
 
     /**
-     * Check the partition expression date_trunc num is valid or not
+     * Check that each partition expression has at most one date_trunc, all tracked base partition
+     * columns with date_trunc use the same time unit, and multiple references to the same base table
+     * agree on the physical partition column as well as whether and how they truncate.
      */
-    private static boolean checkPartitionRefExpression(Collection<RelatedTableColumnInfo> refExpressions) {
+    private static boolean checkPartitionRefExpression(PartitionIncrementCheckContext checkContext) {
+        Collection<RelatedTableColumnInfo> refExpressions = checkContext.getPartitionAndRefExpressionMap().values();
+        Set<BaseTableInfo> failedTableSet = checkContext.getShouldFailCatalogRelation().stream()
+                .map(catalog -> new BaseTableInfo(catalog.getTable()))
+                .collect(Collectors.toSet());
+        String expectedDateTruncUnit = null;
+        Map<BaseTableInfo, Optional<String>> originalTableUnits = new HashMap<>();
+        Map<BaseTableInfo, String> tablePartitionColumns = new HashMap<>();
         for (RelatedTableColumnInfo tableColumnInfo : refExpressions) {
-            if (tableColumnInfo.getPartitionExpression().isPresent()) {
-                // If partition ref up expression is empty, return false directly
-                List<DateTrunc> dateTruncs =
-                        tableColumnInfo.getPartitionExpression().get().collectToList(DateTrunc.class::isInstance);
-                if (dateTruncs.size() > 1) {
+            Optional<String> unit = PartitionIncrementMaintainer.extractDateTruncUnit(tableColumnInfo);
+            if (unit == null) {
+                return false;
+            }
+            if (!tableColumnInfo.isFromTablePartitionColumn()) {
+                continue;
+            }
+            BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
+            if (tableInfo != null && failedTableSet.contains(tableInfo)) {
+                continue;
+            }
+            if (unit.isPresent()) {
+                if (expectedDateTruncUnit == null) {
+                    expectedDateTruncUnit = unit.get();
+                } else if (!expectedDateTruncUnit.equals(unit.get())) {
                     return false;
+                }
+            }
+            if (tableInfo != null) {
+                String columnStr = tableColumnInfo.getColumnStr();
+                if (columnStr != null) {
+                    String normalizedCol = columnStr.toLowerCase(Locale.ROOT);
+                    String previousCol = tablePartitionColumns.putIfAbsent(tableInfo, normalizedCol);
+                    if (previousCol != null && !previousCol.equals(normalizedCol)) {
+                        return false;
+                    }
+                }
+                if (tableColumnInfo.isOriginalPartition()) {
+                    Optional<String> previousUnit = originalTableUnits.putIfAbsent(tableInfo, unit);
+                    if (previousUnit != null && !previousUnit.equals(unit)) {
+                        return false;
+                    }
                 }
             }
         }
