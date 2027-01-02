@@ -41,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Interval;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -74,6 +75,14 @@ public class CheckAndStandardizeWindowFunctionTest implements MemoPatternMatchSu
     private List<OrderExpression> orderKeyList;
     private WindowFrame defaultWindowFrame;
 
+    private LogicalPlan rEvent;
+    private NamedExpression eventDate;
+    private NamedExpression eventTs;
+    private NamedExpression eventVal;
+    private List<OrderExpression> dateOrderKeyList;
+    private List<OrderExpression> tsOrderKeyList;
+    private List<OrderExpression> multiOrderKeyList;
+
     @BeforeAll
     public final void beforeAll() {
         rStudent = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), PlanConstructor.student, ImmutableList.of());
@@ -84,6 +93,16 @@ public class CheckAndStandardizeWindowFunctionTest implements MemoPatternMatchSu
         orderKeyList = ImmutableList.of(new OrderExpression(new OrderKey(age, true, true)));
         defaultWindowFrame = new WindowFrame(FrameUnitsType.RANGE,
             FrameBoundary.newPrecedingBoundary(), FrameBoundary.newCurrentRowBoundary());
+
+        rEvent = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), PlanConstructor.event, ImmutableList.of());
+
+        eventDate = rEvent.getOutput().get(2).toSlot();
+        eventTs = rEvent.getOutput().get(3).toSlot();
+        eventVal = rEvent.getOutput().get(4).toSlot();
+        dateOrderKeyList = ImmutableList.of(new OrderExpression(new OrderKey(eventDate, true, true)));
+        tsOrderKeyList = ImmutableList.of(new OrderExpression(new OrderKey(eventTs, true, true)));
+        multiOrderKeyList = ImmutableList.of(new OrderExpression(new OrderKey(eventTs, true, true)),
+                new OrderExpression(new OrderKey(eventDate, true, true)));
     }
 
     @Test
@@ -248,6 +267,140 @@ public class CheckAndStandardizeWindowFunctionTest implements MemoPatternMatchSu
                 FrameBoundary.newFollowingBoundary(new IntegerLiteral(5)), FrameBoundary.newFollowingBoundary(new IntegerLiteral(4)));
         String errorMsg2 = "WindowFrame with FOLLOWING boundary requires that leftBoundOffset <= rightBoundOffset";
         forCheckWindowFrameBeforeFunc(windowFrame2, errorMsg2);
+    }
+
+    @Test
+    public void testRangeIntervalFrameValid() {
+        // DATETIME order key with DAY/HOUR interval offsets
+        WindowFrame tsFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(7), Interval.TimeUnit.DAY)),
+                FrameBoundary.newFollowingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.HOUR)));
+        checkRangeIntervalFramePreserved(tsFrame, tsOrderKeyList);
+
+        // DATE order key with MONTH interval offset and CURRENT ROW
+        WindowFrame dateFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.MONTH)),
+                FrameBoundary.newCurrentRowBoundary());
+        checkRangeIntervalFramePreserved(dateFrame, dateOrderKeyList);
+    }
+
+    private void checkRangeIntervalFramePreserved(WindowFrame windowFrame, List<OrderExpression> orderKeys) {
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), orderKeys, windowFrame);
+        Alias windowAlias = new Alias(window, window.toSql());
+        List<NamedExpression> outputExpressions = Lists.newArrayList(windowAlias);
+        Plan root = new LogicalProject<>(outputExpressions, rEvent);
+
+        PlanChecker.from(MemoTestUtils.createConnectContext(), root)
+                .applyTopDown(new ExtractAndNormalizeWindowExpression())
+                .applyTopDown(new CheckAndStandardizeWindowFunctionAndFrame())
+                .matches(
+                        logicalWindow()
+                                .when(logicalWindow -> {
+                                    WindowExpression newWindow =
+                                            (WindowExpression) logicalWindow.getWindowExpressions().get(0).child(0);
+                                    return newWindow.getWindowFrame().get().equals(windowFrame);
+                                })
+                );
+    }
+
+    @Test
+    public void testRangeIntervalFrameMultipleOrderBy() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.DAY)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), multiOrderKeyList, windowFrame);
+        String errorMsg = "requires exactly one ORDER BY column, but got 2";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testRangeIntervalFrameInvalidOrderByType() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.DAY)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), orderKeyList, windowFrame);
+        String errorMsg = "requires ORDER BY column of type DATE, DATEV2, DATETIME or DATETIMEV2";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testRangeIntervalFrameDateWithTimeUnit() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.HOUR)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), dateOrderKeyList, windowFrame);
+        String errorMsg = "only supports YEAR/MONTH/DAY time units, but got HOUR";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testRowsWithIntervalOffset() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.ROWS,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.DAY)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        String errorMsg = "WindowFrame with ROWS cannot use INTERVAL offset";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testNegativeIntervalOffset() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(-1), Interval.TimeUnit.DAY)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        String errorMsg = "must not be negative";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testTooLargeIntervalOffset() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new BigIntLiteral(2147483648L), Interval.TimeUnit.DAY)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        String errorMsg = "is too large";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testUnsupportedIntervalUnit() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.WEEK)),
+                FrameBoundary.newCurrentRowBoundary());
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        String errorMsg = "Unsupported time unit in WindowFrame INTERVAL offset";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testMixedNumericAndIntervalOffset() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new IntegerLiteral(3)),
+                FrameBoundary.newFollowingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.DAY)));
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        String errorMsg = "but got numeric offset";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testInvertedSameUnitPreceding() {
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.DAY)),
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(2), Interval.TimeUnit.DAY)));
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        String errorMsg = "leftBoundOffset >= rightBoundOffset";
+        forCheckWindowFrameBeforeFunc(window, errorMsg);
+    }
+
+    @Test
+    public void testCrossUnitSameSideBoundaries() {
+        // both PRECEDING with different time units cannot be ordered
+        WindowFrame windowFrame = new WindowFrame(FrameUnitsType.RANGE,
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.DAY)),
+                FrameBoundary.newPrecedingBoundary(new Interval(new IntegerLiteral(1), Interval.TimeUnit.MONTH)));
+        WindowExpression window = new WindowExpression(new Sum(eventVal), ImmutableList.of(), tsOrderKeyList, windowFrame);
+        forCheckWindowFrameBeforeFunc(window, "requires the same time unit");
     }
 
     @Test

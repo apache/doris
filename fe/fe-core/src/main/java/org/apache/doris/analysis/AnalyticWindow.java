@@ -107,8 +107,19 @@ public class AnalyticWindow {
         // for ROWS windows.
         private final BigDecimal offsetValue;
 
+        // Time unit of an INTERVAL offset boundary (RANGE windows only).
+        private final TimestampArithmeticExpr.TimeUnit intervalUnit;
+
         public BoundaryType getType() {
             return type;
+        }
+
+        public Expr getExpr() {
+            return expr;
+        }
+
+        public TimestampArithmeticExpr.TimeUnit getIntervalUnit() {
+            return intervalUnit;
         }
 
         public Boundary(BoundaryType type, Expr e) {
@@ -117,23 +128,29 @@ public class AnalyticWindow {
 
         // c'tor used by clone()
         public Boundary(BoundaryType type, Expr e, BigDecimal offsetValue) {
+            this(type, e, offsetValue, null);
+        }
+
+        public Boundary(BoundaryType type, Expr e, BigDecimal offsetValue,
+                TimestampArithmeticExpr.TimeUnit intervalUnit) {
             Preconditions.checkState(
                     (type.isOffset() && e != null)
                     || (!type.isOffset() && e == null));
             this.type = type;
             this.expr = e;
             this.offsetValue = offsetValue;
+            this.intervalUnit = intervalUnit;
         }
 
         public String toSql() {
-            StringBuilder sb = new StringBuilder();
-
-            if (expr != null) {
-                sb.append(expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)).append(" ");
+            if (expr == null) {
+                return type.toString();
             }
-
-            sb.append(type.toString());
-            return sb.toString();
+            String offset = expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE);
+            if (intervalUnit != null) {
+                return "INTERVAL " + offset + " " + intervalUnit + " " + type;
+            }
+            return offset + " " + type;
         }
 
         public TAnalyticWindowBoundary toThrift(Type windowType) {
@@ -151,7 +168,7 @@ public class AnalyticWindow {
 
         @Override
         public int hashCode() {
-            return Objects.hash(type, expr);
+            return Objects.hash(type, expr, intervalUnit);
         }
 
         @Override
@@ -171,12 +188,12 @@ public class AnalyticWindow {
                 exprEqual = expr.equals(o.expr);
             }
 
-            return type == o.type && exprEqual;
+            return type == o.type && exprEqual && intervalUnit == o.intervalUnit;
         }
 
         @Override
         public Boundary clone() {
-            return new Boundary(type, expr != null ? expr.clone() : null, offsetValue);
+            return new Boundary(type, expr != null ? expr.clone() : null, offsetValue, intervalUnit);
         }
     }
 
@@ -189,6 +206,14 @@ public class AnalyticWindow {
         this.type = type;
         leftBoundary = l;
         rightBoundary = r;
+    }
+
+    public Boundary getLeftBoundary() {
+        return leftBoundary;
+    }
+
+    public Boundary getRightBoundary() {
+        return rightBoundary;
     }
 
     /**

@@ -2915,7 +2915,10 @@ TEST_F(AnalyticSinkOperatorTest, AggFunction7) {
     std::cout << "######### AggFunction with row_number test end #########" << std::endl;
 }
 
-// range between is not support by FE, shouldn't consider this test
+// RANGE BETWEEN <bound> PRECEDING AND CURRENT ROW, exercised through
+// _get_next_for_range_between and its frame start/end pointers.
+// The mocked range bound expressions reference the order by column itself, so each frame
+// degenerates to the peer group of the current row (same order by value).
 TEST_F(AnalyticSinkOperatorTest, AggFunction8) {
     int batch_size = 1;
     Initialize(batch_size);
@@ -2928,24 +2931,32 @@ TEST_F(AnalyticSinkOperatorTest, AggFunction8) {
             MockSlotRef::create_mock_contexts(0, std::make_shared<DataTypeInt64>());
     sink->_order_by_eq_expr_ctxs =
             MockSlotRef::create_mock_contexts(1, std::make_shared<DataTypeInt64>());
-    sink->_range_between_expr_ctxs = MockSlotRef::create_mock_contexts(
-            {std::make_shared<DataTypeInt64>(), std::make_shared<DataTypeInt64>()});
+    // both bound expressions evaluate to the order by column: start bound = current value
+    // (peer group start), end bound = current value (peer group end)
+    sink->_range_between_expr_ctxs = VExprContextSPtrs {
+            MockSlotRef::create_mock_context(1, std::make_shared<DataTypeInt64>()),
+            MockSlotRef::create_mock_context(1, std::make_shared<DataTypeInt64>())};
     TAnalyticWindow temp_window;
     temp_window.type = TAnalyticWindowType::RANGE;
+    TAnalyticWindowBoundary window_start;
+    window_start.type = TAnalyticWindowBoundaryType::PRECEDING;
+    temp_window.__set_window_start(window_start);
     TAnalyticWindowBoundary window_end;
     window_end.type = TAnalyticWindowBoundaryType::CURRENT_ROW;
     temp_window.__set_window_end(window_end);
     create_window_type(true, true, temp_window);
     sink->_has_range_window = true;
     create_local_state();
-    // test with row_number agg function and has window: _get_next_for_unbounded_rows
+    // test with sum agg function and range between window: _get_next_for_range_between
     std::vector<int64_t> suppkey = {5,  5,  17, 17, 26, 26, 32, 32, 36, 36,
                                     40, 40, 41, 41, 51, 51, 87, 87, 93, 93};
     std::vector<int64_t> orderkey = {5, 5, 7, 7, 7, 7, 7, 7, 6, 6, 7, 7, 5, 5, 7, 7, 5, 5, 7, 7};
     std::vector<int64_t> quantity = {50, 50, 46, 46, 35, 35, 28, 28, 37, 37,
                                      38, 38, 26, 26, 12, 12, 15, 15, 9,  9};
-    std::vector<int64_t> first_value_quantity_A = {100, 100, 0,  92, 35, 35, 28, 28, 37, 37,
-                                                   38,  38,  26, 26, 12, 12, 15, 15, 9,  9};
+    // each frame is the peer group: all rows of the partition sharing the order by value
+    std::vector<int64_t> expect_sum = {100, 100, 92, 92, 70, 70, 56, 56, 74, 74,
+                                       76,  76,  52, 52, 24, 24, 30, 30, 18, 18};
+    const int num_rows = static_cast<int>(suppkey.size());
 
     auto sink_data = [&](int row_count, bool eos) {
         std::vector<int64_t> col1, col2, col3;
@@ -2965,8 +2976,8 @@ TEST_F(AnalyticSinkOperatorTest, AggFunction8) {
 
     {
         int row_count = 0;
-        for (int i = 0; i < 5; i++) {
-            sink_data(row_count, i == 4);
+        for (int i = 0; i < num_rows; i++) {
+            sink_data(row_count, i == num_rows - 1);
             row_count += batch_size;
         }
     }
@@ -2977,7 +2988,7 @@ TEST_F(AnalyticSinkOperatorTest, AggFunction8) {
             col1.push_back(suppkey[row_count + i]);
             col2.push_back(orderkey[row_count + i]);
             col3.push_back(quantity[row_count + i]);
-            expect_vals.push_back(first_value_quantity_A[row_count + i]);
+            expect_vals.push_back(expect_sum[row_count + i]);
         }
 
         Block block;
@@ -3001,7 +3012,7 @@ TEST_F(AnalyticSinkOperatorTest, AggFunction8) {
 
     {
         int row_count = 0;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < num_rows; i++) {
             compare_block_result(row_count);
             row_count += batch_size;
         }

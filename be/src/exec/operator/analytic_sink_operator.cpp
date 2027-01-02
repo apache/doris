@@ -354,22 +354,12 @@ bool AnalyticSinkLocalState::_get_next_for_unbounded_range(int64_t current_block
 bool AnalyticSinkLocalState::_get_next_for_range_between(int64_t current_block_rows,
                                                          int64_t current_block_base_pos) {
     while (_current_row_position < _partition_by_pose.end) {
-        _reset_agg_status();
-        if (!_parent->cast<AnalyticSinkOperatorX>()._window.__isset.window_start) {
-            _order_by_pose.start = _partition_by_pose.start;
-        } else {
-            _order_by_pose.start = find_first_not_equal(
-                    _range_result_columns[0].get(), _order_by_columns[0].get(),
-                    _current_row_position, _order_by_pose.start, _partition_by_pose.end);
-        }
+        _update_range_frame_bounds();
 
-        if (!_parent->cast<AnalyticSinkOperatorX>()._window.__isset.window_end) {
-            _order_by_pose.end = _partition_by_pose.end;
-        } else {
-            _order_by_pose.end = find_first_not_equal(
-                    _range_result_columns[1].get(), _order_by_columns[0].get(),
-                    _current_row_position, _order_by_pose.end, _partition_by_pose.end);
-        }
+        // full recompute per row: execute_function_with_incremental assumes the frame
+        // slides by one row per edge, but RANGE edges jump across order-by values, so
+        // the aggregate costs O(rows x frame_size)
+        _reset_agg_status();
         _execute_for_function(_partition_by_pose.start, _partition_by_pose.end,
                               _order_by_pose.start, _order_by_pose.end);
         int64_t pos = current_pos_in_block();
@@ -379,11 +369,108 @@ bool AnalyticSinkLocalState::_get_next_for_range_between(int64_t current_block_r
             return true;
         }
     }
-    if (_current_row_position == _partition_by_pose.end) {
-        _order_by_pose.start = _partition_by_pose.end; // update to next partition pos
-        _order_by_pose.end = _partition_by_pose.end;
-    }
     return false;
+}
+
+// The sorted input puts all NULL order-by values into one contiguous group at the
+// beginning (NULLS FIRST) or end (NULLS LAST) of the partition; the non-NULL rows fill
+// the rest. A NULL row only matches NULL peers. Without NULLs the group is empty at the
+// partition end. Computed once per partition, which is complete in this mode.
+void AnalyticSinkLocalState::_init_null_group_range() {
+    if (_range_null_group_start >= 0) {
+        return;
+    }
+    const auto partition_start = _partition_by_pose.start;
+    const auto partition_end = _partition_by_pose.end;
+    const auto* order_by = _order_by_columns[0].get();
+    if (!order_by->is_null_at(partition_start)) {
+        // NULLS LAST (or no NULLs): the group, if any, ends the partition
+        int64_t pos = partition_end;
+        while (pos > partition_start && order_by->is_null_at(pos - 1)) {
+            pos--;
+        }
+        _range_null_group_start = pos;
+        _range_null_group_end = partition_end;
+        return;
+    }
+    // NULLS FIRST: the group begins the partition
+    int64_t pos = partition_start;
+    while (pos < partition_end && order_by->is_null_at(pos)) {
+        pos++;
+    }
+    _range_null_group_start = partition_start;
+    _range_null_group_end = pos;
+}
+
+// Advance the frame start/end pointers for the current row of a RANGE frame with INTERVAL
+// offsets. _range_result_columns[0/1][r] hold the row's start/end bound values, already
+// adjusted for the sort direction by the frontend. The bounds are not monotone: MONTH/YEAR
+// arithmetic clamps to the month end, so on DATETIME 03-30 23:00 - 1 month = 02-29 23:00
+// but 03-31 01:00 - 1 month = 02-29 01:00. Each pointer first steps back, then forward,
+// inside the partition's non-NULL span; the partition's rows are never removed while it runs.
+void AnalyticSinkLocalState::_update_range_frame_bounds() {
+    auto& p = _parent->cast<AnalyticSinkOperatorX>();
+    const auto partition_start = _partition_by_pose.start;
+    const auto partition_end = _partition_by_pose.end;
+    DCHECK_LT(_current_row_position, partition_end);
+    DCHECK(_range_result_columns.empty() || _range_result_columns.size() == 2);
+
+    const auto* order_by = _order_by_columns[0].get();
+    // frames without INTERVAL offsets arrive without bound expressions; the order-by
+    // column is then the CURRENT ROW (peer group) bound, and UNBOUNDED edges never
+    // read the bound columns
+    const IColumn* start_bound =
+            _range_result_columns.empty() ? order_by : _range_result_columns[0].get();
+    const IColumn* end_bound =
+            _range_result_columns.empty() ? order_by : _range_result_columns[1].get();
+    const bool null_row = order_by->is_null_at(_current_row_position);
+
+    _init_null_group_range();
+    // a non-NULL row's frame holds only non-NULL rows, the span next to the NULL group
+    const bool nulls_first = _range_null_group_start == partition_start;
+    const int64_t span_start = nulls_first ? _range_null_group_end : partition_start;
+    const int64_t span_end = nulls_first ? partition_end : _range_null_group_start;
+    // > 0 when the row sorts after the bound value, for either sort direction
+    const int direction = p._order_by_is_ascending ? 1 : -1;
+    auto after_start = [&](int64_t row) {
+        return direction * order_by->compare_at(row, _current_row_position, *start_bound, 1);
+    };
+    auto after_end = [&](int64_t row) {
+        return direction * order_by->compare_at(row, _current_row_position, *end_bound, 1);
+    };
+
+    if (!p._window.__isset.window_start) {
+        // no window_start means UNBOUNDED PRECEDING
+        _order_by_pose.start = partition_start;
+    } else if (null_row) {
+        // a NULL row only matches peers with NULL values
+        _order_by_pose.start = _range_null_group_start;
+    } else {
+        // first row of the span that does not sort before the start bound
+        _order_by_pose.start = std::clamp(_order_by_pose.start, span_start, span_end);
+        while (_order_by_pose.start > span_start && after_start(_order_by_pose.start - 1) >= 0) {
+            _order_by_pose.start--;
+        }
+        while (_order_by_pose.start < span_end && after_start(_order_by_pose.start) < 0) {
+            _order_by_pose.start++;
+        }
+    }
+
+    if (!p._window.__isset.window_end) {
+        // no window_end means UNBOUNDED FOLLOWING
+        _order_by_pose.end = partition_end;
+    } else if (null_row) {
+        _order_by_pose.end = _range_null_group_end;
+    } else {
+        // one past the last row of the span that does not sort after the end bound
+        _order_by_pose.end = std::clamp(_order_by_pose.end, span_start, span_end);
+        while (_order_by_pose.end > span_start && after_end(_order_by_pose.end - 1) > 0) {
+            _order_by_pose.end--;
+        }
+        while (_order_by_pose.end < span_end && after_end(_order_by_pose.end) <= 0) {
+            _order_by_pose.end++;
+        }
+    }
 }
 
 Status AnalyticSinkLocalState::_execute_impl(RuntimeState* state) {
@@ -524,6 +611,8 @@ void AnalyticSinkLocalState::_reset_state_for_next_partition() {
     _order_by_column_statistics.reset();
     _partition_by_pose.start = _partition_by_pose.end;
     _current_row_position = _partition_by_pose.start;
+    _range_null_group_start = -1;
+    _range_null_group_end = -1;
     _reset_agg_status();
 }
 
@@ -1140,7 +1229,11 @@ AnalyticSinkOperatorX::AnalyticSinkOperatorX(ObjectPool* pool, int operator_id, 
           _has_window(tnode.analytic_node.__isset.window),
           _has_range_window(tnode.analytic_node.window.type == TAnalyticWindowType::RANGE),
           _has_window_start(tnode.analytic_node.window.__isset.window_start),
-          _has_window_end(tnode.analytic_node.window.__isset.window_end) {}
+          _has_window_end(tnode.analytic_node.window.__isset.window_end),
+          _order_by_is_ascending(
+                  tnode.analytic_node.window.__isset.order_by_is_ascending
+                          ? tnode.analytic_node.window.order_by_is_ascending
+                          : true) {}
 
 Status AnalyticSinkOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {
     RETURN_IF_ERROR(DataSinkOperatorX::init(tnode, state));
@@ -1473,12 +1566,20 @@ void AnalyticSinkLocalState::_remove_unused_rows() {
             const auto start = static_cast<size_t>(remove_rows);
             column = column->cut(start, column->size() - start)->assert_mutable();
         }
+        // erase the bound columns in lockstep, or their row indexes drift apart
+        for (size_t i = 0; i < _range_result_columns.size(); i++) {
+            auto& column = _range_result_columns[i];
+            const auto start = static_cast<size_t>(remove_rows);
+            column = column->cut(start, column->size() - start)->assert_mutable();
+        }
     }
     COUNTER_UPDATE(_remove_count, 1);
     COUNTER_UPDATE(_remove_rows, remove_rows);
     _current_row_position -= remove_rows;
     _partition_by_pose.remove_unused_rows(remove_rows);
     _order_by_pose.remove_unused_rows(remove_rows);
+    // no need to shift _range_null_group_start/end: rows are only removed behind a
+    // consumed partition, which invalidates the NULL group cache
     int64_t candidate_partition_end_size = _next_partition_ends.size();
     while (--candidate_partition_end_size >= 0) {
         auto peek = _next_partition_ends.front();

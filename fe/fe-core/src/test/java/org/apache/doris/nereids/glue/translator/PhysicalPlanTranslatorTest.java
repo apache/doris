@@ -65,6 +65,7 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.planner.AggregationNode;
+import org.apache.doris.planner.AnalyticEvalNode;
 import org.apache.doris.planner.MaterializationNode;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PartitionSortNode;
@@ -76,9 +77,14 @@ import org.apache.doris.planner.RepeatNode;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.TableFunctionNode;
+import org.apache.doris.thrift.TAnalyticNode;
+import org.apache.doris.thrift.TAnalyticWindowBoundaryType;
 import org.apache.doris.thrift.TExplainLevel;
+import org.apache.doris.thrift.TExpr;
+import org.apache.doris.thrift.TExprOpcode;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TRuntimeFilterType;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.tso.MasterTsoProvider;
@@ -881,5 +887,110 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         }
         Assertions.assertEquals(1, nodes.size());
         return nodes.iterator().next();
+    }
+
+    @Test
+    public void testRangeIntervalFrameTranslation() throws Exception {
+        createTable("create table test_db.range_interval_t(id int, grp int, ts datetime null, dt date null, val int null)"
+                + " distributed by hash(id) buckets 1 properties('replication_num' = '1');");
+
+        // ascending: PRECEDING subtracts the interval, FOLLOWING adds it
+        PlanChecker.from(connectContext).checkPlannerResult(
+                "select sum(val) over (partition by grp order by ts "
+                        + "range between interval '2' day preceding and interval '1' day following) "
+                        + "from test_db.range_interval_t",
+                planner -> {
+                    TAnalyticNode node = findAnalyticNode(planner);
+                    Assertions.assertTrue(node.getWindow().isOrderByIsAscending());
+                    Assertions.assertEquals(TAnalyticWindowBoundaryType.PRECEDING,
+                            node.getWindow().getWindowStart().getType());
+                    Assertions.assertEquals(TAnalyticWindowBoundaryType.FOLLOWING,
+                            node.getWindow().getWindowEnd().getType());
+                    assertIntervalBound(node, 0, TExprOpcode.TIMESTAMP_DAYS_SUB, 2);
+                    assertIntervalBound(node, 1, TExprOpcode.TIMESTAMP_DAYS_ADD, 1);
+                });
+
+        // descending: PRECEDING adds the interval and FOLLOWING subtracts it
+        PlanChecker.from(connectContext).checkPlannerResult(
+                "select sum(val) over (partition by grp order by ts desc "
+                        + "range between interval '2' day preceding and interval '1' day following) "
+                        + "from test_db.range_interval_t",
+                planner -> {
+                    TAnalyticNode node = findAnalyticNode(planner);
+                    Assertions.assertFalse(node.getWindow().isOrderByIsAscending());
+                    assertIntervalBound(node, 0, TExprOpcode.TIMESTAMP_DAYS_ADD, 2);
+                    assertIntervalBound(node, 1, TExprOpcode.TIMESTAMP_DAYS_SUB, 1);
+                });
+
+        // descending with UNBOUNDED FOLLOWING: the standardization rewrites the frame by
+        // reversing the sort direction and swapping the boundaries, which keeps the boundary
+        // expressions consistent with the (now ascending) order by column
+        PlanChecker.from(connectContext).checkPlannerResult(
+                "select sum(val) over (partition by grp order by ts desc "
+                        + "range between interval '1' day preceding and unbounded following) "
+                        + "from test_db.range_interval_t",
+                planner -> {
+                    TAnalyticNode node = findAnalyticNode(planner);
+                    Assertions.assertTrue(node.getWindow().isOrderByIsAscending());
+                    Assertions.assertFalse(node.getWindow().isSetWindowStart());
+                    Assertions.assertEquals(TAnalyticWindowBoundaryType.FOLLOWING,
+                            node.getWindow().getWindowEnd().getType());
+                    assertIntervalBound(node, 1, TExprOpcode.TIMESTAMP_DAYS_ADD, 1);
+                });
+
+        // CURRENT ROW and UNBOUNDED PRECEDING mixed with an INTERVAL offset
+        PlanChecker.from(connectContext).checkPlannerResult(
+                "select sum(val) over (partition by grp order by dt "
+                        + "range between unbounded preceding and interval '1' month preceding) "
+                        + "from test_db.range_interval_t",
+                planner -> {
+                    TAnalyticNode node = findAnalyticNode(planner);
+                    Assertions.assertFalse(node.getWindow().isSetWindowStart());
+                    assertIntervalBound(node, 1, TExprOpcode.TIMESTAMP_MONTHS_SUB, 1);
+                });
+
+        // the order key repeats the partition key; it must survive EliminateOrderByKey because
+        // the frame bounds are computed from it
+        PlanChecker.from(connectContext).checkPlannerResult(
+                "select sum(val) over (partition by ts order by ts "
+                        + "range between interval '1' day preceding and current row) "
+                        + "from test_db.range_interval_t",
+                planner -> assertIntervalBound(findAnalyticNode(planner), 0, TExprOpcode.TIMESTAMP_DAYS_SUB, 1));
+
+        // the backend has no INT offset signature for minutes_* and seconds_*
+        PlanChecker.from(connectContext).checkPlannerResult(
+                "select sum(val) over (partition by grp order by ts "
+                        + "range between interval '90' second preceding and interval '30' minute following) "
+                        + "from test_db.range_interval_t",
+                planner -> {
+                    TAnalyticNode node = findAnalyticNode(planner);
+                    assertIntervalBound(node, 0, TExprOpcode.TIMESTAMP_SECONDS_SUB, 90);
+                    assertIntervalBound(node, 1, TExprOpcode.TIMESTAMP_MINUTES_ADD, 30);
+                    for (TExpr bound : node.getRangeBetweenOffsetExprs()) {
+                        Assertions.assertTrue(bound.getNodes().stream().anyMatch(expr -> expr.isSetIntLiteral()
+                                && expr.getType().getTypes().get(0).getScalarType().getType()
+                                        == TPrimitiveType.BIGINT));
+                    }
+                });
+    }
+
+    private void assertIntervalBound(TAnalyticNode node, int index, TExprOpcode opcode, long offset) {
+        Assertions.assertEquals(2, node.getRangeBetweenOffsetExprsSize());
+        TExpr bound = node.getRangeBetweenOffsetExprs().get(index);
+        Assertions.assertTrue(bound.getNodes().stream().anyMatch(expr -> expr.getOpcode() == opcode));
+        Assertions.assertTrue(bound.getNodes().stream().anyMatch(expr ->
+                expr.isSetIntLiteral() && expr.getIntLiteral().getValue() == offset));
+    }
+
+    private TAnalyticNode findAnalyticNode(NereidsPlanner planner) {
+        Set<AnalyticEvalNode> nodes = Sets.newHashSet();
+        for (PlanFragment fragment : planner.getFragments()) {
+            PlanNode plan = fragment.getPlanRoot();
+            if (plan != null) {
+                plan.collect(AnalyticEvalNode.class, nodes);
+            }
+        }
+        Assertions.assertEquals(1, nodes.size());
+        return nodes.iterator().next().treeToThrift().getNodes().get(0).getAnalyticNode();
     }
 }

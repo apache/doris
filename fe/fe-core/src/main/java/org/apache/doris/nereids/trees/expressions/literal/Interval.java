@@ -85,6 +85,11 @@ public class Interval extends Expression implements UnaryExpression, AlwaysNotNu
     }
 
     @Override
+    public String toString() {
+        return computeToSql();
+    }
+
+    @Override
     protected boolean extraEquals(Expression that) {
         return that instanceof Interval && this.timeUnit().equals(((Interval) that).timeUnit());
     }

@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions;
 
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
+import org.apache.doris.nereids.trees.expressions.literal.Interval;
 import org.apache.doris.nereids.trees.expressions.shape.LeafExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 
@@ -200,6 +201,15 @@ public class WindowFrame extends Expression implements PropagateNullable, LeafEx
 
         public boolean hasOffset() {
             return frameBoundType == FrameBoundType.PRECEDING || frameBoundType == FrameBoundType.FOLLOWING;
+        }
+
+        public boolean isIntervalOffset() {
+            return hasOffset() && boundOffset.isPresent() && boundOffset.get() instanceof Interval;
+        }
+
+        /** the interval offset; only meaningful when {@link #isIntervalOffset()} */
+        public Interval getInterval() {
+            return (Interval) boundOffset.get();
         }
 
         public boolean asPreceding() {

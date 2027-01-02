@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.WindowFrame;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
@@ -84,6 +85,14 @@ public class EliminateOrderByKey implements RewriteRuleFactory {
             if (orderExpressions.stream().anyMatch((
                     orderKey -> orderKey.getDataType().isObjectType()))) {
                 throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
+            }
+            // a RANGE frame with INTERVAL offsets computes its bounds from the order key, so the
+            // key stays even when it is constant within each partition
+            WindowFrame frame = windowExpression.getWindowFrame().orElse(null);
+            if (frame != null && (frame.getLeftBoundary().isIntervalOffset()
+                    || frame.getRightBoundary().isIntervalOffset())) {
+                newNamedExpressions.add(expr);
+                continue;
             }
             List<OrderKey> orderKeys = new ArrayList<>();
             for (OrderExpression orderExpression : orderExpressions) {

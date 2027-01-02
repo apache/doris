@@ -19,7 +19,9 @@ package org.apache.doris.nereids.glue.translator;
 
 import org.apache.doris.analysis.AggregateInfo;
 import org.apache.doris.analysis.AnalyticWindow;
+import org.apache.doris.analysis.ArithmeticExpr;
 import org.apache.doris.analysis.AssertNumRowsElement;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.GroupingInfo;
@@ -31,6 +33,7 @@ import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.analysis.TableSample;
+import org.apache.doris.analysis.TimestampArithmeticExpr;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
@@ -40,6 +43,7 @@ import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.Connector;
@@ -255,6 +259,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
@@ -2868,6 +2873,22 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // analytic window
         AnalyticWindow analyticWindow = physicalWindow.translateWindowFrame(windowFrame, context);
 
+        // precompute the per-row boundary value expressions of a RANGE frame with INTERVAL
+        // offsets; the checker guarantees it has exactly one temporal ORDER BY key
+        List<Expr> rangeBetweenOffsetExprs = null;
+        if (windowFrame.getFrameUnits() == WindowFrame.FrameUnitsType.RANGE
+                && (windowFrame.getLeftBoundary().isIntervalOffset()
+                        || windowFrame.getRightBoundary().isIntervalOffset())) {
+            Preconditions.checkState(orderByElements.size() == 1,
+                    "RANGE WindowFrame with INTERVAL offset requires exactly one ORDER BY expression");
+            OrderByElement orderByElement = orderByElements.get(0);
+            Expr orderByExpr = orderByElement.getExpr();
+            boolean isAsc = orderByElement.getIsAsc();
+            rangeBetweenOffsetExprs = Lists.newArrayList(
+                    translateIntervalBoundary(analyticWindow.getLeftBoundary(), orderByExpr, isAsc),
+                    translateIntervalBoundary(analyticWindow.getRightBoundary(), orderByExpr, isAsc));
+        }
+
         // 2. generate tupleDesc
         List<Slot> windowSlotList = windowFunctionList.stream()
                 .map(NamedExpression::toSlot)
@@ -2882,7 +2903,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 partitionExprs,
                 orderByElements,
                 analyticWindow,
-                outputTupleDesc
+                outputTupleDesc,
+                rangeBetweenOffsetExprs
         );
         analyticEvalNode.setNereidsId(physicalWindow.getId());
         context.getNereidsIdToPlanNodeIdMap().put(physicalWindow.getId(), analyticEvalNode.getId());
@@ -2905,6 +2927,62 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
         return inputPlanFragment;
+    }
+
+    /**
+     * Compute one per-row boundary value expression of a RANGE frame with INTERVAL offsets,
+     * e.g. days_sub(ts, 7) for the start and hours_add(ts, 1) for the end bound of
+     * `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND INTERVAL '1' HOUR FOLLOWING` (ascending ts).
+     *
+     * For an ascending order by column PRECEDING subtracts and FOLLOWING adds the interval;
+     * descending is reversed, because the rows 'preceding' the current row carry larger
+     * values. CURRENT ROW maps to the order by expression itself (the peer group edge) and
+     * UNBOUNDED boundaries map to a placeholder the backend never reads, because the thrift
+     * window omits window_start/window_end for them.
+     */
+    private Expr translateIntervalBoundary(AnalyticWindow.Boundary boundary, Expr orderExpr, boolean isAsc) {
+        if (boundary.getIntervalUnit() == null) {
+            // UNBOUNDED or CURRENT ROW boundary
+            return orderExpr;
+        }
+        String timeUnit = boundary.getIntervalUnit().toString();
+        boolean add;
+        switch (boundary.getType()) {
+            case PRECEDING:
+                add = !isAsc;
+                break;
+            case FOLLOWING:
+                add = isAsc;
+                break;
+            default:
+                return orderExpr;
+        }
+
+        // date functions are registered on DATEV2/DATETIMEV2 only, so an old DATE/DATETIME
+        // order by column needs an intermediate cast; the checker only combines a DATE
+        // column with YEAR/MONTH/DAY units, so the result type matches the column family
+        Type orderType = orderExpr.getType();
+        Type functionType = orderType.isDateV2() || orderType.isDatetimeV2() ? orderType
+                : orderType.isDatetime() ? Type.DATETIMEV2
+                : Type.DATEV2;
+        boolean nullable = orderExpr.isNullable();
+        Expr functionArg = functionType.equals(orderType)
+                ? orderExpr
+                : new CastExpr(functionType, orderExpr, nullable);
+
+        // e.g. days_sub, hours_add
+        String funcName = String.format("%ss_%s", timeUnit.toLowerCase(Locale.ROOT), add ? "add" : "sub");
+        TimestampArithmeticExpr boundaryExpr = new TimestampArithmeticExpr(
+                funcName,
+                add ? ArithmeticExpr.Operator.ADD : ArithmeticExpr.Operator.SUBTRACT,
+                functionArg, boundary.getExpr(), timeUnit, functionType, nullable);
+
+        // the backend compares the boundary value against the order by column, so cast
+        // it back to the order by column type
+        if (functionType.equals(orderType)) {
+            return boundaryExpr;
+        }
+        return new CastExpr(orderType, boundaryExpr, nullable);
     }
 
     @Override
