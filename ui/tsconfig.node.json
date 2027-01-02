@@ -8,5 +8,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "vitest.config.ts", "playwright.config.ts", "tests/e2e"]
+  "include": ["contentSecurityPolicy.ts", "contentSecurityPolicy.test.ts", "vite.config.ts", "vitest.config.ts", "playwright.config.ts", "tests/e2e"]
 }
