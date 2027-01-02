@@ -168,9 +168,10 @@ void check_strict_scanner_predicate(bool ascending, bool nulls_first) {
     zone_map.has_not_null = true;
     zone_map.min_value = Field::create_field<TYPE_INT>(3);
     zone_map.max_value = Field::create_field<TYPE_INT>(3);
-    EXPECT_FALSE(scanner_predicate->evaluate_and(zone_map));
+    EXPECT_EQ(scanner_predicate->evaluate_zonemap_filter(zone_map), ZoneMapFilterResult::kNoMatch);
     zone_map.has_null = true;
-    EXPECT_EQ(scanner_predicate->evaluate_and(zone_map), nulls_first);
+    EXPECT_EQ(scanner_predicate->evaluate_zonemap_filter(zone_map),
+              nulls_first ? ZoneMapFilterResult::kMayMatch : ZoneMapFilterResult::kNoMatch);
 }
 
 void check_comparison_mode(bool ascending, bool strict, const char* expected_function,
@@ -284,7 +285,7 @@ void check_inclusive_bounds(bool ascending) {
     zone_map.has_not_null = true;
     zone_map.min_value = Field::create_field<TYPE_INT>(3);
     zone_map.max_value = Field::create_field<TYPE_INT>(3);
-    EXPECT_TRUE(scanner_predicate->evaluate_and(zone_map));
+    EXPECT_EQ(scanner_predicate->evaluate_zonemap_filter(zone_map), ZoneMapFilterResult::kMayMatch);
 }
 
 void check_source_target_evaluation(RuntimePredicate& predicate, const VExprContextSPtr& context,

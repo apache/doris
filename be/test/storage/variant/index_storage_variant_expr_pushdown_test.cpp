@@ -93,7 +93,9 @@ VExprSPtr make_string_literal(std::string value) {
     return VLiteral::create_shared(node);
 }
 
-VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
+VExprContextSPtr make_is_null_context(
+        int32_t block_column_id, bool is_null,
+        DataTypePtr slot_type = make_nullable(std::make_shared<DataTypeInt32>())) {
     TFunctionName fn_name;
     fn_name.__set_db_name("");
     fn_name.__set_function_name(is_null ? "is_null_pred" : "is_not_null_pred");
@@ -101,7 +103,7 @@ VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
     TFunction fn;
     fn.__set_name(fn_name);
     fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
-    fn.__set_arg_types({create_type_desc(PrimitiveType::TYPE_INT)});
+    fn.__set_arg_types({create_type_desc(slot_type->get_primitive_type())});
     fn.__set_ret_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
     fn.__set_has_var_args(false);
 
@@ -113,8 +115,7 @@ VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
     node.__set_is_nullable(false);
 
     auto root = VectorizedFnCall::create_shared(node);
-    root->add_child(std::make_shared<MockSlotRef>(
-            block_column_id, make_nullable(std::make_shared<DataTypeInt32>())));
+    root->add_child(std::make_shared<MockSlotRef>(block_column_id, std::move(slot_type)));
     return VExprContext::create_shared(root);
 }
 
@@ -466,6 +467,73 @@ TEST_F(IndexStorageVariantExprPushdownTest,
     ASSERT_TRUE(read.has_value()) << read.error();
     EXPECT_EQ(read->rows_read, 1);
     expect_index_filter_stats(read.value(), 5);
+}
+
+TEST_F(IndexStorageVariantExprPushdownTest,
+       IsNullExprSkipsAllNullScalarLeafZoneMapWhenSubpathReadsHierarchically) {
+    VariantColumnSpec variant;
+    variant.unique_id = kVariantUid;
+    variant.name = "v";
+    variant.max_subcolumns_count = 8;
+    variant.predefined_paths = {
+            VariantPathSpec {.path = "b",
+                             .type = FieldType::OLAP_FIELD_TYPE_INT,
+                             .nullable = true,
+                             .pattern_type = PatternTypePB::MATCH_NAME,
+                             .array_item_type = {},
+                             .array_item_nullable = true},
+    };
+
+    // Rowset 0 materializes physical scalar leaf `v.b` as all-NULL ("not_an_int" fails INT cast
+    // and row 1 holds an object) alongside child subcolumn `v.b.c = 456`. Reading uncast `v['b']`
+    // uses ReadKind::HIERARCHICAL (TYPE_VARIANT), where row 1 assembles to `{"c": 456}` (non-NULL).
+    // Rowset 1 has only invalid scalar values and no child subcolumns, so `v['b']` reads as a pure
+    // leaf (ReadKind::LEAF) whose all-NULL leaf ZoneMap remains authoritative.
+    const auto index_case =
+            IndexStorageCaseBuilder("variant_hierarchical_subpath_skips_scalar_leaf_zonemap")
+                    .tablet_id(110044)
+                    .variant_column(std::move(variant))
+                    .rowset(0, IndexDataSourceSpec::inline_variant(
+                                       {R"({"b": "not_an_int"})", R"({"b": {"c": 456}})"}, 0))
+                    .rowset(1, IndexDataSourceSpec::inline_variant(
+                                       {R"({"b": "bad_1"})", R"({"b": "bad_2"})"}, 100))
+                    .build();
+    ASSERT_TRUE(create_tablet(index_case.tablet_options).ok());
+    auto rowsets = write_rowsets(index_case.rowsets);
+    ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
+
+    auto read_schema = build_schema_with_variant_path_column(*tablet_schema(), kVariantUid, "b",
+                                                             FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NE(read_schema, nullptr);
+    auto readable_rowsets =
+            inject_reader_schema_for_rowsets(rowsets.value(), std::move(read_schema));
+    ASSERT_TRUE(readable_rowsets.has_value()) << readable_rowsets.error();
+    const int32_t path_column_id = column_id_by_path("v.b");
+    ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
+    const auto slot_type = tablet_schema()->column(path_column_id).get_vec_type();
+
+    auto expect_uncast_null_read = [&](const RowsetSharedPtr& rowset, bool is_null,
+                                       int64_t expected_rows, int64_t expected_filtered_segments) {
+        IndexReadOptions options;
+        options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
+        options.common_expr_ctxs_push_down.push_back(make_is_null_context(1, is_null, slot_type));
+        auto res = read_rowsets({rowset}, std::move(options));
+        EXPECT_TRUE(res.has_value());
+        if (res.has_value()) {
+            EXPECT_EQ(expected_rows, res->rows_read);
+            EXPECT_EQ(expected_filtered_segments, res->stats.expr_zonemap_filtered_segments);
+        }
+    };
+
+    // Hierarchical segment (rowset 0): `WHERE v['b'] IS NULL` must not drop the conjunct and leak
+    // row 1 (`{"c": 456}`), and `WHERE v['b'] IS NOT NULL` must not prune the segment.
+    expect_uncast_null_read(readable_rowsets.value()[0], true, 1, 0);
+    expect_uncast_null_read(readable_rowsets.value()[0], false, 1, 0);
+
+    // Pure-leaf segment (rowset 1): all-NULL `v.b` without child subcolumns still prunes on
+    // `IS NOT NULL` and matches both rows on `IS NULL`.
+    expect_uncast_null_read(readable_rowsets.value()[1], false, 0, 1);
+    expect_uncast_null_read(readable_rowsets.value()[1], true, 2, 0);
 }
 
 } // namespace doris::index_storage_test
