@@ -260,6 +260,12 @@ public class BinlogManager {
     }
 
     public void addDropTableRecord(DropTableRecord record) {
+        if (record.isTemporary()) {
+            LOG.debug("filter the temporary table binlog, db {}, table {}, commit seq {}, type {}, data {}",
+                    record.getDbId(), record.getTableId(), record.getCommitSeq(), TBinlogType.DROP_TABLE,
+                    record.toJson());
+            return;
+        }
         long dbId = record.getDbId();
         List<Long> tableIds = Lists.newArrayList();
         tableIds.add(record.getTableId());

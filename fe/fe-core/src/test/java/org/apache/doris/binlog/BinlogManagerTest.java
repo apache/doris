@@ -26,6 +26,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.BinlogGcInfo;
+import org.apache.doris.persist.DropInfo;
 import org.apache.doris.thrift.TBinlog;
 import org.apache.doris.thrift.TBinlogType;
 import org.apache.doris.thrift.TStatus;
@@ -370,6 +371,25 @@ public class BinlogManagerTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void testTemporaryTableDropRecordFiltered() throws Exception {
+        Field dbBinlogMapField = BinlogManager.class.getDeclaredField("dbBinlogMap");
+        dbBinlogMapField.setAccessible(true);
+
+        BinlogManager manager = new BinlogManager();
+
+        DropInfo temporaryInfo = new DropInfo(dbBaseId, tableBaseId, "tmp_table", false, true, 0L);
+        temporaryInfo.setTemporary(true);
+        manager.addDropTableRecord(new DropTableRecord(1L, temporaryInfo));
+
+        Map<Long, DBBinlog> dbBinlogMap = (Map<Long, DBBinlog>) dbBinlogMapField.get(manager);
+        Assertions.assertTrue(dbBinlogMap.isEmpty());
+
+        DropInfo normalInfo = new DropInfo(dbBaseId, tableBaseId + 1, "normal_table", false, true, 0L);
+        manager.addDropTableRecord(new DropTableRecord(2L, normalInfo));
+        Assertions.assertNotNull(dbBinlogMap.get(dbBaseId));
     }
 
     @Test

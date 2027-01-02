@@ -1083,6 +1083,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             }
             DropInfo info = new DropInfo(db.getId(), table.getId(), tableName, isView, forceDrop, recycleTime);
+            info.setTemporary(table.isTemporary());
             Env.getCurrentEnv().getEditLog().logDropTable(info);
         } finally {
             table.writeUnlock();
@@ -3651,6 +3652,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 dropTable(db, tableId, true, false, 0L);
                 if (hadLogEditCreateTable) {
                     DropInfo info = new DropInfo(db.getId(), tableId, olapTable.getName(), false, true, 0L);
+                    info.setTemporary(olapTable.isTemporary());
                     Env.getCurrentEnv().getEditLog().logDropTable(info);
                 }
             } catch (Exception ex) {
