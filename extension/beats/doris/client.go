@@ -24,479 +24,282 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
-	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/elastic/beats/v7/libbeat/beat"
 	"github.com/elastic/beats/v7/libbeat/logp"
 	"github.com/elastic/beats/v7/libbeat/outputs"
 	"github.com/elastic/beats/v7/libbeat/outputs/codec"
+	"github.com/elastic/beats/v7/libbeat/outputs/outil"
 	"github.com/elastic/beats/v7/libbeat/publisher"
 	"github.com/google/uuid"
 )
 
 type client struct {
-	urlPrefix  string
-	httpClient *http.Client
-	headers    map[string]string
-	beat       beat.Info
-	codec      codec.Codec
-
-	database      string
-	tableSelector *fmtSelector
-	defaultTable  string
-	labelPrefix   string
-	lineDelimiter string
-	logRequest    bool
-
-	observer outputs.Observer
-	reporter *ProgressReporter
-	logger   *logp.Logger
+	urlPrefix, database       string
+	defaultTable, labelPrefix string
+	delimiter, index          string
+	httpClient                *http.Client
+	headers                   http.Header
+	selector                  outil.Selector
+	codec                     codec.Codec
+	observer                  outputs.Observer
+	logger                    *logp.Logger
+	logRequest                bool
+	limitedRetries            bool
+	interval                  time.Duration
+	last                      time.Time
+	rows, bytes, failed       int
 }
 
-var _ outputs.NetworkClient = (*client)(nil)
+func (c *client) Connect() error { return nil }
+func (c *client) Close() error   { return nil }
+func (c *client) String() string { return fmt.Sprintf("doris{%s/%s}", c.urlPrefix, c.database) }
 
-type clientSettings struct {
-	URLPrefix string
-	Timeout   time.Duration
-	Headers   map[string]string
-
-	Database      string
-	TableSelector *fmtSelector
-	DefaultTable  string
-	LabelPrefix   string
-	LineDelimiter string
-	LogRequest    bool
-
-	Beat     beat.Info
-	Codec    codec.Codec
-	Observer outputs.Observer
-	Reporter *ProgressReporter
-	Logger   *logp.Logger
+// A label identifies the entire serialized request, even if another worker retries it.
+type load struct {
+	table, label, body string
 }
 
-func (s clientSettings) String() string {
-	str := fmt.Sprintf("clientSettings{%s/%s/{table}/_stream_load, %s, %s, %s}", s.URLPrefix, s.Database, s.Timeout, s.LabelPrefix, s.Headers)
-	if _, ok := s.Headers["Authorization"]; ok {
-		return strings.Replace(str, "Authorization:"+s.Headers["Authorization"], "Authorization:Basic ******", 1)
-	}
-	return str
+type group struct {
+	load   *load
+	events []publisher.Event
+	err    error
 }
 
-type ResponseStatus struct {
-	Status string `json:"Status"`
-}
+const retryKey = "dorisLoad"
 
-func (e *ResponseStatus) Error() string { return e.Status }
-
-type ProgressReporter struct {
-	totalBytes int64
-	totalRows  int64
-	failedRows int64
-	interval   time.Duration
-	logger     *logp.Logger
-}
-
-func NewProgressReporter(interval int, logger *logp.Logger) *ProgressReporter {
-	return &ProgressReporter{
-		totalBytes: 0,
-		totalRows:  0,
-		failedRows: 0,
-		interval:   time.Duration(interval) * time.Second,
-		logger:     logger,
-	}
-}
-
-func (reporter *ProgressReporter) IncrTotalBytes(bytes int64) {
-	atomic.AddInt64(&reporter.totalBytes, bytes)
-}
-
-func (reporter *ProgressReporter) IncrTotalRows(rows int64) {
-	atomic.AddInt64(&reporter.totalRows, rows)
-}
-
-func (reporter *ProgressReporter) IncrFailedRows(rows int64) {
-	atomic.AddInt64(&reporter.totalRows, rows)
-}
-
-func (reporter *ProgressReporter) Report() {
-	init_time := time.Now().Unix()
-	last_time := init_time
-	last_bytes := atomic.LoadInt64(&reporter.totalBytes)
-	last_rows := atomic.LoadInt64(&reporter.totalRows)
-
-	reporter.logger.Infof("start progress reporter with interval %v", reporter.interval)
-	for reporter.interval > 0 {
-		time.Sleep(reporter.interval)
-
-		cur_time := time.Now().Unix()
-		cur_bytes := atomic.LoadInt64(&reporter.totalBytes)
-		cur_rows := atomic.LoadInt64(&reporter.totalRows)
-		total_time := cur_time - init_time
-		total_speed_mbps := cur_bytes / 1024 / 1024 / total_time
-		total_speed_rps := cur_rows / total_time
-
-		inc_bytes := cur_bytes - last_bytes
-		inc_rows := cur_rows - last_rows
-		inc_time := cur_time - last_time
-		inc_speed_mbps := inc_bytes / 1024 / 1024 / inc_time
-		inc_speed_rps := inc_rows / inc_time
-
-		reporter.logger.Infof("total %v MB %v ROWS, total speed %v MB/s %v R/s, last %v seconds speed %v MB/s %v R/s",
-			cur_bytes/1024/1024, cur_rows, total_speed_mbps, total_speed_rps,
-			inc_time, inc_speed_mbps, inc_speed_rps)
-
-		last_time = cur_time
-		last_bytes = cur_bytes
-		last_rows = cur_rows
-	}
-}
-
-func NewDorisClient(s clientSettings) (*client, error) {
-	s.Logger.Infof("Received settings: %s", s)
-
-	client := &client{
-		urlPrefix: s.URLPrefix,
-		httpClient: &http.Client{
-			Timeout: s.Timeout,
-		},
-		headers: s.Headers,
-
-		database:      s.Database,
-		tableSelector: s.TableSelector,
-		defaultTable:  s.DefaultTable,
-		labelPrefix:   s.LabelPrefix,
-		lineDelimiter: s.LineDelimiter,
-		logRequest:    s.LogRequest,
-
-		codec:    s.Codec,
-		observer: s.Observer,
-		reporter: s.Reporter,
-		logger:   s.Logger,
-	}
-	return client, nil
-}
-
-func (client *client) Connect() error {
-	return nil
-}
-
-func (client *client) Close() error {
-	return nil
-}
-
-func (client *client) String() string {
-	str := fmt.Sprintf("doris{%s, %s, %s}", client.url("{table}"), client.labelPrefix, client.headers)
-	if _, ok := client.headers["Authorization"]; ok {
-		return strings.Replace(str, "Authorization:"+client.headers["Authorization"], "Authorization:Basic ******", 1)
-	}
-	return str
-}
-
-func (client *client) url(table string) string {
-	return fmt.Sprintf("%s/%s/%s/_stream_load", client.urlPrefix, client.database, table)
-}
-
-func (client *client) label(table string) string {
-	return fmt.Sprintf("%s_%s_%s_%d_%s", client.labelPrefix, client.database, table, time.Now().UnixMilli(), uuid.New())
-}
-
-// Publish sends events to doris.
-// batch.Events() are grouped by table first (tableEvents).
-// For each tableEvents, call the http stream load api to send the tableEvents to doris.
-// If a tableEvents returns an error, add a barrier to the first event of the tableEvents.
-// A barrier contains a table, a stream load label, and the length of the tableEvents.
-// Add all failed tableEvents to the retryEvents.
-// So if the first event in the batch.Events() has a barrier, it means that this is a retry.
-// In this case, we will split the batch.Events() to some tableEvents by the barrier events
-// and send each tableEvents to doris again reusing the label in the barrier.
-func (client *client) Publish(ctx context.Context, batch publisher.Batch) error {
+func (c *client) Publish(ctx context.Context, batch publisher.Batch) error {
 	events := batch.Events()
-	length := len(events)
-	client.logger.Debugf("Received events: %d", length)
-
-	tableEventsMap := client.makeTableEventsMap(ctx, events)
-	rest, err := client.publishEvents(tableEventsMap)
-
-	if len(rest) == 0 {
-		batch.ACK()
-	} else {
-		batch.RetryEvents(rest)
-		client.logger.Warnf("Retry send %d events", len(rest))
-	}
-	return err
-}
-
-const nilTable = ""
-
-type Events struct {
-	Label  string
-	Events []publisher.Event
-
-	// used in publishEvents
-	serialization string
-	dropped       int64
-	request       *http.Request
-	response      *http.Response
-	err           error
-}
-
-func (client *client) makeTableEventsMap(_ context.Context, events []publisher.Event) map[string]*Events {
-	tableEventsMap := make(map[string]*Events)
-	if len(events) == 0 {
-		return tableEventsMap
-	}
-
-	barrier, _ := getBarrierFromEvent(&events[0])
-	if barrier == nil { // first time
-		if client.tableSelector.Sel.IsConst() { // table is const
-			table, _ := client.tableSelector.Sel.Select(&events[0].Content)
-			label := client.label(table)
-			tableEventsMap[table] = &Events{
-				Label:  label,
-				Events: events,
-			}
-		} else { // select table for each event
-			for _, e := range events {
-				table, err := client.tableSelector.Sel.Select(&e.Content)
-				if err != nil {
-					client.logger.Errorf("Failed to select table: %+v", err)
-				}
-				if table == nilTable {
-					if client.defaultTable == nilTable {
-						client.logger.Warnf("table format error, the default table is not set, the data will be dropped")
-					} else {
-						table = client.defaultTable
-						client.logger.Warnf("table format error, use the default table: %s", client.defaultTable)
-					}
-				}
-				_, ok := tableEventsMap[table]
-				if !ok {
-					tableEventsMap[table] = &Events{
-						Label:  client.label(table),
-						Events: []publisher.Event{e},
-					}
-				} else {
-					tableEventsMap[table].Events = append(tableEventsMap[table].Events, e)
-				}
-			}
+	c.observer.NewBatch(len(events))
+	groups := c.groupEvents(events)
+	// Encode on the owning worker before sending different tables concurrently.
+	var wg sync.WaitGroup
+	for _, g := range groups {
+		if g.load.body == "" {
+			c.encode(g)
 		}
-	} else { // retry
-		for start := 0; start < len(events); {
-			barrier, _ := getBarrierFromEvent(&events[start])
-			removeBarrierFromEvent(&events[start])
-			end := start + barrier.Length
-
-			tableEventsMap[barrier.Table] = &Events{
-				Label:  barrier.Label,
-				Events: events[start:end], // should not do any append to the array, because here is a slice of the original array
-			}
-
-			start = end
-		}
-	}
-
-	return tableEventsMap
-}
-
-func (client *client) publishEvents(tableEventsMap map[string]*Events) ([]publisher.Event, error) {
-	begin := time.Now()
-
-	for table, tableEvents := range tableEventsMap {
-		events := tableEvents.Events
-
-		if table == nilTable {
-			client.logger.Errorf("Invalid table for %v events", len(events))
-			tableEvents.dropped = int64(len(events))
-			tableEvents.err = fmt.Errorf("invalid table for %v events", len(events))
+		if len(g.events) == 0 {
 			continue
 		}
-
-		var stringBuilder strings.Builder
-
-		for i := range events {
-			event := &events[i]
-			serializedEvent, err := client.codec.Encode(client.beat.Beat, &event.Content)
-
-			if err != nil {
-				if event.Guaranteed() {
-					client.logger.Errorf("Failed to serialize the event: %+v", err)
-				} else {
-					client.logger.Warnf("Failed to serialize the event: %+v", err)
-				}
-				client.logger.Debugf("Failed event: %v", event)
-
-				tableEvents.dropped++
-				continue
-			}
-
-			stringBuilder.Write(serializedEvent)
-			stringBuilder.WriteString(client.lineDelimiter)
-		}
-
-		tableEvents.serialization = stringBuilder.String()
-
-		if tableEvents.serialization == "" {
-			continue
-		}
-
-		var requestErr error
-		tableEvents.request, requestErr = http.NewRequest(http.MethodPut, client.url(table), strings.NewReader(tableEvents.serialization))
-		if requestErr != nil {
-			client.logger.Errorf("Failed to create request: %v", requestErr)
-			continue
-		}
-
-		var groupCommit = false
-		for k, v := range client.headers {
-			tableEvents.request.Header.Set(k, v)
-			if k == "group_commit" && v != "off_mode" {
-				groupCommit = true
-			}
-		}
-		if !groupCommit {
-			tableEvents.request.Header.Set("label", tableEvents.Label)
-		}
-	}
-
-	wg := sync.WaitGroup{}
-	for _, tableEvents := range tableEventsMap {
-		request := tableEvents.request
-		if request != nil {
+		if len(groups) == 1 {
+			g.err = c.send(ctx, g.load)
+		} else {
 			wg.Add(1)
-			go func(e *Events) {
-				e.response, e.err = client.httpClient.Do(request)
-				wg.Done()
-			}(tableEvents)
+			go func(g *group) {
+				defer wg.Done()
+				g.err = c.send(ctx, g.load)
+			}(g)
 		}
 	}
 	wg.Wait()
 
-	for table, tableEvents := range tableEventsMap {
-		if table == nilTable {
+	var retry []publisher.Event
+	var errs []error
+	acked, size := 0, 0
+	for _, g := range groups {
+		if g.err != nil {
+			errs = append(errs, g.err)
+			for _, event := range g.events {
+				event.Cache.Put(retryKey, g.load)
+				retry = append(retry, event)
+			}
 			continue
 		}
-
-		response := tableEvents.response
-		if response == nil {
-			continue
-		}
-
-		if tableEvents.err != nil {
-			client.logger.Errorf("Failed to stream-load request: %v", tableEvents.err)
-			continue
-		}
-
-		defer response.Body.Close()
-
-		var responseBytes []byte
-		responseBytes, tableEvents.err = httputil.DumpResponse(response, true)
-		if tableEvents.err != nil {
-			client.logger.Errorf("Failed to dump doris stream load response: %v, error: %v", response, tableEvents.err)
-			continue
-		}
-
-		if client.logRequest {
-			client.logger.Infof("doris stream load response response:\n%s", string(responseBytes))
-		}
-
-		var body []byte
-		body, tableEvents.err = ioutil.ReadAll(response.Body)
-		if tableEvents.err != nil {
-			client.logger.Errorf("Failed to read doris stream load response body, error: %v, response:\n%v", tableEvents.err, string(responseBytes))
-			continue
-		}
-
-		var status ResponseStatus
-		tableEvents.err = json.Unmarshal(body, &status)
-		if tableEvents.err != nil {
-			client.logger.Errorf("Failed to parse doris stream load response to JSON, error: %v, response:\n%v", tableEvents.err, string(responseBytes))
-			continue
-		}
-
-		if status.Status != "Success" && status.Status != "Publish Timeout" && status.Status != "Label Already Exists" {
-			client.logger.Errorf("doris stream load status: '%v' is not 'Success', full response: %v", status.Status, string(responseBytes))
-			tableEvents.err = errors.New("doris stream load status: " + status.Status)
-			continue
-		}
-
-		if status.Status == "Label Already Exists" {
-			client.logger.Warnf("doris stream load status: '%v', %v events skipped", status.Status, int64(len(tableEvents.Events))-tableEvents.dropped)
-		}
+		acked += len(g.events)
+		size += len(g.load.body)
 	}
-
-	var errs error
-	var retryEvents []publisher.Event
-	var retryRows int64 = 0
-	var droppedRows int64 = 0
-	var successRows int64 = 0
-	var successBytes int64 = 0
-
-	for table, tableEvents := range tableEventsMap {
-		if table == nilTable {
-			errs = errors.Join(errs, tableEvents.err)
-			droppedRows += tableEvents.dropped
-			continue
-		}
-
-		if tableEvents.err != nil {
-			errs = errors.Join(errs, tableEvents.err)
-			retryRows += int64(len(tableEvents.Events))
-			addBarrier(table, tableEvents)
-			retryEvents = append(retryEvents, tableEvents.Events...)
-			continue
-		}
-
-		droppedRows += tableEvents.dropped
-		successRows += int64(len(tableEvents.Events)) - tableEvents.dropped
-		successBytes += int64(len(tableEvents.serialization))
+	dropped := len(events) - acked - len(retry)
+	c.observer.Acked(acked)
+	c.observer.Dropped(dropped)
+	c.observer.Failed(len(retry))
+	c.report(acked, size, len(retry))
+	if dropped > 0 {
+		c.logger.Warnf("Dropped %d events without a target table or valid encoding", dropped)
 	}
-
-	client.logger.Debugf("Stream-Load publish events: %d events have been published to doris in %v.", successRows, time.Since(begin))
-
-	client.observer.Dropped(int(droppedRows))
-	client.observer.Acked(int(successRows))
-	client.observer.Failed(int(retryRows))
-
-	client.reporter.IncrTotalBytes(successBytes)
-	client.reporter.IncrTotalRows(successRows)
-
-	return retryEvents, errs
+	if len(retry) > 0 {
+		batch.RetryEvents(retry)
+	} else {
+		batch.ACK()
+	}
+	return errors.Join(errs...)
 }
 
-const barrierKey = "__#BARRIER#__"
-
-type barrierT struct {
-	Table  string `json:"table"`
-	Label  string `json:"label"`
-	Length int    `json:"length"`
+func (c *client) targetTable(event *publisher.Event) string {
+	table, err := c.selector.Select(&event.Content)
+	if err != nil || table == "" {
+		return c.defaultTable
+	}
+	return table
 }
 
-func addBarrier(table string, events *Events) {
-	events.Events[0].Content.Fields[barrierKey] = &barrierT{
-		Table:  table,
-		Label:  events.Label,
-		Length: len(events.Events),
+func sameGuarantee(events []publisher.Event) bool {
+	guaranteed := events[0].Guaranteed()
+	for i := 1; i < len(events); i++ {
+		if events[i].Guaranteed() != guaranteed {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *client) groupEvents(events []publisher.Event) []*group {
+	if len(events) == 0 {
+		return nil
+	}
+	// Beats retries the failed subset as a batch, possibly on another worker.
+	// Keep the exact request without adding fields to the event.
+	if cached, _ := events[0].Cache.GetValue(retryKey); cached != nil {
+		var groups []*group
+		start := 0
+		for i := 1; i < len(events); i++ {
+			next, _ := events[i].Cache.GetValue(retryKey)
+			if next != cached {
+				groups = append(groups, &group{load: cached.(*load), events: events[start:i]})
+				start, cached = i, next
+			}
+		}
+		groups = append(groups, &group{load: cached.(*load), events: events[start:]})
+		return groups
+	}
+	// At the retry limit Beats removes non-guaranteed events. Keep them in
+	// separate requests so a cached body never replays expired rows.
+	if c.selector.IsConst() && (!c.limitedRetries || sameGuarantee(events)) {
+		table := c.targetTable(&events[0])
+		if table == "" {
+			return nil
+		}
+		return []*group{{load: &load{table: table}, events: events}}
+	}
+	type route struct {
+		table      string
+		guaranteed bool
+	}
+	byRoute := make(map[route]*group)
+	var groups []*group
+	for i := range events {
+		e := &events[i]
+		table := c.targetTable(e)
+		if table == "" {
+			continue
+		}
+		key := route{table, c.limitedRetries && e.Guaranteed()}
+		g := byRoute[key]
+		if g == nil {
+			g = &group{load: &load{table: table}}
+			groups = append(groups, g)
+			byRoute[key] = g
+		}
+		g.events = append(g.events, *e)
+	}
+	return groups
+}
+
+func (c *client) encode(g *group) {
+	var body strings.Builder
+	var valid []publisher.Event
+	for i := range g.events {
+		row, err := c.codec.Encode(c.index, &g.events[i].Content)
+		if err != nil {
+			if valid == nil {
+				c.logger.Warnf("Failed to encode event for %s: %v", g.load.table, err)
+				valid = make([]publisher.Event, i, len(g.events))
+				copy(valid, g.events[:i])
+			}
+			continue
+		}
+		if body.Cap() == 0 {
+			// Bound the estimate so a single large first row cannot size the entire batch.
+			size := len(row)
+			if size > 2048 {
+				size = 2048
+			}
+			body.Grow((size + len(c.delimiter)) * len(g.events))
+		}
+		body.Write(row)
+		body.WriteString(c.delimiter)
+		if valid != nil {
+			valid = append(valid, g.events[i])
+		}
+	}
+	if valid != nil {
+		g.events = valid
+	}
+	g.load.body = body.String()
+	mode := c.headers.Get("group_commit")
+	if mode == "" || strings.EqualFold(mode, "off_mode") {
+		g.load.label = c.labelPrefix + "_" + uuid.NewString()
 	}
 }
 
-func getBarrierFromEvent(event *publisher.Event) (*barrierT, error) {
-	value, err := event.Content.Fields.GetValue(barrierKey)
+func (c *client) send(ctx context.Context, l *load) error {
+	endpoint := fmt.Sprintf("%s/%s/%s/_stream_load", c.urlPrefix, url.PathEscape(c.database), url.PathEscape(l.table))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, strings.NewReader(l.body))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	barrier, ok := value.(*barrierT)
-	if !ok {
-		return nil, fmt.Errorf("invalid barrier event: %+v", event)
+	req.Header = c.headers.Clone()
+	if l.label != "" {
+		req.Header.Set("label", l.label)
+	} else {
+		req.Header.Del("label")
 	}
-	return barrier, nil
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("stream load %s: HTTP %s", l.table, resp.Status)
+	}
+	var result struct {
+		Status, ExistingJobStatus, Message, Label string
+		Msg                                       string
+		NumberFilteredRows                        int64
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("stream load %s: %w", l.table, err)
+	}
+	if result.Status == "" {
+		return fmt.Errorf("stream load %s: missing status (%s)", l.table, result.Msg)
+	}
+	if c.logRequest {
+		c.logger.Infof("Stream load table=%s label=%s status=%s", l.table, result.Label, result.Status)
+	}
+	if result.NumberFilteredRows > 0 {
+		c.logger.Warnf("Stream load table=%s filtered %d rows", l.table, result.NumberFilteredRows)
+	}
+	switch result.Status {
+	case "Success", "Publish Timeout":
+		return nil
+	case "Label Already Exists":
+		if l.label != "" && result.ExistingJobStatus == "FINISHED" {
+			return nil
+		}
+	}
+	return fmt.Errorf("stream load %s: status=%q job=%q message=%q", l.table, result.Status, result.ExistingJobStatus, result.Message)
 }
 
-func removeBarrierFromEvent(event *publisher.Event) {
-	_ = event.Content.Fields.Delete(barrierKey)
+// Report on the publish path so idle or closed outputs need no background goroutine.
+func (c *client) report(rows, size, failed int) {
+	if c.interval <= 0 {
+		return
+	}
+	c.rows += rows
+	c.bytes += size
+	c.failed += failed
+	elapsed := time.Since(c.last)
+	if elapsed >= c.interval {
+		c.logger.Infof("Stream load: %d events, %d failed attempts, %.0f events/s, %.2f MiB/s", c.rows, c.failed, float64(c.rows)/elapsed.Seconds(), float64(c.bytes)/elapsed.Seconds()/(1<<20))
+		c.rows, c.bytes, c.failed = 0, 0, 0
+		c.last = time.Now()
+	}
 }
