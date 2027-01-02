@@ -62,7 +62,7 @@ public class PublishVersionDaemon extends MasterDaemon {
 
     private static final Logger LOG = LogManager.getLogger(PublishVersionDaemon.class);
 
-    private static ArrayList<ExecutorService> dbExecutors = new ArrayList(Config.publish_thread_pool_num);
+    private static ArrayList<ExecutorService> publishExecutors = new ArrayList(Config.publish_thread_pool_num);
 
     private Set<Long> publishingTxnIds = Sets.newConcurrentHashSet();
 
@@ -73,7 +73,7 @@ public class PublishVersionDaemon extends MasterDaemon {
     public PublishVersionDaemon() {
         super("PUBLISH_VERSION", Config.publish_version_interval_ms);
         for (int i = 0; i < Config.publish_thread_pool_num; i++) {
-            dbExecutors.add(ThreadPoolManager.newDaemonFixedThreadPool(1, Config.publish_queue_size,
+            publishExecutors.add(ThreadPoolManager.newDaemonFixedThreadPool(1, Config.publish_queue_size,
                     "PUBLISH_VERSION_EXEC-" + i, true));
         }
     }
@@ -186,15 +186,17 @@ public class PublishVersionDaemon extends MasterDaemon {
 
     private void tryFinishOneTxn(TransactionState transactionState, SystemInfoService infoService,
             GlobalTransactionMgrIface globalTransactionMgr) {
-        Map<Long, Map<Long, Long>> tableIdToTabletDeltaRows = Maps.newHashMap();
+        // In parallel mode the executor refreshes delta rows when its finish attempt runs. Leave that attempt
+        // to the worker so the daemon does not wait for the monitor used by commit and finish serialization.
+        if (publishingTxnIds.contains(transactionState.getTransactionId())) {
+            return;
+        }
         AtomicBoolean hasBackendAliveAndUnfinishedTask = new AtomicBoolean(false);
         Set<Long> notFinishTaskBe = Sets.newHashSet();
         transactionState.getPublishVersionTasks().forEach((key, tasks) -> {
             long beId = key;
             for (PublishVersionTask task : tasks) {
-                if (task.isFinished()) {
-                    calculateTaskUpdateRows(tableIdToTabletDeltaRows, task);
-                } else {
+                if (!task.isFinished()) {
                     if (infoService.checkBackendAlive(task.getBackendId())) {
                         hasBackendAliveAndUnfinishedTask.set(true);
                     }
@@ -203,7 +205,6 @@ public class PublishVersionDaemon extends MasterDaemon {
             }
         });
 
-        transactionState.setTableIdToTabletDeltaRows(tableIdToTabletDeltaRows);
         if (LOG.isDebugEnabled()) {
             LOG.debug("notFinishTaskBe {}, trans {}", notFinishTaskBe, transactionState);
         }
@@ -246,7 +247,13 @@ public class PublishVersionDaemon extends MasterDaemon {
         LOG.info("try to finish transaction {}, dbId: {}, txnId: {}",
                 transactionState.getTransactionId(), transactionState.getDbId(), transactionState.getTransactionId());
         try {
-            dbExecutors.get((int) (transactionState.getDbId() % Config.publish_thread_pool_num)).execute(() -> {
+            // When enable_per_txn_publish is true, route by transactionId so different
+            // transactions in the same database can finish in parallel across executor threads.
+            // When false, route by dbId (old behavior) so transactions within a DB are sequential.
+            long routingKey = Config.enable_per_txn_publish
+                    ? transactionState.getTransactionId()
+                    : transactionState.getDbId();
+            publishExecutors.get((int) (routingKey % Config.publish_thread_pool_num)).execute(() -> {
                 try {
                     tryFinishTxnSync(transactionState, globalTransactionMgr);
                 } catch (Throwable e) {
@@ -270,12 +277,24 @@ public class PublishVersionDaemon extends MasterDaemon {
         }
 
         try {
-            partitionVisibleVersions = Maps.newHashMap();
-            backendPartitions = Maps.newHashMap();
+            // Collect responses here, including those received while this attempt was queued. Updating the
+            // state takes its monitor, which may still be held by a commit waiting for journal I/O; in parallel
+            // mode only this worker should wait, while the daemon continues publishing other transactions.
+            Map<Long, Map<Long, Long>> tableIdToTabletDeltaRows = Maps.newHashMap();
+            transactionState.getPublishVersionTasks().values().forEach(tasks -> {
+                for (PublishVersionTask task : tasks) {
+                    if (task.isFinished()) {
+                        calculateTaskUpdateRows(tableIdToTabletDeltaRows, task);
+                    }
+                }
+            });
+            transactionState.setTableIdToTabletDeltaRows(tableIdToTabletDeltaRows);
+            Map<Long, Long> txnPartitionVersions = Maps.newHashMap();
+            Map<Long, Set<Long>> txnBackendPartitions = Maps.newHashMap();
             // one transaction exception should not affect other transaction
             globalTransactionMgr.finishTransaction(transactionState.getDbId(),
-                    transactionState.getTransactionId(), partitionVisibleVersions, backendPartitions);
-            addBackendVisibleVersions(partitionVisibleVersions, backendPartitions);
+                    transactionState.getTransactionId(), txnPartitionVersions, txnBackendPartitions);
+            addBackendVisibleVersions(txnPartitionVersions, txnBackendPartitions);
         } catch (Exception e) {
             LOG.warn("error happens when finish transaction {}", transactionState.getTransactionId(), e);
         }
