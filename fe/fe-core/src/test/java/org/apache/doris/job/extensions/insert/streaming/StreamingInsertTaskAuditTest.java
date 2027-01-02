@@ -35,6 +35,7 @@ import org.apache.doris.job.offset.s3.S3EventOffset;
 import org.apache.doris.job.offset.s3.S3EventSourceOffsetProvider;
 import org.apache.doris.job.offset.s3.S3Offset;
 import org.apache.doris.job.offset.s3.S3SourceOffsetProvider;
+import org.apache.doris.job.util.StreamingJobUtils;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -208,7 +209,8 @@ public class StreamingInsertTaskAuditTest {
             return null;
         }).when(taskCommand).run(Mockito.eq(ctx), Mockito.any(StmtExecutor.class));
 
-        try (MockedStatic<InsertTask> insertTask = Mockito.mockStatic(InsertTask.class);
+        try (MockedStatic<StreamingJobUtils> targetCheck = Mockito.mockStatic(StreamingJobUtils.class);
+                MockedStatic<InsertTask> insertTask = Mockito.mockStatic(InsertTask.class);
                 MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class);
                 MockedConstruction<NereidsParser> parsers = Mockito.mockConstruction(NereidsParser.class,
                         (parser, construction) -> {

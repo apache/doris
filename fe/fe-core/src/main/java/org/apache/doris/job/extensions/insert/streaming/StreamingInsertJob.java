@@ -508,6 +508,27 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         ctx.setStatementContext(statementContext);
     }
 
+    private void validateStreamingInsertTarget(String sql) throws AnalysisException {
+        ConnectContext previousContext = ConnectContext.get();
+        try {
+            makeConnectContext();
+            long sqlMode = getSqlMode();
+            LogicalPlan logicalPlan = SqlModeHelper.withSqlMode(sqlMode,
+                    () -> new NereidsParser().parseSingle(sql));
+            if (!(logicalPlan instanceof InsertIntoTableCommand)) {
+                throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                        "Streaming jobs only support INSERT statements");
+            }
+            StreamingJobUtils.checkStreamingInsertTarget(ConnectContext.get(),
+                    ((InsertIntoTableCommand) logicalPlan).getLogicalQuery());
+        } finally {
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
     public void initLogicalPlan(boolean regen) {
         if (regen || baseCommand == null) {
             this.baseCommand = null;
@@ -570,6 +591,9 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             List<String> logParts = new ArrayList<>();
 
             validateComputeGroupProperty(alterJobCommand.getProperties());
+            if (StringUtils.isNotEmpty(alterJobCommand.getSql())) {
+                validateStreamingInsertTarget(alterJobCommand.getSql());
+            }
             List<String> updatedTables = alterJobCommand.getIncludeTables();
 
             // Prepare the merged source properties before mutating the job.

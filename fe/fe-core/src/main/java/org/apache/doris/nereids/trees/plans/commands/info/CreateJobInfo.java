@@ -34,6 +34,7 @@ import org.apache.doris.job.common.IntervalUnit;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.extensions.insert.InsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
+import org.apache.doris.job.util.StreamingJobUtils;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -332,6 +333,8 @@ public class CreateJobInfo {
         if (logicalPlan instanceof InsertIntoTableCommand) {
             InsertIntoTableCommand insertIntoTableCommand = (InsertIntoTableCommand) logicalPlan;
             try {
+                StreamingJobUtils.checkStreamingInsertTarget(ConnectContext.get(),
+                        insertIntoTableCommand.getLogicalQuery());
                 insertIntoTableCommand.initPlan(ConnectContext.get(), ConnectContext.get().getExecutor(), false);
                 return new StreamingInsertJob(labelNameOptional.get(),
                         JobStatus.PENDING,
