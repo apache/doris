@@ -25,7 +25,6 @@
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
 #include <google/protobuf/stubs/callback.h>
-#include <pdqsort.h>
 #include <stddef.h>
 
 #include <atomic>
@@ -45,6 +44,7 @@
 #include "service/backend_options.h"
 #include "util/defer_op.h"
 #include "util/proto_util.h"
+#include "util/sort.h"
 #include "util/time.h"
 
 namespace doris {
@@ -666,7 +666,8 @@ void ExchangeSinkBuffer::update_profile(RuntimeProfile* profile) {
         for (const auto& [id, ins] : _rpc_instances) {
             tmp_rpc_stats_vec.emplace_back(id, ins->stats);
         }
-        pdqsort(tmp_rpc_stats_vec.begin(), tmp_rpc_stats_vec.end(),
+        doris::sort(
+                tmp_rpc_stats_vec.begin(), tmp_rpc_stats_vec.end(),
                 [](const auto& a, const auto& b) { return a.second.max_time > b.second.max_time; });
         auto count = std::min((size_t)max_count, tmp_rpc_stats_vec.size());
         int i = 0;

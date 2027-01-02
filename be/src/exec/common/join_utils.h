@@ -24,6 +24,7 @@
 #include "exec/common/hash_table/hash_key_type.h"
 #include "exec/common/hash_table/hash_map_context.h"
 #include "exec/common/hash_table/join_hash_table.h"
+#include "util/sort.h"
 
 namespace doris {
 
@@ -270,8 +271,8 @@ struct AsofIndexGroup {
             return;
         }
         if (entries.size() > 1) {
-            pdqsort(entries.begin(), entries.end(),
-                    [](const Entry& a, const Entry& b) { return a.asof_value < b.asof_value; });
+            doris::sort(entries.begin(), entries.end(),
+                        [](const Entry& a, const Entry& b) { return a.asof_value < b.asof_value; });
         }
 
         asof_values.resize(entries.size());

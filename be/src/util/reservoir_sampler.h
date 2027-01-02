@@ -28,6 +28,7 @@
 #include "core/pod_array_fwd.h"
 #include "core/string_buffer.hpp"
 #include "core/types.h"
+#include "util/sort.h"
 
 namespace doris {
 
@@ -314,6 +315,12 @@ public:
         }
     }
 
+    void insert_many(const double* values, size_t size) {
+        for (size_t i = 0; i < size; ++i) {
+            insert(values[i]);
+        }
+    }
+
     void clear() {
         samples.clear();
         sorted = false;
@@ -446,7 +453,7 @@ private:
             return;
         }
         sorted = true;
-        std::sort(samples.begin(), samples.end(), std::less<double>());
+        doris::sort(samples.begin(), samples.end(), std::less<double>());
     }
 };
 
