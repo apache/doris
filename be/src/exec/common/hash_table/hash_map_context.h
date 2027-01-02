@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -33,6 +34,7 @@
 #include "exec/common/columns_hashing.h"
 #include "exec/common/hash_table/string_hash_map.h"
 #include "exec/common/template_helpers.hpp"
+#include "util/cpu_info.h"
 #include "util/simd/bits.h"
 
 namespace doris {
@@ -76,20 +78,20 @@ struct MethodBaseInner {
 
     void init_join_bucket_num(uint32_t num_rows, uint32_t bucket_size, const uint8_t* null_map) {
         bucket_nums.resize(num_rows);
-
-        if (null_map == nullptr) {
-            init_join_bucket_num(num_rows, bucket_size);
-            return;
-        }
-        for (uint32_t k = 0; k < num_rows; ++k) {
-            bucket_nums[k] =
-                    null_map[k] ? bucket_size : hash_table->hash(keys[k]) & (bucket_size - 1);
-        }
+        fill_join_bucket_nums(0, num_rows, bucket_size, null_map);
     }
 
-    void init_join_bucket_num(uint32_t num_rows, uint32_t bucket_size) {
-        for (uint32_t k = 0; k < num_rows; ++k) {
-            bucket_nums[k] = hash_table->hash(keys[k]) & (bucket_size - 1);
+    void fill_join_bucket_nums(size_t row_begin, size_t row_end, uint32_t bucket_size,
+                               const uint8_t* null_map) {
+        if (null_map == nullptr) {
+            for (size_t k = row_begin; k < row_end; ++k) {
+                bucket_nums[k] = hash_table->hash(keys[k]) & (bucket_size - 1);
+            }
+            return;
+        }
+        for (size_t k = row_begin; k < row_end; ++k) {
+            bucket_nums[k] =
+                    null_map[k] ? bucket_size : hash_table->hash(keys[k]) & (bucket_size - 1);
         }
     }
 
@@ -916,43 +918,30 @@ struct MethodKeysFixed : public MethodBase<TData> {
 
     MethodKeysFixed(Sizes key_sizes_) : key_sizes(std::move(key_sizes_)) {}
 
-    template <typename T>
-    void pack_fixeds(size_t row_numbers, const ColumnRawPtrs& key_columns,
-                     const ColumnRawPtrs& nullmap_columns, DorisVector<T>& result) {
-        size_t bitmap_size = nullmap_columns.empty() ? 0 : 1;
-        if (bitmap_size) {
-            // set size to 0 at first, then use resize to call default constructor on index included from [0, row_numbers) to reset all memory
-            // only need to reset the memory used to bitmap
-            result.clear();
-        }
-        result.resize(row_numbers);
-
-        auto* __restrict result_data = reinterpret_cast<char*>(result.data());
-
-        size_t offset = 0;
-        std::vector<bool> has_null_column(nullmap_columns.size(), false);
-        if (bitmap_size > 0) {
-            std::vector<const uint8_t*> nullmap_datas;
-            std::vector<uint8_t> bit_offsets;
-            for (size_t j = 0; j < nullmap_columns.size(); j++) {
-                if (!nullmap_columns[j]) {
-                    continue;
-                }
-                const uint8_t* __restrict data =
-                        assert_cast<const ColumnUInt8&>(*nullmap_columns[j]).get_data().data();
-
-                has_null_column[j] = simd::contain_one(data, row_numbers);
-                if (has_null_column[j]) {
-                    nullmap_datas.emplace_back(data);
-                    bit_offsets.emplace_back(j);
-                }
+    // Scan each null map once for the entire block. Keep only the maps with NULLs so
+    // the per-chunk copy loops can skip masking the other columns.
+    void pack_nullmaps(std::vector<const uint8_t*>& null_maps, size_t num_rows) {
+        std::array<const uint8_t*, BITSIZE> data;
+        std::array<uint8_t, BITSIZE> bit_offsets;
+        int count = 0;
+        for (size_t j = 0; j < null_maps.size(); ++j) {
+            if (null_maps[j] && simd::contain_one(null_maps[j], num_rows)) {
+                data[count] = null_maps[j];
+                bit_offsets[count++] = static_cast<uint8_t>(j);
+            } else {
+                null_maps[j] = nullptr;
             }
-            constexpr_int_match<1, BITSIZE, PackNullmapsReducer>::run(
-                    int(nullmap_datas.size()), nullmap_datas.data(), bit_offsets.data(),
-                    row_numbers, sizeof(T), reinterpret_cast<uint8_t*>(result_data));
-            offset += bitmap_size;
         }
+        constexpr_int_match<1, BITSIZE, PackNullmapsReducer>::run(
+                count, data.data(), bit_offsets.data(), num_rows, sizeof(Key),
+                reinterpret_cast<uint8_t*>(keys));
+    }
 
+    void pack_fixeds(size_t row_begin, size_t row_end, const ColumnRawPtrs& key_columns,
+                     const std::vector<const uint8_t*>& null_maps) {
+        const size_t row_numbers = row_end - row_begin;
+        auto* __restrict result_data = reinterpret_cast<char*>(keys + row_begin);
+        size_t offset = null_maps.empty() ? 0 : 1;
         for (size_t j = 0; j < key_columns.size(); ++j) {
             auto goo = [&]<typename Fixed, bool aligned>(Fixed zero) {
                 CHECK_EQ(sizeof(Fixed), key_sizes[j]);
@@ -960,32 +949,32 @@ struct MethodKeysFixed : public MethodBase<TData> {
                 // Do not hoist data out of goo. A reference capture is lowered to an ordinary
                 // closure field, so restrict/noalias information is lost when goo is not inlined,
                 // which prevents the copy loop from being optimized.
-                const char* __restrict data = key_columns[j]->get_raw_data().data;
+                const char* __restrict data =
+                        key_columns[j]->get_raw_data().data + row_begin * sizeof(Fixed);
                 // Write canonical NULL bytes into the packed key; other keys can share the input.
-                if (!has_null_column.empty() && has_null_column[j]) {
-                    const auto& nullmap =
-                            assert_cast<const ColumnUInt8&>(*nullmap_columns[j]).get_data();
+                if (!null_maps.empty() && null_maps[j]) {
+                    const auto* nullmap = null_maps[j] + row_begin;
                     for (size_t i = 0; i < row_numbers; ++i) {
                         memcpy_fixed<Fixed, aligned>(
                                 current, nullmap[i] ? reinterpret_cast<const char*>(&zero) : data);
-                        current += sizeof(T);
+                        current += sizeof(Key);
                         data += sizeof(Fixed);
                     }
                 } else {
                     for (size_t i = 0; i < row_numbers; ++i) {
                         memcpy_fixed<Fixed, aligned>(current, data);
-                        current += sizeof(T);
+                        current += sizeof(Key);
                         data += sizeof(Fixed);
                     }
                 }
             };
             auto foo = [&]<typename Fixed>(Fixed zero) {
                 // Check alignment of both destination and source pointers.
-                // Also verify that the stride sizeof(T) is a multiple of alignof(Fixed),
+                // Also verify that the stride sizeof(Key) is a multiple of alignof(Fixed),
                 // otherwise alignment will be lost on subsequent loop iterations
                 // (e.g. UInt96 has sizeof=12, stride 12 is not a multiple of alignof(uint64_t)=8).
                 const char* data = key_columns[j]->get_raw_data().data;
-                if (sizeof(T) % alignof(Fixed) == 0 &&
+                if (sizeof(Key) % alignof(Fixed) == 0 &&
                     reinterpret_cast<uintptr_t>(result_data + offset) % alignof(Fixed) == 0 &&
                     reinterpret_cast<uintptr_t>(data) % alignof(Fixed) == 0) {
                     goo.template operator()<Fixed, true>(zero);
@@ -1034,7 +1023,7 @@ struct MethodKeysFixed : public MethodBase<TData> {
                               bool is_build = false, uint32_t bucket_size = 0) override {
         CHECK(key_columns.size() <= BITSIZE);
         ColumnRawPtrs actual_columns;
-        ColumnRawPtrs null_maps;
+        std::vector<const uint8_t*> null_maps;
         actual_columns.reserve(key_columns.size());
         null_maps.reserve(key_columns.size());
         bool has_nullable_key = false;
@@ -1042,25 +1031,44 @@ struct MethodKeysFixed : public MethodBase<TData> {
         for (const auto& col : key_columns) {
             if (const auto* nullable_col = check_and_get_column<ColumnNullable>(col)) {
                 actual_columns.push_back(&nullable_col->get_nested_column());
-                null_maps.push_back(&nullable_col->get_null_map_column());
+                null_maps.push_back(nullable_col->get_null_map_data().data());
                 has_nullable_key = true;
             } else {
                 actual_columns.push_back(col);
                 null_maps.push_back(nullptr);
             }
         }
-        if (!has_nullable_key) {
+
+        auto& result = is_build ? build_stored_keys : stored_keys;
+        if (has_nullable_key) {
+            // Reset the bitmap before OR-ing the null bits into reused keys.
+            result.clear();
+        }
+        result.resize(num_rows);
+        Base::keys = result.data();
+        if (has_nullable_key) {
+            pack_nullmaps(null_maps, num_rows);
+        } else {
             null_maps.clear();
         }
 
-        if (is_build) {
-            pack_fixeds<Key>(num_rows, actual_columns, null_maps, build_stored_keys);
-            Base::keys = build_stored_keys.data();
-        } else {
-            pack_fixeds<Key>(num_rows, actual_columns, null_maps, stored_keys);
-            Base::keys = stored_keys.data();
+        if (is_join && is_build && (std::is_same_v<Key, UInt128> || std::is_same_v<Key, UInt256>)) {
+            // The build side merges blocks. Once the key array fills L2, finish all columns
+            // and compute buckets while the same keys are hot (8192 UInt256 keys per 2 MiB L2).
+            const size_t l2_bytes = CpuInfo::get_l2_cache_size();
+            if (num_rows * sizeof(Key) >= l2_bytes) {
+                const size_t chunk_bytes = std::clamp<size_t>(l2_bytes / 8, 64 * 1024, 1024 * 1024);
+                const size_t chunk_rows = chunk_bytes / sizeof(Key);
+                Base::bucket_nums.resize(num_rows);
+                for (size_t row_begin = 0; row_begin < num_rows; row_begin += chunk_rows) {
+                    const size_t row_end = std::min<size_t>(row_begin + chunk_rows, num_rows);
+                    pack_fixeds(row_begin, row_end, actual_columns, null_maps);
+                    Base::fill_join_bucket_nums(row_begin, row_end, bucket_size, null_map);
+                }
+                return;
+            }
         }
-
+        pack_fixeds(0, num_rows, actual_columns, null_maps);
         if (is_join) {
             Base::init_join_bucket_num(num_rows, bucket_size, null_map);
         } else {
