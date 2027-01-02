@@ -615,6 +615,7 @@ public:
     }
 
     [[nodiscard]] Status sink(RuntimeState* state, Block* block, bool eos) {
+        auto scope = scoped_context(state);
         RETURN_IF_ERROR(block->check_column_and_type_not_null());
         RETURN_IF_ERROR(block->check_no_column_string64());
         RETURN_IF_ERROR(block->check_type_and_column());
@@ -686,6 +687,10 @@ public:
     [[nodiscard]] int node_id() const override { return _node_id; }
 
     [[nodiscard]] std::string get_name() const override { return _name; }
+
+    [[nodiscard]] ScopedOperatorContext scoped_context(RuntimeState* state) const {
+        return {state, _name, _node_id, _operator_id};
+    }
 
     virtual bool should_dry_run(RuntimeState* state) { return false; }
 
@@ -887,6 +892,10 @@ public:
     // to a specific scan type.
     virtual const ParsedPartitionBoundaries* parsed_partition_boundaries() const { return nullptr; }
     [[nodiscard]] std::string get_name() const override { return _op_name; }
+
+    [[nodiscard]] ScopedOperatorContext scoped_context(RuntimeState* state) const {
+        return {state, _op_name, _node_id, _operator_id};
+    }
     [[nodiscard]] virtual bool need_more_input_data(RuntimeState* state) const { return true; }
     [[nodiscard]] bool has_blockable_expressions() const { return _blockable; }
     bool is_blockable(RuntimeState* state) const override {

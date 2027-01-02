@@ -36,6 +36,7 @@
 #include <chrono> // IWYU pragma: keep
 #include <map>
 #include <memory>
+#include <new>
 #include <ostream>
 #include <utility>
 
@@ -513,6 +514,7 @@ Status PipelineFragmentContext::_build_pipeline_tasks_for_instance(
                 task_runtime_state->set_runtime_filter_mgr(runtime_filter_mgr.get());
             }
             auto cur_task_id = _total_tasks++;
+            task_runtime_state->set_pipeline_id(pipeline->id());
             task_runtime_state->set_task_id(cur_task_id);
             task_runtime_state->set_task_num(pipeline->num_tasks());
             auto task = std::make_shared<PipelineTask>(
@@ -2287,9 +2289,31 @@ bool PipelineFragmentContext::_close_fragment_instance() {
         LOG_INFO("Query {} fragment {} profile:\n {}", print_id(_query_id), _fragment_id, ss.str());
     }
 
-    if (_query_ctx->enable_profile()) {
-        _query_ctx->add_fragment_profile(_fragment_id, collect_realtime_profile(),
-                                         collect_realtime_load_channel_profile());
+    if (_prepared && _query_ctx->should_report_profile()) {
+        // Disabled profiles already have operator counters. Avoid snapshot callbacks,
+        // verbose strings and load channel collection under memory pressure.
+        const bool full = _query_ctx->enable_profile();
+        try {
+            auto profiles = collect_realtime_profile(full ? nullptr
+                                                          : &_query_ctx->oom_profile_nodes_left());
+            // A concurrent fragment can exhaust the automatic snapshot budget.
+            if (!profiles.empty()) {
+                _query_ctx->add_fragment_profile(
+                        _fragment_id, profiles,
+                        full ? collect_realtime_load_channel_profile() : nullptr);
+            }
+        } catch (const Exception& e) {
+            // A second allocation failure must not interrupt fragment cleanup.
+            if (e.code() != ErrorCode::MEM_ALLOC_FAILED &&
+                e.code() != ErrorCode::MEM_LIMIT_EXCEEDED) {
+                throw;
+            }
+            LOG(WARNING) << "Failed to collect profile for " << print_id(_query_id) << ": "
+                         << e.what();
+        } catch (const std::bad_alloc& e) {
+            LOG(WARNING) << "Failed to collect profile for " << print_id(_query_id) << ": "
+                         << e.what();
+        }
     }
 
     // Return whether the caller needs to remove from the pipeline map.
@@ -2740,8 +2764,8 @@ std::string PipelineFragmentContext::debug_string() {
     return fmt::to_string(debug_string_buffer);
 }
 
-std::vector<std::shared_ptr<TRuntimeProfileTree>>
-PipelineFragmentContext::collect_realtime_profile() const {
+std::vector<std::shared_ptr<TRuntimeProfileTree>> PipelineFragmentContext::collect_realtime_profile(
+        std::atomic<int>* oom_nodes_left) const {
     std::vector<std::shared_ptr<TRuntimeProfileTree>> res;
 
     // we do not have mutex to protect pipeline_id_to_profile
@@ -2755,21 +2779,30 @@ PipelineFragmentContext::collect_realtime_profile() const {
         return res;
     }
 
-    // Make sure first profile is fragment level profile
-    auto fragment_profile = std::make_shared<TRuntimeProfileTree>();
-    _fragment_level_profile->to_thrift(fragment_profile.get(), _runtime_state->profile_level());
-    if (auto statistics = _query_ctx->find_ai_statistics(_fragment_id)) {
-        // Copy into the fragment snapshot exactly once. Tasks never register the shared
-        // profile as a child, and the snapshot retains no pointers into QueryContext.
-        statistics->update_profile_snapshot(*fragment_profile, _runtime_state->profile_level());
-    }
-    res.push_back(fragment_profile);
+    auto append = [&](RuntimeProfile* profile) {
+        auto tree = std::make_shared<TRuntimeProfileTree>();
+        profile->to_thrift(&tree->nodes, _runtime_state->profile_level(), oom_nodes_left);
+        if (tree->nodes.empty()) {
+            return false;
+        }
+        res.emplace_back(std::move(tree));
+        return true;
+    };
 
-    // pipeline_id_to_profile is initialized in prepare stage
-    for (auto pipeline_profile : _runtime_state->pipeline_id_to_profile()) {
-        auto profile_ptr = std::make_shared<TRuntimeProfileTree>();
-        pipeline_profile->to_thrift(profile_ptr.get(), _runtime_state->profile_level());
-        res.push_back(profile_ptr);
+    // The first tree identifies the fragment. A partial report still needs it.
+    if (!append(_fragment_level_profile.get())) {
+        return res;
+    }
+    if (oom_nodes_left == nullptr) {
+        if (auto statistics = _query_ctx->find_ai_statistics(_fragment_id)) {
+            // Tasks never register this shared profile as a child.
+            statistics->update_profile_snapshot(*res.front(), _runtime_state->profile_level());
+        }
+    }
+    for (const auto& pipeline : _runtime_state->pipeline_id_to_profile()) {
+        if (!append(pipeline.get())) {
+            break;
+        }
     }
 
     return res;

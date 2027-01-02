@@ -100,6 +100,10 @@ public class Status {
         return this.errorCode == TStatusCode.THRIFT_RPC_ERROR;
     }
 
+    public static boolean isMemoryError(TStatusCode code) {
+        return code == TStatusCode.MEM_LIMIT_EXCEEDED || code == TStatusCode.MEM_ALLOC_FAILED;
+    }
+
     public TStatusCode getErrorCode() {
         return errorCode;
     }

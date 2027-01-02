@@ -202,6 +202,8 @@ public:
     // is released somewhere, the hook is triggered to cause the crash.
     std::unique_ptr<ThreadMemTrackerMgr> thread_mem_tracker_mgr;
 
+    const class ScopedOperatorContext* current_operator = nullptr;
+
     int thread_local_handle_count = 0;
 
 private:
@@ -314,6 +316,41 @@ public:
     explicit ScopedInitThreadContext() { ThreadLocalHandle::create_thread_local_if_not_exits(); }
 
     ~ScopedInitThreadContext() { ThreadLocalHandle::del_thread_local_if_count_is_zero(); }
+};
+
+// A parent operator can pull from a child and then evaluate its own projection.
+// Restore the parent on return, including when the child throws. Only borrow the
+// name and state here: formatting them on every block would allocate on the hot path.
+class ScopedOperatorContext {
+public:
+    ScopedOperatorContext(const RuntimeState* state, const std::string& name, int node_id,
+                          int operator_id)
+            : _state(state),
+              _name(name),
+              _node_id(node_id),
+              _operator_id(operator_id),
+              _context(thread_context()),
+              _previous(_context->current_operator) {
+        _context->current_operator = this;
+    }
+
+    ~ScopedOperatorContext() { _context->current_operator = _previous; }
+    ScopedOperatorContext(const ScopedOperatorContext&) = delete;
+    ScopedOperatorContext& operator=(const ScopedOperatorContext&) = delete;
+
+    std::string description() const;
+
+private:
+#ifdef BE_TEST
+    // Operator unit tests can execute directly without a scheduler attaching a task.
+    ScopedInitThreadContext _init;
+#endif
+    const RuntimeState* _state;
+    const std::string& _name;
+    int _node_id;
+    int _operator_id;
+    ThreadContext* _context;
+    const ScopedOperatorContext* _previous;
 };
 
 class AttachTask {

@@ -215,8 +215,7 @@ public abstract class AbstractInsertExecutor {
         String queryId = DebugUtil.printId(ctx.queryId());
         coordinator.setLoadZeroTolerance(ctx.getSessionVariable().getEnableInsertStrict());
         coordinator.setQueryType(TQueryType.LOAD);
-        coordinator.setIsProfileSafeStmt(executor.isProfileSafeStmt());
-        executor.getProfile().addExecutionProfile(coordinator.getExecutionProfile());
+        executor.prepareExecutionProfile(coordinator);
         QueryInfo queryInfo = new QueryInfo(ConnectContext.get(), executor.getOriginStmtInString(), coordinator);
         QeProcessorImpl.INSTANCE.registerQuery(ctx.queryId(), queryInfo);
         executor.updateProfile(false);
@@ -322,6 +321,7 @@ public abstract class AbstractInsertExecutor {
             }
         } catch (Throwable t) {
             executor.getSummaryProfile().recordFailedAttempt(ctx.queryId());
+            executor.recordMemoryFailure(coordinator);
             onFail(t);
             if (ctx.getStatementContext().isIvmMTMVRewrite()) {
                 for (Throwable cause : ExceptionUtils.getThrowableList(t)) {

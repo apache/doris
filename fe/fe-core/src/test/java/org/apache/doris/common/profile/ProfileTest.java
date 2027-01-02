@@ -275,6 +275,40 @@ public class ProfileTest {
     }
 
     @Test
+    public void testOomSectionSurvivesStorage() throws IOException {
+        profile.retainForOom("[MEM_LIMIT_EXCEEDED]PreCatch error code:11, [E11] requested_bytes=65536, "
+                + "previous_bytes=1024, operator=HASH_JOIN_OPERATOR, node_id=7, instance_id=abc-123, operator_id=-1");
+        profile.markQueryFinished();
+        profile.setQueryFinishTimestamp(System.currentTimeMillis());
+        profile.writeToStorage(testProfileStoragePath);
+
+        Profile stored = Profile.read(profile.getProfileStoragePath());
+        Assertions.assertNotNull(stored);
+        String text = stored.getProfileByLevel();
+        Assertions.assertTrue(text.contains("OOM:\n"), text);
+        Assertions.assertTrue(text.contains("Instance ID: abc-123"), text);
+        Assertions.assertTrue(text.contains("Plan Node ID: 7"), text);
+        Assertions.assertTrue(text.contains("Operator: HASH_JOIN_OPERATOR"), text);
+        Assertions.assertTrue(text.contains("Requested Bytes: 65536"), text);
+    }
+
+    @Test
+    public void testOomSectionWithoutOperatorContext() {
+        Assertions.assertFalse(profile.getSummaryProfile().getSummary().getChildMap().containsKey("OOM"));
+        profile.retainForOom("requested_bytes=4096, memory limit exceeded, node_id=8, instance_id=abc-123");
+        RuntimeProfile oom = profile.getSummaryProfile().getSummary().getChildMap().get("OOM");
+        Assertions.assertEquals("N/A", oom.getInfoString("Instance ID"));
+        Assertions.assertEquals("N/A", oom.getInfoString("Plan Node ID"));
+        Assertions.assertEquals("4096", oom.getInfoString("Requested Bytes"));
+
+        Profile legacy = new Profile(false, 1, -1);
+        legacy.retainForOom("memory limit exceeded");
+        RuntimeProfile unknown = legacy.getSummaryProfile().getSummary().getChildMap().get("OOM");
+        Assertions.assertEquals("N/A", unknown.getInfoString("Requested Bytes"));
+        Assertions.assertEquals("N/A", unknown.getInfoString("Instance ID"));
+    }
+
+    @Test
     public void testReadFromStorage() throws IOException {
         profile.markQueryFinished();
         // First write to storage

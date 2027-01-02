@@ -169,6 +169,30 @@ class PipelineExecutionTaskTest {
                 status -> hasDeadlineTimeoutMessage(status)));
     }
 
+    @ParameterizedTest
+    @CsvSource({"MEM_LIMIT_EXCEEDED, MEM_LIMIT_EXCEEDED", "MEM_ALLOC_FAILED, MEM_ALLOC_FAILED",
+            "NOT_IMPLEMENTED_ERROR, INTERNAL_ERROR"})
+    void preserveMemoryErrorWhenCancellingPreparedPeers(TStatusCode reported, TStatusCode expected)
+            throws Exception {
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "timeoutDeadline", (Supplier<Long>) () -> Long.MAX_VALUE);
+        Mockito.when(context.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        Mockito.when(context.readCloneStatus()).thenReturn(Status.OK);
+        Mockito.when(context.twoPhaseExecution()).thenReturn(true);
+        MultiFragmentsPipelineTask task = mockFragmentTask(10001L);
+        PExecPlanFragmentResult failure = PExecPlanFragmentResult.newBuilder()
+                .setStatus(new Status(reported, "prepare failed").toPStatus()).build();
+        Mockito.when(task.sendPhaseOneRpc(true)).thenReturn(CompletableFuture.completedFuture(failure));
+        PipelineExecutionTask executionTask = new PipelineExecutionTask(context,
+                Collections.singletonMap(Mockito.mock(BackendWorker.class), task));
+
+        Assertions.assertThrows(UserException.class, executionTask::execute);
+        Mockito.verify(context).updateStatusIfOk(ArgumentMatchers.argThat(status -> status.getErrorCode() == expected));
+        Mockito.verify(context).cancelSchedule(ArgumentMatchers.argThat(status -> status.getErrorCode() == expected
+                && "prepare failed".equals(status.getErrorMsg())));
+    }
+
     @Test
     void auditParticipantsIncludeOnlyAttemptedDispatches() throws Exception {
         CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);

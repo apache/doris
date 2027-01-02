@@ -46,6 +46,26 @@ namespace doris {
 std::unordered_map<void*, size_t> RecordSizeMemoryAllocator::_allocated_sizes;
 std::mutex RecordSizeMemoryAllocator::_mutex;
 
+// Preserve the failing request before exception unwinding restores the parent
+// operator. A realloc check charges the full new size, not just its growth.
+static std::string allocation_failure(const std::string& reason, size_t size, size_t old_size = 0) {
+    std::string detail = fmt::format("requested_bytes={}", size);
+    if (old_size != 0) {
+        detail += fmt::format(", previous_bytes={}", old_size);
+    }
+    // An unchecked allocation can fail outside a task, including on an
+    // unattached bthread where thread_context() would assert.
+    const ThreadContext* context = thread_context_ptr;
+    if (bthread_self() != 0) {
+        init_thread_context_btls_key();
+        context = static_cast<ThreadContext*>(bthread_getspecific(btls_key));
+    }
+    if (context != nullptr && context->current_operator != nullptr) {
+        detail += ", " + context->current_operator->description();
+    }
+    return detail + ", " + reason;
+}
+
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
@@ -90,7 +110,8 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::alloc_fault_probability() const {
+               check_and_tracking_memory>::alloc_fault_probability(size_t size,
+                                                                   size_t old_size) const {
 #ifdef BE_TEST
     if (!doris::pthread_context_ptr_init) {
         return;
@@ -119,7 +140,8 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                 LOG(INFO) << stack_trace_st.to_string();
             }
             if (doris::enable_thread_catch_bad_alloc) {
-                throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED, injection_err_msg);
+                throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED,
+                                       allocation_failure(injection_err_msg, size, old_size));
             }
         }
     }
@@ -128,7 +150,7 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::sys_memory_check(size_t size) const {
+               check_and_tracking_memory>::sys_memory_check(size_t size, size_t old_size) const {
     std::string err_msg;
     if (sys_memory_exceed(size, &err_msg)) {
         auto* thread_mem_ctx = doris::thread_context()->thread_mem_tracker_mgr.get();
@@ -180,7 +202,8 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                             "memory {}ms, {}.",
                             thread_mem_ctx->limiter_mem_tracker()->label(), wait_milliseconds,
                             err_msg);
-                    throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED, err_msg);
+                    throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED,
+                                           allocation_failure(err_msg, size, old_size));
                 } else {
                     LOG(INFO) << fmt::format(
                             "Task:{} sys memory check failed, will continue to execute, cannot "
@@ -191,7 +214,8 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
             }
         } else if (doris::enable_thread_catch_bad_alloc) {
             LOG(INFO) << fmt::format("{}, throw exception.", err_msg);
-            throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED, err_msg);
+            throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED,
+                                   allocation_failure(err_msg, size, old_size));
         } else {
             LOG(INFO) << fmt::format("{}, no throw exception.", err_msg);
         }
@@ -226,7 +250,8 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::memory_tracker_check(size_t size) const {
+               check_and_tracking_memory>::memory_tracker_check(size_t size,
+                                                                size_t old_size) const {
     std::string err_msg;
     if (memory_tracker_exceed(size, &err_msg)) {
         doris::thread_context()->thread_mem_tracker_mgr->disable_wait_gc();
@@ -234,7 +259,8 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         // the task will actively cancel itself.
         if (doris::enable_thread_catch_bad_alloc) {
             LOG(INFO) << fmt::format("{}, throw exception.", err_msg);
-            throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED, err_msg);
+            throw doris::Exception(doris::ErrorCode::MEM_ALLOC_FAILED,
+                                   allocation_failure(err_msg, size, old_size));
         } else {
             LOG(INFO) << fmt::format("{}, will continue to execute, no throw exception.", err_msg);
         }
@@ -244,11 +270,11 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::memory_check(size_t size) const {
+               check_and_tracking_memory>::memory_check(size_t size, size_t old_size) const {
     if (check_and_tracking_memory) {
-        alloc_fault_probability();
-        sys_memory_check(size);
-        memory_tracker_check(size);
+        alloc_fault_probability(size, old_size);
+        sys_memory_check(size, old_size);
+        memory_tracker_check(size, old_size);
     }
 }
 
@@ -309,7 +335,7 @@ template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename Memory
           bool check_and_tracking_memory>
 void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                 check_and_tracking_memory>::alloc(size_t size, size_t alignment) {
-    memory_check(size);
+    memory_check(size, 0);
     // consume memory in tracker before alloc, similar to early declaration.
     consume_memory(size);
     void* buf;
@@ -326,7 +352,8 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         buf = mmap(nullptr, size, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
         if (MAP_FAILED == buf) {
             release_memory(size);
-            throw_bad_alloc(fmt::format("Allocator: Cannot mmap {}.", size));
+            throw_bad_alloc(
+                    allocation_failure(fmt::format("Allocator: Cannot mmap {}.", size), size));
         }
         if constexpr (MemoryAllocator::need_record_actual_size()) {
             record_size = MemoryAllocator::allocated_size(buf);
@@ -343,7 +370,8 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 
             if (nullptr == buf) {
                 release_memory(size);
-                throw_bad_alloc(fmt::format("Allocator: Cannot malloc {}.", size));
+                throw_bad_alloc(allocation_failure(
+                        fmt::format("Allocator: Cannot malloc {}.", size), size));
             }
             if constexpr (MemoryAllocator::need_record_actual_size()) {
                 record_size = MemoryAllocator::allocated_size(buf);
@@ -355,7 +383,8 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 
             if (0 != res) {
                 release_memory(size);
-                throw_bad_alloc(fmt::format("Cannot allocate memory (posix_memalign) {}.", size));
+                throw_bad_alloc(allocation_failure(
+                        fmt::format("Cannot allocate memory (posix_memalign) {}.", size), size));
             }
 
             if constexpr (clear_memory) {
@@ -399,7 +428,7 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         /// BTW, it's not possible to change alignment while doing realloc.
         return buf;
     }
-    memory_check(new_size);
+    memory_check(new_size, old_size);
     // Realloc can do 2 possible things:
     // - expand existing memory region
     // - allocate new memory block and free the old one
@@ -415,8 +444,9 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         void* new_buf = MemoryAllocator::realloc(buf, new_size);
         if (nullptr == new_buf) {
             release_memory(new_size);
-            throw_bad_alloc(
-                    fmt::format("Allocator: Cannot realloc from {} to {}.", old_size, new_size));
+            throw_bad_alloc(allocation_failure(
+                    fmt::format("Allocator: Cannot realloc from {} to {}.", old_size, new_size),
+                    new_size, old_size));
         }
         // usually, buf addr = new_buf addr, asan maybe not equal.
         add_address_sanitizers(new_buf, new_size);
@@ -436,8 +466,10 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
                                 mmap_flags, -1, 0);
         if (MAP_FAILED == buf) {
             release_memory(new_size);
-            throw_bad_alloc(fmt::format("Allocator: Cannot mremap memory chunk from {} to {}.",
-                                        old_size, new_size));
+            throw_bad_alloc(allocation_failure(
+                    fmt::format("Allocator: Cannot mremap memory chunk from {} to {}.", old_size,
+                                new_size),
+                    new_size, old_size));
         }
         release_memory(old_size);
 

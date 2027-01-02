@@ -899,6 +899,9 @@ public:
 
     int max_operator_id() const { return _max_operator_id; }
 
+    void set_pipeline_id(uint32_t id) { _pipeline_id = id; }
+    uint32_t pipeline_id() const { return _pipeline_id; }
+
     void set_task_id(int id) { _task_id = id; }
 
     int task_id() const { return _task_id; }
@@ -1033,6 +1036,7 @@ private:
     std::vector<TTabletCommitInfo> _tablet_commit_infos;
     std::vector<TErrorTabletInfo> _error_tablet_infos;
     int _max_operator_id = 0;
+    uint32_t _pipeline_id = 0;
     int _task_id = -1;
     int _task_num = 0;
 

@@ -609,6 +609,38 @@ TEST(RuntimeProfileTest, ConcurrentGetOrCreateChildReturnsSingleSharedProfile) {
     EXPECT_EQ(profile_children.front(), children.front());
 }
 
+TEST(RuntimeProfileTest, OomSnapshotPreservesTreeWhenBudgetRunsOut) {
+    RuntimeProfile root("Pipeline");
+    auto* task = root.create_child("Task");
+    auto* common = task->create_child("CommonCounters");
+    common->AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES, "", 1)->add(123);
+    common->add_counter("Verbose", TUnit::UNIT)->update(5);
+    common->add_info_string("VerboseDetails", "not in automatic snapshots");
+    task->create_child("CustomCounters");
+    root.create_child("AnotherTask");
+    std::atomic<int> budget {3};
+    TRuntimeProfileTree tree;
+    root.to_thrift(&tree.nodes, 1, &budget);
+    ASSERT_EQ(tree.nodes.size(), 3);
+    EXPECT_EQ(tree.nodes[0].num_children, 1);
+    EXPECT_EQ(tree.nodes[1].num_children, 1);
+    EXPECT_EQ(tree.nodes[2].num_children, 0);
+    EXPECT_TRUE(tree.nodes[2].info_strings.empty());
+    auto restored = RuntimeProfile::from_thrift(tree);
+    auto* counters = restored->get_child("Task")->get_child("CommonCounters");
+    ASSERT_NE(counters->get_counter("MemoryUsagePeak"), nullptr);
+    EXPECT_EQ(counters->get_counter("MemoryUsagePeak")->value(), 123);
+    EXPECT_EQ(counters->get_counter("Verbose"), nullptr);
+
+    TRuntimeProfileTree next;
+    root.to_thrift(&next.nodes, 1, &budget);
+    EXPECT_TRUE(next.nodes.empty());
+    root.to_thrift(&next);
+    ASSERT_EQ(next.nodes.size(), 5);
+    EXPECT_EQ(next.nodes[0].num_children, 2);
+    EXPECT_EQ(next.nodes[2].info_strings.at("VerboseDetails"), "not in automatic snapshots");
+}
+
 TEST(RuntimeProfileTest, SnapshotCallbacksRunBeforeSerializationWithoutProfileLocks) {
     RuntimeProfile profile("snapshot");
     auto* counter = profile.add_counter("observed", TUnit::UNIT);

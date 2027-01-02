@@ -738,8 +738,13 @@ void RuntimeProfile::to_thrift(TRuntimeProfileTree* tree, int64_t profile_level)
     to_thrift(&tree->nodes, profile_level);
 }
 
-void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t profile_level) {
-    _run_snapshot_callbacks();
+void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t profile_level,
+                               std::atomic<int>* oom_nodes_left) {
+    if (oom_nodes_left == nullptr) {
+        _run_snapshot_callbacks();
+    } else if (oom_nodes_left->fetch_sub(1, std::memory_order_relaxed) <= 0) {
+        return;
+    }
     size_t index = nodes->size();
     nodes->push_back(TRuntimeProfileNode());
     TRuntimeProfileNode& node = (*nodes)[index];
@@ -756,7 +761,7 @@ void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t 
         conter_tree.to_thrift(node.counters, node.child_counters_map);
     }
 
-    {
+    if (oom_nodes_left == nullptr) {
         std::lock_guard<std::mutex> l(_info_strings_lock);
         node.info_strings = _info_strings;
         node.info_strings_display_order = _info_strings_display_order;
@@ -769,14 +774,20 @@ void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t 
         std::lock_guard<std::mutex> l(_children_lock);
         children = _children;
     }
-    node.num_children = cast_set<int32_t>(children.size());
-    nodes->reserve(nodes->size() + children.size());
-
-    for (int i = 0; i < children.size(); ++i) {
+    node.num_children = 0;
+    if (oom_nodes_left == nullptr) {
+        nodes->reserve(nodes->size() + children.size());
+    }
+    for (const auto& [child, indent] : children) {
         size_t child_idx = nodes->size();
-        children[i].first->to_thrift(nodes, profile_level);
-        // fix up indentation flag
-        (*nodes)[child_idx].indent = children[i].second;
+        child->to_thrift(nodes, profile_level, oom_nodes_left);
+        // Count only serialized children. Otherwise a truncated subtree could
+        // consume the next sibling when the FE reads the flat Thrift tree.
+        if (child_idx == nodes->size()) {
+            break;
+        }
+        ++(*nodes)[index].num_children;
+        (*nodes)[child_idx].indent = indent;
     }
 }
 

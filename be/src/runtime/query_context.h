@@ -414,6 +414,9 @@ private:
     std::unordered_map<int, std::shared_ptr<AIExecutionStatistics>> _ai_statistics;
     std::map<int32_t, TBlobReadResource> _blob_read_resources;
 
+    // About 100 operators with their common and custom counters across three tasks.
+    std::atomic<int> _oom_profile_nodes_left {1024};
+
     void _report_query_profile();
 
     std::unordered_map<int, std::vector<std::shared_ptr<TRuntimeProfileTree>>>
@@ -441,6 +444,11 @@ public:
             std::shared_ptr<TRuntimeProfileTree> load_channel_profile);
 
     TReportExecStatusParams get_realtime_exec_status();
+
+    bool should_report_profile() const;
+
+    // All closing fragments on this BE share one budget for an automatic snapshot.
+    std::atomic<int>& oom_profile_nodes_left() { return _oom_profile_nodes_left; }
 
     bool enable_profile() const {
         return _query_options.__isset.enable_profile && _query_options.enable_profile;
