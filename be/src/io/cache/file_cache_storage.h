@@ -71,6 +71,13 @@ public:
     virtual Status finalize(const FileCacheKey& key, const size_t size) = 0;
     // read the block
     virtual Status read(const FileCacheKey& key, size_t value_offset, Slice result) = 0;
+    // Return the actual number of bytes copied, including a short read.
+    // Set all_paths_missing only when every possible local filename is known to be missing.
+    virtual size_t try_read_cached(const FileCacheKey& key, size_t value_offset, Slice result,
+                                   bool& all_paths_missing) {
+        all_paths_missing = false;
+        return 0;
+    }
     // read the block and append bytes into iobuf
     virtual Status read_to_iobuf(const FileCacheKey& key, size_t value_offset, size_t bytes_req,
                                  butil::IOBuf* out, size_t* bytes_read) = 0;

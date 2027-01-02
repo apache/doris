@@ -234,6 +234,21 @@ Status FileBlock::read(Slice buffer, size_t read_offset) {
     return _mgr->_storage->read(_key, read_offset, buffer);
 }
 
+size_t FileBlock::try_read_cached(Slice buffer, size_t read_offset) {
+    if (_nowait_paths_missing.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    bool all_paths_missing = false;
+    const size_t copied =
+            _mgr->_storage->try_read_cached(_key, read_offset, buffer, all_paths_missing);
+    if (all_paths_missing) {
+        // A concurrent attempt may already be in flight. The hint only avoids later attempts;
+        // cache bytes and ownership remain governed by the ordinary paths.
+        _nowait_paths_missing.store(true, std::memory_order_relaxed);
+    }
+    return copied;
+}
+
 Status FileBlock::read_to_iobuf(butil::IOBuf* out, size_t read_offset, size_t bytes_req,
                                 size_t* bytes_read) {
     return _mgr->_storage->read_to_iobuf(_key, read_offset, bytes_req, out, bytes_read);

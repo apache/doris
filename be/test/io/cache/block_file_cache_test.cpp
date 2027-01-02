@@ -21,6 +21,7 @@
 #include <butil/iobuf.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <future>
 #include <mutex>
@@ -2533,6 +2534,38 @@ TEST_F(BlockFileCacheTest, fd_cache_remove) {
     }
 }
 
+TEST_F(BlockFileCacheTest, fd_cache_speculative_admission_after_resize) {
+    auto* fds = FDCache::instance();
+    const auto hash = BlockFileCache::hash("speculative_resize");
+    FileReaderSPtr reader;
+    ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &reader).ok());
+    ASSERT_EQ(fds->file_reader_cache_size(), 0);
+
+    test::set_config(config::file_cache_max_file_reader_cache_size, 2);
+    fds->insert_file_reader({hash, 0}, reader);
+    fds->insert_file_reader({hash, 1}, reader);
+    ASSERT_EQ(fds->get_file_reader({hash, 0}), reader);
+    ASSERT_EQ(fds->file_reader_cache_size(), 2);
+    test::set_config(config::file_cache_max_file_reader_cache_size, 1);
+
+    // A speculative open that raced a shrink may neither admit nor evict.
+    fds->insert_file_reader({hash, 2}, reader, /*evict_if_full=*/false);
+    EXPECT_EQ(fds->file_reader_cache_size(), 2);
+    EXPECT_FALSE(fds->contains_file_reader({hash, 2}));
+    // The existing ordinary admission still shrinks the list to the effective limit.
+    fds->insert_file_reader({hash, 2}, reader);
+    EXPECT_EQ(fds->file_reader_cache_size(), 1);
+    ASSERT_EQ(fds->get_file_reader({hash, 2}), reader);
+
+    test::set_config(config::file_cache_max_file_reader_cache_size, 0);
+    EXPECT_TRUE(fds->contains_file_reader({hash, 2}));
+    EXPECT_EQ(fds->get_file_reader({hash, 2}), nullptr);
+    fds->insert_file_reader({hash, 3}, reader, /*evict_if_full=*/false);
+    EXPECT_FALSE(fds->contains_file_reader({hash, 3}));
+    fds->remove_file_reader({hash, 2});
+    EXPECT_EQ(fds->file_reader_cache_size(), 0);
+}
+
 DORIS_TEST_CONFIG(BlockFileCacheTest, fd_cache_evict) {
     config::enable_file_cache_query_limit = true;
 }
@@ -2632,6 +2665,29 @@ TEST(FDCacheTest, evicts_down_to_a_lowered_capacity) {
 
     fd_cache.insert_file_reader(std::make_pair(key, 5), nullptr);
     EXPECT_EQ(fd_cache.file_reader_cache_size(), 2);
+}
+
+DORIS_TEST_CONFIG(FDCacheTest, disabled_admission_does_not_wait_for_cache_lock) {
+    config::file_cache_max_file_reader_cache_size = 0;
+}
+
+TEST(FDCacheTest, disabled_admission_does_not_wait_for_cache_lock) {
+    io::FDCache fd_cache;
+    const auto key = io::BlockFileCache::hash("fd_cache_disabled_admission");
+    std::unique_lock lock(fd_cache._mtx);
+    std::promise<void> started;
+    auto started_future = started.get_future();
+    auto admission = std::async(std::launch::async, [&] {
+        started.set_value();
+        fd_cache.insert_file_reader({key, 0}, nullptr);
+    });
+    started_future.wait();
+    // A disabled cache must not wait for an in-flight admission/eviction.
+    const auto result = admission.wait_for(std::chrono::seconds(5));
+    lock.unlock();
+    admission.get();
+    EXPECT_EQ(std::future_status::ready, result);
+    EXPECT_EQ(0, fd_cache.file_reader_cache_size());
 }
 
 // The FD cache evicts while it holds at least `capacity` readers, comparing with the capacity cast
