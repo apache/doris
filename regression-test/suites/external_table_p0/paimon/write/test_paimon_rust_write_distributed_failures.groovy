@@ -97,6 +97,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
     }
     def originalProfile = sql "SELECT @@enable_profile"
     def originalRust = sql "SELECT @@enable_paimon_rust_writer"
+    def savedReader = sql("SELECT @@enable_paimon_rust_reader")[0][0]
     def originalScanner = sql "SELECT @@force_jni_scanner"
     def originalParallelism = sql "SELECT @@parallel_pipeline_task_num"
     String blockPoint = "FfiPaimonWriteBackend.prepare.block"
@@ -321,6 +322,347 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
                 assertEquals([[0L]], sql("SELECT count(*) FROM ${name} WHERE id >= 4096"))
             }
         }
+
+        def verifyCommit = { String backend ->
+            def id = sql("SELECT last_query_id()")[0][0].toString()
+            new ProfileAction(context).getProfile(id, ["PaimonWriteBackend: ${backend}".toString(),
+                    "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
+        }
+        // Gauges are registered lazily. Once observed, a missing gauge cannot prove release.
+        def observed = [] as Set
+        def usage = { backend ->
+            String metrics = Http.GET("http://${hosts[backend]}:${ports[backend]}/metrics", false, false).toString()
+            def active = metrics =~ /(?m)^doris_be_paimon_rust_active_writers\s+([0-9.]+)/
+            def credit = metrics =~ /(?m)^doris_be_paimon_rust_fixed_memory_bytes\s+([0-9.]+)/
+            if (!active.find()) {
+                assertFalse(observed.contains(backend), "Lost Rust writer gauge on BE ${backend}")
+                return [0d, 0d]
+            }
+            observed.add(backend)
+            assertTrue(credit.find(), "Missing Rust writer credit on BE ${backend}")
+            [active.group(1).toDouble(), credit.group(1).toDouble()]
+        }
+        def idle = { backends.every { backend -> usage(backend).every { it == 0 } } }
+        def formats = [parquet: "'file.compression'='snappy'", orc: "'orc.compress'='NONE'",
+                       avro: "'avro.codec'='deflate'", row: "'file.compression'='zstd'"]
+        def db = "paimon.test_paimon_rust_distributed_db"
+        // Spark's raw ROW projection also returns zero values on Spark-only PK files.
+        // Use the snapshot audit view to exercise the independent key/value decoder.
+        def sparkRef = { name, rowPk -> rowPk ? "${db}.`${name}\$audit_log`" : "${db}.${name}" }
+        def verifyVisible = { String query, List expected ->
+            assertEquals(expected, sql(query), query)
+            sql "SET force_jni_scanner=false"
+            sql "SET enable_paimon_rust_reader=true"
+            try {
+                assertEquals(expected, sql(query), query)
+                String id = sql("SELECT last_query_id()")[0][0].toString()
+                new ProfileAction(context).getProfile(id, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+            } finally {
+                sql "SET force_jni_scanner=true"
+            }
+        }
+        def atCommit = { String phase, Closure action ->
+            String point = "PaimonTransaction.commit.${phase}"
+            try {
+                GetDebugPoint().enableDebugPointForAllFEs(point, [timeout:120])
+                action()
+            } finally {
+                GetDebugPoint().disableDebugPointForAllFEs(point)
+            }
+        }
+        // An overwrite must preserve the old snapshot on abort. A retry must append
+        // only once, even on a table where merging identical keys could hide duplicates.
+        formats.each { fmt, option ->
+            [false, true].each { pk ->
+                String table = "fault_${fmt}_${pk ? 'pk' : 'append'}"
+                String mode = pk ? "'primary-key'='id', 'bucket'='1', 'changelog-producer'='input'" : "'bucket'='-1'"
+                spark_paimon_multi """
+                    DROP TABLE IF EXISTS ${db}.${table};
+                    CREATE TABLE ${db}.${table} (id INT, payload STRING) USING paimon TBLPROPERTIES (
+                        ${mode}, 'file.format'='${fmt}', ${option}, 'metadata.stats-mode'='none',
+                        'orc.create.index'='false', 'write-only'='true');
+                """
+                sql "REFRESH DATABASE test_paimon_rust_distributed_catalog.test_paimon_rust_distributed_db"
+                sql "INSERT INTO ${table} SELECT 0,'seed'"
+                verifyCommit("Rust FFI")
+                def ids = { sql("SELECT snapshot_id FROM ${table}\$snapshots ORDER BY snapshot_id").flatten() }
+                def original = ids()
+                def files = keys(table, "bucket-0")
+                assertTrue(files.any { it.endsWith(".${fmt}") }, table)
+                String rows = "SELECT id,payload FROM ${table}"
+                String overwrite = "INSERT OVERWRITE TABLE ${table} SELECT 1,'one' UNION ALL SELECT 2,'two'"
+                def unchanged = {
+                    awaitCondition("${table} closes writers and removes aborted files") {
+                        idle() && files == keys(table, "bucket-0")
+                    }
+                    assertEquals(original, ids(), table)
+                    verifyVisible(rows, [[0,"seed"]])
+                }
+                // Only mutate the tiny seed object of this freshly created MinIO table.
+                // A damaged split must fail the query, never masquerade as an empty scan.
+                def data = files.findAll { it.contains("/data-") }
+                assertEquals(1, data.size(), table)
+                String objectKey = data.first()
+                byte[] bytes = client.getObject("warehouse", objectKey).objectContent.withCloseable { it.bytes }
+                def put = { byte[] content ->
+                    def meta = new com.amazonaws.services.s3.model.ObjectMetadata()
+                    meta.setContentLength(content.length)
+                    client.putObject("warehouse", objectKey, new ByteArrayInputStream(content), meta)
+                }
+                ["missing","truncated"].each { fault ->
+                    sql "SET force_jni_scanner=false"
+                    sql "SET enable_paimon_rust_reader=true"
+                    try {
+                        if (fault == "missing") {
+                            client.deleteObject("warehouse", objectKey)
+                        } else {
+                            put(Arrays.copyOf(bytes, 2))
+                        }
+                        test {
+                            sql rows
+                            // FE validates positional PK ROW files before it can select a reader.
+                            exception((pk && fmt == "row") ? "Cannot verify primary-key Paimon Row layout" : "paimon-rust")
+                        }
+                    } finally {
+                        put(bytes)
+                        sql "SET force_jni_scanner=true"
+                    }
+                    unchanged()
+                }
+
+                setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1]) {
+                    test {
+                        sql overwrite
+                        exception "exceeds writer budget 1"
+                    }
+                }
+                unchanged()
+                try {
+                    backends.each { bePoint(it, failPoint, true) }
+                    test {
+                        sql overwrite
+                        exception "Injected Paimon Rust prepare failure"
+                    }
+                } finally {
+                    backends.each { bePoint(it, failPoint, false) }
+                }
+                unchanged()
+                atCommit("before") {
+                    test {
+                        sql overwrite
+                        exception "Injected Paimon failure before commit"
+                    }
+                }
+                unchanged()
+                def retries = transactionEvents().commit_retry
+                atCommit("after") {
+                    sql "INSERT INTO ${table} SELECT 1,'one' UNION ALL SELECT 2,'two'"
+                    verifyCommit("Rust FFI")
+                }
+                assertEquals(retries + 1, transactionEvents().commit_retry)
+                def published = ids()
+                assertEquals(original.size() + 1, published.size(), table)
+                verifyVisible("${rows} ORDER BY id", [[0,"seed"],[1,"one"],[2,"two"]])
+                if (pk) {
+                    assertEquals([["+I",1],["+I",2]], sql("""SELECT rowkind,id FROM ${table}\$audit_log
+                        @incr('startSnapshotId'=${original.last()},'endSnapshotId'=${published.last()},
+                            'incrementalBetweenScanMode'='changelog') ORDER BY id"""))
+                }
+                // Prove that restoring the budget and removing all fault points allows
+                // the exact failed overwrite to run on the original JDBC connection.
+                sql overwrite
+                verifyCommit("Rust FFI")
+                assertEquals(published.size() + 1, ids().size(), table)
+                verifyVisible("${rows} ORDER BY id", [[1,"one"],[2,"two"]])
+                verifyVisible("${rows} FOR VERSION AS OF ${original.last()}", [[0,"seed"]])
+                assertEquals([[1,"one"],[2,"two"]], spark_paimon("SELECT id,payload FROM ${sparkRef(table, pk && fmt == "row")} ORDER BY id"))
+                awaitCondition("${table} releases retry credit", idle)
+
+                // An uncertain overwrite must retain the old files as well as the new
+                // candidates. Neither a rollback nor an automatic resubmit is safe here.
+                def stable = ids()
+                def committedFiles = keys(table, "bucket-0")
+                def unknown = transactionEvents().outcome_unknown
+                atCommit("unknown") {
+                    test {
+                        sql "INSERT OVERWRITE TABLE ${table} SELECT 3,'pending'"
+                        exception "Injected Paimon commit failure with unknown outcome"
+                    }
+                }
+                assertEquals(unknown + 1, transactionEvents().outcome_unknown)
+                def allFiles = keys(table, "bucket-0")
+                assertTrue(allFiles.containsAll(committedFiles), table)
+                assertTrue((allFiles - committedFiles).any { it.contains("/data-") }, table)
+                assertEquals(stable, ids(), table)
+                verifyVisible("${rows} ORDER BY id", [[1,"one"],[2,"two"]])
+                awaitCondition("${table} releases unresolved writers", idle)
+            }
+        }
+
+        // Pin one writer per source BE. The competing statement must be rejected
+        // without consuming the first statement's credit or publishing either write.
+        def savedFiles = keys("t_be_failure", "bucket-0")
+        def savedSnapshots = keys("t_be_failure", "snapshot")
+        def sessionId = sql("SELECT connection_id()")[0][0]
+        awaitCondition("previous writers closed", idle)
+        setBeConfigTemporary([paimon_rust_writer_max_concurrency: 1]) {
+            String append = insertSql("t_be_failure")
+            [append, append.replace("INSERT INTO", "INSERT OVERWRITE TABLE")].each { statement ->
+                try {
+                    writers.each { bePoint(it, blockPoint, true) }
+                    def cancel = extraThread("paimon-cancel-writer") {
+                        sql "SET enable_paimon_rust_writer=true"
+                        sql "SET parallel_pipeline_task_num=1"
+                        try {
+                            awaitCondition("all source BEs hold Rust credit") {
+                                writers.every { backend -> usage(backend).every { it > 0 } }
+                            }
+                            test {
+                                sql append
+                                exception "Paimon Rust writer concurrency limit 1 reached"
+                            }
+                            assertTrue(writers.every { backend -> usage(backend)[0] == 1 })
+                        } finally {
+                            sql "KILL QUERY ${sessionId}"
+                        }
+                    }
+                    try {
+                        test {
+                            sql statement
+                            exception "cancel"
+                        }
+                    } finally {
+                        cancel.get(90, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                } finally {
+                    writers.each { bePoint(it, blockPoint, false) }
+                }
+                awaitCondition("cancelled writers release slots and credit", idle)
+                awaitCondition("cancelled write leaves only the baseline files") {
+                    keys("t_be_failure", "bucket-0") == savedFiles
+                }
+                assertEquals(savedSnapshots, keys("t_be_failure", "snapshot"))
+                assertEquals(sessionId, sql("SELECT connection_id()")[0][0])
+                verifyVisible("SELECT id,payload FROM t_be_failure", [[-1L,"baseline"]])
+            }
+            // Retry at the same limit. Raising it first could conceal a leaked slot.
+            sql append
+            verifyCommit("Rust FFI")
+            awaitCondition("retried writers release slots and credit", idle)
+        }
+        assertEquals(savedSnapshots.size() + 1, keys("t_be_failure", "snapshot").size())
+        verifyVisible("""SELECT count(*),count(distinct id),min(id),max(id) FROM t_be_failure""",
+                [[10001L,10001L,-1L,9999L]])
+
+        formats.each { fmt, option ->
+            String name = "race_${fmt}"
+            String table = "${db}.${name}"
+            spark_paimon_multi """
+                DROP TABLE IF EXISTS ${table};
+                CREATE TABLE ${table} (id INT, seq INT, payload STRING, region STRING)
+                USING paimon PARTITIONED BY (region)
+                TBLPROPERTIES ('primary-key'='id,region', 'bucket'='1', 'sequence.field'='seq',
+                    'metadata.stats-mode'='none', 'orc.create.index'='false', 'write-only'='true',
+                    'file.format'='${fmt}', ${option});
+            """
+            sql "REFRESH DATABASE test_paimon_rust_distributed_catalog.test_paimon_rust_distributed_db"
+            String projection = "SELECT id,seq,payload,region FROM"
+            def rows = { String version = "" -> "${projection} ${name} ${version} ORDER BY region,id" }
+            def snapshots = { sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id").flatten() }
+            def overlap = { List statements, Closure concurrent ->
+                awaitCondition("prior writers closed", idle)
+                def jobs = []
+                try {
+                    backends.each { bePoint(it, blockPoint, true) }
+                    statements.eachWithIndex { statement, i ->
+                        jobs << extraThread("paimon-overlap-${fmt}-${i}") {
+                            sql "SWITCH test_paimon_rust_distributed_catalog"
+                            sql "USE test_paimon_rust_distributed_db"
+                            sql "SET enable_profile=true"
+                            sql "SET enable_paimon_rust_writer=true"
+                            sql "SET parallel_pipeline_task_num=1"
+                            sql statement
+                            verifyCommit("Rust FFI")
+                        }
+                    }
+                    awaitCondition("${name} concurrent writers hold credit") {
+                        backends.sum { backend -> usage(backend)[0] } >= statements.size()
+                    }
+                    concurrent()
+                    assertTrue(jobs.every { !it.isDone() })
+                } finally {
+                    backends.each { bePoint(it, blockPoint, false) }
+                    try {
+                        jobs.each { it.get(120, java.util.concurrent.TimeUnit.SECONDS) }
+                    } finally {
+                        jobs.findAll { !it.isDone() }.each { it.cancel(true) }
+                    }
+                }
+                sql "REFRESH TABLE ${name}"
+                awaitCondition("${name} releases all writers", idle)
+            }
+            sql """INSERT INTO ${name} SELECT 0,10,'old','east' UNION ALL SELECT 0,10,'keep','west'"""
+            verifyCommit("Rust FFI")
+            def baseline = snapshots()
+            def original = [[0,10,"old","east"],[0,10,"keep","west"]]
+            def replaced = [[1,30,"winner","east"],[0,10,"keep","west"]]
+            def append = { seq, key -> """INSERT INTO ${name} SELECT 1,${seq},'update','east'
+                    UNION ALL SELECT ${key},${seq},'added','east'""" }
+            // Commit a higher sequence via JNI while the lower sequence is still in flight.
+            overlap([append(20,2)]) {
+                verifyVisible(rows(), original)
+                sql "SET enable_paimon_rust_writer=false"
+                try {
+                    sql "INSERT OVERWRITE TABLE ${name} PARTITION(region='east') SELECT 1,30,'winner'"
+                    verifyCommit("Java JNI")
+                } finally {
+                    sql "SET enable_paimon_rust_writer=true"
+                }
+                verifyVisible(rows(), replaced)
+            }
+            def versions = snapshots()
+            assertEquals(baseline.size() + 2, versions.size())
+            verifyVisible(rows("FOR VERSION AS OF ${baseline.last()}"), original)
+            verifyVisible(rows("FOR VERSION AS OF ${versions[-2]}"), replaced)
+            def committed = [[1,30,"winner","east"],[2,20,"added","east"],[0,10,"keep","west"]]
+            verifyVisible(rows(), committed)
+            String reference = sparkRef(name, fmt == "row")
+            def compareSpark = { expected ->
+                assertEquals(expected, spark_paimon("${projection} ${reference} ORDER BY region,id"))
+            }
+            compareSpark(committed)
+
+            // The side keys expose a lost commit even if the highest sequence survives.
+            overlap([append(40,3), append(50,4)]) {
+                verifyVisible(rows(), committed)
+                assertEquals(versions, snapshots())
+            }
+            assertEquals(versions.size() + 2, snapshots().size())
+            def merged = [[1,50,"update","east"],[2,20,"added","east"],[3,40,"added","east"],
+                          [4,50,"added","east"],[0,10,"keep","west"]]
+            verifyVisible(rows(), merged)
+            compareSpark(merged)
+
+            // A commit from another engine must survive the subsequent Rust commit.
+            overlap([append(55,5)]) {
+                spark_paimon "INSERT INTO ${table} VALUES (1,60,'external','east'),(6,60,'spark','west')"
+                sql "REFRESH TABLE ${name}"
+                verifyVisible("SELECT seq,payload FROM ${name} WHERE id=1", [[60,"external"]])
+            }
+            def external = [[1,60,"external","east"],[2,20,"added","east"],[3,40,"added","east"],
+                            [4,50,"added","east"],[5,55,"added","east"],[0,10,"keep","west"],[6,60,"spark","west"]]
+            verifyVisible(rows(), external)
+            compareSpark(external)
+
+            overlap(["INSERT OVERWRITE TABLE ${name} PARTITION(region='east') SELECT 7,70,'left'",
+                     "INSERT OVERWRITE TABLE ${name} PARTITION(region='west') SELECT 8,80,'right'"]) {
+                verifyVisible(rows(), external)
+            }
+            def finalRows = [[7,70,"left","east"],[8,80,"right","west"]]
+            verifyVisible(rows(), finalRows)
+            compareSpark(finalRows)
+            verifyVisible(rows("FOR VERSION AS OF ${versions.last()}"), committed)
+        }
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
@@ -330,6 +672,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         bePoint(failing, failPoint, false)
         sql "SET enable_profile=${originalProfile[0][0]}"
         sql "SET enable_paimon_rust_writer=${originalRust[0][0]}"
+        sql "SET enable_paimon_rust_reader=${savedReader}"
         sql "SET force_jni_scanner=${originalScanner[0][0]}"
         sql "SET parallel_pipeline_task_num=${originalParallelism[0][0]}"
         bePoint(healthy, "FragmentMgr::coordinator_callback.report_delay", false)
