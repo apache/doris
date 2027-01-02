@@ -480,6 +480,17 @@ if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_
 fi
 
 # build thirdparty libraries if necessary. check last thirdparty lib installation
+paimon_rust_has_memory_pool_abi() {
+    local nm="${DORIS_BIN_UTILS%/}/nm"
+    if [[ ! -x "${nm}" ]]; then
+        nm=nm
+    fi
+    grep -Eq 'paimon_resource_context_create_with_pool[[:space:]]*\(' \
+        "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" &&
+        "${nm}" -g "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" 2>/dev/null |
+        awk '$2 == "T" && $3 ~ /^_?paimon_resource_context_create_with_pool$/ { found = 1 } END { exit !found }'
+}
+
 if [[ "${TARGET_SYSTEM}" == 'Darwin' ]]; then
     LAST_THIRDPARTY_LIB='libbrotlienc.a'
 else
@@ -514,6 +525,20 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
         bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}"
     else
         bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" --clean
+    fi
+fi
+
+if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]] && ! paimon_rust_has_memory_pool_abi; then
+    if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
+        echo "Installed Paimon Rust dependencies lack the memory-pool callback ABI." >&2
+        echo "Refresh the compilation image or set DORIS_THIRDPARTY to a complete third-party source tree." >&2
+        exit 1
+    fi
+    echo "Rebuilding Paimon Rust dependencies for the memory-pool callback ABI ..."
+    bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" paimon_rust
+    if ! paimon_rust_has_memory_pool_abi; then
+        echo "The Paimon Rust rebuild did not produce the memory-pool callback ABI. Use a third-party source tree matching this checkout." >&2
+        exit 1
     fi
 fi
 

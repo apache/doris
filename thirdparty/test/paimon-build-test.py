@@ -21,15 +21,33 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+MEMORY_POOL_ABI_HEADER = "void paimon_resource_context_create_with_pool(void);\n"
 
 
 class PaimonBuildTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixtures = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(fixtures.cleanup)
+        path = Path(fixtures.name)
+        cls.archives = {}
+        for version, source in (("current", MEMORY_POOL_ABI_HEADER.replace(";", " {}")),
+                                ("old", "void paimon_resource_context_create(void) {}\n")):
+            source_path = path / (version + ".c")
+            object_path = path / (version + ".o")
+            archive_path = path / (version + ".a")
+            source_path.write_text(source)
+            subprocess.run(["cc", "-c", source_path, "-o", object_path], check=True)
+            subprocess.run(["ar", "rcs", archive_path, object_path], check=True)
+            cls.archives[version] = archive_path
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -50,11 +68,12 @@ class PaimonBuildTest(unittest.TestCase):
         return path
 
     def run_bash(self, script):
-        return subprocess.run(["bash", "-ec", script], env=self.env,
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=self.env,
                               cwd=self.work, text=True, capture_output=True)
 
     def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
-                      build_be=1, compile_bench=0, expect_reuse=False):
+                      build_be=1, compile_bench=0, expect_reuse=False, stale=(),
+                      expect_paimon_rebuild=False, publish_abi=True):
         # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
         (self.work / "build.log").unlink(missing_ok=True)
         if missing is not None:
@@ -68,24 +87,44 @@ class PaimonBuildTest(unittest.TestCase):
         files = ["lib/" + sentinel, "lib64/liblance_c.a", "lib64/libpaimon_c.a",
                  "lib/libavrocpp_s.a", "include/avro/Generic.hh",
                  "include/paimon_rust/paimon.h"]
+        paimon_header = "include/paimon_rust/paimon.h"
+        paimon_archive = "lib64/libpaimon_c.a"
         for name in files:
             if name != missing:
-                self.write("installed/" + name, "" if name == empty else "complete")
+                if name == paimon_archive and name != empty:
+                    destination = self.write("installed/" + name)
+                    shutil.copyfile(self.archives["old" if name in stale else "current"], destination)
+                else:
+                    text = MEMORY_POOL_ABI_HEADER if name == paimon_header and name not in stale else "complete"
+                    self.write("installed/" + name, "" if name == empty else text)
         # Execute the real installation gate, replacing only the expensive build.
         if not installed_only:
-            self.executable("build-thirdparty.sh", 'printf "%s\\n" "$*" > "$BUILD_LOG"\n')
+            current_header = self.write("current.h", MEMORY_POOL_ABI_HEADER)
+            self.executable("build-thirdparty.sh", r'''printf '%s\n' "$*" > "$BUILD_LOG"
+if [[ "$PUBLISH_ABI" == 1 ]]; then
+    mkdir -p installed/include/paimon_rust installed/lib64
+    cp "$CURRENT_HEADER" installed/include/paimon_rust/paimon.h
+    cp "$CURRENT_ARCHIVE" installed/lib64/libpaimon_c.a
+fi
+''')
+            self.env.update(CURRENT_HEADER=str(current_header), CURRENT_ARCHIVE=str(self.archives["current"]),
+                            PUBLISH_ABI=str(int(publish_abi)))
         self.env.update(DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
                         CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
                         BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench))
         result = self.run_bash(gate)
         rebuild = (missing is not None or expect_rebuild) and not expect_reuse
-        if installed_only and rebuild:
+        if installed_only and (rebuild or expect_paimon_rebuild):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Refresh the compilation image", result.stderr)
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
             return
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.work / "build.log").exists(), rebuild)
+        if publish_abi:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("rebuild did not produce the memory-pool callback ABI", result.stderr)
+        self.assertEqual((self.work / "build.log").exists(), rebuild or expect_paimon_rebuild)
         if rebuild:
             args = (self.work / "build.log").read_text().strip()
             self.assertEqual(args, "-j 2" + (" --clean" if clean else ""))
@@ -93,6 +132,8 @@ class PaimonBuildTest(unittest.TestCase):
             self.assertFalse((self.work / "installed/lib64/liblance_c.a").exists())
         else:
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
+            if expect_paimon_rebuild:
+                self.assertEqual((self.work / "build.log").read_text().strip(), "-j 2 paimon_rust")
 
     def test_old_linux_install_rebuilds(self):
         self.check_install("Linux", "lib64/libpaimon_c.a")
@@ -111,6 +152,28 @@ class PaimonBuildTest(unittest.TestCase):
 
     def test_complete_install_is_reused(self):
         self.check_install("Linux", None)
+
+    def test_stale_paimon_abi_rebuilds_only_paimon(self):
+        for stale in (("include/paimon_rust/paimon.h", "lib64/libpaimon_c.a"),
+                      ("include/paimon_rust/paimon.h",), ("lib64/libpaimon_c.a",)):
+            with self.subTest(stale=stale):
+                self.check_install("Linux", None, stale=stale, expect_paimon_rebuild=True)
+
+    def test_installed_only_stale_paimon_abi_preserves_dependencies(self):
+        self.check_install("Linux", None, stale=("lib64/libpaimon_c.a",),
+                           installed_only=True, expect_paimon_rebuild=True)
+
+    def test_stale_abi_after_rebuild_is_rejected(self):
+        self.check_install("Linux", None, stale=("lib64/libpaimon_c.a",),
+                           expect_paimon_rebuild=True, publish_abi=False)
+
+    def test_fe_only_reuses_install_with_stale_paimon_abi(self):
+        self.check_install("Linux", None, stale=("lib64/libpaimon_c.a",),
+                           build_be=0, installed_only=True)
+
+    def test_compile_bench_requires_paimon_memory_pool_abi(self):
+        self.check_install("Linux", None, stale=("lib64/libpaimon_c.a",),
+                           build_be=0, compile_bench=1, expect_paimon_rebuild=True)
 
     def test_missing_avro_artifacts_rebuilds(self):
         for system in ("Linux", "Darwin"):
@@ -258,13 +321,14 @@ class PaimonBuildTest(unittest.TestCase):
     def test_atomic_paimon_archive_publication(self):
         self.check_archive_publication("libpaimon_c.a")
 
-    def check_header(self, offline, inherited_offline="", cargo_override=True):
+    def check_header(self, offline, inherited_offline="", cargo_override=True, repeat=False):
         script = (ROOT / "thirdparty/build-thirdparty.sh").read_text()
         function = re.search(r"^build_paimon_rust\(\) \{\n.*?^\}", script, re.M | re.S)[0]
         cargo = self.executable("custom/cargo", r'''case "$1" in
     --version) echo 'cargo 1.95.0' ;;
     build)
         test "$OPENSSL_DIR" = "$TP_INSTALL_DIR"
+        grep -q '^pub unsafe extern "C" fn paimon_resource_context_create_with_pool(' bindings/c/src/resource.rs
         mkdir -p "$CARGO_TARGET_DIR/release"
         printf 'archive' > "$CARGO_TARGET_DIR/release/libpaimon_c.a"
         ;;
@@ -279,7 +343,22 @@ while [[ "$1" != --output ]]; do shift; done
 printf '/* Generated test header */\n' > "$2"
 ''')
         self.write("src/paimon/Cargo.toml")
+        self.write("src/paimon/bindings/c/src/resource.rs", "\n" * 15 + """// under the License.
+
+use std::ffi::c_void;
+
+use paimon::resource::ResourceContext;
+
+use crate::error::{check_non_null, paimon_error};
+use crate::result::paimon_result_resource_context;
+use crate::types::{paimon_resource_context, paimon_resource_metrics};
+
+/// Create a shared reader and writer reservation budget in bytes.
+/// Zero rejects nonempty reservations.
+#[no_mangle]
+""" + "\n" * 58 + "        }\n    }\n}\n")
         self.env.update(PATH=str(self.work / "bin") + os.pathsep + os.environ["PATH"],
+                        TP_DIR=str(ROOT / "thirdparty"),
                         TP_SOURCE_DIR=str(self.work / "src"), PAIMON_RUST_SOURCE="paimon",
                         TP_INSTALL_DIR=str(self.work / "installed"), BUILD_DIR="build",
                         PARALLEL="1", KERNEL="Linux", STRIP_TP_LIB="OFF",
@@ -293,9 +372,11 @@ printf '/* Generated test header */\n' > "$2"
             self.env["CARGO"] = str(cargo)
         if inherited_offline:
             self.env["CARGO_NET_OFFLINE"] = inherited_offline
-        result = self.run_bash("check_if_source_exist() { :; }\n" + self.archive_installer()
-                               + "\n" + function + "\nbuild_paimon_rust")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        build = ("check_if_source_exist() { :; }\n" + self.archive_installer()
+                 + "\n" + function + "\nbuild_paimon_rust")
+        for _ in range(2 if repeat else 1):
+            result = self.run_bash(build)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = "true" if offline.upper() == "ON" else inherited_offline or "unset"
         self.assertEqual((self.work / "metadata.log").read_text(), expected)
         self.assertTrue((self.work / "installed/include/paimon_rust/paimon.h").exists())
@@ -303,6 +384,9 @@ printf '/* Generated test header */\n' > "$2"
 
     def test_header_uses_selected_cargo(self):
         self.check_header("OFF")
+
+    def test_rebuilding_patched_paimon_source_succeeds(self):
+        self.check_header("OFF", repeat=True)
 
     def test_header_metadata_is_offline(self):
         self.check_header("on", cargo_override=False)

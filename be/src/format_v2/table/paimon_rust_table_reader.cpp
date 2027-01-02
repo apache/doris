@@ -54,6 +54,7 @@
 #include "exprs/vslot_ref.h"
 #include "format/table/paimon/paimon_table_descriptor.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/table/paimon_rust_mem_pool.h"
 #include "format_v2/table/paimon_rust_predicate_converter.h"
 #include "runtime/descriptors.h"
 #include "runtime/file_scan_profile.h"
@@ -85,6 +86,7 @@ namespace rust_handles {
     using type##_ptr = std::unique_ptr<paimon_##type, type##_deleter>
 
 PAIMON_OWNED(table, paimon_table_free);
+PAIMON_OWNED(resource_context, paimon_resource_context_free);
 PAIMON_OWNED(read_builder, paimon_read_builder_free);
 PAIMON_OWNED(plan, paimon_plan_free);
 PAIMON_OWNED(table_read, paimon_table_read_free);
@@ -148,6 +150,15 @@ std::string consume_error(paimon_error* err) {
         msg.assign(reinterpret_cast<const char*>(owned->message.data), owned->message.len);
     }
     return "code=" + std::to_string(owned->code) + ", msg=" + msg;
+}
+
+Status consume_read_error(paimon_error* error, const char* operation) {
+    const auto code = error->code;
+    auto message = consume_error(error);
+    if (code == 6) {
+        return Status::MemoryLimitExceeded("paimon-rust {} failed: {}", operation, message);
+    }
+    return Status::InternalError("paimon-rust {} failed: {}", operation, message);
 }
 
 // Render storage option KEYS for diagnostics. Values are never rendered:
@@ -444,6 +455,7 @@ Status read_vector_bucket(paimon_vector_search_builder* builder, const std::stri
 struct PaimonRustTableReader::PaimonHandles {
     std::string read_type_json;
     rust_handles::table_ptr table;
+    rust_handles::resource_context_ptr resources;
     rust_handles::read_builder_ptr read_builder;
     rust_handles::plan_ptr plan;
     rust_handles::table_read_ptr table_read;
@@ -564,8 +576,7 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
                 next = paimon_record_batch_reader_next(_handles->reader.get());
             }
             if (next.error != nullptr) {
-                return Status::InternalError("paimon-rust read batch failed: {}",
-                                             consume_error(next.error));
+                return consume_read_error(next.error, "read batch");
             }
             // End of stream: both pointers are null.
             if (next.batch.array == nullptr && next.batch.schema == nullptr) {
@@ -841,6 +852,20 @@ Status PaimonRustTableReader::_open_split_reader() {
     }
     _handles->read_builder.reset(rb_res.read_builder);
 
+    if (!_handles->resources) {
+        if (_runtime_state->is_cancelled()) {
+            return _runtime_state->cancel_reason();
+        }
+        paimon_resource_context* resources = nullptr;
+        RETURN_IF_ERROR(PaimonRustMemPool::create_resource_context(
+                _runtime_state->query_mem_tracker(), &resources));
+        _handles->resources.reset(resources);
+    }
+    if (auto* error = paimon_read_builder_with_resources(_handles->read_builder.get(),
+                                                         _handles->resources.get())) {
+        return consume_read_error(error, "attach memory pool");
+    }
+
     // Fold column casing on the Rust side so FE-normalized lowercase names
     // resolve against tables with mixed-case column definitions.
     if (paimon_error* case_err =
@@ -913,8 +938,7 @@ Status PaimonRustTableReader::_open_arrow_reader(size_t num_splits) {
     // 6. Open the arrow stream over the plan.
     paimon_result_new_read read_res = paimon_read_builder_new_read(_handles->read_builder.get());
     if (read_res.error != nullptr) {
-        return Status::InternalError("paimon-rust new read failed: {}",
-                                     consume_error(read_res.error));
+        return consume_read_error(read_res.error, "new read");
     }
     _handles->table_read.reset(read_res.read);
 
@@ -923,8 +947,7 @@ Status PaimonRustTableReader::_open_arrow_reader(size_t num_splits) {
     paimon_result_record_batch_reader rdr_res = read_arrow(
             _handles->table_read.get(), _handles->plan.get(), /*offset=*/0, /*length=*/num_splits);
     if (rdr_res.error != nullptr) {
-        return Status::InternalError("paimon-rust open arrow reader failed: {}",
-                                     consume_error(rdr_res.error));
+        return consume_read_error(rdr_res.error, "open arrow reader");
     }
     _handles->reader.reset(rdr_res.reader);
     return Status::OK();
