@@ -31,6 +31,7 @@ import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
 import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
+import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -356,6 +357,87 @@ public class AlterMTMVTest extends TestWithFeService {
                         + " REFRESH INCREMENTAL ON MANUAL"));
         Assertions.assertTrue(ex.getMessage().contains("Cannot ALTER refresh method to INCREMENTAL"),
                 "unexpected message: " + ex.getMessage());
+    }
+
+    @Test
+    public void testAlterIncrementalToggleFallbackAndTrigger() throws Exception {
+        createDatabaseAndUse("alter_test_incr_fallback");
+        createTableWithChangelog("CREATE TABLE alter_test_incr_fallback.alt_base (k1 int, v1 int)\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
+        createMvByNereids("CREATE MATERIALIZED VIEW alt_incr_fallback_mv\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, v1 FROM alt_base");
+
+        MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog()
+                .getDb("alter_test_incr_fallback").get()
+                .getTableOrMetaException("alt_incr_fallback_mv");
+        Assertions.assertEquals(RefreshMethod.INCREMENTAL, mtmv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(mtmv.getRefreshInfo().allowFallback());
+        Assertions.assertEquals(RefreshTrigger.MANUAL,
+                mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger());
+
+        // Enable FALLBACK on an existing INCREMENTAL MV without changing trigger.
+        alterMv("ALTER MATERIALIZED VIEW alt_incr_fallback_mv REFRESH INCREMENTAL FALLBACK");
+        Assertions.assertEquals(RefreshMethod.INCREMENTAL, mtmv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertTrue(mtmv.getRefreshInfo().allowFallback());
+        Assertions.assertEquals(RefreshTrigger.MANUAL,
+                mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger());
+
+        // Trigger-only ALTER preserves FALLBACK.
+        alterMv("ALTER MATERIALIZED VIEW alt_incr_fallback_mv REFRESH ON COMMIT");
+        Assertions.assertEquals(RefreshMethod.INCREMENTAL, mtmv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertTrue(mtmv.getRefreshInfo().allowFallback());
+        Assertions.assertEquals(RefreshTrigger.COMMIT,
+                mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger());
+
+        // Disable FALLBACK while also changing trigger with explicit REFRESH INCREMENTAL.
+        alterMv("ALTER MATERIALIZED VIEW alt_incr_fallback_mv REFRESH INCREMENTAL ON MANUAL");
+        Assertions.assertEquals(RefreshMethod.INCREMENTAL, mtmv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(mtmv.getRefreshInfo().allowFallback());
+        Assertions.assertEquals(RefreshTrigger.MANUAL,
+                mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger());
+
+        // Enable FALLBACK and change trigger together.
+        alterMv("ALTER MATERIALIZED VIEW alt_incr_fallback_mv REFRESH INCREMENTAL FALLBACK ON COMMIT");
+        Assertions.assertEquals(RefreshMethod.INCREMENTAL, mtmv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertTrue(mtmv.getRefreshInfo().allowFallback());
+        Assertions.assertEquals(RefreshTrigger.COMMIT,
+                mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger());
+    }
+
+    @Test
+    public void testAlterAutoIvmToIncrementalRejected() throws Exception {
+        createDatabaseAndUse("alter_test_auto_ivm");
+        createTableWithChangelog("CREATE TABLE alter_test_auto_ivm.alt_base (k1 int, v1 int)\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
+        createMvByNereids("CREATE MATERIALIZED VIEW alt_auto_ivm_mv\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, v1 FROM alt_base");
+
+        MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog()
+                .getDb("alter_test_auto_ivm").get()
+                .getTableOrMetaException("alt_auto_ivm_mv");
+        Assertions.assertTrue(mtmv.isIvm());
+        Assertions.assertEquals(RefreshMethod.AUTO, mtmv.getRefreshInfo().getRefreshMethod());
+
+        Exception ex = Assertions.assertThrows(Exception.class,
+                () -> alterMv("ALTER MATERIALIZED VIEW alt_auto_ivm_mv REFRESH INCREMENTAL ON MANUAL"));
+        Assertions.assertTrue(ex.getMessage().contains("Cannot ALTER refresh method to INCREMENTAL"),
+                "unexpected message: " + ex.getMessage());
+
+        // Same-method ALTER AUTO stays allowed on an AUTO IVM.
+        alterMv("ALTER MATERIALIZED VIEW alt_auto_ivm_mv REFRESH AUTO ON COMMIT");
+        Assertions.assertEquals(RefreshMethod.AUTO, mtmv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertEquals(RefreshTrigger.COMMIT,
+                mtmv.getRefreshInfo().getRefreshTriggerInfo().getRefreshTrigger());
     }
 
     @Test
