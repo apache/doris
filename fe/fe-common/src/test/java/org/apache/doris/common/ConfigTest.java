@@ -40,6 +40,24 @@ public class ConfigTest {
         config.init(tempFile.toAbsolutePath().toString());
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "doris_tde_key_role_arn, '', arn:aws:iam::123456789012:role/tde",
+            "doris_tde_key_external_id, '', sample-id",
+            "doris_tde_key_role_session_name, doris-tde, cluster-a",
+            "doris_tde_key_sts_endpoint, '', https://sts.example.org"
+    })
+    public void testTdeRoleConfig(String name, String defaultValue, String value) throws Exception {
+        String original = configInfoValue(name);
+        Assertions.assertEquals(defaultValue, original);
+        try {
+            ConfigBase.setMutableConfig(name, value);
+            Assertions.assertEquals(value, configInfoValue(name));
+        } finally {
+            ConfigBase.setMutableConfig(name, original);
+        }
+    }
+
     // A sensitive config (fe_meta_auth_token) must never be dumped in plaintext by any config
     // API: both Config.dump() and ConfigBase.getConfigInfo() return the mask instead of the value.
     @Test
