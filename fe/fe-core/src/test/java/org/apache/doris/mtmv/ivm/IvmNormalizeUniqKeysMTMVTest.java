@@ -1926,4 +1926,174 @@ class IvmNormalizeUniqKeysMTMVTest {
         Assertions.assertInstanceOf(Cast.class, carrierAlias.child());
         Assertions.assertEquals(storedCarrierType, carrierAlias.child().getDataType());
     }
+
+    @Test
+    void testAggregateSkipsChildRowIdForScanOneRowJoinAndUnion() {
+        // 1. Scan with hidden IVM/storage columns (__DORIS_IVM_ROW_ID_COL__ and __DORIS_SEQUENCE_COL__)
+        //    under Aggregate: masks hidden columns, emits no child row_id, and records only agg row_id.
+        OlapTable cascadingMv = newIvmMvOlapTable(8101L, "t_agg_cascading_mv", ImmutableList.of(
+                new Column(Column.IVM_ROW_ID_COL, Type.LARGEINT, true, AggregateType.NONE, false, null, ""),
+                new Column("id", Type.INT, true, AggregateType.NONE, false, "0", ""),
+                new Column("name", Type.STRING, false, AggregateType.NONE, true, "", ""),
+                new Column(Column.SEQUENCE_COL, Type.BIGINT, false, AggregateType.NONE, false, "0", "")));
+        LogicalOlapScan cascadingScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), cascadingMv,
+                ImmutableList.of("test"));
+        Slot cascadingId = cascadingScan.getOutput().get(1);
+        LogicalAggregate<Plan> scanAgg = new LogicalAggregate<>(
+                ImmutableList.of(cascadingId),
+                ImmutableList.of(cascadingId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), cascadingScan);
+        JobContext scanJob = newJobContextForRoot(scanAgg, true);
+        LogicalProject<?> scanAggTop = (LogicalProject<?>) new IvmNormalizeUniqKeysMTMV().normalize(scanAgg, scanJob);
+        LogicalAggregate<?> normalizedScanAgg = (LogicalAggregate<?>) scanAggTop.child();
+        Assertions.assertEquals(Column.IVM_ROW_ID_COL, scanAggTop.getOutput().get(0).getName());
+        Assertions.assertTrue(normalizedScanAgg.child().getOutput().stream()
+                .noneMatch(s -> Column.IVM_ROW_ID_COL.equals(s.getName())
+                        || Column.SEQUENCE_COL.equals(s.getName())),
+                "aggregate child scan must mask IVM and storage hidden columns and omit child row_id");
+        Assertions.assertEquals(1,
+                scanJob.getCascadesContext().getIvmRewriteResult().orElseThrow().getRowIdDeterminism().size());
+
+        // 2. Scan without hidden columns under Aggregate: returned directly without a wrapper Project.
+        OlapTable mowTable = newOlapTableWithBoundDb(8102L, "t_agg_mow", KeysType.UNIQUE_KEYS, "test");
+        mowTable.setEnableUniqueKeyMergeOnWrite(true);
+        LogicalOlapScan mowScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), mowTable,
+                ImmutableList.of("test"));
+        Slot mowId = mowScan.getOutput().get(0);
+        LogicalAggregate<Plan> mowAgg = new LogicalAggregate<>(
+                ImmutableList.of(mowId),
+                ImmutableList.of(mowId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), mowScan);
+        LogicalProject<?> mowAggTop = (LogicalProject<?>) new IvmNormalizeUniqKeysMTMV()
+                .normalize(mowAgg, newJobContextForRoot(mowAgg, true));
+        Assertions.assertSame(mowScan, ((LogicalAggregate<?>) mowAggTop.child()).child(),
+                "scan without hidden columns under aggregate should not wrap an extra Project");
+
+        // 3. OneRowRelation under Aggregate: no constant row_id prepended.
+        Alias oneAlias = new Alias(new IntegerLiteral(1), "k");
+        LogicalOneRowRelation oneRow = new LogicalOneRowRelation(
+                PlanConstructor.getNextRelationId(), ImmutableList.of(oneAlias));
+        LogicalAggregate<Plan> oneRowAgg = new LogicalAggregate<>(
+                ImmutableList.of(oneAlias.toSlot()),
+                ImmutableList.of(oneAlias.toSlot(), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), oneRow);
+        LogicalProject<?> oneRowAggTop = (LogicalProject<?>) new IvmNormalizeUniqKeysMTMV()
+                .normalize(oneRowAgg, newJobContextForRoot(oneRowAgg, true));
+        Assertions.assertSame(oneRow, ((LogicalAggregate<?>) oneRowAggTop.child()).child());
+
+        // 4. LEFT OUTER JOIN under Aggregate: no match-flag projects, no child row_ids, no compose project.
+        OlapTable leftTable = newOlapTableWithBoundDb(8103L, "t_agg_l", KeysType.UNIQUE_KEYS, "test");
+        leftTable.setEnableUniqueKeyMergeOnWrite(true);
+        OlapTable rightTable = newOlapTableWithBoundDb(8104L, "t_agg_r", KeysType.UNIQUE_KEYS, "test");
+        rightTable.setEnableUniqueKeyMergeOnWrite(true);
+        LogicalOlapScan leftScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), leftTable,
+                ImmutableList.of("test"));
+        LogicalOlapScan rightScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), rightTable,
+                ImmutableList.of("test"));
+        LogicalJoin<Plan, Plan> outerJoin = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(leftScan.getOutput().get(0), rightScan.getOutput().get(0))),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        LogicalAggregate<Plan> joinAgg = new LogicalAggregate<>(
+                ImmutableList.of(leftScan.getOutput().get(0)),
+                ImmutableList.of(leftScan.getOutput().get(0), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), outerJoin);
+        JobContext joinJob = newJobContextForRoot(joinAgg, true);
+        LogicalProject<?> joinAggTop = (LogicalProject<?>) new IvmNormalizeUniqKeysMTMV().normalize(joinAgg, joinJob);
+        LogicalAggregate<?> normalizedJoinAgg = (LogicalAggregate<?>) joinAggTop.child();
+        Assertions.assertInstanceOf(LogicalJoin.class, normalizedJoinAgg.child(),
+                "outer join under aggregate must not add a row_id compose Project");
+        LogicalJoin<?, ?> normalizedJoin = (LogicalJoin<?, ?>) normalizedJoinAgg.child();
+        Assertions.assertSame(leftScan, normalizedJoin.left());
+        Assertions.assertSame(rightScan, normalizedJoin.right());
+        Assertions.assertTrue(normalizedJoin.collectToList(Plan.class::isInstance).stream()
+                .flatMap(node -> ((Plan) node).getOutput().stream())
+                .noneMatch(s -> IvmUtil.isIvmHiddenColumn(s.getName())),
+                "no IVM hidden columns (row_id or outer-join match flags) should exist under aggregate");
+        Assertions.assertEquals(1,
+                joinJob.getCascadesContext().getIvmRewriteResult().orElseThrow().getRowIdDeterminism().size());
+
+        // 5. UNION ALL under Aggregate: no per-arm row_id hash projects and no union row_id output.
+        LogicalOlapScan arm1 = new LogicalOlapScan(PlanConstructor.getNextRelationId(), leftTable,
+                ImmutableList.of("test"));
+        LogicalOlapScan arm2 = new LogicalOlapScan(PlanConstructor.getNextRelationId(), rightTable,
+                ImmutableList.of("test"));
+        SlotReference unionId = new SlotReference("id", IntegerType.INSTANCE, false);
+        LogicalUnion union = new LogicalUnion(Qualifier.ALL,
+                ImmutableList.of(unionId),
+                ImmutableList.of(
+                        ImmutableList.of((SlotReference) arm1.getOutput().get(0)),
+                        ImmutableList.of((SlotReference) arm2.getOutput().get(0))),
+                ImmutableList.of(), false, ImmutableList.of(arm1, arm2));
+        LogicalAggregate<Plan> unionAgg = new LogicalAggregate<>(
+                ImmutableList.of(unionId),
+                ImmutableList.of(unionId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), union);
+        JobContext unionJob = newJobContextForRoot(unionAgg, true);
+        LogicalProject<?> unionAggTop = (LogicalProject<?>) new IvmNormalizeUniqKeysMTMV()
+                .normalize(unionAgg, unionJob);
+        LogicalAggregate<?> normalizedUnionAgg = (LogicalAggregate<?>) unionAggTop.child();
+        Assertions.assertSame(union, normalizedUnionAgg.child(),
+                "union under aggregate must not wrap arms with row_id hash Projects");
+        Assertions.assertEquals(1,
+                unionJob.getCascadesContext().getIvmRewriteResult().orElseThrow().getRowIdDeterminism().size());
+    }
+
+    @Test
+    void testAggregateStillValidatesBaseScanKeysTypeAndChangelog() {
+        // Non-excluded AGG_KEYS table under aggregate must still be rejected.
+        OlapTable aggKeyTable = newAggKeyOlapTableWithBoundDb(8111L, "t_agg_key_bad", "test");
+        enableChangelog(aggKeyTable);
+        LogicalOlapScan aggKeyScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), aggKeyTable,
+                ImmutableList.of("test"));
+        LogicalAggregate<Plan> aggOverAggKey = new LogicalAggregate<>(
+                ImmutableList.of(aggKeyScan.getOutput().get(0)),
+                ImmutableList.of(aggKeyScan.getOutput().get(0), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), aggKeyScan);
+        assertIvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                () -> new IvmNormalizeUniqKeysMTMV().normalize(aggOverAggKey,
+                        newJobContextForRoot(aggOverAggKey, true)));
+
+        // Non-excluded UNIQUE_KEYS table without MOW under aggregate must still be rejected.
+        OlapTable morTable = newOlapTableWithBoundDb(8112L, "t_mor_bad", KeysType.UNIQUE_KEYS, "test");
+        LogicalOlapScan morScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), morTable,
+                ImmutableList.of("test"));
+        LogicalAggregate<Plan> aggOverMor = new LogicalAggregate<>(
+                ImmutableList.of(morScan.getOutput().get(0)),
+                ImmutableList.of(morScan.getOutput().get(0), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), morScan);
+        assertIvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                () -> new IvmNormalizeUniqKeysMTMV().normalize(aggOverMor, newJobContextForRoot(aggOverMor, true)));
+
+        // Non-excluded DUP_KEYS table without changelog under aggregate must still be rejected.
+        OlapTable dupNoChangelog = newDupTableWithoutChangelogWithBoundDb(8113L, "t_dup_no_cl", "test");
+        LogicalOlapScan dupScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), dupNoChangelog,
+                ImmutableList.of("test"));
+        LogicalAggregate<Plan> aggOverDupNoCl = new LogicalAggregate<>(
+                ImmutableList.of(dupScan.getOutput().get(0)),
+                ImmutableList.of(dupScan.getOutput().get(0), new Alias(new Count(), "cnt")),
+                true, Optional.empty(), dupScan);
+        assertIvmException(IvmFailureReason.CHANGELOG_NOT_ENABLED,
+                () -> new IvmNormalizeUniqKeysMTMV().normalize(aggOverDupNoCl,
+                        newJobContextForRoot(aggOverDupNoCl, true)));
+    }
+
+    @Test
+    void testAggregateWithExcludedDupWithoutChangelogOmitsUuidNumeric() {
+        OlapTable excludedDup = newDupTableWithoutChangelogWithBoundDb(8114L, "t_excluded_dup", "test");
+        LogicalOlapScan dupScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), excludedDup,
+                ImmutableList.of("test"));
+        Slot id = dupScan.getOutput().get(0);
+        LogicalAggregate<Plan> agg = new LogicalAggregate<>(
+                ImmutableList.of(id),
+                ImmutableList.of(id, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), dupScan);
+        JobContext jobContext = newJobContextForRoot(agg, true,
+                Collections.singleton(new TableNameInfo("internal", "test", "t_excluded_dup")));
+        LogicalProject<?> top = (LogicalProject<?>) new IvmNormalizeUniqKeysMTMV().normalize(agg, jobContext);
+        LogicalAggregate<?> normalizedAgg = (LogicalAggregate<?>) top.child();
+        Assertions.assertSame(dupScan, normalizedAgg.child());
+        Assertions.assertFalse(normalizedAgg.child().anyMatch(
+                node -> ((Plan) node).getExpressions().stream().anyMatch(UuidNumeric.class::isInstance)),
+                "excluded DUP scan under aggregate must not inject nondeterministic uuid_numeric()");
+    }
 }

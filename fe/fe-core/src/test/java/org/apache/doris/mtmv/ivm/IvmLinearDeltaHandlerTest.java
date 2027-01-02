@@ -534,15 +534,16 @@ class IvmLinearDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
-    void testJoinRightOuterJoinThrows() {
+    void testJoinRightOuterJoinNullSideDeltaWithoutChildRowId() {
         LogicalOlapScan scanDelta = buildScan();
         LogicalOlapScan scanSnapshot = buildSnapshotScanForTable(2, "t2");
         LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN,
                 ImmutableList.of(), scanDelta, scanSnapshot, JoinReorderContext.EMPTY);
 
         TestableIvmLinearDeltaHandler handler = new TestableIvmLinearDeltaHandler();
-        Assertions.assertThrows(AnalysisException.class,
-                () -> handler.exposeRewritePlan(join, dummyCtx()));
+        IvmDeltaRewriteResult result = handler.exposeRewritePlan(join, dummyCtx());
+        Assertions.assertNotNull(result.dmlFactorSlot);
+        Assertions.assertEquals(Column.IVM_DML_FACTOR_COL, result.dmlFactorSlot.getName());
     }
 
     @Test
