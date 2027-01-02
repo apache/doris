@@ -84,9 +84,9 @@ under the License.
             </properties>
         </profile>
         <!-- Huawei Cloud OBS support. Active by default; disabled by passing
-             -Ddisable.obs=true (build.sh exclude-obs-dependencies flag), which drops the
-             fe-filesystem-obs test coupling so nothing from com.huaweicloud reaches the test
-             classpath and the Huawei OBS jars (only on repo.huaweicloud.com) are never resolved. -->
+             -Ddisable.obs=true (build.sh exclude-obs-dependencies flag), which drops
+             hadoop-huaweicloud-shade from fe/lib and the fe-filesystem-obs test coupling, so nothing
+             from com.huaweicloud is resolved or bundled. -->
         <profile>
             <id>obs</id>
             <activation>
@@ -95,12 +95,21 @@ under the License.
                 </property>
             </activation>
             <dependencies>
+                <!-- org.apache.hadoop.fs.obs.OBSFileSystem for every plugin: org.apache.hadoop. is
+                     parent-first (ConnectorPluginManager, FileSystemPluginManager), so the plugins use the
+                     copy in fe/lib. Loaded by name only. -->
+                <dependency>
+                    <groupId>${project.groupId}</groupId>
+                    <artifactId>hadoop-huaweicloud-shade</artifactId>
+                    <version>${project.version}</version>
+                    <scope>runtime</scope>
+                </dependency>
                 <dependency>
                     <groupId>${project.groupId}</groupId>
                     <artifactId>fe-filesystem-obs</artifactId>
                     <version>${project.version}</version>
                     <scope>test</scope>
-                    <!-- The cloud SDK's okhttp (3.x/5.x) must not shadow fe-core's own okhttp on the
+                    <!-- The cloud SDK's okhttp (4.x) must not shadow fe-core's own okhttp on the
                          test classpath; the bind-parity tests never open SDK http connections. -->
                     <exclusions>
                         <exclusion>
@@ -486,16 +495,20 @@ under the License.
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-lang3</artifactId>
         </dependency>
-        <!-- Runtime-only, and still LOAD-BEARING after hadoop-huaweicloud moved out of this module:
-             OBSFileSystem calls org.apache.commons.lang.StringUtils while declaring no commons-lang of its
-             own, and the plugins that now carry hadoop-huaweicloud (fe-filesystem-obs, fe-connector-paimon)
-             do not declare commons-lang either — their child-first loaders miss it and fall through to
-             fe/lib, i.e. to this declaration. Dropping it compiles green and then NoClassDefFoundErrors on
-             OBS access. scope=runtime keeps it off the compile classpath, so fe source stays
-             commons-lang(2.x)-free. -->
+        <!-- Runtime-only, and LOAD-BEARING: OBSFileSystem (hadoop-huaweicloud-shade, in the `obs` profile
+             above) calls org.apache.commons.lang.StringUtils while declaring no commons-lang of its own.
+             Dropping it compiles green and then NoClassDefFoundErrors on OBS access. scope=runtime keeps
+             it off the compile classpath, so fe source stays commons-lang(2.x)-free. -->
         <dependency>
             <groupId>commons-lang</groupId>
             <artifactId>commons-lang</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <!-- Runtime-only: Spring finds it on the class path and then answers HTTP requests that ask for XML.
+             Browsers do so for every page, and without this jar `Accept: application/xml` gets 406. -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.dataformat</groupId>
+            <artifactId>jackson-dataformat-xml</artifactId>
             <scope>runtime</scope>
         </dependency>
         <dependency>

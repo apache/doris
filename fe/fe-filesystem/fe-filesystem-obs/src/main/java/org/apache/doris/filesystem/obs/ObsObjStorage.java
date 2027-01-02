@@ -325,7 +325,7 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
         try {
             ICredential auth = new GlobalCredentials().withAk(accessKey).withSk(secretKey);
             IamClient client = IamClient.newBuilder()
-                    .withEndpoint("iam." + region + ".myhuaweicloud.com")
+                    .withEndpoint(iamEndpoint(region))
                     .withCredential(auth)
                     .build();
             IdentityAssumerole assumeRoleIdentity = new IdentityAssumerole();
@@ -353,6 +353,13 @@ public class ObsObjStorage implements ObjStorage<ObsClient> {
             LOG.warn("Failed to get OBS STS token, agencyName={}", agencyName, e);
             throw new IOException("Failed to get OBS STS token: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Address of the IAM service; protected for testability.
+     */
+    protected String iamEndpoint(String region) {
+        return "iam." + region + ".myhuaweicloud.com";
     }
 
     @Override

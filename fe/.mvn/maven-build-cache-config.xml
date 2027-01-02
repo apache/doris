@@ -71,10 +71,12 @@ under the License.
                     </execIds>
                 </execution>
                 <!-- Partial cache restores may still run plugin isolation tests. Regenerate their
-                     runtime classpath with this checkout's paths instead of caching the local file. -->
+                     runtime classpath with this checkout's paths instead of caching the local file.
+                     The tests of the repackaged Huawei jars need the paths of the original jars. -->
                 <execution artifactId="maven-dependency-plugin">
                     <execIds>
                         <execId>plugin-runtime-classpath</execId>
+                        <execId>paths-of-dependencies</execId>
                     </execIds>
                 </execution>
                 <!-- The wipe of target/lib that be-java-extensions/pom.xml binds right before the
