@@ -1035,7 +1035,7 @@ public class BackupJob extends AbstractJob implements GsonPostProcessable {
         LOG.info("job is finished. {}", this);
 
         if (repoId == Repository.KEEP_ON_LOCAL_REPO_ID) {
-            env.getBackupHandler().addSnapshot(label, this);
+            env.getBackupHandler().addSnapshot(getDbId(), label, this);
             return;
         }
     }

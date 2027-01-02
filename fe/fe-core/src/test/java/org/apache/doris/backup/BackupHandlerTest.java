@@ -347,6 +347,29 @@ public class BackupHandlerTest {
     }
 
     @Test
+    public void testLocalSnapshotsAreScopedByDatabase() {
+        handler = new BackupHandler(env);
+        BackupJob job1 = Mockito.mock(BackupJob.class);
+        BackupJob job2 = Mockito.mock(BackupJob.class);
+        Mockito.when(job1.isFinished()).thenReturn(true);
+        Mockito.when(job2.isFinished()).thenReturn(true);
+        Snapshot snapshot1 = new Snapshot("same_label", null, null, 1000L, 1L);
+        Snapshot snapshot2 = new Snapshot("same_label", null, null, 2000L, 2L);
+        Mockito.when(job1.getSnapshot()).thenReturn(snapshot1);
+        Mockito.when(job2.getSnapshot()).thenReturn(snapshot2);
+
+        handler.addSnapshot(1L, "same_label", job1);
+        handler.addSnapshot(2L, "same_label", job2);
+
+        Assertions.assertSame(snapshot1, handler.getSnapshot(1L, "same_label"));
+        Assertions.assertSame(snapshot2, handler.getSnapshot(2L, "same_label"));
+
+        handler.removeSnapshot(1L, "same_label");
+        Assertions.assertNull(handler.getSnapshot(1L, "same_label"));
+        Assertions.assertSame(snapshot2, handler.getSnapshot(2L, "same_label"));
+    }
+
+    @Test
     public void testCreateAndDropRepository() throws Exception {
         Mockito.when(brokerMgr.containsBroker(Mockito.anyString())).thenReturn(true);
 
