@@ -120,4 +120,13 @@ suite("test_array_contains_all") {
     qt_select36 "select array_contains_all([1.22,1.33,1.44,9999.099,32434.123,12.3,123.2],decimal_col),decimal_col from test_array_string_decimal order by k1;"
     qt_select37 "select array_contains_all(null,decimal_col) from test_array_string_decimal order by k1;"
 
+    order_qt_overlapping_prefix """
+        SELECT number,
+               array_contains_all(array_concat(array_repeat(number, 512), array(number + 1)),
+                                  array_concat(array_repeat(number, 255), array(number + 1))),
+               array_contains_all(array_repeat(number, 512),
+                                  array_concat(array_repeat(number, 255), array(number + 1))),
+               array_contains_all(array_concat(array_repeat(number % 2, 8), [1]), [0, 0, 0, 1])
+        FROM numbers("number" = "4")
+    """
 }
