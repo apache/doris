@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hudi;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -28,6 +29,10 @@ import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieLogFile;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.storage.StoragePath;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -36,6 +41,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests the {@code force_jni_scanner} escape hatch (legacy {@code HudiScanNode.canUseNativeReader()} /
@@ -169,6 +178,32 @@ public class HudiForceJniTest {
                 "without force_jni a no-log parquet slice downgrades to the native reader");
         Assertions.assertFalse(formatDesc.getHudiParams().isSetColumnNames(),
                 "native downgrade must not set JNI fileDesc fields");
+    }
+
+    @Test
+    public void emptyBaseFileWithDeltaLogUsesSentinelLength() {
+        boolean original = Config.enable_hudi_jni_empty_base_file_fix;
+        try {
+            for (boolean fixEnabled : Arrays.asList(true, false)) {
+                Config.enable_hudi_jni_empty_base_file_fix = fixEnabled;
+                FileSlice slice = mock(FileSlice.class);
+                HoodieLogFile logFile = mock(HoodieLogFile.class);
+                when(slice.getBaseFile()).thenReturn(Option.empty());
+                when(slice.getLogFiles()).thenAnswer(ignored -> Stream.of(logFile));
+                when(logFile.getPath()).thenReturn(new StoragePath("s3://bucket/t/.log.1"));
+
+                HudiScanRange range = HudiScanPlanProvider.buildMorRange(
+                        slice, Collections.emptyMap(), "20240101000000000", true,
+                        "s3://bucket/t", "fmt", "serde",
+                        Collections.singletonList("x"), Collections.singletonList("int"),
+                        null, path -> path);
+                String expected = fixEnabled ? "-1" : "0";
+                Assertions.assertEquals(expected, range.getProperties().get("hudi.data_file_length"),
+                        "Unexpected JNI data file length when fix enabled=" + fixEnabled);
+            }
+        } finally {
+            Config.enable_hudi_jni_empty_base_file_fix = original;
+        }
     }
 
     private static HudiScanRange noDeltaLogParquetRange(boolean forceJni) {

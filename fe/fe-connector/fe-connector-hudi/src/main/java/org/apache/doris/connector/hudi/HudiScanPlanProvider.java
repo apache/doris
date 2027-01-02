@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hudi;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
@@ -734,12 +735,14 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
 
         if (!useNative) {
             // JNI reader needs full metadata
+            boolean isEmptyBaseFileWithDeltaLogs = filePath.isEmpty() && !logs.isEmpty();
             builder.instantTime(jniInstant)
                     .serde(serdeLib)
                     .inputFormat(inputFormat)
                     .basePath(basePath)
                     .dataFilePath(filePath)
-                    .dataFileLength(fileSize)
+                    .dataFileLength(Config.enable_hudi_jni_empty_base_file_fix
+                            && isEmptyBaseFileWithDeltaLogs ? -1 : fileSize)
                     .deltaLogs(logs)
                     .columnNames(columnNames)
                     .columnTypes(columnTypes);
