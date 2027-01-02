@@ -1,0 +1,192 @@
+--- a/cpp/src/arrow/util/secure_string.cc
++++ b/cpp/src/arrow/util/secure_string.cc
+@@ -95,9 +95,6 @@ inline void SecureString::SecureClear(uint8_t* data, size_t size) {
+ #elif defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30000000
+   // rely on some implementation in OpenSSL cryptographic library
+   OPENSSL_cleanse(data, size);
+-#elif defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 25))
+-  // explicit_bzero is meant to not be optimized away
+-  explicit_bzero(data, size);
+ #else
+   // Volatile pointer to memset function is an attempt to avoid
+   // that the compiler optimizes away the memset function call.
+--- a/cpp/src/arrow/CMakeLists.txt
++++ b/cpp/src/arrow/CMakeLists.txt
+@@ -16,12 +16,12 @@
+ # under the License.
+ 
+ add_custom_target(arrow-all)
+-add_custom_target(arrow)
++add_custom_target(arrow_meta)
+ add_custom_target(arrow-benchmarks)
+ add_custom_target(arrow-tests)
+ add_custom_target(arrow-integration)
+ add_dependencies(arrow-all
+-                 arrow
++                 arrow_meta
+                  arrow-tests
+                  arrow-benchmarks
+                  arrow-integration)
+@@ -1177,7 +1177,7 @@ if(ARROW_BUILD_SHARED AND NOT WIN32)
+   endif()
+ endif()
+ 
+-add_dependencies(arrow ${ARROW_LIBRARIES})
++add_dependencies(arrow_meta ${ARROW_LIBRARIES})
+ 
+ if(ARROW_BUILD_STATIC AND WIN32)
+   target_compile_definitions(arrow_static PUBLIC ARROW_STATIC)
+--- a/cpp/src/arrow/integration/CMakeLists.txt
++++ b/cpp/src/arrow/integration/CMakeLists.txt
+@@ -31,7 +31,7 @@ elseif(ARROW_BUILD_INTEGRATION)
+                         ${GFLAGS_LIBRARIES}
+                         ${ARROW_GTEST_GTEST})
+ 
+-  add_dependencies(arrow-json-integration-test arrow arrow_testing)
++  add_dependencies(arrow-json-integration-test arrow_meta arrow_testing)
+   add_dependencies(arrow-integration arrow-json-integration-test)
+ endif()
+ 
+--- a/cpp/src/arrow/acero/CMakeLists.txt
++++ b/cpp/src/arrow/acero/CMakeLists.txt
+@@ -15,7 +15,7 @@
+ # specific language governing permissions and limitations
+ # under the License.
+ 
+-add_custom_target(arrow_acero)
++add_custom_target(arrow_acero_meta)
+ 
+ arrow_install_all_headers("arrow/acero")
+ 
+--- a/cpp/src/arrow/dataset/CMakeLists.txt
++++ b/cpp/src/arrow/dataset/CMakeLists.txt
+@@ -15,7 +15,7 @@
+ # specific language governing permissions and limitations
+ # under the License.
+ 
+-add_custom_target(arrow_dataset)
++add_custom_target(arrow_dataset_meta)
+ 
+ arrow_install_all_headers("arrow/dataset")
+ 
+--- a/cpp/src/arrow/flight/CMakeLists.txt
++++ b/cpp/src/arrow/flight/CMakeLists.txt
+@@ -15,7 +15,7 @@
+ # specific language governing permissions and limitations
+ # under the License.
+ 
+-add_custom_target(arrow_flight)
++add_custom_target(arrow_flight_meta)
+ 
+ arrow_install_all_headers("arrow/flight")
+ 
+@@ -103,7 +103,7 @@ set(PROTO_DEPENDS ${FLIGHT_PROTO} ${ARROW_PROTOBUF_LIBPROTOBUF} gRPC::grpc_cpp_p
+ set(FLIGHT_PROTOC_COMMAND ${ARROW_PROTOBUF_PROTOC} "-I${FLIGHT_PROTO_PATH}")
+ # Add protobuf include directory for well-known types (e.g., timestamp.proto).
+ # This is needed when using vendored Protobuf where protoc doesn't have built-in paths.
+-if(PROTOBUF_VENDORED AND Protobuf_INCLUDE_DIRS)
++if(Protobuf_INCLUDE_DIRS)
+   list(APPEND FLIGHT_PROTOC_COMMAND "-I${Protobuf_INCLUDE_DIRS}")
+ endif()
+ if(Protobuf_VERSION VERSION_LESS 3.15)
+@@ -344,7 +344,7 @@ if(ARROW_BUILD_TESTS
+     add_dependencies(arrow-flight-test flight-test-server)
+   endif()
+ 
+-  add_dependencies(arrow_flight flight-test-server)
++  add_dependencies(arrow_flight_meta flight-test-server)
+ endif()
+ 
+ if(ARROW_BUILD_BENCHMARKS)
+@@ -367,7 +367,7 @@ if(ARROW_BUILD_BENCHMARKS)
+ 
+   add_dependencies(arrow-flight-benchmark arrow-flight-perf-server)
+ 
+-  add_dependencies(arrow_flight arrow-flight-benchmark)
++  add_dependencies(arrow_flight_meta arrow-flight-benchmark)
+ 
+ endif(ARROW_BUILD_BENCHMARKS)
+ 
+--- a/cpp/src/arrow/flight/sql/CMakeLists.txt
++++ b/cpp/src/arrow/flight/sql/CMakeLists.txt
+@@ -15,7 +15,7 @@
+ # specific language governing permissions and limitations
+ # under the License.
+ 
+-add_custom_target(arrow_flight_sql)
++add_custom_target(arrow_flight_sql_meta)
+ 
+ arrow_install_all_headers("arrow/flight/sql")
+ 
+@@ -39,7 +39,7 @@ set(PROTO_DEPENDS ${FLIGHT_SQL_PROTO} ${ARROW_PROTOBUF_LIBPROTOBUF})
+ set(FLIGHT_SQL_PROTOC_COMMAND ${ARROW_PROTOBUF_PROTOC} "-I${FLIGHT_SQL_PROTO_PATH}")
+ # Add protobuf include directory for well-known types (e.g., descriptor.proto)
+ # This is needed when using vendored protobuf where protoc doesn't have built-in paths
+-if(PROTOBUF_VENDORED AND Protobuf_INCLUDE_DIRS)
++if(Protobuf_INCLUDE_DIRS)
+   list(APPEND FLIGHT_SQL_PROTOC_COMMAND "-I${Protobuf_INCLUDE_DIRS}")
+ endif()
+ list(APPEND FLIGHT_SQL_PROTOC_COMMAND
+--- a/cpp/src/parquet/CMakeLists.txt
++++ b/cpp/src/parquet/CMakeLists.txt
+@@ -16,10 +16,10 @@
+ # under the License.
+ 
+ add_custom_target(parquet-all)
+-add_custom_target(parquet)
++add_custom_target(parquet_meta)
+ add_custom_target(parquet-benchmarks)
+ add_custom_target(parquet-tests)
+-add_dependencies(parquet-all parquet parquet-tests parquet-benchmarks)
++add_dependencies(parquet-all parquet_meta parquet-tests parquet-benchmarks)
+ 
+ # If libparquet.a is only built, "pkg-config --cflags --libs parquet"
+ # outputs build flags for static linking not shared
+@@ -116,20 +116,24 @@ endfunction()
+ # Link libraries setup
+ 
+ # TODO(wesm): Handling of ABI/SO version
+-find_path(DORIS_LZO_INCLUDE_DIR
+-          NAMES lzo/lzo1x.h
+-          PATHS "${CMAKE_INSTALL_PREFIX}/include"
+-          NO_DEFAULT_PATH
+-          NO_CACHE
+-          REQUIRED)
+-find_library(DORIS_LZO_LIBRARY
+-             NAMES lzo2
+-             PATHS "${CMAKE_INSTALL_PREFIX}/lib" "${CMAKE_INSTALL_PREFIX}/lib64"
+-             NO_DEFAULT_PATH
+-             NO_CACHE
+-             REQUIRED)
+-include_directories(SYSTEM "${DORIS_LZO_INCLUDE_DIR}")
+-link_libraries("${DORIS_LZO_LIBRARY}")
++if(TARGET lzo2)
++  link_libraries(lzo2)
++else()
++  find_path(DORIS_LZO_INCLUDE_DIR
++            NAMES lzo/lzo1x.h
++            PATHS "${CMAKE_INSTALL_PREFIX}/include"
++            NO_DEFAULT_PATH
++            NO_CACHE
++            REQUIRED)
++  find_library(DORIS_LZO_LIBRARY
++               NAMES lzo2
++               PATHS "${CMAKE_INSTALL_PREFIX}/lib" "${CMAKE_INSTALL_PREFIX}/lib64"
++               NO_DEFAULT_PATH
++               NO_CACHE
++               REQUIRED)
++  include_directories(SYSTEM "${DORIS_LZO_INCLUDE_DIR}")
++  link_libraries("${DORIS_LZO_LIBRARY}")
++endif()
+ 
+ if(ARROW_BUILD_STATIC)
+   set(PARQUET_STATIC_LINK_LIBS arrow_static)
+--- a/cpp/tools/parquet/CMakeLists.txt
++++ b/cpp/tools/parquet/CMakeLists.txt
+@@ -37,5 +37,5 @@ if(PARQUET_BUILD_EXECUTABLES)
+             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+   endforeach(TOOL)
+ 
+-  add_dependencies(parquet ${PARQUET_TOOLS})
++  add_dependencies(parquet_meta ${PARQUET_TOOLS})
+ endif()

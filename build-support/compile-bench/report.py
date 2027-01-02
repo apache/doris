@@ -49,10 +49,9 @@ TOP_TAIL = 10
 WIDTH = 78
 
 # be/<build dir>/<mirrored source dir>/CMakeFiles/<target>.dir/Unity/unity_<group>_cxx.cxx
-# The build dir is be/build_<type>[_compile_bench] or, for the unit tests,
-# be/ut_build_<type>[_compile_bench].
+# or root build_<type>/be/<mirrored source dir>/CMakeFiles/<target>.dir/Unity/unity_<group>_cxx.cxx.
 UNITY_SOURCE_RE = re.compile(
-    r"^be/(?:ut_)?build[^/]*/(.+?)/CMakeFiles/[^/]+\.dir/Unity/unity_[^/]+_c(?:xx)?\.c(?:xx)?$")
+    r"^(?:be/(?:ut_)?build[^/]*/|build_[^/]*/be/)(.+?)/CMakeFiles/[^/]+\.dir/Unity/unity_[^/]+_c(?:xx)?\.c(?:xx)?$")
 
 # Source roots whose sub-directories are the interesting grouping level.
 SOURCE_ROOTS = ("be/src", "be/test")
@@ -61,9 +60,10 @@ SOURCE_ROOTS = ("be/src", "be/test")
 # common/ is the C++ code the BE shares with cloud.
 AREAS = ("be/src", "be/test", "common", "contrib", "gensrc")
 
-# A source inside the BE build tree itself: generated code, e.g. the openblas
-# kernels that contrib's own CMake writes under be/<build dir>/openblas/.
-BUILD_TREE_RE = re.compile(r"^be/(?:ut_)?build[^/]*/(.+)$")
+# A source inside the BE or unified root build tree itself: generated code,
+# e.g. in-graph gensrc outputs (<build dir>/gensrc/gen_cpp/*) or the openblas
+# kernels that contrib's own CMake writes under <build dir>/openblas/.
+BUILD_TREE_RE = re.compile(r"^(?:be/(?:ut_)?build[^/]*/|build_[^/]*/(?:be/)?)(.+)$")
 
 
 def section(title):
@@ -233,8 +233,12 @@ def area_of(rel_src):
         if rel == area or rel.startswith(area + "/"):
             return area
     match = BUILD_TREE_RE.match(rel_src)
-    if match and not match.group(1).startswith(("src/", "test/")):
-        return "contrib"
+    if match:
+        sub = match.group(1)
+        if sub.startswith("gensrc/"):
+            return "gensrc"
+        if not sub.startswith(("src/", "test/", "thirdparty/")):
+            return "contrib"
     return "other"
 
 

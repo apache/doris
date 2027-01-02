@@ -59,6 +59,8 @@ rpc_data/
 metastore_db/
 thirdparty/src*
 thirdparty/installed*
+thirdparty/build_host*/
+thirdparty/cache/
 thirdparty/doris-thirdparty*.tar.xz
 
 docker/thirdparties/docker-compose/mysql/data
@@ -99,7 +101,9 @@ fe/fe-thrift/src/main/java/org/apache/doris/thrift
 fe/fe-thrift/src/main/java/org/apache/parquet
 fe/fe-core/src/main/java/org/apache/parquet
 
-# BE
+# Unified root C++ build directories & BE
+/build_*/
+/cmake-build*/
 be/build*/
 be/cmake-build*/
 be/ut_build*/

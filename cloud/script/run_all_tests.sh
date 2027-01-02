@@ -134,6 +134,29 @@ function report_coverage() {
 }
 
 export LSAN_OPTIONS=suppressions=./lsan_suppr.conf
+MSAN_SYM_OPT=""
+if ! command -v llvm-symbolizer >/dev/null 2>&1; then
+    for _msan_sym in \
+        /var/local/ldb-toolchain/bin/llvm-symbolizer \
+        /var/local/ldb-toolchain/tmp/gentoo/llvm/bin/llvm-symbolizer \
+        /usr/bin/llvm-symbolizer \
+        /usr/local/bin/llvm-symbolizer \
+        /usr/bin/addr2line; do
+        if [[ -x "${_msan_sym}" ]]; then
+            MSAN_SYM_OPT=":external_symbolizer_path=${_msan_sym}"
+            break
+        fi
+    done
+    unset _msan_sym
+fi
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=0:exitcode=0:poison_in_dtor=1${MSAN_SYM_OPT}}"
+TSAN_SUPPR_OPT=""
+if [[ -f "./tsan_suppr.conf" ]]; then
+    TSAN_SUPPR_OPT=":suppressions=$(pwd)/tsan_suppr.conf"
+fi
+export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0:exitcode=0:ignore_noninstrumented_modules=1:flush_memory_ms=10000${TSAN_SUPPR_OPT}}"
+TSAN_REPORT_ACCUM="./tsan_all_reports.log"
+rm -f "${TSAN_REPORT_ACCUM}"
 
 function is_fdb_asan_failure() {
     local test_log=$1
@@ -172,6 +195,20 @@ for i in *_test; do
             echo "========== ${i} failed in libfdb_c.so under ASAN, treating as pass =========="
             last_ret=0
         fi
+        if grep -Fq "WARNING: ThreadSanitizer:" "${test_log}"; then
+            {
+                echo "===== TSan findings in ${i} ====="
+                grep -n -A 28 "WARNING: ThreadSanitizer:" "${test_log}" || true
+                grep "SUMMARY: ThreadSanitizer:" "${test_log}" || true
+            } >>"${TSAN_REPORT_ACCUM}"
+        fi
+        if grep -Fq "WARNING: MemorySanitizer:" "${test_log}"; then
+            {
+                echo "===== MSan findings in ${i} ====="
+                grep -n -A 28 "WARNING: MemorySanitizer:" "${test_log}" || true
+                grep "SUMMARY: MemorySanitizer:" "${test_log}" || true
+            } >>"${TSAN_REPORT_ACCUM}"
+        fi
         rm -f "${test_log}"
         if [[ ${ret} -eq 0 ]]; then
             ret=${last_ret}
@@ -183,6 +220,13 @@ done
 
 if [[ "_${ENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
     report_coverage "${unittest_files[*]}"
+fi
+
+if [[ -s "${TSAN_REPORT_ACCUM}" ]]; then
+    echo "========== Cloud UT ThreadSanitizer Summary =========="
+    sort -u <(grep "SUMMARY: ThreadSanitizer:" "${TSAN_REPORT_ACCUM}" || true)
+    echo "---------- Sample Cloud UT TSan Stacks (tail) ----------"
+    tail -n 120 "${TSAN_REPORT_ACCUM}"
 fi
 
 exit ${ret}

@@ -66,7 +66,7 @@ under the License.
     </mailingLists>
     <properties>
         <doris.home>${basedir}/../../</doris.home>
-        <doris.thrift.executable>${doris.home}/thirdparty/installed/bin/thrift</doris.thrift.executable>
+        <doris.thrift.executable>${doris.home}/thirdparty/build_host/bin/thrift</doris.thrift.executable>
         <doris.thrift.source>${doris.home}/gensrc/thrift</doris.thrift.source>
         <!-- Must match the thrift compiler installed in thirdparty and fe/pom.xml. -->
         <thrift.version>0.24.0</thrift.version>
@@ -93,7 +93,7 @@ under the License.
                 </property>
             </activation>
             <properties>
-                <doris.thrift.executable>${env.DORIS_THIRDPARTY}/installed/bin/thrift</doris.thrift.executable>
+                <doris.thrift.executable>${env.DORIS_THIRDPARTY}/build_host/bin/thrift</doris.thrift.executable>
             </properties>
         </profile>
     </profiles>

@@ -101,6 +101,11 @@ void BfdParser::init_bfd() {
 }
 
 BfdParser* BfdParser::create() {
+#if defined(MEMORY_SANITIZER)
+    // System libbfd.a on Linux is not MSan-instrumented; skip startup symbol
+    // loading under MSan (same nullptr fallback used on platforms without /proc).
+    return nullptr;
+#else
     FILE* file = fopen("/proc/self/cmdline", "r");
     if (file == nullptr) {
         return nullptr;
@@ -119,6 +124,7 @@ BfdParser* BfdParser::create() {
         return nullptr;
     }
     return parser.release();
+#endif
 }
 
 BfdParser* BfdParser::create(const std::string& prog_name) {

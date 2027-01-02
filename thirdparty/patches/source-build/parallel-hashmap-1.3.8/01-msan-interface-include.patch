@@ -1,0 +1,12 @@
+--- a/parallel_hashmap/phmap_base.h
++++ b/parallel_hashmap/phmap_base.h
+@@ -2928,6 +2928,9 @@
+ #ifdef ADDRESS_SANITIZER
+     #include <sanitizer/asan_interface.h>
+ #endif
++#ifdef MEMORY_SANITIZER
++    #include <sanitizer/msan_interface.h>
++#endif
+ 
+ // ---------------------------------------------------------------------------
+ //  span.h
