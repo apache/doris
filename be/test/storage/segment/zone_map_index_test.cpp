@@ -1123,6 +1123,37 @@ TEST_F(ColumnZoneMapTest, LegacyFloatZoneMapWithoutHasNanDegradesToPassAll) {
     EXPECT_FALSE(int_zm.pass_all);
 }
 
+TEST_F(ColumnZoneMapTest, DateV2ZoneMapBounds) {
+    // Legacy writers padded dates to 24 bytes and left the whole buffer zeroed on failure.
+    std::string padded_date = "2020-02-29";
+    padded_date.resize(24, '\0');
+    for (bool nullable : {false, true}) {
+        auto type = DataTypeFactory::instance().create_data_type(TYPE_DATEV2, nullable);
+        ZoneMapPB pb;
+        pb.set_has_not_null(true);
+        pb.set_min("0000-01-01");
+        pb.set_max(padded_date);
+        ZoneMap valid;
+        ASSERT_TRUE(ZoneMap::from_proto(pb, type, valid).ok());
+        ASSERT_FALSE(valid.pass_all);
+        EXPECT_EQ(2020, valid.max_value.get<TYPE_DATEV2>().year());
+
+        for (const auto& bad : {std::string(24, '\0'), std::string(), std::string("0000-00-00")}) {
+            pb.set_min(padded_date);
+            pb.set_max(bad);
+            ZoneMap invalid_max;
+            ASSERT_TRUE(ZoneMap::from_proto(pb, type, invalid_max).ok());
+            EXPECT_TRUE(invalid_max.pass_all);
+
+            pb.set_min(bad);
+            pb.set_max(padded_date);
+            ZoneMap invalid_min;
+            ASSERT_TRUE(ZoneMap::from_proto(pb, type, invalid_min).ok());
+            EXPECT_TRUE(invalid_min.pass_all);
+        }
+    }
+}
+
 TEST_F(ColumnZoneMapTest, LegacyUnparsableDoubleBoundDegradesToPassAll) {
     auto make_zone_map = [](const std::string& min, const std::string& max) {
         ZoneMapPB pb;
