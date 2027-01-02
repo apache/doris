@@ -488,6 +488,18 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
      * Walks through Project, Filter, Distribute, and Join nodes.
      */
     private boolean hasFilterInSubtree(Plan subtree) {
+        if (hasVisibleFilter(subtree)) {
+            return true;
+        }
+        for (Plan child : subtree.children()) {
+            if (hasFilterInSubtree(child)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasVisibleFilter(Plan subtree) {
         if (subtree instanceof PhysicalFilter) {
             PhysicalFilter<?> filter = (PhysicalFilter<?>) subtree;
             for (Expression expr : filter.getExpressions()) {
@@ -500,11 +512,6 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                         }
                     }
                 }
-            }
-        }
-        for (Plan child : subtree.children()) {
-            if (hasFilterInSubtree(child)) {
-                return true;
             }
         }
         return false;

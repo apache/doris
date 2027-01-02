@@ -98,6 +98,9 @@ public class PlanPostProcessors {
                     builder.add(new RuntimeFilterPrunerForExternalTable());
                 }
             }
+            if (cascadesContext.getConnectContext().getSessionVariable().enableDecoupledRuntimeFilter) {
+                builder.add(new RuntimeFilterWaitPlanner());
+            }
         }
         builder.add(new Validator());
         return builder.build();
