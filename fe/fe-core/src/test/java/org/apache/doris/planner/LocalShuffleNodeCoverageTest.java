@@ -33,6 +33,7 @@ import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.FunctionName;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.scan.FileScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
 import org.apache.doris.nereids.trees.plans.WindowFuncType;
@@ -1134,6 +1135,67 @@ public class LocalShuffleNodeCoverageTest {
     }
 
     @Test
+    public void testFirstPhaseStreamingPreAggFansOutSerialFileScan() {
+        for (String scenario : new String[] {"eligible", "explicitHash", "notFirstPhase", "finalize",
+                "distinct", "sortLimit", "downstreamHash", "parentHash", "bucket", "colocate", "noAggregates",
+                "parallelScan"}) {
+            SessionVariable sessionVariable = new SessionVariable();
+            sessionVariable.enableLocalExchangeBeforeStreamingAgg = scenario.equals("explicitHash");
+            if (scenario.equals("noAggregates")) {
+                sessionVariable.enableDistinctStreamingAggregation = false;
+            }
+            PlanTranslatorContext ctx = mockTranslatorContext(sessionVariable);
+
+            // Let the real scan/aggregate exchange planning execute. Only the scan's
+            // external-data setup and the aggregate expressions are supplied by fixtures.
+            FileScanNode scan = new TestFileScanNode(nextPlanNodeId(), !scenario.equals("parallelScan"));
+            PlanFragment fragment = Mockito.mock(PlanFragment.class);
+            Mockito.when(fragment.useSerialSource(Mockito.any())).thenReturn(true);
+            scan.setFragment(fragment);
+
+            AggregateInfo aggInfo = Mockito.mock(AggregateInfo.class);
+            Mockito.when(aggInfo.getOutputTupleId()).thenReturn(new TupleId(NEXT_ID.getAndIncrement()));
+            Mockito.when(aggInfo.getGroupingExprs()).thenReturn(Lists.newArrayList(Mockito.mock(Expr.class)));
+            FunctionCallExpr function = plainAggregateFunction(
+                    scenario.equals("distinct") ? "multi_distinct_count" : "count");
+            Mockito.when(aggInfo.getAggregateExprs()).thenReturn(scenario.equals("noAggregates")
+                    ? Lists.newArrayList() : Lists.newArrayList(function));
+            Mockito.when(aggInfo.isFirstPhase()).thenReturn(!scenario.equals("notFirstPhase"));
+            AggregationNode agg = new AggregationNode(nextPlanNodeId(), scan, aggInfo);
+            agg.setFragment(fragment);
+            agg.setUseStreamingPreagg(true);
+            if (!scenario.equals("finalize")) {
+                agg.unsetNeedsFinalize();
+            }
+            if (scenario.equals("sortLimit")) {
+                agg.setSortByGroupKey(Mockito.mock(SortInfo.class));
+            }
+            if (scenario.equals("colocate")) {
+                agg.setColocate(true);
+            }
+            Mockito.when(ctx.hasShuffleForCorrectnessAncestor(agg)).thenReturn(scenario.equals("downstreamHash"));
+            LocalExchangeTypeRequire parentRequire = scenario.equals("bucket")
+                    ? LocalExchangeTypeRequire.requireBucketHash()
+                    : scenario.equals("parentHash")
+                            ? LocalExchangeTypeRequire.requireHash() : LocalExchangeTypeRequire.noRequire();
+
+            Pair<PlanNode, LocalExchangeType> result = agg.enforceAndDeriveLocalExchange(ctx, null, parentRequire);
+            if (scenario.equals("eligible")) {
+                // Independent local aggregate states are merged in the next phase.
+                // One block fan-out is sufficient, and avoids concentrating low-NDV keys.
+                Assertions.assertEquals(LocalExchangeType.PASSTHROUGH, result.second, scenario);
+                assertChildLocalExchangeType(agg, 0, LocalExchangeType.PASSTHROUGH);
+                Assertions.assertSame(scan, agg.getChild(0).getChild(0), scenario);
+            } else if (scenario.equals("parallelScan")) {
+                Assertions.assertEquals(LocalExchangeType.NOOP, result.second, scenario);
+                Assertions.assertSame(scan, agg.getChild(0), scenario);
+            } else {
+                Assertions.assertTrue(result.second.isHashShuffle(), scenario);
+            }
+        }
+    }
+
+    @Test
     public void testStreamingPreAggRequiresHashWhenSwitchEnabled() {
         // enable_local_exchange_before_streaming_agg=true asks for the hash local exchange.
         // enable_local_exchange_before_agg no longer applies to streaming aggregation, so turning
@@ -1610,6 +1672,25 @@ public class LocalShuffleNodeCoverageTest {
         @Override
         public boolean isSerialNode() {
             return true;
+        }
+    }
+
+    private static class TestFileScanNode extends FileScanNode {
+        private final boolean serial;
+
+        TestFileScanNode(PlanNodeId id, boolean serial) {
+            super(id, new TupleDescriptor(new TupleId(id.asInt() + 40000)),
+                    "FILE_SCAN", ScanContext.EMPTY, false);
+            this.serial = serial;
+        }
+
+        @Override
+        public boolean isSerialNode() {
+            return serial;
+        }
+
+        @Override
+        protected void createScanRangeLocations() {
         }
     }
 

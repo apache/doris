@@ -222,25 +222,7 @@ public:
     void set_low_memory_mode(RuntimeState* state) override {
         _low_memory_mode.store(true, std::memory_order_relaxed);
     }
-    DataDistribution required_data_distribution(RuntimeState* state) const override {
-        if (_child && _child->is_hash_join_probe() &&
-            state->enable_streaming_agg_hash_join_force_passthrough()) {
-            return {TLocalPartitionType::PASSTHROUGH};
-        }
-        // Preserve the inherited distribution by default, but still reshuffle after a child
-        // non-hash exchange because it invalidates the grouping-key distribution.
-        if (!state->enable_local_exchange_before_streaming_agg() &&
-            !child_breaks_local_key_distribution(state)) {
-            return StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(state);
-        }
-        if (_partition_exprs.empty()) {
-            return _needs_finalize
-                           ? DataDistribution(TLocalPartitionType::NOOP)
-                           : StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(
-                                     state);
-        }
-        return {TLocalPartitionType::GLOBAL_EXECUTION_HASH_SHUFFLE, _partition_exprs};
-    }
+    DataDistribution required_data_distribution(RuntimeState* state) const override;
 
 private:
     friend class StreamingAggLocalState;
@@ -286,6 +268,7 @@ private:
     std::vector<int> _null_directions;
 
     std::vector<TExpr> _partition_exprs;
+    bool _file_scan_passthrough_eligible = false;
 };
 
 /// Instantiated once in operator.cpp; suppresses per-TU implicit instantiation.
