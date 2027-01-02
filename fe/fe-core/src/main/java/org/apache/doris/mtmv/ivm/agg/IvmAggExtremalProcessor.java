@@ -29,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -84,8 +85,8 @@ import java.util.Objects;
  * is conservatively treated as truncated, and its last entry is the side's bound.
  *
  * <p>{@code K = 0} is the extreme-only mode used for append-only plans: the state array holds at
- * most the single {@code (extreme, count)} pair. A non-empty delete-side array means a non-NULL
- * value was retracted, which breaks the premise the mode relies on, so apply falls back; otherwise
+ * most the single {@code (extreme, count)} pair. Non-NULL retractions require fallback unless
+ * the old integer extreme strictly beats the deleted extreme, preserving its count. In that case
  * the new pair is the better of the pre-image and inserted extremes, summing the counts when the
  * values agree.
  *
@@ -154,8 +155,6 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
             }
             DataType valueType = TopKFunction.normalizeValueType(visibleAlias.toSlot().getDataType());
             if (minMaxTopK == 0) {
-                // The extreme-only mode only runs on append-only plans, so nothing is retracted and
-                // the bound stays NULL, as it always has.
                 return new NullLiteral(valueType);
             }
             // A single retained value is trusted exactly: the bound is the value itself.
@@ -288,11 +287,15 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
         Expression boundExpr;
         Expression extreme;
         if (topK == 0) {
-            // A non-empty delete side means a non-NULL value was retracted: the append-only
-            // premise the extreme-only mode relies on is broken, so the merge is not trustworthy.
-            Expression guard = new AssertTrue(
-                    new EqualTo(new Cardinality(deleted), new BigIntLiteral(0L)),
-                    new StringLiteral(fallbackMessage()));
+            Expression safeDelete = new EqualTo(new Cardinality(deleted), new BigIntLiteral(0L));
+            if (valueType.isIntegralType()) {
+                Expression oldValue = elementAt(elementAt(oldValues, 1L), "value");
+                Expression deletedValue = elementAt(elementAt(deleted, 1L), "value");
+                Expression strictlyWorse = isTopKAscending() ? new GreaterThan(deletedValue, oldValue)
+                        : new LessThan(deletedValue, oldValue);
+                safeDelete = new Or(safeDelete, new Coalesce(strictlyWorse, BooleanLiteral.FALSE));
+            }
+            Expression guard = new AssertTrue(safeDelete, new StringLiteral(fallbackMessage()));
             stateExpr = guarded(guard, mergeExtreme(oldValues, inserted, newCount, valuesType),
                     valuesType);
             boundExpr = new NullLiteral(valueType);
