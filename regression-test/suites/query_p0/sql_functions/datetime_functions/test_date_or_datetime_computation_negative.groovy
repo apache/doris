@@ -344,4 +344,27 @@ suite("test_date_or_datetime_computation_negative") {
                FROM test_date_or_datetime_computation_negative WHERE row_id = 3"""
         exception "out of range"
     }
+
+    // Exercise the BE with a nonconstant datetime and minimum signed intervals.
+    def checkMinimum = { units, type, minimum ->
+        units.each { unit ->
+            ["add", "sub"].each { op ->
+                test {
+                    sql """SELECT ${unit}_${op}(SECONDS_ADD('2020-02-02 00:00:00', number),
+                             CAST('${minimum}' AS ${type})) FROM numbers("number" = "1")"""
+                    exception "Operation ${unit}_${op} of 2020-02-02 00:00:00, ${minimum} out of range"
+                }
+            }
+        }
+    }
+    checkMinimum(["years", "months", "hours", "days", "weeks"], "INT", "-2147483648")
+    checkMinimum(["seconds", "microseconds", "milliseconds", "minutes"], "BIGINT", "-9223372036854775808")
+
+    // The same INT minimum is a valid BIGINT offset in seconds.
+    test {
+        sql """SELECT CAST(SECONDS_ADD(SECONDS_ADD('2020-02-02 00:00:00', number),
+                       CAST('-2147483648' AS BIGINT)) AS STRING) FROM numbers("number" = "1")
+               ORDER BY number"""
+        result([["1952-01-14 20:45:52"]])
+    }
 }

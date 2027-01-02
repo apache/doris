@@ -273,6 +273,9 @@ void check_quarter_interval_overflow(const typename Transform::InputValueType& d
 template <typename Transform>
 void check_quarter_sub_int_min(const typename Transform::InputValueType& date) {
     SCOPED_TRACE(Transform::ArgPType);
+    using Op = DateTimeOp<Transform::ArgPType, Transform::IntervalPType,
+                          typename Transform::ReturnValueType, Transform>;
+    EXPECT_NO_THROW(Op::check_interval(date, std::numeric_limits<Int32>::min()));
     try {
         Transform::execute(date, std::numeric_limits<Int32>::min());
         FAIL() << "Subtracting INT_MIN quarters must report a date-range error";
@@ -2043,6 +2046,64 @@ TEST(VTimestampFunctionsTest, hours_sub_v2_test) {
         static_cast<void>(
                 check_function<DataTypeDateTimeV2, true>(func_name, input_types, data_set));
     }
+}
+
+template <typename Transform>
+void check_minimum_datetime_interval(const typename Transform::InputValueType& input,
+                                     FunctionContext* context) {
+    SCOPED_TRACE(Transform::name);
+    using Op = DateTimeOp<Transform::ArgPType, Transform::IntervalPType,
+                          typename Transform::ReturnValueType, Transform>;
+    constexpr auto minimum = std::numeric_limits<typename Op::ValueType1>::min();
+    // Both values can fail the later calendar check. Only the minimum has no signed magnitude.
+    EXPECT_THROW(Op::check_interval(input, minimum), Exception);
+    EXPECT_NO_THROW(Op::check_interval(input, minimum + 1));
+    try {
+        Op::execute(input, minimum, context);
+        FAIL() << "Expected an interval range error";
+    } catch (const Exception& e) {
+        EXPECT_EQ(e.code(), ErrorCode::OUT_OF_BOUND);
+        EXPECT_NE(e.to_string().find(Transform::name), std::string::npos) << e.to_string();
+        EXPECT_NE(e.to_string().find(", " + std::to_string(minimum) + " out of range"),
+                  std::string::npos)
+                << e.to_string();
+    }
+}
+
+TEST(VTimestampFunctionsTest, minimum_signed_intervals) {
+    MockRuntimeState state;
+    FunctionContext context;
+    context._state = &state;
+    DateV2Value<DateTimeV2ValueType> input;
+    input.unchecked_set_time(2020, 2, 2, 0, 0, 0, 0);
+    check_minimum_datetime_interval<AddYearsImpl<TYPE_DATETIMEV2>>(input, &context);
+    check_minimum_datetime_interval<SubtractYearsImpl<TYPE_DATETIMEV2>>(input, &context);
+    check_minimum_datetime_interval<AddMicrosecondsImpl<TYPE_DATETIMEV2>>(input, &context);
+    check_minimum_datetime_interval<SubtractSecondsImpl<TYPE_DATETIMEV2>>(input, &context);
+    DateV2Value<DateV2ValueType> date;
+    date.unchecked_set_time(2020, 2, 2, 0, 0, 0, 0);
+    check_minimum_datetime_interval<SubtractDaysImpl<TYPE_DATEV2>>(date, &context);
+    check_minimum_datetime_interval<AddDaysImpl<TYPE_TIMESTAMP_NS>>(TimeStampNsValue(0), &context);
+    const TimestampTzValue timestamp(input);
+    check_minimum_datetime_interval<SubtractWeeksImpl<TYPE_TIMESTAMPTZ>>(timestamp, &context);
+    check_minimum_datetime_interval<SubtractYearsImpl<TYPE_TIMESTAMPTZ>>(timestamp, &context);
+}
+
+TEST(VTimestampFunctionsTest, int_min_is_valid_in_bigint_seconds) {
+    MockRuntimeState state;
+    FunctionContext context;
+    context._state = &state;
+    using DateTime = DateV2Value<DateTimeV2ValueType>;
+    using Add = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime, AddSecondsImpl<TYPE_DATETIMEV2>>;
+    using Sub = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           SubtractSecondsImpl<TYPE_DATETIMEV2>>;
+    DateTime input;
+    input.unchecked_set_time(2020, 2, 2, 0, 0, 0, 0);
+    DateTime earlier;
+    earlier.unchecked_set_time(1952, 1, 14, 20, 45, 52, 0);
+    constexpr Int64 delta = std::numeric_limits<Int32>::min();
+    EXPECT_EQ(Add::execute(input, delta, &context), earlier);
+    EXPECT_EQ(Sub::execute(earlier, delta, &context), input);
 }
 
 TEST(VTimestampFunctionsTest, minute_interval_overflow) {
