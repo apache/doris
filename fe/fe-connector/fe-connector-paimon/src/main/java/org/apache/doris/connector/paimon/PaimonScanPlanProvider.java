@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
@@ -101,7 +102,17 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         if (request.getVectorSearch().isPresent()) {
             return planVectorScan(session, request);
         }
-        return planNormalScan(session, request);
+        List<ConnectorScanRange> ranges = planNormalScan(session, request);
+        PaimonTableHandle handle = (PaimonTableHandle) request.getTableHandle();
+        // A reader change after column pruning cannot fall back to a full-projection SDK read.
+        if (!handle.getTopnLazyColumns().isEmpty()) {
+            for (ConnectorScanRange range : ranges) {
+                if (PaimonRowLookup.forRange(range) == PaimonRowLookup.NONE) {
+                    throw new DorisConnectorException("Paimon TopN requires row lookup for every scan range");
+                }
+            }
+        }
+        return ranges;
     }
 
     private List<ConnectorScanRange> planNormalScan(ConnectorSession session, ConnectorScanRequest request) {
@@ -459,6 +470,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Map<String, String> scanOptions;
         private final long generation;
         private final List<String> columnNames;
+        private final List<String> deferredColumns;
         private final List<Boolean> nestedProjections;
         private final boolean rustBackendCapable;
         private final Optional<ConnectorExpression> filter;
@@ -479,6 +491,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     ? Collections.emptyMap()
                     : Collections.unmodifiableMap(new HashMap<>(handle.getScanOptions()));
             this.generation = generation;
+            // Identical first-phase slots can require different BLOB packs or descriptor field IDs.
+            this.deferredColumns = handle.getTopnLazyColumns();
             this.columnNames = request.getColumns().stream()
                     .map(PaimonScanReuseKey::toPaimonColumnName)
                     .collect(Collectors.toList());
@@ -530,6 +544,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && Objects.equals(branchName, that.branchName)
                     && Objects.equals(scanOptions, that.scanOptions)
                     && Objects.equals(columnNames, that.columnNames)
+                    && Objects.equals(deferredColumns, that.deferredColumns)
                     && Objects.equals(nestedProjections, that.nestedProjections)
                     && Objects.equals(filter, that.filter);
         }
@@ -537,7 +552,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         @Override
         public int hashCode() {
             return Objects.hash(databaseName, tableName, branchName,
-                    scanOptions, generation, columnNames, nestedProjections,
+                    scanOptions, generation, columnNames, deferredColumns, nestedProjections,
                     rustBackendCapable, filter, limit, countPushdown, aggregatePushdown, coarseSplitSize);
         }
 

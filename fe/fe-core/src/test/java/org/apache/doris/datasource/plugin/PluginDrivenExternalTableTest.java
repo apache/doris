@@ -36,12 +36,14 @@ import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable.TopNLazyMaterializationContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
 
@@ -565,6 +567,9 @@ public class PluginDrivenExternalTableTest {
         return pluginTable(EnumSet.noneOf(ConnectorCapability.class), Collections.emptySet(), tableProperties);
     }
 
+    private static final TopNLazyMaterializationContext TOPN_SCAN =
+            new TopNLazyMaterializationContext(Optional.empty(), List.of("id", "payload"), Optional.empty());
+
     private static PluginDrivenExternalTable pluginTable(Set<ConnectorCapability> capabilities,
             Set<ConnectorCapability> perTableCapabilities, Map<String, String> tableProperties) {
         Connector connector = Mockito.mock(Connector.class);
@@ -579,6 +584,14 @@ public class PluginDrivenExternalTableTest {
         Deencapsulation.setField(table, "catalog", catalog);
         Mockito.doNothing().when(table).makeSureInitialized();
         Mockito.doReturn(Optional.of(scv)).when(table).getSchemaCacheValue();
+        ConnectorSession session = noneScopedSession();
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
+        Mockito.when(connector.getMetadata(session)).thenReturn(metadata);
+        Mockito.doReturn(Optional.of(handle)).when(table).resolveConnectorTableHandle(session, metadata);
+        Mockito.when(metadata.canFetchTopNColumnsByRowId(session,
+                new ConnectorTopNScan(handle, List.of("id", "payload")))).thenReturn(true);
         return table;
     }
 
@@ -588,7 +601,8 @@ public class PluginDrivenExternalTableTest {
                 EnumSet.of(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE)).supportsColumnAutoAnalyze());
         // The two capabilities are independent: declaring auto-analyze must NOT enable lazy top-N.
         Assertions.assertFalse(pluginTableWithCapabilities(
-                EnumSet.of(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE)).supportsTopNLazyMaterialize());
+                EnumSet.of(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE))
+                .supportsTopNLazyMaterialize(() -> TOPN_SCAN));
         Assertions.assertFalse(pluginTableWithCapabilities(
                 EnumSet.noneOf(ConnectorCapability.class)).supportsColumnAutoAnalyze());
         // Auto-analyze is now resolved per-table (like Top-N / nested-prune): a heterogeneous hive catalog
@@ -601,7 +615,8 @@ public class PluginDrivenExternalTableTest {
                 EnumSet.noneOf(ConnectorCapability.class), autoAnalyzeOnly).supportsColumnAutoAnalyze());
         // The per-table set is capability-specific: auto-analyze must NOT enable Top-N.
         Assertions.assertFalse(pluginTableWithCapabilities(
-                EnumSet.noneOf(ConnectorCapability.class), autoAnalyzeOnly).supportsTopNLazyMaterialize());
+                EnumSet.noneOf(ConnectorCapability.class), autoAnalyzeOnly)
+                .supportsTopNLazyMaterialize(() -> TOPN_SCAN));
     }
 
     @Test
@@ -619,7 +634,7 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertTrue(table.supportsSampleAnalyze(),
                 "a per-table capability must survive a non-empty connector-wide set");
         // ...and neither arm may leak into a capability declared by nobody.
-        Assertions.assertFalse(table.supportsTopNLazyMaterialize(),
+        Assertions.assertFalse(table.supportsTopNLazyMaterialize(() -> TOPN_SCAN),
                 "a capability in neither set must stay off");
     }
 
@@ -656,14 +671,37 @@ public class PluginDrivenExternalTableTest {
     }
 
     @Test
-    public void supportsTopNLazyMaterializeReflectsConnectorCapability() {
-        Assertions.assertTrue(pluginTableWithCapabilities(
-                EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE)).supportsTopNLazyMaterialize());
-        // Independent the other way too: declaring lazy top-N must NOT enable auto-analyze.
-        Assertions.assertFalse(pluginTableWithCapabilities(
-                EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE)).supportsColumnAutoAnalyze());
-        Assertions.assertFalse(pluginTableWithCapabilities(
-                EnumSet.noneOf(ConnectorCapability.class)).supportsTopNLazyMaterialize());
+    public void topnStaticAndUnsupportedTablesSkipScanResolution() {
+        Set<ConnectorCapability> always = EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE);
+        PluginDrivenExternalTable iceberg = pluginTableWithCapabilities(always);
+        PluginDrivenExternalTable hive = pluginTableWithCapabilities(Collections.emptySet(), always);
+        PluginDrivenExternalTable unsupported = pluginTableWithCapabilities(Collections.emptySet());
+
+        Assertions.assertTrue(iceberg.supportsTopNLazyMaterialize(() -> Assertions.fail("static catalog")));
+        Assertions.assertTrue(hive.supportsTopNLazyMaterialize(() -> Assertions.fail("static table")));
+        Assertions.assertFalse(unsupported.supportsTopNLazyMaterialize(() -> Assertions.fail("unsupported table")));
+        Mockito.verify(iceberg, Mockito.never()).tableCapabilities();
+        for (PluginDrivenExternalTable table : List.of(iceberg, hive, unsupported)) {
+            Mockito.verify(table, Mockito.never()).resolveConnectorTableHandle(Mockito.any(), Mockito.any());
+        }
+        Assertions.assertFalse(iceberg.supportsColumnAutoAnalyze());
+    }
+
+    @Test
+    public void topnSplitCheckUsesTheProjectionForDirectAndDelegatedTables() {
+        Set<ConnectorCapability> splitCheck = EnumSet.of(
+                ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK);
+        PluginDrivenExternalTable direct = pluginTableWithCapabilities(splitCheck);
+        PluginDrivenExternalTable delegated = pluginTableWithCapabilities(Collections.emptySet(), splitCheck);
+        TopNLazyMaterializationContext metadataScan = new TopNLazyMaterializationContext(
+                Optional.empty(), List.of("id", "metadata"), Optional.empty());
+
+        for (PluginDrivenExternalTable table : List.of(direct, delegated)) {
+            Assertions.assertTrue(table.supportsTopNLazyMaterialize(() -> TOPN_SCAN));
+            Assertions.assertFalse(table.supportsTopNLazyMaterialize(() -> metadataScan));
+            Mockito.verify(table, Mockito.times(2)).resolveConnectorTableHandle(Mockito.any(), Mockito.any());
+        }
+        Mockito.verify(direct, Mockito.never()).tableCapabilities();
     }
 
     @Test
@@ -675,7 +713,8 @@ public class PluginDrivenExternalTableTest {
                 EnumSet.of(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE)).supportsNestedColumnPrune());
         // Independent of the other optimizer capabilities.
         Assertions.assertFalse(pluginTableWithCapabilities(
-                EnumSet.of(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE)).supportsTopNLazyMaterialize());
+                EnumSet.of(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE))
+                .supportsTopNLazyMaterialize(() -> TOPN_SCAN));
         Assertions.assertFalse(pluginTableWithCapabilities(
                 EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE)).supportsNestedColumnPrune());
         Assertions.assertFalse(pluginTableWithCapabilities(
@@ -716,7 +755,8 @@ public class PluginDrivenExternalTableTest {
         // hive table silently loses the optimization -> red here.
         Set<ConnectorCapability> topnOnly = EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE);
         Assertions.assertTrue(pluginTableWithCapabilities(
-                EnumSet.noneOf(ConnectorCapability.class), topnOnly).supportsTopNLazyMaterialize());
+                EnumSet.noneOf(ConnectorCapability.class), topnOnly)
+                .supportsTopNLazyMaterialize(() -> TOPN_SCAN));
         // The per-table set is capability-specific: Top-N must NOT enable nested-column pruning.
         Assertions.assertFalse(pluginTableWithCapabilities(
                 EnumSet.noneOf(ConnectorCapability.class), topnOnly).supportsNestedColumnPrune());
@@ -724,12 +764,14 @@ public class PluginDrivenExternalTableTest {
         Set<ConnectorCapability> both = EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE,
                 ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE);
         Assertions.assertTrue(pluginTableWithCapabilities(
-                EnumSet.noneOf(ConnectorCapability.class), both).supportsTopNLazyMaterialize());
+                EnumSet.noneOf(ConnectorCapability.class), both)
+                .supportsTopNLazyMaterialize(() -> TOPN_SCAN));
         Assertions.assertTrue(pluginTableWithCapabilities(
                 EnumSet.noneOf(ConnectorCapability.class), both).supportsNestedColumnPrune());
         // An empty per-table set leaves both off (the plain-hive text-table case).
         Assertions.assertFalse(pluginTableWithCapabilities(
-                EnumSet.noneOf(ConnectorCapability.class), Collections.emptySet()).supportsTopNLazyMaterialize());
+                EnumSet.noneOf(ConnectorCapability.class), Collections.emptySet())
+                .supportsTopNLazyMaterialize(() -> TOPN_SCAN));
     }
 
     @Test
@@ -756,7 +798,7 @@ public class PluginDrivenExternalTableTest {
                 Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
         Deencapsulation.setField(table, "catalog", catalog);
         Assertions.assertFalse(table.supportsColumnAutoAnalyze());
-        Assertions.assertFalse(table.supportsTopNLazyMaterialize());
+        Assertions.assertFalse(table.supportsTopNLazyMaterialize(() -> TOPN_SCAN));
         Assertions.assertFalse(table.supportsShowCreateDdl());
         Assertions.assertFalse(table.supportsView());
         Assertions.assertFalse(table.supportsNestedColumnPrune());

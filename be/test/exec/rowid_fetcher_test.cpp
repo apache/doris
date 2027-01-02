@@ -131,6 +131,27 @@ TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesIcebergFileMetadata) {
     EXPECT_EQ(range.table_format_params.iceberg_params, iceberg);
 }
 
+TEST_F(RowIdStorageReaderTest, ExternalFetchSkipsPaimonDeletionVector) {
+    TFileRangeDesc range;
+    range.__set_path("normalized/data.parquet");
+    TPaimonFileDesc paimon;
+    paimon.__set_original_file_path("s3://bucket/data.parquet");
+    paimon.__set_schema_id(7);
+    TPaimonDeletionFileDesc deletion;
+    deletion.__set_path("s3://bucket/dv");
+    deletion.__set_offset(1);
+    deletion.__set_length(32);
+    paimon.__set_deletion_file(deletion);
+    range.table_format_params.__set_paimon_params(paimon);
+
+    const auto fetch_range = RowIdStorageReader::build_external_fetch_range(range);
+    const auto& fetch_paimon = fetch_range.table_format_params.paimon_params;
+    EXPECT_FALSE(fetch_paimon.__isset.deletion_file);
+    EXPECT_EQ(fetch_paimon.original_file_path, paimon.original_file_path);
+    EXPECT_EQ(fetch_paimon.schema_id, paimon.schema_id);
+    EXPECT_EQ(range.table_format_params.paimon_params, paimon);
+}
+
 TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesPrunedMetadataCategories) {
     TFileScanRangeParams source_params;
     source_params.__set_column_name_to_category(

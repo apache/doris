@@ -28,6 +28,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
@@ -44,6 +45,25 @@ final class PaimonScanProjection {
     final Set<Integer> variantFieldIds;
     final boolean readsTimestamp;
     final boolean needsNanosecondReader;
+
+    // RowIdFetcher reuses the first scan's ranges and reader options. Plan both phases together
+    // so pruning a FILE slot cannot remove its companion files or descriptor field ID.
+    static List<ConnectorColumnHandle> planningColumns(RowType rowType, List<ConnectorColumnHandle> columns,
+            PaimonTableHandle handle) {
+        if (handle.getTopnLazyColumns().isEmpty()) {
+            return columns;
+        }
+        List<ConnectorColumnHandle> result = new ArrayList<>(columns);
+        List<String> names = rowType.getFieldNames();
+        for (String name : handle.getTopnLazyColumns()) {
+            int index = names.indexOf(name);
+            if (index < 0) {
+                throw new DorisConnectorException("Deferred column missing from pinned Paimon schema: " + name);
+            }
+            result.add(new PaimonColumnHandle(name, index));
+        }
+        return result;
+    }
 
     PaimonScanProjection(RowType rowType, List<ConnectorColumnHandle> columns,
             Optional<ConnectorExpression> filter, boolean optionsPin) {

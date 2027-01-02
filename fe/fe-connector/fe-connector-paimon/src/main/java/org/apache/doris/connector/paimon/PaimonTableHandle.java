@@ -88,6 +88,9 @@ public class PaimonTableHandle implements ConnectorTableHandle {
     /** Transient Paimon Table reference; not serialized. Set by PaimonConnectorMetadata. */
     private transient Table paimonTable;
 
+    // Scan-local, never set on the shared catalog handle.
+    private final List<String> topnLazyColumns;
+
     /**
      * For a SYSTEM handle, the base {@link FileStoreTable} its {@link #paimonTable} wrapper was built
      * over - the very same schema generation, because {@link PaimonConnectorMetadata#getSysTableHandle}
@@ -127,13 +130,14 @@ public class PaimonTableHandle implements ConnectorTableHandle {
             List<String> partitionKeys, List<String> primaryKeys,
             String sysTableName, boolean requiresPaimonSdkReader) {
         this(databaseName, tableName, partitionKeys, primaryKeys, sysTableName, requiresPaimonSdkReader,
-                Collections.emptyMap(), null);
+                Collections.emptyMap(), null, Collections.emptyList());
     }
 
     private PaimonTableHandle(String databaseName, String tableName,
             List<String> partitionKeys, List<String> primaryKeys,
             String sysTableName, boolean requiresPaimonSdkReader, Map<String, String> scanOptions,
-            String branchName) {
+            String branchName, List<String> topnLazyColumns) {
+        this.topnLazyColumns = topnLazyColumns;
         this.databaseName = Objects.requireNonNull(databaseName, "databaseName");
         this.tableName = Objects.requireNonNull(tableName, "tableName");
         this.partitionKeys = partitionKeys;
@@ -213,8 +217,20 @@ public class PaimonTableHandle implements ConnectorTableHandle {
      * catalog-ful wrapper for exactly the pinned reads that need the rebuilt one most.
      */
     public PaimonTableHandle withScanOptions(Map<String, String> options) {
+        return copyForScan(options, topnLazyColumns);
+    }
+
+    List<String> getTopnLazyColumns() {
+        return topnLazyColumns;
+    }
+
+    PaimonTableHandle withTopnLazyColumns(List<String> columns) {
+        return copyForScan(scanOptions, List.copyOf(columns));
+    }
+
+    private PaimonTableHandle copyForScan(Map<String, String> options, List<String> lazyColumns) {
         PaimonTableHandle copy = new PaimonTableHandle(databaseName, tableName,
-                partitionKeys, primaryKeys, sysTableName, forceJni, options, branchName);
+                partitionKeys, primaryKeys, sysTableName, forceJni, options, branchName, lazyColumns);
         copy.paimonTable = this.paimonTable;
         copy.sysBaseTable = this.sysBaseTable;
         copy.systemTableSource = this.systemTableSource;
@@ -234,7 +250,7 @@ public class PaimonTableHandle implements ConnectorTableHandle {
      */
     public PaimonTableHandle withBranch(String branchName) {
         return new PaimonTableHandle(databaseName, tableName,
-                partitionKeys, primaryKeys, sysTableName, forceJni, scanOptions, branchName);
+                partitionKeys, primaryKeys, sysTableName, forceJni, scanOptions, branchName, topnLazyColumns);
     }
 
     /** Returns the transient Paimon Table reference, or null if not set. */

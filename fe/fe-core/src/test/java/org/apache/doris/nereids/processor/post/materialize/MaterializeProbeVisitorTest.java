@@ -25,6 +25,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable.TopNLazyMaterializationContext;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -42,7 +43,6 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.SortPhase;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
@@ -61,10 +61,16 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class MaterializeProbeVisitorTest {
 
@@ -210,7 +216,8 @@ public class MaterializeProbeVisitorTest {
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
         MaterializeProbeVisitor.ProbeContext context = new MaterializeProbeVisitor.ProbeContext(
                 aliasSlot, requiredMaterializedSlots);
-        Optional<MaterializeSource> source = new MaterializeProbeVisitor().visitPhysicalProject(project, context);
+        Optional<MaterializeSource> source =
+                new MaterializeProbeVisitor().visitPhysicalProject(project, context);
 
         Assertions.assertFalse(source.isPresent());
         Assertions.assertEquals(ImmutableList.of(baseSlot), ImmutableList.copyOf(requiredMaterializedSlots));
@@ -235,7 +242,8 @@ public class MaterializeProbeVisitorTest {
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
         MaterializeProbeVisitor.ProbeContext context = new MaterializeProbeVisitor.ProbeContext(
                 aliasSlot, requiredMaterializedSlots);
-        Optional<MaterializeSource> source = new MaterializeProbeVisitor().visitPhysicalProject(project, context);
+        Optional<MaterializeSource> source =
+                new MaterializeProbeVisitor().visitPhysicalProject(project, context);
 
         Assertions.assertFalse(source.isPresent());
         Assertions.assertEquals(ImmutableSet.of(baseSlot, pushedDownSlot), requiredMaterializedSlots);
@@ -310,38 +318,56 @@ public class MaterializeProbeVisitorTest {
     }
 
     @Test
-    public void testPluginDrivenTableSupportedWhenConnectorDeclaresLazyTopN() {
-        // Post-flip iceberg becomes a PluginDrivenExternalTable subclass (not in the legacy exact-class
-        // SUPPORT_RELATION_TYPES set); it is admitted for Top-N lazy materialization only via the connector
-        // capability.
+    @SuppressWarnings("unchecked")
+    public void testTopNChecksEachFileScanOnceWithOnlyReferencedColumns() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
-        Mockito.when(table.supportsTopNLazyMaterialize()).thenReturn(true);
-        PhysicalCatalogRelation relation = Mockito.mock(PhysicalCatalogRelation.class);
-        Mockito.when(relation.getTable()).thenReturn(table);
-
-        Assertions.assertTrue(new MaterializeProbeVisitor().checkRelationTableSupportedType(relation));
-    }
-
-    @Test
-    public void testPluginDrivenTableUnsupportedWhenConnectorLacksLazyTopN() {
-        // A plugin-driven table whose connector does NOT declare the capability (e.g. jdbc/es, which also
-        // become PluginDrivenExternalTable) stays excluded — guards against a blanket isAssignableFrom that
-        // would wrongly enable lazy materialization for row/passthrough connectors.
-        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
-        Mockito.when(table.supportsTopNLazyMaterialize()).thenReturn(false);
-        PhysicalCatalogRelation relation = Mockito.mock(PhysicalCatalogRelation.class);
-        Mockito.when(relation.getTable()).thenReturn(table);
-
-        Assertions.assertFalse(new MaterializeProbeVisitor().checkRelationTableSupportedType(relation));
+        SlotReference id = new SlotReference("id", IntegerType.INSTANCE);
+        SlotReference payload = new SlotReference("payload", StringType.INSTANCE);
+        SlotReference unused = new SlotReference("unused", IntegerType.INSTANCE);
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getTable()).thenReturn(table);
+        Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(id, payload, unused));
+        PhysicalFileScan other = Mockito.mock(PhysicalFileScan.class);
+        SlotReference value = new SlotReference("value", IntegerType.INSTANCE);
+        Mockito.when(other.getTable()).thenReturn(table);
+        Mockito.when(other.getOutput()).thenReturn(ImmutableList.of(value));
+        Mockito.when(scan.getAllChildrenTypes()).thenReturn(new BitSet());
+        PhysicalFilter<PhysicalFileScan> filter = new PhysicalFilter<>(
+                ImmutableSet.of(new GreaterThan(id, new IntegerLiteral(0))), null, scan);
+        Mockito.when(scan.children()).thenReturn(ImmutableList.of());
+        Plan topN = Mockito.mock(Plan.class);
+        Mockito.when(topN.getOutput()).thenReturn(ImmutableList.of(payload, value));
+        Mockito.when(topN.children()).thenReturn(ImmutableList.of(filter, other));
+        Mockito.doCallRealMethod().when(topN).foreach(Mockito.any(Consumer.class));
+        List<TopNLazyMaterializationContext> checks = new ArrayList<>();
+        Mockito.when(table.supportsTopNLazyMaterialize(Mockito.any())).thenAnswer(call -> {
+            Supplier<TopNLazyMaterializationContext> supplier = call.getArgument(0);
+            TopNLazyMaterializationContext context = supplier.get();
+            checks.add(context);
+            return context.filter().isPresent();
+        });
+        SlotReference alias = new SlotReference("alias", StringType.INSTANCE);
+        Map<Slot, MaterializeSource> candidates = new HashMap<>();
+        candidates.put(payload, new MaterializeSource(scan, payload));
+        candidates.put(alias, new MaterializeSource(scan, payload));
+        candidates.put(value, new MaterializeSource(other, value));
+        List<Slot> materialized = new ArrayList<>();
+        LazyMaterializeTopN.checkFileScans(topN, candidates, materialized);
+        Assertions.assertEquals(2, checks.size());
+        Assertions.assertEquals(List.of("id", "payload"), checks.stream()
+                .filter(check -> check.filter().isPresent()).findFirst().orElseThrow().projectedColumns());
+        Assertions.assertEquals(Set.of(payload, alias), candidates.keySet());
+        Assertions.assertEquals(List.of(value), materialized);
     }
 
     @Test
     public void testSearchTableFunctionFollowsItsConnectorsLazyMaterialization() {
         // A search table function is admitted by what its connector decided, whatever the TVF's name or format.
-        Assertions.assertTrue(new MaterializeProbeVisitor().checkTVFRelationTableSupportedType(
-                mockSearchRelation(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS)));
-        Assertions.assertFalse(new MaterializeProbeVisitor().checkTVFRelationTableSupportedType(
-                mockSearchRelation(ConnectorSearchLazyMaterialization.NONE)));
+        PhysicalTVFRelation supported = mockSearchRelation(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS);
+        PhysicalTVFRelation unsupported = mockSearchRelation(ConnectorSearchLazyMaterialization.NONE);
+        Assertions.assertTrue(new MaterializeProbeVisitor().checkTVFRelationTableSupportedType(supported));
+        Assertions.assertFalse(new MaterializeProbeVisitor()
+                .checkTVFRelationTableSupportedType(unsupported));
     }
 
     @Test

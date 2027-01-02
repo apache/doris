@@ -49,6 +49,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
@@ -273,7 +274,9 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         ConnectorTableHandle afterSnapshot = md.applySnapshot(session, foreignHandle, null);
         List<ConnectorExpression> predicates = md.getSyntheticScanPredicates(session, foreignHandle, null);
         ConnectorTableHandle afterScope = md.applyRewriteFileScope(session, foreignHandle, Collections.emptySet());
-        ConnectorTableHandle afterTopn = md.applyTopnLazyMaterialization(session, foreignHandle);
+        Assertions.assertFalse(md.canFetchTopNColumnsByRowId(session,
+                new ConnectorTopNScan(foreignHandle, List.of("sort", "payload"))));
+        ConnectorTableHandle afterTopn = md.applyTopnLazyMaterialization(session, foreignHandle, List.of("payload"));
         List<String> sysTables = md.listSupportedSysTables(session, foreignHandle);
         Optional<ConnectorTableHandle> sysHandle = md.getSysTableHandle(session, foreignHandle, "snapshots");
         // "snapshots" (not "partitions"): hive's own logic returns false for it, so a true answer proves the
@@ -346,7 +349,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 "plain hive has no synthetic scan predicate");
         Assertions.assertSame(hive, md.applyRewriteFileScope(session, hive, Collections.emptySet()),
                 "hive applyRewriteFileScope returns the handle");
-        Assertions.assertSame(hive, md.applyTopnLazyMaterialization(session, hive),
+        Assertions.assertSame(hive, md.applyTopnLazyMaterialization(session, hive, List.of("payload")),
                 "hive applyTopnLazyMaterialization returns the handle");
         Assertions.assertEquals(Collections.singletonList("partitions"), md.listSupportedSysTables(session, hive),
                 "hive exposes the partitions sys table (t$partitions), served by the partition_values TVF");
@@ -613,13 +616,13 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         // MUTATION: asking the sibling for its latest schema instead -> the pin never reaches it -> red; resolving
         // the owner a second time for the capability read -> red on the count.
         CapabilityDeclaringSiblingConnector sibling = new CapabilityDeclaringSiblingConnector(
-                EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE));
+                EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK));
         AtomicInteger resolutions = new AtomicInteger();
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
                 SUPPLIER_MUST_NOT_BE_USED,
                 handle -> {
                     resolutions.incrementAndGet();
-                    return new SiblingConnector("iceberg", sibling);
+                    return new SiblingConnector("paimon", sibling);
                 });
 
         ConnectorTableSchema schema = md.getTableSchema(session, foreignHandle, PINNED_SNAPSHOT);
@@ -628,7 +631,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 "the snapshot overload must ask the sibling for its schema at the pin, not its latest schema");
         Assertions.assertSame(PINNED_SNAPSHOT, sibling.metadata.lastSchemaSnapshot,
                 "the sibling must receive the statement's pin unchanged");
-        Assertions.assertEquals(EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE),
+        Assertions.assertEquals(EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK),
                 schema.getTableCapabilities(), "the schema at the pin inherits the sibling's capability");
         Assertions.assertEquals(1, resolutions.get(),
                 "the owning sibling is resolved once for the schema build and the capability read");
@@ -887,7 +890,8 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 "truncateTable", "listFileSizes",
                 "getTableSchemaAtSnapshot", "getMvccPartitionView", "resolveTimeTravel",
                 "applySnapshot", "getSyntheticScanPredicates", "applyRewriteFileScope",
-                "applyTopnLazyMaterialization", "listSupportedSysTables", "getSysTableHandle",
+                "canFetchTopNColumnsByRowId", "applyTopnLazyMaterialization",
+                "listSupportedSysTables", "getSysTableHandle",
                 "isPartitionValuesSysTable", "listsPartitionsAtSnapshot", "restorePartitionValuesSnapshot"));
 
         // The exact set + order of ALTER-DDL / validate methods the foreign-handle write test drives (Rule-9
@@ -1064,8 +1068,16 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         }
 
         @Override
+        public boolean canFetchTopNColumnsByRowId(ConnectorSession session, ConnectorTopNScan scan) {
+            calls.add("canFetchTopNColumnsByRowId");
+            Assertions.assertEquals(List.of("sort", "payload"), scan.projectedColumns());
+            return false;
+        }
+
+        @Override
         public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
-                ConnectorTableHandle handle) {
+                ConnectorTableHandle handle, List<String> lazyColumns) {
+            Assertions.assertEquals(List.of("payload"), lazyColumns);
             calls.add("applyTopnLazyMaterialization");
             return SIBLING_HANDLE;
         }

@@ -108,7 +108,9 @@ public class PluginDrivenSysExternalTableTest {
         // sys table must opt out of Top-N lazy materialization even though its connector declares the
         // capability. MUTATION: deleting the override re-inherits the connector-capability answer -> true -> red.
         Assertions.assertFalse(sysTableWithCapabilities(
-                        EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE)).supportsTopNLazyMaterialize(),
+                        EnumSet.of(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE))
+                        .supportsTopNLazyMaterialize(
+                                () -> Assertions.fail("system tables must not inspect the scan")),
                 "a system/metadata table must never lazy-materialize, even when the connector supports it");
     }
 

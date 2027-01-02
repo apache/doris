@@ -22,6 +22,11 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.datasource.connector.converter.NereidsToConnectorExpressionConverter;
+import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable.TopNLazyMaterializationContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.processor.post.PlanPostProcessor;
@@ -36,6 +41,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
@@ -45,6 +51,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableList;
@@ -59,6 +66,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Post rule to insert MaterializeNode for TopN lazy materialization.
@@ -165,9 +173,11 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
          * The probe only protects the slots the operators reference directly, so the columns those slots read
          * through identity aliases are protected by collectRequiredAliasSources above.
          */
+        MaterializeProbeVisitor probe = new MaterializeProbeVisitor();
         for (Slot slot : effectiveOutput) {
-            Optional<MaterializeSource> source = computeMaterializeSource(topN, (SlotReference) slot,
-                    requiredMaterializedSlots)
+            MaterializeProbeVisitor.ProbeContext probeContext = new MaterializeProbeVisitor.ProbeContext(
+                    (SlotReference) slot, requiredMaterializedSlots);
+            Optional<MaterializeSource> source = probe.visit(topN, probeContext)
                     .filter(candidate -> thresholdAdmitsTopN
                             || MaterializeProbeVisitor.isExternalSearch(candidate.relation));
             if (source.isPresent()) {
@@ -191,7 +201,8 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             }
         }
 
-        List<Slot> lazyMaterializeSlots = filterSlotsForLazyMaterialization(materializeMap);
+        checkFileScans(topN, materializeMap, materializedSlots);
+        List<Slot> lazyMaterializeSlots = new ArrayList<>(materializeMap.keySet());
         if (lazyMaterializeSlots.isEmpty()) {
             return topN;
         }
@@ -474,15 +485,49 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         return reArrangedSlots;
     }
 
-    private List<Slot> filterSlotsForLazyMaterialization(Map<Slot, MaterializeSource> materializeMap) {
-        return new ArrayList<>(materializeMap.keySet());
+    // Probe only surviving candidates. A connector may need to enumerate splits to answer once per scan.
+    @VisibleForTesting
+    static void checkFileScans(Plan topN, Map<Slot, MaterializeSource> candidates, List<Slot> materialized) {
+        Map<PhysicalFileScan, Boolean> eligibility = new IdentityHashMap<>();
+        Supplier<ScanInputs> inputs = Suppliers.memoize(() -> ScanInputs.collect(topN));
+        candidates.entrySet().removeIf(entry -> {
+            if (entry.getValue().relation instanceof PhysicalFileScan scan
+                    && scan.getTable() instanceof PluginDrivenExternalTable table
+                    && !eligibility.computeIfAbsent(scan,
+                            file -> table.supportsTopNLazyMaterialize(() -> inputs.get().context(file, table)))) {
+                materialized.add(entry.getKey());
+                return true;
+            }
+            return false;
+        });
     }
 
-    private Optional<MaterializeSource> computeMaterializeSource(PhysicalTopN<? extends Plan> topN, SlotReference slot,
-            Set<Slot> requiredMaterializedSlots) {
-        MaterializeProbeVisitor probe = new MaterializeProbeVisitor();
-        MaterializeProbeVisitor.ProbeContext context = new MaterializeProbeVisitor.ProbeContext(slot,
-                requiredMaterializedSlots);
-        return probe.visit(topN, context);
+    private record ScanInputs(Set<Slot> referenced, Map<PhysicalFileScan, PhysicalFilter<?>> filters) {
+        static ScanInputs collect(Plan topN) {
+            Set<Slot> referenced = new HashSet<>(topN.getOutput());
+            Map<PhysicalFileScan, PhysicalFilter<?>> filters = new IdentityHashMap<>();
+            topN.foreach(node -> {
+                referenced.addAll(((Plan) node).getInputSlots());
+                // Never move a filter across a join, project or limit for split pruning.
+                if (node instanceof PhysicalFilter<?> filter && filter.child() instanceof PhysicalFileScan scan) {
+                    filters.put(scan, filter);
+                }
+            });
+            return new ScanInputs(referenced, filters);
+        }
+
+        TopNLazyMaterializationContext context(PhysicalFileScan scan, PluginDrivenExternalTable table) {
+            // A scan can expose unused columns, including hidden metadata.
+            List<String> columns = scan.getOutput().stream().filter(referenced::contains)
+                    .map(slot -> ((SlotReference) slot).getOriginalColumn().map(Column::getName)
+                            .orElse(slot.getName()))
+                    .collect(ImmutableList.toImmutableList());
+            Optional<ConnectorExpression> predicate = Optional.ofNullable(filters.get(scan))
+                    .map(PhysicalFilter::getConjuncts)
+                    .flatMap(NereidsToConnectorExpressionConverter::convertScanConjuncts);
+            return new TopNLazyMaterializationContext(
+                    MvccUtil.getSnapshotFromContext(table, scan.getTableSnapshot(), scan.getScanParams()),
+                    columns, predicate);
+        }
     }
 }

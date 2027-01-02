@@ -105,7 +105,8 @@ final class PaimonSchemaEvolution {
         // stay paimon-cased (legacy PaimonUtil.getSchemaInfo). NOT memoized: it reads the LIVE
         // table.schema()/latest() and is keyed off the requested columns, not a committed schema id.
         history.add(buildSchemaInfo(CURRENT_SCHEMA_ID,
-                resolveCurrentSchemaFields(fileStoreTable, schemaManager, columns), false));
+                resolveCurrentSchemaFields(fileStoreTable, schemaManager, columns),
+                false));
         // One entry per committed schema id so every native file's schema_id resolves. The EMISSION is
         // unchanged (still every listAllIds() id -> the dict always covers any file's schema_id -> no
         // BE-crash risk); only the per-id field READ is memoized (FIX-B-R2-be). A committed schemaId's

@@ -37,6 +37,8 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
@@ -1127,6 +1129,45 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
             throw new java.time.DateTimeException("can't parse time: " + value);
         }
         return millis;
+    }
+
+    @Override
+    public boolean canFetchTopNColumnsByRowId(ConnectorSession session, ConnectorTopNScan scan) {
+        PaimonTableHandle pinned = (PaimonTableHandle) scan.tableHandle();
+        Map<String, String> options = pinned.getScanOptions();
+        if (pinned.isSystemTable() || pinned.requiresPaimonSdkReader() || pinned.getBranchName() != null
+                || !options.containsKey(CoreOptions.SCAN_SNAPSHOT_ID.key())
+                || PaimonScanParams.isOptionsPin(options) || PaimonScanParams.isPinnedEmptyScan(options)
+                || PaimonScanUtils.isForceJniScannerEnabled(session)) {
+            return false;
+        }
+        PaimonScanTableResolver tables = new PaimonScanTableResolver(
+                catalogProperties, catalogOps, context, schemaAtMemo);
+        Table table = tables.resolveScanTableConsistent(session, pinned);
+        if (!(table instanceof FileStoreTable) || PaimonScanUtils.usesFallbackRead(table, pinned)) {
+            return false;
+        }
+        Map<String, ConnectorColumnHandle> handles = buildColumnHandles(table.rowType().getFields(), false);
+        List<ConnectorColumnHandle> columns = new ArrayList<>();
+        for (String name : scan.projectedColumns()) {
+            ConnectorColumnHandle column = handles.get(name);
+            if (column == null) {
+                // Includes physical metadata columns and columns absent from the pinned schema.
+                return false;
+            }
+            columns.add(column);
+        }
+        // Match the reader selection and predicate conversion used by the final scan.
+        ConnectorScanRequest request = ConnectorScanRequest.builder(pinned, columns)
+                .filter(scan.filter()).backendCapabilities(session.getBackendCapabilities()).build();
+        return new PaimonNormalScanPlanner(tables, context, session, request, table, false)
+                .canFetchTopNColumnsByRowId();
+    }
+
+    @Override
+    public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
+            ConnectorTableHandle handle, List<String> lazyColumns) {
+        return ((PaimonTableHandle) handle).withTopnLazyColumns(lazyColumns);
     }
 
     /**

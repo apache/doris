@@ -89,15 +89,22 @@ public enum ConnectorCapability {
      * reads only the ordering/filter columns to locate the Top-N row ids, then materializes the
      * remaining columns for just those rows (via the synthesized {@code GLOBAL_ROWID_COL}).
      *
-     * <p>The nereids Top-N lazy-materialize probe enables the {@code LazyMaterializeTopN} post-processor
-     * for a plugin-driven table only when its connector declares this (replacing the legacy exact-class
-     * {@code SUPPORT_RELATION_TYPES} membership of {@code IcebergExternalTable}). Row/passthrough
-     * connectors (e.g. JDBC, ES) must NOT declare it.</p>
+     * <p>This capability admits file scans without a per-scan check. Connectors whose eligibility
+     * depends on the snapshot, projection or readers must declare
+     * {@link #SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK} instead. Row and passthrough connectors
+     * such as JDBC and ES must declare neither capability.</p>
      *
      * <p><b>Scope: catalog-wide OR per-table.</b> hive declares it per-table because eligibility is
      * orc/parquet-only, which it cannot express for a catalog that also holds text/json tables.</p>
      */
     SUPPORTS_TOPN_LAZY_MATERIALIZE,
+    /**
+     * Enable Top-N lazy materialization only if every selected split supports row lookup.
+     * The optimizer calls {@link ConnectorMetadata#canFetchTopNColumnsByRowId} once per candidate scan
+     * before pruning columns. For example, a Paimon scan must decline if any split requires merging.
+     * A heterogeneous catalog inherits this capability per table from its owning connector.
+     */
+    SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK,
     /**
      * Indicates the connector's table/database properties are user-facing and safe to render in
      * {@code SHOW CREATE TABLE} / {@code SHOW CREATE DATABASE}.

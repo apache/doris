@@ -47,6 +47,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
@@ -59,6 +60,7 @@ import org.apache.doris.datasource.TablePartitionValues;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
+import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
 import org.apache.doris.datasource.systable.SysTable;
@@ -475,16 +477,73 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return hasCapability(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE);
     }
 
-    /**
-     * Returns whether THIS table supports Top-N lazy materialization. The nereids Top-N lazy-materialize probe
-     * consults this (in place of the legacy exact-class {@code SUPPORT_RELATION_TYPES} membership) to enable
-     * lazy materialization for a flipped plugin table. Resolved per-table via {@link #hasCapability}: a
-     * uniform-format connector (iceberg) declares it connector-wide, a heterogeneous connector (hive) emits it
-     * only for its orc/parquet tables — so a hive text/csv/json/view table is correctly excluded, as it was in
-     * legacy {@code MaterializeProbeVisitor}.
-     */
-    public boolean supportsTopNLazyMaterialize() {
-        return hasCapability(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE);
+    /** Scan-specific inputs available before the optimizer removes deferred columns. */
+    public record TopNLazyMaterializationContext(Optional<MvccSnapshot> snapshot, List<String> projectedColumns,
+            Optional<ConnectorExpression> filter) {
+        public TopNLazyMaterializationContext {
+            projectedColumns = List.copyOf(projectedColumns);
+        }
+    }
+
+    /** Only a split check needs the snapshot, referenced columns and filter before pruning. */
+    public boolean supportsTopNLazyMaterialize(Supplier<TopNLazyMaterializationContext> scan) {
+        if (!(catalog instanceof PluginDrivenExternalCatalog pluginCatalog)) {
+            return false;
+        }
+        Connector connector = pluginCatalog.getConnector();
+        if (connector == null) {
+            return false;
+        }
+        return switch (resolveTopNLazySupport(connector)) {
+            case NONE -> false;
+            case ALWAYS -> true;
+            case CHECK_ALL_SPLITS -> canFetchTopNColumnsByRowId(pluginCatalog, connector, scan.get());
+        };
+    }
+
+    private enum TopNLazySupport {
+        /** Hive Text files cannot fetch rows by ID, so the scan reads all requested columns up front. */
+        NONE,
+
+        /** Iceberg and Hive ORC/Parquet tables support row lookup without checking individual splits. */
+        ALWAYS,
+
+        /**
+         * Ask the connector once whether every selected split supports row lookup.
+         * For example, a Paimon primary-key scan can fetch rows directly from raw Parquet or ORC files.
+         * A single split that needs a merge disables lazy materialization for the entire scan.
+         */
+        CHECK_ALL_SPLITS;
+
+        static TopNLazySupport from(Set<ConnectorCapability> capabilities) {
+            if (capabilities.contains(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK)) {
+                return CHECK_ALL_SPLITS;
+            }
+            if (capabilities.contains(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE)) {
+                return ALWAYS;
+            }
+            return NONE;
+        }
+    }
+
+    private TopNLazySupport resolveTopNLazySupport(Connector connector) {
+        // Iceberg and Paimon declare their mode catalog-wide. Hive declares it per table, including delegated tables.
+        TopNLazySupport catalogSupport = TopNLazySupport.from(connector.getCapabilities());
+        return catalogSupport == TopNLazySupport.NONE ? TopNLazySupport.from(tableCapabilities()) : catalogSupport;
+    }
+
+    private boolean canFetchTopNColumnsByRowId(PluginDrivenExternalCatalog pluginCatalog, Connector connector,
+            TopNLazyMaterializationContext context) {
+        return withPluginContextClassLoader(connector, () -> {
+            ConnectorSession session = pluginCatalog.buildConnectorSession();
+            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            return resolveConnectorTableHandle(session, metadata)
+                    .map(handle -> PluginDrivenScanNode.applyMvccSnapshotPin(
+                            metadata, session, handle, context.snapshot()))
+                    .map(handle -> metadata.canFetchTopNColumnsByRowId(session,
+                            new ConnectorTopNScan(handle, context.projectedColumns(), context.filter())))
+                    .orElse(false);
+        });
     }
 
     /**

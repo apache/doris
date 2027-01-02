@@ -3322,7 +3322,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      */
     @Override
     public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
-            ConnectorTableHandle handle) {
+            ConnectorTableHandle handle, List<String> lazyColumns) {
         return ((IcebergTableHandle) handle).withTopnLazyMaterialize(true);
     }
 

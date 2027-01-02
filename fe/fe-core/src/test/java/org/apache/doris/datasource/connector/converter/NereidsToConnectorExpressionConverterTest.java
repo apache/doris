@@ -344,6 +344,36 @@ public class NereidsToConnectorExpressionConverterTest {
     }
 
     @Test
+    public void scanNegationsFollowTheScanNodeInsteadOfDeleteSemantics() {
+        SlotReference pt = slot("pt", ScalarType.INT);
+        IntegerLiteral two = new IntegerLiteral(2);
+        Not notEqual = new Not(new EqualTo(pt, two));
+        ConnectorExpression predicate = NereidsToConnectorExpressionConverter.convertScanConjuncts(
+                ImmutableList.of(notEqual, new Not(new IsNull(pt)),
+                        new Not(new InPredicate(pt, ImmutableList.of(two, new IntegerLiteral(3)))))).orElseThrow();
+        ConnectorAnd and = (ConnectorAnd) predicate;
+        ConnectorComparison comparison = (ConnectorComparison) and.getConjuncts().get(0);
+        Assertions.assertEquals(ConnectorComparison.Operator.NE, comparison.getOperator());
+        Assertions.assertEquals("pt", colNameOf(comparison));
+        Assertions.assertEquals(2L, rightLiteralOf(comparison).getValue());
+        Assertions.assertTrue(((ConnectorIsNull) and.getConjuncts().get(1)).isNegated());
+        Assertions.assertTrue(((ConnectorIn) and.getConjuncts().get(2)).isNegated());
+        Assertions.assertNull(NereidsToConnectorExpressionConverter.convertStrict(notEqual));
+    }
+
+    @Test
+    public void scanSkipsCastsWithoutNarrowingAnOr() {
+        SlotReference pt = slot("pt", ScalarType.INT);
+        EqualTo valid = new EqualTo(pt, new IntegerLiteral(1));
+        EqualTo cast = new EqualTo(new Cast(pt, BigIntType.INSTANCE), new BigIntLiteral(2));
+        Assertions.assertTrue(NereidsToConnectorExpressionConverter.convertScanConjuncts(
+                ImmutableList.of(new Or(valid, cast))).isEmpty());
+        ConnectorExpression remaining = NereidsToConnectorExpressionConverter.convertScanConjuncts(
+                ImmutableList.of(valid, cast)).orElseThrow();
+        Assertions.assertEquals("pt", colNameOf(remaining));
+    }
+
+    @Test
     public void strictConversionRejectsSqlUnsafeNegations() {
         // NOT(col = 1) becomes iceberg notEqual, which treats NULL-only files as matching, while SQL
         // NOT(UNKNOWN) deletes nothing. IS NOT NULL is the only negation that keeps SQL semantics.

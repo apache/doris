@@ -17,6 +17,9 @@
 
 package org.apache.doris.datasource.connector.converter;
 
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorBetween;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -26,8 +29,11 @@ import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
+import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
+import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Between;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -36,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
+import org.apache.doris.nereids.trees.expressions.Like;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -45,13 +52,16 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 
 /**
- * Converts a Nereids {@link Expression} tree into an engine-neutral {@link ConnectorExpression} tree for the
- * O5-2 write-time conflict-detection path (P6.3-T07b). It is the Nereids twin of the analyzed-plan-side
- * {@link ExprToConnectorExpressionConverter} (same package), produced from the analyzed DELETE/UPDATE/MERGE
- * plan rather than a legacy {@code Expr}.
+ * Converts a Nereids {@link Expression} tree into an engine-neutral {@link ConnectorExpression} tree.
+ * Scan planning uses {@link #convertScanConjuncts} to match scan node translation before slot binding.
+ *
+ * <p>The following rules describe the write paths {@link #convert} and {@link #convertStrict}.
+ * They use the analyzed DELETE/UPDATE/MERGE plan for conflict detection or exact row selection.</p>
  *
  * <p><b>Node matrix = the legacy iceberg conflict matrix</b> ({@code
  * IcebergNereidsUtils.convertNereidsToIcebergExpression}): {@code And}/{@code Or}/{@code Not}, the five
@@ -79,6 +89,36 @@ public final class NereidsToConnectorExpressionConverter {
     private static final Logger LOG = LogManager.getLogger(NereidsToConnectorExpressionConverter.class);
 
     private NereidsToConnectorExpressionConverter() {
+    }
+
+    // The physical scan has no tuple descriptors yet. Bind its slots by column name and let the
+    // normal expression translator handle operators such as !=, NOT IN and IS NOT NULL.
+    private static final ExpressionTranslator SCAN_TRANSLATOR = new ExpressionTranslator() {
+        @Override
+        public Expr visitSlotReference(SlotReference slot, PlanTranslatorContext context) {
+            SlotRef ref = new SlotRef(slot.getDataType().toCatalogDataType(), slot.nullable());
+            ref.setCol(slot.getOriginalColumn().map(Column::getName).orElse(slot.getName()));
+            return ref;
+        }
+    };
+
+    /**
+     * Translate direct scan predicates before column pruning using the same conversion as the scan node.
+     * Only lower expressions that need no plan context. Skip a whole conjunct on an unsupported child,
+     * especially a cast (the legacy converter strips casts) or an untranslatable branch of an OR.
+     */
+    public static Optional<ConnectorExpression> convertScanConjuncts(Collection<Expression> conjuncts) {
+        List<Expr> predicates = new ArrayList<>();
+        for (Expression conjunct : conjuncts) {
+            if (conjunct.allMatch(node -> node instanceof And || node instanceof Or || node instanceof Not
+                    || node instanceof ComparisonPredicate || node instanceof IsNull || node instanceof Like
+                    || node instanceof Literal || (node instanceof InPredicate in && in.isLiteralChildren())
+                    || (node instanceof SlotReference slot && !slot.hasSubColPath()))) {
+                predicates.add(conjunct.accept(SCAN_TRANSLATOR, null));
+            }
+        }
+        return predicates.isEmpty() ? Optional.empty()
+                : Optional.of(ExprToConnectorExpressionConverter.convertConjuncts(predicates));
     }
 
     /** Convert a Nereids predicate to a neutral {@link ConnectorExpression}, or {@code null} if not

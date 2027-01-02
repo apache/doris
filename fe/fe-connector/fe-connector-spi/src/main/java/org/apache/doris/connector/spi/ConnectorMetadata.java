@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.mvcc.ConnectorTableFreshness;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -312,42 +313,27 @@ public interface ConnectorMetadata extends
     }
 
     /**
-     * Threads a Top-N lazy-materialization signal into the table handle BEFORE {@code planScan} /
-     * {@code getScanNodeProperties} (mirrors {@link #applySnapshot} / {@link #applyRewriteFileScope}
-     * handle-update pattern). The generic engine calls this when the scan carries the synthesized,
-     * engine-wide lazy-materialization row-id column ({@code __DORIS_GLOBAL_ROWID_COL__*}, injected by
-     * {@code LazyMaterializeTopN} for {@code ORDER BY ... LIMIT}): under lazy materialization BE reads the
-     * sort key first, then re-fetches the OTHER (non-projected) columns of the surviving rows by row-id.
-     *
-     * <p>Contract: a connector that builds column-pruned scan metadata keyed by the REQUESTED columns
-     * (e.g. a field-id schema dictionary) MUST, once this is applied, build that metadata over the FULL
-     * table schema instead — otherwise a lazily re-fetched column has no entry and the native read resolves
-     * it wrong (schema-evolved tables) or drops it. A connector whose scan metadata already spans all
-     * columns ignores this.</p>
-     *
-     * <p>The default returns {@code handle} unchanged: connectors without column-pruned scan metadata are
-     * unaffected by lazy materialization.</p>
+     * Can every split of this scan fetch deferred columns by row ID after Top-N?
+     * The optimizer asks before pruning, with the snapshot-pinned handle and all columns read by the query.
+     * All readers used for one relation on one BE must agree on the row location version.
+     * Returning false keeps the original scan. Only connectors advertising
+     * {@link ConnectorCapability#SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK} are asked.
+     * Search table functions declare their own policy at bind time.
      */
-    default ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
-            ConnectorTableHandle handle) {
-        return handle;  // default: connectors without column-pruned scan metadata ignore the signal
+    default boolean canFetchTopNColumnsByRowId(ConnectorSession session, ConnectorTopNScan scan) {
+        return false;
     }
 
     /**
-     * {@link #applyTopnLazyMaterialization(ConnectorSession, ConnectorTableHandle)}, told which columns the second
-     * phase fetches: {@code lazyColumns} names the columns the scan no longer reads because the engine fetches them
-     * by row id, only for the rows that survive the Top-N. A connector whose backend requirements depend on every
-     * column its reader decodes, in either phase, counts these with the scan's own columns: the second phase runs
-     * on the backend that read the row in the first.
-     *
-     * <p>The engine calls this form. The default passes on to the two-argument form, so a connector that needs only
-     * the signal overrides that one.</p>
+     * Marks a scan handle after Top-N column pruning, before planning ranges or scan properties.
+     * The second phase fetches {@code lazyColumns} by row ID on the backend that read each row.
+     * Include these columns in the schema dictionary and backend requirements of both phases.
+     * Return a new handle if needed, leaving the original handle unchanged.
      */
     default ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
             ConnectorTableHandle handle, List<String> lazyColumns) {
-        return applyTopnLazyMaterialization(session, handle);
+        return handle;
     }
-
 
     /**
      * Releases whatever this per-statement instance holds. Called by the engine exactly once per statement in
