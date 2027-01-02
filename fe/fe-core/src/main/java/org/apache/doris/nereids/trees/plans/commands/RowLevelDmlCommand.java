@@ -29,6 +29,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
@@ -225,8 +226,15 @@ public class RowLevelDmlCommand {
     }
 
     private static boolean childIsEmptyRelation(PhysicalSink<?> sink) {
-        return sink.children() != null && sink.children().size() == 1
-                && sink.child(0) instanceof PhysicalEmptyRelation;
+        if (sink.arity() != 1) {
+            return false;
+        }
+        Plan input = sink.child(0);
+        // Required writer routing can enforce a distribution even when the input has no rows.
+        while (input instanceof PhysicalDistribute) {
+            input = input.child(0);
+        }
+        return input instanceof PhysicalEmptyRelation;
     }
 
     /** Replays a cancellation retained by the executor before the statement may mutate the remote table. */

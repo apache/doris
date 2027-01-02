@@ -178,6 +178,13 @@ public class PhysicalExternalRowLevelMergeSink<CHILD_TYPE extends Plan>
         return requireMergeCardinalityCheck;
     }
 
+    /** Whether this writer needs file-based routing even with strict DML consistency disabled. */
+    public boolean requiresMergeDistribution() {
+        // MERGE uses file routing for target-row cardinality. Iceberg v3 declares row lineage as
+        // reserved passthrough columns and also needs a single deletion-vector writer per data file.
+        return requireMergeCardinalityCheck || cols.stream().anyMatch(Column::isReservedPassthrough);
+    }
+
     @Override
     public Plan withChildren(List<Plan> children) {
         return new PhysicalExternalRowLevelMergeSink<>(

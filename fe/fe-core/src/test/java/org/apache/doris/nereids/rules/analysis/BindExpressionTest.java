@@ -29,16 +29,20 @@ import org.apache.doris.nereids.pattern.GeneratedPlanPatterns;
 import org.apache.doris.nereids.rules.RulePromise;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DayHourAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HourSecondSub;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MicroSecondsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MicroSecondsSub;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearMonthAdd;
+import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -49,9 +53,11 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.ConnectorComputeVariantType;
@@ -65,6 +71,7 @@ import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -283,6 +290,53 @@ class BindExpressionTest extends TestWithFeService implements GeneratedPlanPatte
     @Override
     public RulePromise defaultPromise() {
         return RulePromise.REWRITE;
+    }
+
+    @Test
+    void testUpdateSelectsOneCompleteReplacementPerPhysicalRow() {
+        LogicalEmptyRelation input = new LogicalEmptyRelation(new RelationId(1), ImmutableList.of(
+                new SlotReference(Column.ICEBERG_ROWID_COL, StringType.INSTANCE),
+                new SlotReference("value", IntegerType.INSTANCE),
+                new SlotReference("reserved", StringType.INSTANCE)));
+        LogicalProject<?> source = new LogicalProject<>(ImmutableList.of(
+                new Alias(new TinyIntLiteral((byte) 3), MergeOperation.OPERATION_COLUMN),
+                input.getOutput().get(0), input.getOutput().get(1), input.getOutput().get(2)), input);
+        Column reserved = new Column("reserved", PrimitiveType.STRING);
+        reserved.setIsVisible(false);
+        reserved.setReservedPassthrough(true);
+        List<Column> columns = ImmutableList.of(new Column("value", PrimitiveType.BIGINT), reserved);
+        LogicalExternalRowLevelMergeSink<?> sink = new LogicalExternalRowLevelMergeSink<>(
+                Mockito.mock(ExternalDatabase.class), Mockito.mock(ExternalTable.class),
+                "schema-1", columns, ImmutableList.of(), true, false,
+                Optional.empty(), Optional.empty(), source);
+
+        PlanChecker checker = PlanChecker.from(connectContext, sink).applyBottomUp(new BindExpression());
+        LogicalExternalRowLevelMergeSink<?> bound = (LogicalExternalRowLevelMergeSink<?>)
+                checker.getCascadesContext().getRewritePlan();
+        Assertions.assertFalse(bound.isRequireMergeCardinalityCheck());
+        Assertions.assertEquals(4, bound.getOutputExprs().size());
+        for (int i : new int[] {0, 1, 3}) {
+            Assertions.assertEquals(source.getOutput().get(i), bound.getOutputExprs().get(i));
+        }
+        Assertions.assertEquals(BigIntType.INSTANCE, bound.getOutputExprs().get(2).getDataType());
+        Assertions.assertEquals(1, bound.collect(LogicalWindow.class::isInstance).size());
+        LogicalProject<?> output = (LogicalProject<?>) bound.child();
+        LogicalFilter<?> filter = (LogicalFilter<?>) output.child();
+        LogicalWindow<?> window = (LogicalWindow<?>) filter.child();
+        NamedExpression rank = window.getWindowExpressions().get(0);
+        WindowExpression expression = (WindowExpression) rank.child(0);
+        Assertions.assertInstanceOf(RowNumber.class, expression.getFunction());
+        Assertions.assertEquals(ImmutableList.of(source.getOutput().get(1)), expression.getPartitionKeys());
+        Assertions.assertEquals(ImmutableSet.of(new EqualTo(rank.toSlot(), new BigIntLiteral(1))),
+                filter.getConjuncts());
+        Assertions.assertEquals(window.child().getOutput(), output.getOutput());
+
+        // Revisit the analysis tree, retaining the binding state that memo copy-out intentionally discards.
+        checker.applyBottomUp(new BindExpression());
+        LogicalExternalRowLevelMergeSink<?> rebound = (LogicalExternalRowLevelMergeSink<?>)
+                checker.getCascadesContext().getRewritePlan();
+        Assertions.assertEquals(bound.getOutputExprs(), rebound.getOutputExprs());
+        Assertions.assertEquals(1, rebound.collect(LogicalWindow.class::isInstance).size());
     }
 
     @Test
