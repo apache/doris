@@ -17,7 +17,6 @@
 
 #include "service/http/action/jeprofile_actions.h"
 
-#include <jemalloc/jemalloc.h>
 #include <unistd.h>
 
 #include <cstdint>
