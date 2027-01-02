@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_query_sys_column_data_sizes_variant", "query,p0") {
+suite("test_query_sys_column_data_sizes_variant", "query,p2") {
     // A variant column keeps its data in the root, the materialized subcolumns and the sparse or
     // doc value columns. Compaction writes them as columns of their own, and external column meta
     // (V3) embeds the sparse and doc value columns into the root meta. All of them count to the
