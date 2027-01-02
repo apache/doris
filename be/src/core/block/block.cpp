@@ -1054,7 +1054,7 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
     });
 
     // serialize data values
-    // when data type is HLL, content_uncompressed_size maybe larger than real size.
+    // when data type is HLL/BITMAP, content_uncompressed_size maybe larger than real size.
     std::string column_values;
     try {
         // TODO: After support c++23, we should use resize_and_overwrite to replace resize
@@ -1072,8 +1072,8 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
             buf = c.type->serialize(*(c.column), buf, pblock->be_exec_version());
         }
     });
-    *uncompressed_bytes = content_uncompressed_size;
     const size_t serialize_bytes = buf - column_values.data() + STREAMVBYTE_PADDING;
+    *uncompressed_bytes = serialize_bytes;
     *compressed_bytes = serialize_bytes;
     column_values.resize(serialize_bytes);
 
@@ -1099,7 +1099,7 @@ Status Block::serialize(int be_exec_version, PBlock* pblock,
             pblock->set_column_values(std::move(column_values));
         }
 
-        VLOG_ROW << "uncompressed size: " << content_uncompressed_size
+        VLOG_ROW << "uncompressed size: " << serialize_bytes
                  << ", compressed size: " << compressed_size;
     } else {
         pblock->set_column_values(std::move(column_values));
