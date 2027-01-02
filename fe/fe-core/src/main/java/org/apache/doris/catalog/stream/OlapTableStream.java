@@ -250,6 +250,15 @@ public class OlapTableStream extends BaseTableStream {
     }
 
     @Override
+    public OlapTable getBaseTableNullableQuiet() {
+        TableIf baseTable = super.getBaseTableNullableQuiet();
+        if (baseTable == null || !(baseTable instanceof OlapTable)) {
+            return null;
+        }
+        return (OlapTable) baseTable;
+    }
+
+    @Override
     protected List<Column> generateDynamicSchema() {
         OlapTable baseTable = getBaseTableNullable();
         if (baseTable == null) {

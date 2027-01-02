@@ -345,7 +345,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         return table instanceof OlapTableStream ? (OlapTableStream) table : null;
     }
 
-    private Map<Long, Set<Long>> copyDbStreamMap() {
+    public Map<Long, Set<Long>> copyDbStreamMap() {
         Map<Long, Set<Long>> copiedMap = new HashMap<>();
         rwLock.readLock().lock();
         try {

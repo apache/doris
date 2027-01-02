@@ -21,6 +21,8 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.stream.OlapStreamMonitorCollector;
+import org.apache.doris.catalog.stream.StreamPendingAgeTracker;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.MasterDaemon;
 
@@ -28,77 +30,276 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
-/** Samples IVM refresh summaries independently of the metrics scrape path. */
+/** Samples IVM refresh summaries and OLAP table streams independently of the metrics scrape path. */
 public class ChangelogMonitor extends MasterDaemon {
     private static final Logger LOG = LogManager.getLogger(ChangelogMonitor.class);
     private static final long CHECK_INTERVAL_MS = 1000;
 
+    @FunctionalInterface
+    interface StreamCollector {
+        List<ChangelogMonitorSnapshot.StreamHealth> collect(Env env, LongSupplier wallClockMs,
+                LongSupplier nanoClock, StreamPendingAgeTracker tracker,
+                Map<Long, ChangelogMonitorSnapshot.StreamHealth> previousByStreamId,
+                BooleanSupplier cancelled);
+    }
+
     private final Env env;
+    private final StreamCollector streamCollector;
+    private final ExecutorService streamExecutor;
     private volatile SamplingState state = new SamplingState();
 
     private static class SamplingState {
-        private long lastRoundNanos;
-        private boolean hasRun;
+        private final Object publishLock = new Object();
+        private long lastIvmRoundNanos;
+        private boolean ivmHasRun;
+        private long lastStreamRoundNanos;
+        private boolean streamHasRun;
+        private final AtomicBoolean streamInFlight = new AtomicBoolean(false);
         private volatile ChangelogMonitorSnapshot snapshot;
+        private final StreamPendingAgeTracker pendingAgeTracker = new StreamPendingAgeTracker();
+        private List<ChangelogMonitorSnapshot.IvmRefresh> lastIvmRefreshes = Collections.emptyList();
+        private Map<Long, ChangelogMonitorSnapshot.StreamHealth> lastStreamHealths = Collections.emptyMap();
     }
 
     public ChangelogMonitor(Env env) {
+        this(env, OlapStreamMonitorCollector::collect);
+    }
+
+    ChangelogMonitor(Env env, StreamCollector streamCollector) {
         super("changelog-monitor", CHECK_INTERVAL_MS);
         this.env = env;
+        this.streamCollector = streamCollector;
+        this.streamExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "changelog-monitor-stream-collector");
+            t.setDaemon(true);
+            return t;
+        });
     }
 
     @Override
     protected void runAfterCatalogReady() {
-        sample(System.nanoTime());
+        sampleAsyncStream(System.nanoTime(), System::currentTimeMillis, System::nanoTime);
     }
 
-    void sample(long now) {
+    void sample(long nowNanos) {
+        sample(nowNanos, System::currentTimeMillis, () -> nowNanos);
+    }
+
+    void sample(long nowNanos, long nowWallMs) {
+        sample(nowNanos, () -> nowWallMs, () -> nowNanos);
+    }
+
+    /** Synchronous sampling used by deterministic unit tests. */
+    void sample(long nowNanos, LongSupplier wallClockMs, LongSupplier nanoClock) {
         SamplingState current = state;
         if (!isActive()) {
-            current.snapshot = null;
-            current.hasRun = false;
+            clearState(current);
             return;
         }
-
         long interval = TimeUnit.SECONDS.toNanos(Math.max(1, Config.changelog_monitor_interval_seconds));
-        if (current.hasRun && now - current.lastRoundNanos < interval) {
+        if (current.ivmHasRun && nowNanos - current.lastIvmRoundNanos < interval) {
             return;
         }
-        current.hasRun = true;
-        current.lastRoundNanos = now;
+        current.ivmHasRun = true;
+        current.lastIvmRoundNanos = nowNanos;
+        current.streamHasRun = true;
+        current.lastStreamRoundNanos = nowNanos;
         try {
-            current.snapshot = collect();
+            ChangelogMonitorSnapshot next = collect(current, wallClockMs, nanoClock);
+            if (next != null) {
+                synchronized (current.publishLock) {
+                    if (current == state) {
+                        current.lastIvmRefreshes = next.ivmRefreshes();
+                        current.lastStreamHealths = next.streamHealthById();
+                        current.snapshot = next;
+                    }
+                }
+            }
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect a changelog monitor snapshot", e);
+            current.pendingAgeTracker.invalidateCaughtUpObservations();
         }
+    }
+
+    /**
+     * Daemon sampling path: IVM refresh summaries are collected synchronously on their own cadence,
+     * while OLAP stream collection runs on a dedicated daemon thread so slow Cloud MetaService RPCs
+     * never delay IVM metric publication.
+     */
+    void sampleAsyncStream(long nowNanos, LongSupplier wallClockMs, LongSupplier nanoClock) {
+        SamplingState current = state;
+        if (!isActive()) {
+            clearState(current);
+            return;
+        }
+        long interval = TimeUnit.SECONDS.toNanos(Math.max(1, Config.changelog_monitor_interval_seconds));
+        if (!current.ivmHasRun || nowNanos - current.lastIvmRoundNanos >= interval) {
+            current.ivmHasRun = true;
+            current.lastIvmRoundNanos = nowNanos;
+            collectAndPublishIvm(current, wallClockMs);
+        }
+        if ((!current.streamHasRun || nowNanos - current.lastStreamRoundNanos >= interval)
+                && current.streamInFlight.compareAndSet(false, true)) {
+            current.streamHasRun = true;
+            current.lastStreamRoundNanos = nowNanos;
+            streamExecutor.execute(() -> {
+                try {
+                    if (current != state || !isActive()) {
+                        return;
+                    }
+                    collectAndPublishStream(current, wallClockMs, nanoClock);
+                } finally {
+                    current.streamInFlight.set(false);
+                }
+            });
+        }
+    }
+
+    private void clearState(SamplingState current) {
+        // Swap SamplingState when any state or in-flight stream worker exists so an in-flight worker on
+        // streamExecutor can never race with or write stale anchors back into the active pendingAgeTracker.
+        if (current.snapshot != null || current.ivmHasRun || current.streamHasRun || current.streamInFlight.get()) {
+            state = new SamplingState();
+        }
+    }
+
+    private void collectAndPublishIvm(SamplingState current, LongSupplier wallClockMs) {
+        try {
+            List<ChangelogMonitorSnapshot.IvmRefresh> collected = collectIvmRefreshes();
+            synchronized (current.publishLock) {
+                if (current != state) {
+                    return;
+                }
+                current.lastIvmRefreshes = collected;
+                current.snapshot = new ChangelogMonitorSnapshot(
+                        wallClockMs.getAsLong(), collected, new ArrayList<>(current.lastStreamHealths.values()));
+            }
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to collect IVM refresh metrics; preserving prior IVM snapshot", e);
+        }
+    }
+
+    private void collectAndPublishStream(SamplingState current, LongSupplier wallClockMs, LongSupplier nanoClock) {
+        Map<Long, ChangelogMonitorSnapshot.StreamHealth> priorHealths;
+        synchronized (current.publishLock) {
+            if (current != state) {
+                return;
+            }
+            priorHealths = current.lastStreamHealths;
+        }
+        boolean[] cancelledFlag = new boolean[] {false};
+        BooleanSupplier cancelled = () -> {
+            if (!cancelledFlag[0] && (current != state || !isActive())) {
+                cancelledFlag[0] = true;
+            }
+            return cancelledFlag[0];
+        };
+        try {
+            List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = streamCollector.collect(
+                    env, wallClockMs, nanoClock, current.pendingAgeTracker, priorHealths, cancelled);
+            if (cancelled.getAsBoolean()) {
+                return;
+            }
+            synchronized (current.publishLock) {
+                if (cancelled.getAsBoolean()) {
+                    return;
+                }
+                if (streamHealths.isEmpty() && current.lastStreamHealths.isEmpty()) {
+                    return;
+                }
+                ChangelogMonitorSnapshot next = new ChangelogMonitorSnapshot(
+                        wallClockMs.getAsLong(), current.lastIvmRefreshes, streamHealths);
+                current.lastStreamHealths = next.streamHealthById();
+                current.snapshot = next;
+            }
+        } catch (RuntimeException e) {
+            if (cancelled.getAsBoolean()) {
+                return;
+            }
+            LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
+            current.pendingAgeTracker.invalidateCaughtUpObservations();
+        }
+    }
+
+    private List<ChangelogMonitorSnapshot.IvmRefresh> collectIvmRefreshes() {
+        List<ChangelogMonitorSnapshot.IvmRefresh> collected = new ArrayList<>();
+        for (Database db : env.getInternalCatalog().getDbs()) {
+            for (Table table : db.getTables()) {
+                if (table instanceof MTMV mv && mv.isIvm()) {
+                    collected.add(new ChangelogMonitorSnapshot.IvmRefresh(
+                            db.getFullName(), mv.getName(), mv.getId(), mv.getIvmRefreshMetricValues()));
+                }
+            }
+        }
+        return collected;
     }
 
     private boolean isActive() {
         return Config.enable_changelog_monitor && env.isMaster() && env.isReady();
     }
 
-    ChangelogMonitorSnapshot collect() {
-        List<ChangelogMonitorSnapshot.IvmRefresh> refreshes = new ArrayList<>();
-        for (Database db : env.getInternalCatalog().getDbs()) {
-            for (Table table : db.getTables()) {
-                if (table instanceof MTMV mv && mv.isIvm()) {
-                    refreshes.add(new ChangelogMonitorSnapshot.IvmRefresh(
-                            db.getFullName(), mv.getName(), mv.getId(), mv.getIvmRefreshMetricValues()));
-                }
-            }
+    ChangelogMonitorSnapshot collect(SamplingState current, LongSupplier wallClockMs, LongSupplier nanoClock) {
+        List<ChangelogMonitorSnapshot.IvmRefresh> refreshes;
+        boolean ivmFailed = false;
+        try {
+            refreshes = collectIvmRefreshes();
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to collect IVM refresh metrics; preserving prior IVM snapshot", e);
+            ivmFailed = true;
+            refreshes = current.lastIvmRefreshes;
         }
-        return new ChangelogMonitorSnapshot(System.currentTimeMillis(), refreshes);
+        List<ChangelogMonitorSnapshot.StreamHealth> streamHealths;
+        boolean streamFailed = false;
+        try {
+            streamHealths = streamCollector.collect(
+                    env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths,
+                    () -> current != state || !isActive());
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
+            streamFailed = true;
+            current.pendingAgeTracker.invalidateCaughtUpObservations();
+            streamHealths = new ArrayList<>(current.lastStreamHealths.values());
+        }
+        if (ivmFailed && streamFailed) {
+            return current.snapshot;
+        }
+        if (ivmFailed && streamHealths.isEmpty() && current.lastStreamHealths.isEmpty()) {
+            return current.snapshot;
+        }
+        return new ChangelogMonitorSnapshot(wallClockMs.getAsLong(), refreshes, streamHealths);
+    }
+
+    public static long getSnapshotExpireMs() {
+        int configured = Config.changelog_monitor_snapshot_expire_seconds;
+        long seconds = configured > 0 ? configured : 3L * Math.max(1, Config.changelog_monitor_interval_seconds);
+        return TimeUnit.SECONDS.toMillis(seconds);
+    }
+
+    public static long getSnapshotExpireNanos() {
+        return TimeUnit.MILLISECONDS.toNanos(getSnapshotExpireMs());
     }
 
     public void reset() {
-        // An in-flight round can only publish into the old state.
         state = new SamplingState();
     }
 
     public ChangelogMonitorSnapshot getSnapshot() {
         return isActive() ? state.snapshot : null;
+    }
+
+    /** Deterministic happens-before barrier for unit tests on the single-thread streamExecutor. */
+    void awaitStreamExecutorIdleForTest() throws Exception {
+        streamExecutor.submit(() -> {
+        }).get(5, TimeUnit.SECONDS);
     }
 }
