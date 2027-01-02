@@ -1,0 +1,38 @@
+--- a/icu4c/source/common/ustrcase.cpp
++++ b/icu4c/source/common/ustrcase.cpp
+@@ -266,7 +266,7 @@
+         } else {
+             c = lead;
+         }
+-        const UChar *s;
++        const UChar *s = nullptr;
+         if (caseLocale >= 0) {
+             csc->cpStart = cpStart;
+             csc->cpLimit = srcIndex;
+@@ -363,7 +363,7 @@
+             c = lead;
+         }
+         csc->cpLimit = srcIndex;
+-        const UChar *s;
++        const UChar *s = nullptr;
+         c = ucase_toFullUpper(c, utf16_caseContextIterator, csc, &s, caseLocale);
+         if (c >= 0) {
+             destIndex = appendUnchanged(dest, destIndex, destCapacity,
+@@ -468,7 +468,7 @@
+                 /* titlecase c which is from [titleStart..titleLimit[ */
+                 csc.cpStart=titleStart;
+                 csc.cpLimit=titleLimit;
+-                const UChar *s;
++                const UChar *s = nullptr;
+                 c=ucase_toFullTitle(c, utf16_caseContextIterator, &csc, &s, caseLocale);
+                 destIndex=appendResult(dest, destIndex, destCapacity, c, s,
+                                        titleLimit-titleStart, options, edits);
+@@ -1146,7 +1146,7 @@
+                 }
+             }
+         } else {
+-            const UChar *s;
++            const UChar *s = nullptr;
+             c=ucase_toFullUpper(c, NULL, NULL, &s, UCASE_LOC_GREEK);
+             destIndex = appendResult(dest, destIndex, destCapacity, c, s,
+                                      nextIndex - i, options, edits);

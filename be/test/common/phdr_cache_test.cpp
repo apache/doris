@@ -28,40 +28,44 @@
 #include <string>
 #include <string_view>
 
-namespace {
+#include "testutil/scoped_temp_dir.h"
 
-constexpr std::string_view TEST_DSO_NAME = "libphdr_cache_test_dso";
+namespace phdr_cache_test {
+
+struct PhdrSearchQuery {
+    std::string_view expected_path;
+    bool found = false;
+};
 
 int find_test_dso(dl_phdr_info* info, size_t /*size*/, void* data) {
-    auto* found = reinterpret_cast<bool*>(data);
-    if (info->dlpi_name != nullptr &&
-        std::string_view(info->dlpi_name).find(TEST_DSO_NAME) != std::string_view::npos) {
-        *found = true;
+    auto* query = reinterpret_cast<PhdrSearchQuery*>(data);
+    if (info->dlpi_name != nullptr && std::string_view(info->dlpi_name) == query->expected_path) {
+        query->found = true;
         return 1;
     }
     return 0;
 }
 
-bool phdr_contains_test_dso() {
-    bool found = false;
-    dl_iterate_phdr(find_test_dso, &found);
-    return found;
+bool phdr_contains_test_dso(std::string_view expected_path) {
+    PhdrSearchQuery query {.expected_path = expected_path};
+    dl_iterate_phdr(find_test_dso, &query);
+    return query.found;
 }
 
-bool unwind_phdr_cache_contains_test_dso(uintptr_t ip) {
-    bool found = false;
-    doris_unwind_iterate_phdr(find_test_dso, &found, ip);
-    return found;
+bool unwind_phdr_cache_contains_test_dso(std::string_view expected_path, uintptr_t ip) {
+    PhdrSearchQuery query {.expected_path = expected_path};
+    doris_unwind_iterate_phdr(find_test_dso, &query, ip);
+    return query.found;
 }
 
-std::string test_dso_path() {
+std::filesystem::path source_test_dso_path() {
     const char* doris_home = std::getenv("DORIS_HOME");
     std::filesystem::path path = doris_home == nullptr ? "." : doris_home;
     path /= "libphdr_cache_test_dso.so";
-    return path.string();
+    return path;
 }
 
-} // namespace
+} // namespace phdr_cache_test
 
 #if defined(ADDRESS_SANITIZER)
 TEST(PhdrCacheDeathTest, FailedSymbolLookupsWithSlowUnwinding) {
@@ -92,11 +96,19 @@ TEST(PhdrCacheDeathTest, FailedSymbolLookupsWithSlowUnwinding) {
 // seeing the live loader list, while the stack-trace signal handler can explicitly opt in to the
 // cached snapshot to avoid re-entering glibc's loader lock from an interrupted thread.
 TEST(PhdrCacheTest, DefaultLoaderViewIsLiveWhileScopedViewUsesSnapshot) {
+    // Copy the DSO into a unique temp directory per invocation so repeated runs in one process
+    // (GTEST_REPEAT) each load a fresh link_map entry without calling dlclose().
+    doris::test::ScopedTempDirectory temp_dir("phdr_cache_test");
+    const std::filesystem::path unique_dso = temp_dir.path() / "libphdr_cache_test_dso.so";
+    std::filesystem::copy_file(phdr_cache_test::source_test_dso_path(), unique_dso);
+    const std::string dso_path = unique_dso.string();
+
     updatePHDRCache();
     ASSERT_TRUE(hasPHDRCache());
-    ASSERT_FALSE(phdr_contains_test_dso()) << "test DSO was loaded before the snapshot";
+    ASSERT_FALSE(phdr_cache_test::phdr_contains_test_dso(dso_path))
+            << "test DSO was loaded before the snapshot";
 
-    void* handle = dlopen(test_dso_path().c_str(), RTLD_NOW | RTLD_LOCAL);
+    void* handle = dlopen(dso_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     ASSERT_NE(nullptr, handle) << dlerror();
     using MarkerFunction = int (*)();
     auto* marker = reinterpret_cast<MarkerFunction>(dlsym(handle, "phdr_cache_test_dso_marker"));
@@ -105,28 +117,30 @@ TEST(PhdrCacheTest, DefaultLoaderViewIsLiveWhileScopedViewUsesSnapshot) {
     // dlclose(), and this test only needs a late-loaded object in the process loader list.
     (void)handle;
 
-    EXPECT_TRUE(phdr_contains_test_dso())
+    EXPECT_TRUE(phdr_cache_test::phdr_contains_test_dso(dso_path))
             << "default dl_iterate_phdr must use glibc's live loader list";
 
     {
         ScopedPHDRCacheRead cache_scope;
-#if defined(ADDRESS_SANITIZER)
-        EXPECT_TRUE(phdr_contains_test_dso())
-                << "ASAN must use the live loader list even inside a cache scope";
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(MEMORY_SANITIZER)
+        EXPECT_TRUE(phdr_cache_test::phdr_contains_test_dso(dso_path))
+                << "ASAN/LSAN/MSAN must use the live loader list even inside a cache scope";
 #else
-        EXPECT_FALSE(phdr_contains_test_dso())
+        EXPECT_FALSE(phdr_cache_test::phdr_contains_test_dso(dso_path))
                 << "scoped PHDR cache should read the pre-dlopen snapshot";
 #endif
     }
-    EXPECT_FALSE(unwind_phdr_cache_contains_test_dso(reinterpret_cast<uintptr_t>(marker)))
+    EXPECT_FALSE(phdr_cache_test::unwind_phdr_cache_contains_test_dso(
+            dso_path, reinterpret_cast<uintptr_t>(marker)))
             << "libunwind PHDR hook should also read the pre-dlopen snapshot";
 
     updatePHDRCache();
-    EXPECT_TRUE(unwind_phdr_cache_contains_test_dso(reinterpret_cast<uintptr_t>(marker)))
+    EXPECT_TRUE(phdr_cache_test::unwind_phdr_cache_contains_test_dso(
+            dso_path, reinterpret_cast<uintptr_t>(marker)))
             << "libunwind PHDR hook should use the refreshed snapshot without scoped opt-in";
     {
         ScopedPHDRCacheRead cache_scope;
-        EXPECT_TRUE(phdr_contains_test_dso())
+        EXPECT_TRUE(phdr_cache_test::phdr_contains_test_dso(dso_path))
                 << "refreshed scoped PHDR cache should include the late-loaded DSO";
     }
 }

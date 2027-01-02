@@ -2,9 +2,9 @@
 
 ## Build Instructions
 
-### 0. Verify protoc executable
+### 0. Host tools
 
-Ensure `thirdparty/installed/bin/protoc` exists and is executable. If it does not exist, **stop the build** and prompt the user to download the thirdparty libraries first.
+`generated-source.sh` uses `protoc` and `thrift` from `thirdparty/build_host/bin`. When one is missing, it downloads the sources it needs and builds the tools first, which requires network access and a C++ toolchain. If that step fails, **stop the build** and report it to the user.
 
 ### 1. Generate sources
 

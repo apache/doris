@@ -23,7 +23,6 @@ The Java and C++ contract tests separately exercise runtime protocol round trips
 and diagnostic output from the transformed code.
 """
 
-import os
 import pathlib
 import re
 import subprocess
@@ -40,11 +39,11 @@ class RedactFileEncryptionTest(unittest.TestCase):
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
         cls.output = pathlib.Path(cls.temporary.name)
-        thirdparty = pathlib.Path(os.environ.get("DORIS_THIRDPARTY", ROOT / "thirdparty"))
+        thrift_bin = ROOT / "thirdparty/installed/bin/thrift"
         for language in ("java", "cpp"):
             destination = cls.output / language
             destination.mkdir()
-            subprocess.run([str(thirdparty / "installed/bin/thrift"), "-r", "--gen", language,
+            subprocess.run([str(thrift_bin), "-r", "--gen", language,
                             "-I", str(ROOT / "gensrc/thrift"), "-I", str(ROOT / "gensrc/build/thrift"),
                             "-out", str(destination), str(ROOT / "gensrc/thrift/PlanNodes.thrift")],
                            check=True, capture_output=True)

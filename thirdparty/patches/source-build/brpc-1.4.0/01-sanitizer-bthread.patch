@@ -1,0 +1,1773 @@
+diff -ruN a/src/brpc/acceptor.cpp b/src/brpc/acceptor.cpp
+--- a/src/brpc/acceptor.cpp	2026-12-12 17:14:30.502666505 +0800
++++ b/src/brpc/acceptor.cpp	2026-12-12 17:14:30.616667432 +0800
+@@ -197,8 +197,7 @@
+ }
+ 
+ size_t Acceptor::ConnectionCount() const {
+-    // Notice that _socket_map may be modified concurrently. This actually
+-    // assumes that size() is safe to call concurrently.
++    BAIDU_SCOPED_LOCK(_map_mutex);
+     return _socket_map.size();
+ }
+ 
+diff -ruN a/src/brpc/acceptor.h b/src/brpc/acceptor.h
+--- a/src/brpc/acceptor.h	2026-12-12 17:14:30.474666278 +0800
++++ b/src/brpc/acceptor.h	2026-12-12 17:14:30.617667440 +0800
+@@ -101,7 +101,7 @@
+     // The Socket tso accept connections.
+     SocketId _acception_id;
+ 
+-    butil::Mutex _map_mutex;
++    mutable butil::Mutex _map_mutex;
+     butil::ConditionVariable _empty_cond;
+     
+     // The map containing all the accepted sockets
+diff -ruN a/src/brpc/details/method_status.cpp b/src/brpc/details/method_status.cpp
+--- a/src/brpc/details/method_status.cpp	2026-12-12 17:14:30.453666107 +0800
++++ b/src/brpc/details/method_status.cpp	2026-12-12 17:14:30.618667449 +0800
+@@ -25,7 +25,7 @@
+ namespace brpc {
+ 
+ static int cast_int(void* arg) {
+-    return *(int*)arg;
++    return static_cast<butil::atomic<int>*>(arg)->load(butil::memory_order_relaxed);
+ }
+ 
+ static int cast_cl(void* arg) {
+diff -ruN a/src/brpc/event_dispatcher.h b/src/brpc/event_dispatcher.h
+--- a/src/brpc/event_dispatcher.h	2026-12-12 17:14:30.529666725 +0800
++++ b/src/brpc/event_dispatcher.h	2026-12-12 17:14:30.618667449 +0800
+@@ -87,7 +87,7 @@
+     int _epfd;
+ 
+     // false unless Stop() is called.
+-    volatile bool _stop;
++    butil::atomic<bool> _stop;
+ 
+     // identifier of hosting bthread
+     bthread_t _tid;
+diff -ruN a/src/brpc/event_dispatcher_epoll.cpp b/src/brpc/event_dispatcher_epoll.cpp
+--- a/src/brpc/event_dispatcher_epoll.cpp	2026-12-12 17:14:30.548666879 +0800
++++ b/src/brpc/event_dispatcher_epoll.cpp	2026-12-12 17:14:30.618667449 +0800
+@@ -92,11 +92,11 @@
+ }
+ 
+ bool EventDispatcher::Running() const {
+-    return !_stop  && _epfd >= 0 && _tid != 0;
++    return !_stop.load(butil::memory_order_acquire) && _epfd >= 0 && _tid != 0;
+ }
+ 
+ void EventDispatcher::Stop() {
+-    _stop = true;
++    _stop.store(true, butil::memory_order_release);
+ 
+     if (_epfd >= 0) {
+         epoll_event evt = { EPOLLOUT,  { NULL } };
+@@ -193,7 +193,7 @@
+ }
+ 
+ void EventDispatcher::Run() {
+-    while (!_stop) {
++    while (!_stop.load(butil::memory_order_acquire)) {
+         epoll_event e[32];
+ #ifdef BRPC_ADDITIONAL_EPOLL
+         // Performance downgrades in examples.
+@@ -204,7 +204,7 @@
+ #else
+         const int n = epoll_wait(_epfd, e, ARRAY_SIZE(e), -1);
+ #endif
+-        if (_stop) {
++        if (_stop.load(butil::memory_order_acquire)) {
+             // epoll_ctl/epoll_wait should have some sort of memory fencing
+             // guaranteeing that we(after epoll_wait) see _stop set before
+             // epoll_ctl.
+diff -ruN a/src/brpc/event_dispatcher_kqueue.cpp b/src/brpc/event_dispatcher_kqueue.cpp
+--- a/src/brpc/event_dispatcher_kqueue.cpp	2026-12-12 17:14:30.595667261 +0800
++++ b/src/brpc/event_dispatcher_kqueue.cpp	2026-12-12 17:14:30.619667457 +0800
+@@ -92,11 +92,11 @@
+ }
+ 
+ bool EventDispatcher::Running() const {
+-    return !_stop  && _epfd >= 0 && _tid != 0;
++    return !_stop.load(butil::memory_order_acquire) && _epfd >= 0 && _tid != 0;
+ }
+ 
+ void EventDispatcher::Stop() {
+-    _stop = true;
++    _stop.store(true, butil::memory_order_release);
+ 
+     if (_epfd >= 0) {
+         struct kevent kqueue_event;
+@@ -187,10 +187,10 @@
+ }
+ 
+ void EventDispatcher::Run() {
+-    while (!_stop) {
++    while (!_stop.load(butil::memory_order_acquire)) {
+         struct kevent e[32];
+         int n = kevent(_epfd, NULL, 0, e, ARRAY_SIZE(e), NULL);
+-        if (_stop) {
++        if (_stop.load(butil::memory_order_acquire)) {
+             // EV_SET/kevent should have some sort of memory fencing
+             // guaranteeing that we(after kevent) see _stop set before
+             // EV_SET
+diff -ruN a/src/brpc/log.h b/src/brpc/log.h
+--- a/src/brpc/log.h	2026-12-12 17:14:30.259664529 +0800
++++ b/src/brpc/log.h	2026-12-12 17:14:30.620667465 +0800
+@@ -21,11 +21,20 @@
+ #include <inttypes.h>  // PRId64 PRIu64
+ #include "bthread/errno.h"
+ 
++#include "butil/compiler_specific.h"
+ #define RPC_VLOG_LEVEL     99
++#ifdef BUTIL_USE_TSAN
++#define RPC_VLOG_IS_ON     (FLAGS_v >= RPC_VLOG_LEVEL)
++#define RPC_VLOG           LOG_IF(INFO, RPC_VLOG_IS_ON)
++#define RPC_VPLOG          PLOG_IF(INFO, RPC_VLOG_IS_ON)
++#define RPC_VLOG_IF(cond)  LOG_IF(INFO, RPC_VLOG_IS_ON && (cond))
++#define RPC_VPLOG_IF(cond) PLOG_IF(INFO, RPC_VLOG_IS_ON && (cond))
++#else
+ #define RPC_VLOG_IS_ON     VLOG_IS_ON(RPC_VLOG_LEVEL)
+ #define RPC_VLOG           VLOG(RPC_VLOG_LEVEL)
+ #define RPC_VPLOG          VPLOG(RPC_VLOG_LEVEL)
+ #define RPC_VLOG_IF(cond)  VLOG_IF(RPC_VLOG_LEVEL, (cond))
+ #define RPC_VPLOG_IF(cond) VPLOG_IF(RPC_VLOG_LEVEL, (cond))
++#endif
+ 
+ #endif  // BRPC_LOG_H
+diff -ruN a/src/brpc/parallel_channel.cpp b/src/brpc/parallel_channel.cpp
+--- a/src/brpc/parallel_channel.cpp	2026-12-12 17:14:30.303664887 +0800
++++ b/src/brpc/parallel_channel.cpp	2026-12-12 17:14:30.715668237 +0800
+@@ -239,7 +239,7 @@
+             // The release fence is matched with acquire fence below to
+             // guarantee visibilities of all other variables.
+             const uint32_t val =
+-                _current_done.fetch_add(1, butil::memory_order_release);
++                _current_done.fetch_add(1, butil::memory_order_acq_rel);
+             // Lower 31 bits are number of finished sub calls. If caller is not
+             // the last call that finishes, return.
+             if ((val & 0x7fffffff) + 1 != saved_ndone) {
+@@ -272,13 +272,12 @@
+             // Modify MSB to mark that this->Run() run.
+             // The release fence is matched with acquire fence below to
+             // guarantee visibilities of all other variables.
+-            val = _current_done.fetch_or(0x80000000, butil::memory_order_release);
++            val = _current_done.fetch_or(0x80000000, butil::memory_order_acq_rel);
+             // If not all sub calls finish, return.
+             if ((val & 0x7fffffff) != (uint32_t)saved_ndone) {
+                 return;
+             }
+         }
+-        butil::atomic_thread_fence(butil::memory_order_acquire);
+ 
+         if (fin != NULL &&
+             !_cntl->is_done_allowed_to_run_in_place() &&
+diff -ruN a/src/brpc/policy/http2_rpc_protocol.h b/src/brpc/policy/http2_rpc_protocol.h
+--- a/src/brpc/policy/http2_rpc_protocol.h	2026-12-12 17:14:30.334665139 +0800
++++ b/src/brpc/policy/http2_rpc_protocol.h	2026-12-12 17:14:30.715668237 +0800
+@@ -142,8 +142,7 @@
+     { return _nref.fetch_add(1, butil::memory_order_relaxed); }
+ 
+     void RemoveRefManually() {
+-        if (_nref.fetch_sub(1, butil::memory_order_release) == 1) {
+-            butil::atomic_thread_fence(butil::memory_order_acquire);
++        if (_nref.fetch_sub(1, butil::memory_order_acq_rel) == 1) {
+             Destroy();
+         }
+     }
+diff -ruN a/src/brpc/shared_object.h b/src/brpc/shared_object.h
+--- a/src/brpc/shared_object.h	2026-12-12 17:14:30.281664708 +0800
++++ b/src/brpc/shared_object.h	2026-12-12 17:14:30.714668229 +0800
+@@ -47,8 +47,7 @@
+     // Remove one ref, if the ref_count hit zero, delete this object.
+     // Same as butil::intrusive_ptr<T>(obj, false).reset(NULL)
+     void RemoveRefManually() {
+-        if (_nref.fetch_sub(1, butil::memory_order_release) == 1) {
+-            butil::atomic_thread_fence(butil::memory_order_acquire);
++        if (_nref.fetch_sub(1, butil::memory_order_acq_rel) == 1) {
+             delete this;
+         }
+     }
+diff -ruN a/src/brpc/socket.cpp b/src/brpc/socket.cpp
+--- a/src/brpc/socket.cpp	2026-12-12 17:14:30.423665863 +0800
++++ b/src/brpc/socket.cpp	2026-12-12 17:14:30.629667538 +0800
+@@ -307,7 +307,7 @@
+     static WriteRequest* const UNCONNECTED;
+     
+     butil::IOBuf data;
+-    WriteRequest* next;
++    butil::atomic<WriteRequest*> next;
+     bthread_id_t id_wait;
+     Socket* socket;
+     
+@@ -372,7 +372,7 @@
+         const int64_t before_write =
+             s->_unwritten_bytes.fetch_add(data.size(), butil::memory_order_relaxed);
+         if (before_write + (int64_t)data.size() >= FLAGS_socket_max_unwritten_bytes) {
+-            s->_overcrowded = true;
++            s->_overcrowded.store(true, butil::memory_order_relaxed);
+         }
+     }
+     const uint32_t pc = pipelined_count();
+@@ -502,8 +502,8 @@
+ Socket::WriteRequest* Socket::ReleaseWriteRequestsExceptLast(
+     Socket::WriteRequest* req, int error_code, const std::string& error_text) {
+     WriteRequest* p = req;
+-    while (p->next != NULL) {
+-        WriteRequest* const saved_next = p->next;
++    while (p->next.load(butil::memory_order_relaxed) != NULL) {
++        WriteRequest* const saved_next = p->next.load(butil::memory_order_relaxed);
+         ReturnFailedWriteRequest(p, error_code, error_text);
+         p = saved_next;
+     }
+@@ -658,7 +658,7 @@
+ #endif
+     m->_connection_type_for_progressive_read = CONNECTION_TYPE_UNKNOWN;
+     m->_controller_released_socket.store(false, butil::memory_order_relaxed);
+-    m->_overcrowded = false;
++    m->_overcrowded.store(false, butil::memory_order_relaxed);
+     // May be non-zero for RTMP connections.
+     m->_fail_me_at_server_stop = false;
+     m->_logoff_flag.store(false, butil::memory_order_relaxed);
+@@ -1105,7 +1105,7 @@
+ bool Socket::IsWriteComplete(Socket::WriteRequest* old_head,
+                              bool singular_node,
+                              Socket::WriteRequest** new_tail) {
+-    CHECK(NULL == old_head->next);
++    CHECK(NULL == old_head->next.load(butil::memory_order_relaxed));
+     // Try to set _write_head to NULL to mark that the write is done.
+     WriteRequest* new_head = old_head;
+     WriteRequest* desired = NULL;
+@@ -1132,23 +1132,23 @@
+     WriteRequest* tail = NULL;
+     WriteRequest* p = new_head;
+     do {
+-        while (p->next == WriteRequest::UNCONNECTED) {
++        while (p->next.load(butil::memory_order_acquire) == WriteRequest::UNCONNECTED) {
+             // TODO(gejun): elaborate this
+             sched_yield();
+         }
+-        WriteRequest* const saved_next = p->next;
+-        p->next = tail;
++        WriteRequest* const saved_next = p->next.load(butil::memory_order_relaxed);
++        p->next.store(tail, butil::memory_order_relaxed);
+         tail = p;
+         p = saved_next;
+         CHECK(p != NULL);
+     } while (p != old_head);
+ 
+     // Link old list with new list.
+-    old_head->next = tail;
++    old_head->next.store(tail, butil::memory_order_relaxed);
+     // Call Setup() from oldest to newest, notice that the calling sequence
+     // matters for protocols using pipelined_count, this is why we don't
+     // call Setup in above loop which is from newest to oldest.
+-    for (WriteRequest* q = tail; q; q = q->next) {
++    for (WriteRequest* q = tail; q; q = q->next.load(butil::memory_order_relaxed)) {
+         q->Setup(this);
+     }
+     if (new_tail) {
+@@ -1530,7 +1530,7 @@
+         }
+     }
+ 
+-    if (!opt.ignore_eovercrowded && _overcrowded) {
++    if (!opt.ignore_eovercrowded && _overcrowded.load(butil::memory_order_relaxed)) {
+         return SetError(opt.id_wait, EOVERCROWDED);
+     }
+ 
+@@ -1542,7 +1542,7 @@
+     req->data.swap(*data);
+     // Set `req->next' to UNCONNECTED so that the KeepWrite thread will
+     // wait until it points to a valid WriteRequest or NULL.
+-    req->next = WriteRequest::UNCONNECTED;
++    req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
+     req->id_wait = opt.id_wait;
+     req->set_pipelined_count_and_user_message(
+         opt.pipelined_count, DUMMY_USER_MESSAGE, opt.auth_flags);
+@@ -1567,7 +1567,7 @@
+         }
+     }
+     
+-    if (!opt.ignore_eovercrowded && _overcrowded) {
++    if (!opt.ignore_eovercrowded && _overcrowded.load(butil::memory_order_relaxed)) {
+         return SetError(opt.id_wait, EOVERCROWDED);
+     }
+     
+@@ -1578,7 +1578,7 @@
+ 
+     // Set `req->next' to UNCONNECTED so that the KeepWrite thread will
+     // wait until it points to a valid WriteRequest or NULL.
+-    req->next = WriteRequest::UNCONNECTED;
++    req->next.store(WriteRequest::UNCONNECTED, butil::memory_order_relaxed);
+     req->id_wait = opt.id_wait;
+     req->set_pipelined_count_and_user_message(opt.pipelined_count, msg.release(), opt.auth_flags);
+     return StartWrite(req, opt);
+@@ -1594,7 +1594,7 @@
+         // lock-free, but the duration is so short(1~2 instructions,
+         // depending on compiler) that the spin rarely occurs in practice
+         // (I've not seen any spin in highly contended tests).
+-        req->next = prev_head;
++        req->next.store(prev_head, butil::memory_order_release);
+         return 0;
+     }
+ 
+@@ -1604,7 +1604,7 @@
+     ssize_t nw = 0;
+ 
+     // We've got the right to write.
+-    req->next = NULL;
++    req->next.store(NULL, butil::memory_order_relaxed);
+     
+     // Connect to remote_side() if not.
+     int ret = ConnectIfNot(opt.abstime, req);
+@@ -1696,9 +1696,9 @@
+     WriteRequest* cur_tail = NULL;
+     do {
+         // req was written, skip it.
+-        if (req->next != NULL && req->data.empty()) {
++        if (req->next.load(butil::memory_order_relaxed) != NULL && req->data.empty()) {
+             WriteRequest* const saved_req = req;
+-            req = req->next;
++            req = req->next.load(butil::memory_order_relaxed);
+             s->ReturnSuccessfulWriteRequest(saved_req);
+         }
+         const ssize_t nw = s->DoWrite(req);
+@@ -1714,9 +1714,9 @@
+             s->AddOutputBytes(nw);
+         }
+         // Release WriteRequest until non-empty data or last request.
+-        while (req->next != NULL && req->data.empty()) {
++        while (req->next.load(butil::memory_order_relaxed) != NULL && req->data.empty()) {
+             WriteRequest* const saved_req = req;
+-            req = req->next;
++            req = req->next.load(butil::memory_order_relaxed);
+             s->ReturnSuccessfulWriteRequest(saved_req);
+         }
+         // TODO(gejun): wait for epollout when we actually have written
+@@ -1773,8 +1773,9 @@
+             }
+         }
+         if (NULL == cur_tail) {
+-            for (cur_tail = req; cur_tail->next != NULL;
+-                 cur_tail = cur_tail->next);
++            for (cur_tail = req;
++                 cur_tail->next.load(butil::memory_order_relaxed) != NULL;
++                 cur_tail = cur_tail->next.load(butil::memory_order_relaxed));
+         }
+         // Return when there's no more WriteRequests and req is completely
+         // written.
+@@ -1795,7 +1796,7 @@
+     butil::IOBuf* data_list[DATA_LIST_MAX];
+     size_t ndata = 0;
+     for (WriteRequest* p = req; p != NULL && ndata < DATA_LIST_MAX;
+-         p = p->next) {
++         p = p->next.load(butil::memory_order_relaxed)) {
+         data_list[ndata++] = &p->data;
+     }
+ 
+@@ -2230,7 +2231,7 @@
+        << "\nread_buf=" << ptr->_read_buf.size()
+        << "\nlast_read_to_now=" << cpuwide_now - ptr->_last_readtime_us << "us"
+        << "\nlast_write_to_now=" << cpuwide_now - ptr->_last_writetime_us << "us"
+-       << "\novercrowded=" << ptr->_overcrowded;
++       << "\novercrowded=" << ptr->_overcrowded.load(butil::memory_order_relaxed);
+     os << "\nid_wait_list={";
+     for (size_t i = 0; i < nidsize; ++i) {
+         if (i) {
+@@ -2744,7 +2745,7 @@
+     const int64_t before_minus =
+         _unwritten_bytes.fetch_sub(bytes, butil::memory_order_relaxed);
+     if (before_minus < (int64_t)bytes + FLAGS_socket_max_unwritten_bytes) {
+-        _overcrowded = false;
++        _overcrowded.store(false, butil::memory_order_relaxed);
+     }
+ }
+ void Socket::AddOutputBytes(size_t bytes) {
+diff -ruN a/src/brpc/socket.h b/src/brpc/socket.h
+--- a/src/brpc/socket.h	2026-12-12 17:14:30.382665530 +0800
++++ b/src/brpc/socket.h	2026-12-12 17:14:30.630667546 +0800
+@@ -316,16 +316,23 @@
+         // This fence makes sure that we see change of
+         // `_is_hc_related_ref_held' before changing `_versioned_ref.
+         butil::atomic_thread_fence(butil::memory_order_acquire);
+-        return _health_check_interval_s > 0 && _is_hc_related_ref_held;
++        return _health_check_interval_s > 0 &&
++               __atomic_load_n(&_is_hc_related_ref_held, __ATOMIC_ACQUIRE);
+     }
+ 
+     // When someone holds a health-checking-related reference,
+     // this function need to be called to make health checking run normally.
+-    void SetHCRelatedRefHeld() { _is_hc_related_ref_held = true; }
++    void SetHCRelatedRefHeld() {
++        __atomic_store_n(&_is_hc_related_ref_held, true, __ATOMIC_RELEASE);
++    }
+     // When someone releases the health-checking-related reference,
+     // this function need to be called to cancel health checking.
+-    void SetHCRelatedRefReleased() { _is_hc_related_ref_held = false; }
+-    bool IsHCRelatedRefHeld() const { return _is_hc_related_ref_held; }
++    void SetHCRelatedRefReleased() {
++        __atomic_store_n(&_is_hc_related_ref_held, false, __ATOMIC_RELEASE);
++    }
++    bool IsHCRelatedRefHeld() const {
++        return __atomic_load_n(&_is_hc_related_ref_held, __ATOMIC_ACQUIRE);
++    }
+ 
+     // After health checking is complete, set _hc_started to false.
+     void AfterHCCompleted() { _hc_started.store(false, butil::memory_order_relaxed); }
+@@ -462,8 +469,12 @@
+     // Undo previous PopPipelinedInfo
+     void GivebackPipelinedInfo(const PipelinedInfo&);
+ 
+-    void set_preferred_index(int index) { _preferred_index = index; }
+-    int preferred_index() const { return _preferred_index; }
++    void set_preferred_index(int index) {
++        __atomic_store_n(&_preferred_index, index, __ATOMIC_RELAXED);
++    }
++    int preferred_index() const {
++        return __atomic_load_n(&_preferred_index, __ATOMIC_RELAXED);
++    }
+ 
+     void set_type_of_service(int tos) { _tos = tos; }
+ 
+@@ -569,7 +580,9 @@
+     std::string description() const;
+ 
+     // Returns true if the remote side is overcrowded.
+-    bool is_overcrowded() const { return _overcrowded; }
++    bool is_overcrowded() const {
++        return _overcrowded.load(butil::memory_order_relaxed);
++    }
+ 
+     bthread_keytable_pool_t* keytable_pool() const { return _keytable_pool; }
+ 
+@@ -854,7 +867,7 @@
+     butil::atomic<bool> _controller_released_socket;
+ 
+     // True if the socket is too full to write.
+-    volatile bool _overcrowded;
++    butil::atomic<bool> _overcrowded;
+ 
+     bool _fail_me_at_server_stop;
+ 
+diff -ruN a/src/brpc/socket_inl.h b/src/brpc/socket_inl.h
+--- a/src/brpc/socket_inl.h	2026-12-12 17:14:30.397665652 +0800
++++ b/src/brpc/socket_inl.h	2026-12-12 17:14:30.715668237 +0800
+@@ -266,9 +266,8 @@
+ }
+ 
+ inline void Socket::CheckEOFInternal() {
+-    uint32_t nref = _ninprocess.fetch_sub(1, butil::memory_order_release);
++    uint32_t nref = _ninprocess.fetch_sub(1, butil::memory_order_acq_rel);
+     if ((nref & ~EOF_FLAG) == 1) {
+-        butil::atomic_thread_fence(butil::memory_order_acquire);
+         // It's safe to call `SetFailed' each time `_ninprocess' hits 0
+         SetFailed(EEOF, "Got EOF of %s", description().c_str());
+     }
+diff -ruN a/src/bthread/butex.cpp b/src/bthread/butex.cpp
+--- a/src/bthread/butex.cpp	2026-12-12 17:14:29.531658610 +0800
++++ b/src/bthread/butex.cpp	2026-12-12 17:14:30.715668237 +0800
+@@ -636,11 +636,8 @@
+ 
+ int butex_wait(void* arg, int expected_value, const timespec* abstime) {
+     Butex* b = container_of(static_cast<butil::atomic<int>*>(arg), Butex, value);
+-    if (b->value.load(butil::memory_order_relaxed) != expected_value) {
++    if (b->value.load(butil::memory_order_acquire) != expected_value) {
+         errno = EWOULDBLOCK;
+-        // Sometimes we may take actions immediately after unmatched butex,
+-        // this fence makes sure that we see changes before changing butex.
+-        butil::atomic_thread_fence(butil::memory_order_acquire);
+         return -1;
+     }
+     TaskGroup* g = tls_task_group;
+diff -ruN a/src/bthread/id.cpp b/src/bthread/id.cpp
+--- a/src/bthread/id.cpp	2026-12-12 17:14:30.234664326 +0800
++++ b/src/bthread/id.cpp	2026-12-12 17:14:30.642667644 +0800
+@@ -107,13 +107,17 @@
+     PendingError() : id(INVALID_BTHREAD_ID), error_code(0), location(NULL) {}
+ };
+ 
++static inline butil::atomic<uint32_t>* id_butex_atomic(uint32_t* p) {
++    return reinterpret_cast<butil::atomic<uint32_t>*>(p);
++}
++
+ struct BAIDU_CACHELINE_ALIGNMENT Id {
+     // first_ver ~ locked_ver - 1: unlocked versions
+     // locked_ver: locked
+     // unlockable_ver: locked and about to be destroyed
+     // contended_ver: locked and contended
+-    uint32_t first_ver;
+-    uint32_t locked_ver;
++    butil::atomic<uint32_t> first_ver;
++    butil::atomic<uint32_t> locked_ver;
+     internal::FastPthreadMutex mutex;
+     void* data;
+     int (*on_error)(bthread_id_t, void*, int);
+@@ -128,8 +132,8 @@
+         // does not matter, we set it to 0 to make program more deterministic.
+         butex = bthread::butex_create_checked<uint32_t>();
+         join_butex = bthread::butex_create_checked<uint32_t>();
+-        *butex = 0;
+-        *join_butex = 0;
++        id_butex_atomic(butex)->store(0, butil::memory_order_relaxed);
++        id_butex_atomic(join_butex)->store(0, butil::memory_order_relaxed);
+     }
+ 
+     ~Id() {
+@@ -138,10 +142,15 @@
+     }
+ 
+     inline bool has_version(uint32_t id_ver) const {
+-        return id_ver >= first_ver && id_ver < locked_ver;
++        return id_ver >= first_ver.load(butil::memory_order_relaxed) &&
++               id_ver < locked_ver.load(butil::memory_order_relaxed);
++    }
++    inline uint32_t contended_ver() const {
++        return locked_ver.load(butil::memory_order_relaxed) + 1;
++    }
++    inline uint32_t unlockable_ver() const {
++        return locked_ver.load(butil::memory_order_relaxed) + 2;
+     }
+-    inline uint32_t contended_ver() const { return locked_ver + 1; }
+-    inline uint32_t unlockable_ver() const { return locked_ver + 2; }
+     inline uint32_t last_ver() const { return unlockable_ver(); }
+     
+     // also the next "first_ver"
+@@ -173,13 +182,14 @@
+         return false;
+     }
+     const uint32_t id_ver = bthread::get_version(id);
+-    return id_ver >= meta->first_ver && id_ver <= meta->last_ver();
++    return id_ver >= meta->first_ver.load(butil::memory_order_relaxed) &&
++           id_ver <= meta->last_ver();
+ }
+ // required by unittest
+ uint32_t id_value(bthread_id_t id) {
+     Id* const meta = address_resource(get_slot(id));
+     if (meta != NULL) {
+-        return *meta->butex;
++        return id_butex_atomic(meta->butex)->load(butil::memory_order_acquire);
+     }
+     return 0;  // valid version never be zero
+ }
+@@ -334,15 +344,17 @@
+         meta->on_error2 = on_error2;
+         CHECK(meta->pending_q.empty());
+         uint32_t* butex = meta->butex;
+-        if (0 == *butex || *butex + ID_MAX_RANGE + 2 < *butex) {
++        uint32_t cur_ver = id_butex_atomic(butex)->load(butil::memory_order_relaxed);
++        if (0 == cur_ver || cur_ver + ID_MAX_RANGE + 2 < cur_ver) {
+             // Skip 0 so that bthread_id_t is never 0
+             // avoid overflow to make comparisons simpler.
+-            *butex = 1;
++            cur_ver = 1;
++            id_butex_atomic(butex)->store(cur_ver, butil::memory_order_relaxed);
+         }
+-        *meta->join_butex = *butex;
+-        meta->first_ver = *butex;
+-        meta->locked_ver = *butex + 1;
+-        *id = make_id(*butex, slot);
++        id_butex_atomic(meta->join_butex)->store(cur_ver, butil::memory_order_relaxed);
++        meta->first_ver.store(cur_ver, butil::memory_order_relaxed);
++        meta->locked_ver.store(cur_ver + 1, butil::memory_order_relaxed);
++        *id = make_id(cur_ver, slot);
+         return 0;
+     }
+     return ENOMEM;
+@@ -367,15 +379,17 @@
+         meta->on_error2 = on_error2;
+         CHECK(meta->pending_q.empty());
+         uint32_t* butex = meta->butex;
+-        if (0 == *butex || *butex + ID_MAX_RANGE + 2 < *butex) {
++        uint32_t cur_ver = id_butex_atomic(butex)->load(butil::memory_order_relaxed);
++        if (0 == cur_ver || cur_ver + ID_MAX_RANGE + 2 < cur_ver) {
+             // Skip 0 so that bthread_id_t is never 0
+             // avoid overflow to make comparisons simpler.
+-            *butex = 1;
++            cur_ver = 1;
++            id_butex_atomic(butex)->store(cur_ver, butil::memory_order_relaxed);
+         }
+-        *meta->join_butex = *butex;
+-        meta->first_ver = *butex;
+-        meta->locked_ver = *butex + range;
+-        *id = make_id(*butex, slot);
++        id_butex_atomic(meta->join_butex)->store(cur_ver, butil::memory_order_relaxed);
++        meta->first_ver.store(cur_ver, butil::memory_order_relaxed);
++        meta->locked_ver.store(cur_ver + range, butil::memory_order_relaxed);
++        *id = make_id(cur_ver, slot);
+         return 0;
+     }
+     return ENOMEM;
+@@ -413,31 +427,38 @@
+     bool ever_contended = false;
+     meta->mutex.lock();
+     while (meta->has_version(id_ver)) {
+-        if (*butex == meta->first_ver) {
++        const uint32_t cur_butex =
++            bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed);
++        const uint32_t cur_first =
++            meta->first_ver.load(butil::memory_order_relaxed);
++        if (cur_butex == cur_first) {
+             // contended locker always wakes up the butex at unlock.
+             meta->lock_location = location;
+             if (range == 0) {
+                 // fast path
+             } else if (range < 0 ||
+                        range > bthread::ID_MAX_RANGE ||
+-                       range + meta->first_ver <= meta->locked_ver) {
++                       range + cur_first <= meta->locked_ver.load(butil::memory_order_relaxed)) {
+                 LOG_IF(FATAL, range < 0) << "range must be positive, actually "
+                                          << range;
+                 LOG_IF(FATAL, range > bthread::ID_MAX_RANGE)
+                     << "max range is " << bthread::ID_MAX_RANGE
+                     << ", actually " << range;
+             } else {
+-                meta->locked_ver = meta->first_ver + range;
++                meta->locked_ver.store(cur_first + range, butil::memory_order_relaxed);
+             }
+-            *butex = (ever_contended ? meta->contended_ver() : meta->locked_ver);
++            bthread::id_butex_atomic(butex)->store(
++                (ever_contended ? meta->contended_ver()
++                                : meta->locked_ver.load(butil::memory_order_relaxed)),
++                butil::memory_order_release);
+             meta->mutex.unlock();
+             if (pdata) {
+                 *pdata = meta->data;
+             }
+             return 0;
+-        } else if (*butex != meta->unlockable_ver()) {
+-            *butex = meta->contended_ver();
+-            uint32_t expected_ver = *butex;
++        } else if (cur_butex != meta->unlockable_ver()) {
++            uint32_t expected_ver = meta->contended_ver();
++            bthread::id_butex_atomic(butex)->store(expected_ver, butil::memory_order_release);
+             meta->mutex.unlock();
+             ever_contended = true;
+             if (bthread::butex_wait(butex, expected_ver, NULL) < 0 &&
+@@ -471,13 +492,16 @@
+         meta->mutex.unlock();
+         return EINVAL;
+     }
+-    if (*butex == meta->first_ver) {
++    const uint32_t cur_butex =
++        bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed);
++    if (cur_butex == meta->first_ver.load(butil::memory_order_relaxed)) {
+         meta->mutex.unlock();
+         LOG(FATAL) << "bthread_id=" << id.value << " is not locked!";
+         return EPERM;
+     }
+-    const bool contended = (*butex == meta->contended_ver());
+-    *butex = meta->unlockable_ver();
++    const bool contended = (cur_butex == meta->contended_ver());
++    bthread::id_butex_atomic(butex)->store(meta->unlockable_ver(),
++                                           butil::memory_order_release);
+     meta->mutex.unlock();
+     if (contended) {
+         // wake up all waiting lockers.
+@@ -498,13 +522,15 @@
+         meta->mutex.unlock();
+         return EINVAL;
+     }
+-    if (*butex != meta->first_ver) {
++    if (bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed) !=
++        meta->first_ver.load(butil::memory_order_relaxed)) {
+         meta->mutex.unlock();
+         return EPERM;
+-    }       
+-    *butex = meta->end_ver();
+-    meta->first_ver = *butex;
+-    meta->locked_ver = *butex;
++    }
++    const uint32_t next_ver = meta->end_ver();
++    bthread::id_butex_atomic(butex)->store(next_ver, butil::memory_order_release);
++    meta->first_ver.store(next_ver, butil::memory_order_relaxed);
++    meta->locked_ver.store(next_ver, butil::memory_order_relaxed);
+     meta->mutex.unlock();
+     return_resource(bthread::get_slot(id));
+     return 0;
+@@ -522,7 +548,8 @@
+     while (1) {
+         meta->mutex.lock();
+         const bool has_ver = meta->has_version(id_ver);
+-        const uint32_t expected_ver = *join_butex;
++        const uint32_t expected_ver =
++            bthread::id_butex_atomic(join_butex)->load(butil::memory_order_relaxed);
+         meta->mutex.unlock();
+         if (!has_ver) {
+             break;
+@@ -547,11 +574,14 @@
+         meta->mutex.unlock();
+         return EINVAL;
+     }
+-    if (*butex != meta->first_ver) {
++    if (bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed) !=
++        meta->first_ver.load(butil::memory_order_relaxed)) {
+         meta->mutex.unlock();
+         return EBUSY;
+     }
+-    *butex = meta->locked_ver;
++    bthread::id_butex_atomic(butex)->store(
++        meta->locked_ver.load(butil::memory_order_relaxed),
++        butil::memory_order_release);
+     meta->mutex.unlock();
+     if (pdata != NULL) {
+         *pdata = meta->data;
+@@ -579,7 +609,11 @@
+         LOG(FATAL) << "Invalid bthread_id=" << id.value;
+         return EINVAL;
+     }
+-    if (*butex == meta->first_ver) {
++    const uint32_t cur_butex =
++        bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed);
++    const uint32_t cur_first =
++        meta->first_ver.load(butil::memory_order_relaxed);
++    if (cur_butex == cur_first) {
+         meta->mutex.unlock();
+         LOG(FATAL) << "bthread_id=" << id.value << " is not locked!";
+         return EPERM;
+@@ -595,8 +629,9 @@
+                                    front.error_text);
+         }
+     } else {
+-        const bool contended = (*butex == meta->contended_ver());
+-        *butex = meta->first_ver;
++        const bool contended = (cur_butex == meta->contended_ver());
++        bthread::id_butex_atomic(butex)->store(cur_first,
++                                               butil::memory_order_release);
+         meta->mutex.unlock();
+         if (contended) {
+             // We may wake up already-reused id, but that's OK.
+@@ -620,16 +655,17 @@
+         LOG(FATAL) << "Invalid bthread_id=" << id.value;
+         return EINVAL;
+     }
+-    if (*butex == meta->first_ver) {
++    if (bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed) ==
++        meta->first_ver.load(butil::memory_order_relaxed)) {
+         meta->mutex.unlock();
+         LOG(FATAL) << "bthread_id=" << id.value << " is not locked!";
+         return EPERM;
+     }
+     const uint32_t next_ver = meta->end_ver();
+-    *butex = next_ver;
+-    *join_butex = next_ver;
+-    meta->first_ver = next_ver;
+-    meta->locked_ver = next_ver;
++    bthread::id_butex_atomic(butex)->store(next_ver, butil::memory_order_release);
++    bthread::id_butex_atomic(join_butex)->store(next_ver, butil::memory_order_release);
++    meta->first_ver.store(next_ver, butil::memory_order_relaxed);
++    meta->locked_ver.store(next_ver, butil::memory_order_relaxed);
+     meta->pending_q.clear();
+     meta->mutex.unlock();
+     // Notice that butex_wake* returns # of woken-up, not successful or not.
+@@ -720,8 +756,11 @@
+         meta->mutex.unlock();
+         return EINVAL;
+     }
+-    if (*butex == meta->first_ver) {
+-        *butex = meta->locked_ver;
++    if (bthread::id_butex_atomic(butex)->load(butil::memory_order_relaxed) ==
++        meta->first_ver.load(butil::memory_order_relaxed)) {
++        bthread::id_butex_atomic(butex)->store(
++            meta->locked_ver.load(butil::memory_order_relaxed),
++            butil::memory_order_release);
+         meta->lock_location = location;
+         meta->mutex.unlock();
+         if (meta->on_error) {
+diff -ruN a/src/bthread/log.h b/src/bthread/log.h
+--- a/src/bthread/log.h	2026-12-12 17:14:29.597659147 +0800
++++ b/src/bthread/log.h	2026-12-12 17:14:30.642667644 +0800
+@@ -26,6 +26,11 @@
+ #include "bthread/comlog_initializer.h"
+ #endif
+ 
++#include "butil/compiler_specific.h"
++#ifdef BUTIL_USE_TSAN
++#define BT_VLOG LOG_IF(INFO, FLAGS_v >= 100)
++#else
+ #define BT_VLOG VLOG(100)
++#endif
+ 
+ #endif // BTHREAD_LOG_H
+diff -ruN a/src/bthread/remote_task_queue.h b/src/bthread/remote_task_queue.h
+--- a/src/bthread/remote_task_queue.h	2026-12-12 17:14:29.749660383 +0800
++++ b/src/bthread/remote_task_queue.h	2026-12-12 17:14:30.642667644 +0800
+@@ -23,6 +23,7 @@
+ #define BTHREAD_REMOTE_TASK_QUEUE_H
+ 
+ #include "butil/containers/bounded_queue.h"
++#include "butil/compiler_specific.h"
+ #include "butil/macros.h"
+ 
+ namespace bthread {
+@@ -49,9 +50,11 @@
+     }
+ 
+     bool pop(bthread_t* task) {
++#ifndef BUTIL_USE_TSAN
+         if (_tasks.empty()) {
+             return false;
+         }
++#endif
+         _mutex.lock();
+         const bool result = _tasks.pop(task);
+         _mutex.unlock();
+diff -ruN a/src/bthread/stack.h b/src/bthread/stack.h
+--- a/src/bthread/stack.h	2026-12-12 17:14:29.646659545 +0800
++++ b/src/bthread/stack.h	2026-12-12 17:14:30.643667652 +0800
+@@ -65,6 +65,9 @@
+     bthread_fcontext_t context;
+     StackType stacktype;
+     StackStorage storage;
++#ifdef BUTIL_USE_TSAN
++    void* tsan_fiber;
++#endif
+ };
+ 
+ // Get a stack in the `type' and run `entry' at the first time that the
+diff -ruN a/src/bthread/stack_inl.h b/src/bthread/stack_inl.h
+--- a/src/bthread/stack_inl.h	2026-12-12 17:14:29.668659724 +0800
++++ b/src/bthread/stack_inl.h	2026-12-12 17:14:30.643667652 +0800
+@@ -22,12 +22,81 @@
+ #ifndef BTHREAD_ALLOCATE_STACK_INL_H
+ #define BTHREAD_ALLOCATE_STACK_INL_H
+ 
++#include "butil/compiler_specific.h"
++#ifdef BUTIL_USE_ASAN
++#include <sanitizer/asan_interface.h>
++#endif
++#ifdef BUTIL_USE_TSAN
++#include <sanitizer/tsan_interface.h>
++#endif
++
+ DECLARE_int32(guard_page_size);
+ DECLARE_int32(tc_stack_small);
+ DECLARE_int32(tc_stack_normal);
+ 
+ namespace bthread {
+ 
++#ifdef BUTIL_USE_ASAN
++namespace internal {
++
++BUTIL_FORCE_INLINE void ASanPoisonMemoryRegion(const StackStorage& storage) {
++    if (NULL == storage.bottom) {
++        return;
++    }
++    __asan_poison_memory_region(
++        (char*)storage.bottom - storage.stacksize, storage.stacksize);
++}
++
++BUTIL_FORCE_INLINE void ASanUnpoisonMemoryRegion(const StackStorage& storage) {
++    if (NULL == storage.bottom) {
++        return;
++    }
++    __asan_unpoison_memory_region(
++        (char*)storage.bottom - storage.stacksize, storage.stacksize);
++}
++
++BUTIL_FORCE_INLINE void StartSwitchFiber(void** fake_stack_save,
++                                         const StackStorage& storage) {
++    if (NULL == storage.bottom) {
++        return;
++    }
++    void* asan_stack_bottom = (char*)storage.bottom - storage.stacksize;
++    __sanitizer_start_switch_fiber(fake_stack_save, asan_stack_bottom,
++                                   storage.stacksize);
++}
++
++BUTIL_FORCE_INLINE void FinishSwitchFiber(void* fake_stack_save) {
++    __sanitizer_finish_switch_fiber(fake_stack_save, NULL, NULL);
++}
++
++class ScopedASanFiberSwitcher {
++public:
++    explicit ScopedASanFiberSwitcher(const StackStorage& next_storage)
++        : _fake_stack(NULL) {
++        StartSwitchFiber(&_fake_stack, next_storage);
++    }
++    ~ScopedASanFiberSwitcher() {
++        FinishSwitchFiber(_fake_stack);
++    }
++private:
++    DISALLOW_COPY_AND_ASSIGN(ScopedASanFiberSwitcher);
++    void* _fake_stack;
++};
++
++}  // namespace internal
++
++#define BTHREAD_ASAN_POISON_MEMORY_REGION(storage) \
++    ::bthread::internal::ASanPoisonMemoryRegion(storage)
++#define BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage) \
++    ::bthread::internal::ASanUnpoisonMemoryRegion(storage)
++#define BTHREAD_SCOPED_ASAN_FIBER_SWITCHER(storage) \
++    ::bthread::internal::ScopedASanFiberSwitcher _asan_fiber_switcher(storage)
++#else
++#define BTHREAD_ASAN_POISON_MEMORY_REGION(storage) ((void)(storage))
++#define BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage) ((void)(storage))
++#define BTHREAD_SCOPED_ASAN_FIBER_SWITCHER(storage) ((void)(storage))
++#endif  // BUTIL_USE_ASAN
++
+ struct MainStackClass {};
+ 
+ struct SmallStackClass {
+@@ -53,14 +122,32 @@
+                                        FLAGS_guard_page_size) != 0) {
+                 storage.zeroize();
+                 context = NULL;
++#ifdef BUTIL_USE_TSAN
++                tsan_fiber = NULL;
++#endif
+                 return;
+             }
++#ifdef BUTIL_USE_MSAN
++            MSAN_UNPOISON((char*)storage.bottom - storage.stacksize,
++                          storage.stacksize);
++#endif
+             context = bthread_make_fcontext(storage.bottom, storage.stacksize, entry);
+             stacktype = (StackType)StackClass::stacktype;
++#ifdef BUTIL_USE_TSAN
++            tsan_fiber = __tsan_create_fiber(0);
++#endif
++            BTHREAD_ASAN_POISON_MEMORY_REGION(storage);
+         }
+         ~Wrapper() {
+             if (context) {
+                 context = NULL;
++                BTHREAD_ASAN_UNPOISON_MEMORY_REGION(storage);
++#ifdef BUTIL_USE_TSAN
++                if (tsan_fiber) {
++                    __tsan_destroy_fiber(tsan_fiber);
++                    tsan_fiber = NULL;
++                }
++#endif
+                 deallocate_stack_storage(&storage);
+                 storage.zeroize();
+             }
+@@ -68,10 +155,16 @@
+     };
+     
+     static ContextualStack* get_stack(void (*entry)(intptr_t)) {
+-        return butil::get_object<Wrapper>(entry);
++        Wrapper* cs = butil::get_object<Wrapper>(entry);
++        if (NULL == cs) {
++            return NULL;
++        }
++        BTHREAD_ASAN_UNPOISON_MEMORY_REGION(cs->storage);
++        return cs;
+     }
+     
+     static void return_stack(ContextualStack* sc) {
++        BTHREAD_ASAN_POISON_MEMORY_REGION(sc->storage);
+         butil::return_object(static_cast<Wrapper*>(sc));
+     }
+ };
+@@ -85,6 +178,9 @@
+         s->context = NULL;
+         s->stacktype = STACK_TYPE_MAIN;
+         s->storage.zeroize();
++#ifdef BUTIL_USE_TSAN
++        s->tsan_fiber = __tsan_get_current_fiber();
++#endif
+         return s;
+     }
+     
+@@ -129,6 +225,9 @@
+ }
+ 
+ inline void jump_stack(ContextualStack* from, ContextualStack* to) {
++#ifdef BUTIL_USE_TSAN
++    __tsan_switch_to_fiber(to->tsan_fiber, 0);
++#endif
+     bthread_jump_fcontext(&from->context, to->context, 0/*not skip remained*/);
+ }
+ 
+diff -ruN a/src/bthread/task_control.cpp b/src/bthread/task_control.cpp
+--- a/src/bthread/task_control.cpp	2026-12-12 17:14:30.034662700 +0800
++++ b/src/bthread/task_control.cpp	2026-12-12 17:14:30.647667684 +0800
+@@ -415,7 +415,8 @@
+     const size_t ngroup = _ngroup.load(butil::memory_order_relaxed);
+     for (size_t i = 0; i < ngroup; ++i) {
+         if (_groups[i]) {
+-            cputime_ns += _groups[i]->_cumulated_cputime_ns;
++            cputime_ns += __atomic_load_n(&_groups[i]->_cumulated_cputime_ns,
++                                          __ATOMIC_RELAXED);
+         }
+     }
+     return cputime_ns / 1000000000.0;
+@@ -427,7 +428,7 @@
+     const size_t ngroup = _ngroup.load(butil::memory_order_relaxed);
+     for (size_t i = 0; i < ngroup; ++i) {
+         if (_groups[i]) {
+-            c += _groups[i]->_nswitch;
++            c += __atomic_load_n(&_groups[i]->_nswitch, __ATOMIC_RELAXED);
+         }
+     }
+     return c;
+@@ -440,7 +441,8 @@
+     for (size_t i = 0; i < ngroup; ++i) {
+         TaskGroup* g = _groups[i];
+         if (g) {
+-            c += g->_nsignaled + g->_remote_nsignaled;
++            c += __atomic_load_n(&g->_nsignaled, __ATOMIC_RELAXED) +
++                 __atomic_load_n(&g->_remote_nsignaled, __ATOMIC_RELAXED);
+         }
+     }
+     return c;
+diff -ruN a/src/bthread/task_group.cpp b/src/bthread/task_group.cpp
+--- a/src/bthread/task_group.cpp	2026-12-12 17:14:29.943661960 +0800
++++ b/src/bthread/task_group.cpp	2026-12-12 17:14:30.649667701 +0800
+@@ -76,12 +76,16 @@
+ #include "bthread/offset_inl.list"
+ };
+ 
++static inline butil::atomic<uint32_t>* version_butex_atomic(TaskMeta* m) {
++    return reinterpret_cast<butil::atomic<uint32_t>*>(m->version_butex);
++}
++
+ int TaskGroup::get_attr(bthread_t tid, bthread_attr_t* out) {
+     TaskMeta* const m = address_meta(tid);
+     if (m != NULL) {
+         const uint32_t given_ver = get_version(tid);
+         BAIDU_SCOPED_LOCK(m->version_lock);
+-        if (given_ver == *m->version_butex) {
++        if (given_ver == version_butex_atomic(m)->load(butil::memory_order_relaxed)) {
+             *out = m->attr;
+             return 0;
+         }
+@@ -95,7 +99,7 @@
+     if (m != NULL) {
+         const uint32_t given_ver = get_version(tid);
+         BAIDU_SCOPED_LOCK(m->version_lock);
+-        if (given_ver == *m->version_butex) {
++        if (given_ver == version_butex_atomic(m)->load(butil::memory_order_relaxed)) {
+             m->stop = true;
+         }
+     }
+@@ -106,7 +110,7 @@
+     if (m != NULL) {
+         const uint32_t given_ver = get_version(tid);
+         BAIDU_SCOPED_LOCK(m->version_lock);
+-        if (given_ver == *m->version_butex) {
++        if (given_ver == version_butex_atomic(m)->load(butil::memory_order_relaxed)) {
+             return m->stop;
+         }
+     }
+@@ -203,12 +207,44 @@
+     if (_main_tid) {
+         TaskMeta* m = address_meta(_main_tid);
+         CHECK(_main_stack == m->stack);
++#ifdef BUTIL_USE_ASAN
++        _main_stack->storage.bottom = NULL;
++        _main_stack->storage.stacksize = 0;
++#endif
+         return_stack(m->release_stack());
+         return_resource(get_slot(_main_tid));
+         _main_tid = 0;
+     }
+ }
+ 
++#ifdef BUTIL_USE_ASAN
++static int PthreadAttrGetStack(void*& stack_addr, size_t& stack_size) {
++#if defined(OS_MACOSX)
++    stack_addr = pthread_get_stackaddr_np(pthread_self());
++    stack_size = pthread_get_stacksize_np(pthread_self());
++    return 0;
++#else
++    pthread_attr_t attr;
++    int rc = pthread_getattr_np(pthread_self(), &attr);
++    if (0 != rc) {
++        LOG(ERROR) << "Fail to get pthread attributes: " << berror(rc);
++        return rc;
++    }
++    void* stack_lowest = NULL;
++    rc = pthread_attr_getstack(&attr, &stack_lowest, &stack_size);
++    if (0 != rc) {
++        LOG(ERROR) << "Fail to get pthread stack: " << berror(rc);
++    } else {
++        // pthread_attr_getstack returns the lowest address on Linux; translate
++        // to the highest address to match StackStorage::bottom.
++        stack_addr = (char*)stack_lowest + stack_size;
++    }
++    pthread_attr_destroy(&attr);
++    return rc;
++#endif
++}
++#endif  // BUTIL_USE_ASAN
++
+ int TaskGroup::init(size_t runqueue_capacity) {
+     if (_rq.init(runqueue_capacity) != 0) {
+         LOG(FATAL) << "Fail to init _rq";
+@@ -218,6 +254,13 @@
+         LOG(FATAL) << "Fail to init _remote_rq";
+         return -1;
+     }
++#ifdef BUTIL_USE_ASAN
++    void* stack_addr = NULL;
++    size_t stack_size = 0;
++    if (0 != PthreadAttrGetStack(stack_addr, stack_size)) {
++        return -1;
++    }
++#endif
+     ContextualStack* stk = get_stack(STACK_TYPE_MAIN, NULL);
+     if (NULL == stk) {
+         LOG(FATAL) << "Fail to get main stack container";
+@@ -238,8 +281,13 @@
+     m->cpuwide_start_ns = butil::cpuwide_time_ns();
+     m->stat = EMPTY_STAT;
+     m->attr = BTHREAD_ATTR_TASKGROUP;
+-    m->tid = make_tid(*m->version_butex, slot);
++    m->tid = make_tid(
++        version_butex_atomic(m)->load(butil::memory_order_relaxed), slot);
+     m->set_stack(stk);
++#ifdef BUTIL_USE_ASAN
++    stk->storage.bottom = stack_addr;
++    stk->storage.stacksize = static_cast<int>(stack_size);
++#endif
+ 
+     _cur_meta = m;
+     _main_tid = m->tid;
+@@ -248,6 +296,13 @@
+     return 0;
+ }
+ 
++#ifdef BUTIL_USE_ASAN
++void TaskGroup::asan_task_runner(intptr_t) {
++    internal::FinishSwitchFiber(NULL);
++    task_runner(0);
++}
++#endif
++
+ #if defined(__clang__)
+     __attribute__((optnone))
+ #endif
+@@ -331,9 +386,12 @@
+         // The spinlock is for visibility of TaskGroup::get_attr.
+         {
+             BAIDU_SCOPED_LOCK(m->version_lock);
+-            if (0 == ++*m->version_butex) {
+-                ++*m->version_butex;
++            uint32_t next_ver =
++                version_butex_atomic(m)->load(butil::memory_order_relaxed) + 1;
++            if (0 == next_ver) {
++                next_ver = 1;
+             }
++            version_butex_atomic(m)->store(next_ver, butil::memory_order_release);
+         }
+         butex_wake_except(m->version_butex, 0);
+ 
+@@ -387,7 +445,8 @@
+     }
+     m->cpuwide_start_ns = start_ns;
+     m->stat = EMPTY_STAT;
+-    m->tid = make_tid(*m->version_butex, slot);
++    m->tid = make_tid(
++        version_butex_atomic(m)->load(butil::memory_order_relaxed), slot);
+     *th = m->tid;
+     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
+         LOG(INFO) << "Started bthread " << m->tid;
+@@ -445,7 +504,8 @@
+     }
+     m->cpuwide_start_ns = start_ns;
+     m->stat = EMPTY_STAT;
+-    m->tid = make_tid(*m->version_butex, slot);
++    m->tid = make_tid(
++        version_butex_atomic(m)->load(butil::memory_order_relaxed), slot);
+     *th = m->tid;
+     if (using_attr.flags & BTHREAD_LOG_START_AND_FINISH) {
+         LOG(INFO) << "Started bthread " << m->tid;
+@@ -486,7 +546,8 @@
+         return EINVAL;
+     }
+     const uint32_t expected_version = get_version(tid);
+-    while (*m->version_butex == expected_version) {
++    while (version_butex_atomic(m)->load(butil::memory_order_acquire) ==
++           expected_version) {
+         if (butex_wait(m->version_butex, expected_version, NULL) < 0 &&
+             errno != EWOULDBLOCK && errno != EINTR) {
+             return errno;
+@@ -502,7 +563,8 @@
+     if (tid != 0) {  // tid of bthread is never 0.
+         TaskMeta* m = address_meta(tid);
+         if (m != NULL) {
+-            return (*m->version_butex == get_version(tid));
++            return (version_butex_atomic(m)->load(butil::memory_order_acquire) ==
++                    get_version(tid));
+         }
+     }
+     return false;
+@@ -538,7 +600,11 @@
+             // transfered stack is just _main_stack.
+             next_meta->set_stack(cur_meta->release_stack());
+         } else {
++#ifdef BUTIL_USE_ASAN
++            ContextualStack* stk = get_stack(next_meta->stack_type(), asan_task_runner);
++#else
+             ContextualStack* stk = get_stack(next_meta->stack_type(), task_runner);
++#endif
+             if (stk) {
+                 next_meta->set_stack(stk);
+             } else {
+@@ -591,10 +657,15 @@
+     g->_last_run_ns = now;
+     cur_meta->stat.cputime_ns += elp_ns;
+     if (cur_meta->tid != g->main_tid()) {
+-        g->_cumulated_cputime_ns += elp_ns;
++        __atomic_store_n(
++            &g->_cumulated_cputime_ns,
++            __atomic_load_n(&g->_cumulated_cputime_ns, __ATOMIC_RELAXED) + elp_ns,
++            __ATOMIC_RELAXED);
+     }
+     ++cur_meta->stat.nswitch;
+-    ++ g->_nswitch;
++    __atomic_store_n(&g->_nswitch,
++                     __atomic_load_n(&g->_nswitch, __ATOMIC_RELAXED) + 1,
++                     __ATOMIC_RELAXED);
+     // Switch to the task
+     if (__builtin_expect(next_meta != cur_meta, 1)) {
+         g->_cur_meta = next_meta;
+@@ -612,7 +683,10 @@
+ 
+         if (cur_meta->stack != NULL) {
+             if (next_meta->stack != cur_meta->stack) {
+-                jump_stack(cur_meta->stack, next_meta->stack);
++                {
++                    BTHREAD_SCOPED_ASAN_FIBER_SWITCHER(next_meta->stack->storage);
++                    jump_stack(cur_meta->stack, next_meta->stack);
++                }
+                 // probably went to another group, need to assign g again.
+                 g = tls_task_group;
+             }
+@@ -662,7 +736,10 @@
+     } else {
+         const int additional_signal = _num_nosignal;
+         _num_nosignal = 0;
+-        _nsignaled += 1 + additional_signal;
++        __atomic_store_n(
++            &_nsignaled,
++            __atomic_load_n(&_nsignaled, __ATOMIC_RELAXED) + 1 + additional_signal,
++            __ATOMIC_RELAXED);
+         _control->signal_task(1 + additional_signal);
+     }
+ }
+@@ -671,7 +748,9 @@
+     const int val = _num_nosignal;
+     if (val) {
+         _num_nosignal = 0;
+-        _nsignaled += val;
++        __atomic_store_n(&_nsignaled,
++                         __atomic_load_n(&_nsignaled, __ATOMIC_RELAXED) + val,
++                         __ATOMIC_RELAXED);
+         _control->signal_task(val);
+     }
+ }
+@@ -691,7 +770,10 @@
+     } else {
+         const int additional_signal = _remote_num_nosignal;
+         _remote_num_nosignal = 0;
+-        _remote_nsignaled += 1 + additional_signal;
++        __atomic_store_n(
++            &_remote_nsignaled,
++            __atomic_load_n(&_remote_nsignaled, __ATOMIC_RELAXED) + 1 + additional_signal,
++            __ATOMIC_RELAXED);
+         _remote_rq._mutex.unlock();
+         _control->signal_task(1 + additional_signal);
+     }
+@@ -704,7 +786,9 @@
+         return;
+     }
+     _remote_num_nosignal = 0;
+-    _remote_nsignaled += val;
++    __atomic_store_n(&_remote_nsignaled,
++                     __atomic_load_n(&_remote_nsignaled, __ATOMIC_RELAXED) + val,
++                     __ATOMIC_RELAXED);
+     locked_mutex.unlock();
+     _control->signal_task(val);
+ }
+@@ -768,7 +852,8 @@
+     const uint32_t given_ver = get_version(e.tid);
+     {
+         BAIDU_SCOPED_LOCK(e.meta->version_lock);
+-        if (given_ver == *e.meta->version_butex && !e.meta->interrupted) {
++        if (given_ver == version_butex_atomic(e.meta)->load(butil::memory_order_relaxed) &&
++            !e.meta->interrupted) {
+             e.meta->current_sleep = sleep_id;
+             return;
+         }
+@@ -801,16 +886,25 @@
+     g->set_remained(_add_sleep_event, &e);
+     sched(pg);
+     g = *pg;
+-    e.meta->current_sleep = 0;
+-    if (e.meta->interrupted) {
+-        // Race with set and may consume multiple interruptions, which are OK.
+-        e.meta->interrupted = false;
++    bool interrupted = false;
++    bool stop = false;
++    {
++        BAIDU_SCOPED_LOCK(e.meta->version_lock);
++        e.meta->current_sleep = 0;
++        interrupted = e.meta->interrupted;
++        if (interrupted) {
++            // Race with set and may consume multiple interruptions, which are OK.
++            e.meta->interrupted = false;
++            stop = e.meta->stop;
++        }
++    }
++    if (interrupted) {
+         // NOTE: setting errno to ESTOP is not necessary from bthread's
+         // pespective, however many RPC code expects bthread_usleep to set
+         // errno to ESTOP when the thread is stopping, and print FATAL
+         // otherwise. To make smooth transitions, ESTOP is still set instead
+         // of EINTR when the thread is stopping.
+-        errno = (e.meta->stop ? ESTOP : EINTR);
++        errno = (stop ? ESTOP : EINTR);
+         return -1;
+     }
+     return 0;
+@@ -827,7 +921,7 @@
+     }
+     const uint32_t given_ver = get_version(tid);
+     BAIDU_SCOPED_LOCK(m->version_lock);
+-    if (given_ver == *m->version_butex) {
++    if (given_ver == version_butex_atomic(m)->load(butil::memory_order_relaxed)) {
+         *pw = m->current_waiter.exchange(NULL, butil::memory_order_acquire);
+         *sleep_id = m->current_sleep;
+         m->current_sleep = 0;  // only one stopper gets the sleep_id
+@@ -842,7 +936,7 @@
+     if (m != NULL) {
+         const uint32_t given_ver = get_version(tid);
+         BAIDU_SCOPED_LOCK(m->version_lock);
+-        if (given_ver == *m->version_butex) {
++        if (given_ver == version_butex_atomic(m)->load(butil::memory_order_relaxed)) {
+             // Release fence makes m->interrupted visible to butex_wait
+             m->current_waiter.store(w, butil::memory_order_release);
+             return 0;
+@@ -919,7 +1013,7 @@
+     TaskStatistics stat = {0, 0};
+     {
+         BAIDU_SCOPED_LOCK(m->version_lock);
+-        if (given_ver == *m->version_butex) {
++        if (given_ver == version_butex_atomic(m)->load(butil::memory_order_relaxed)) {
+             matched = true;
+             stop = m->stop;
+             interrupted = m->interrupted;
+diff -ruN a/src/bthread/task_group.h b/src/bthread/task_group.h
+--- a/src/bthread/task_group.h	2026-12-12 17:14:29.809660871 +0800
++++ b/src/bthread/task_group.h	2026-12-12 17:14:30.650667709 +0800
+@@ -148,7 +148,9 @@
+     { return _cur_meta->stack == _main_stack; }
+ 
+     // Active time in nanoseconds spent by this TaskGroup.
+-    int64_t cumulated_cputime_ns() const { return _cumulated_cputime_ns; }
++    int64_t cumulated_cputime_ns() const {
++        return __atomic_load_n(&_cumulated_cputime_ns, __ATOMIC_RELAXED);
++    }
+ 
+     // Push a bthread into the runqueue
+     void ready_to_run(bthread_t tid, bool nosignal = false);
+@@ -195,6 +197,9 @@
+     ~TaskGroup();
+ 
+     static void task_runner(intptr_t skip_remained);
++#ifdef BUTIL_USE_ASAN
++    static void asan_task_runner(intptr_t);
++#endif
+ 
+     // Callbacks for set_remained()
+     static void _release_last_context(void*);
+diff -ruN a/src/bthread/task_group_inl.h b/src/bthread/task_group_inl.h
+--- a/src/bthread/task_group_inl.h	2026-12-12 17:14:29.900661611 +0800
++++ b/src/bthread/task_group_inl.h	2026-12-12 17:14:30.652667725 +0800
+@@ -62,7 +62,11 @@
+ inline void TaskGroup::sched_to(TaskGroup** pg, bthread_t next_tid) {
+     TaskMeta* next_meta = address_meta(next_tid);
+     if (next_meta->stack == NULL) {
++#ifdef BUTIL_USE_ASAN
++        ContextualStack* stk = get_stack(next_meta->stack_type(), asan_task_runner);
++#else
+         ContextualStack* stk = get_stack(next_meta->stack_type(), task_runner);
++#endif
+         if (stk) {
+             next_meta->set_stack(stk);
+         } else {
+diff -ruN a/src/bthread/timer_thread.cpp b/src/bthread/timer_thread.cpp
+--- a/src/bthread/timer_thread.cpp	2026-12-12 17:14:30.125663440 +0800
++++ b/src/bthread/timer_thread.cpp	2026-12-12 17:14:30.656667757 +0800
+@@ -166,7 +166,10 @@
+ 
+ TimerThread::Task* TimerThread::Bucket::consume_tasks() {
+     Task* head = NULL;
+-    if (_task_head) { // NOTE: schedule() and consume_tasks() are sequenced
++#ifndef BUTIL_USE_TSAN
++    if (_task_head)
++#endif
++    { // NOTE: schedule() and consume_tasks() are sequenced
+         // by TimerThread._nearest_run_time and fenced by TimerThread._mutex.
+         // We can avoid touching the mutex and related cacheline when the
+         // bucket is actually empty.
+@@ -307,7 +310,7 @@
+ 
+ template <typename T>
+ static T deref_value(void* arg) {
+-    return *(T*)arg;
++    return static_cast<butil::atomic<T>*>(arg)->load(butil::memory_order_relaxed);
+ }
+ 
+ void TimerThread::run() {
+@@ -324,13 +327,13 @@
+     tasks.reserve(4096);
+ 
+     // vars
+-    size_t nscheduled = 0;
++    butil::atomic<size_t> nscheduled(0);
+     bvar::PassiveStatus<size_t> nscheduled_var(deref_value<size_t>, &nscheduled);
+     bvar::PerSecond<bvar::PassiveStatus<size_t> > nscheduled_second(&nscheduled_var);
+-    size_t ntriggered = 0;
++    butil::atomic<size_t> ntriggered(0);
+     bvar::PassiveStatus<size_t> ntriggered_var(deref_value<size_t>, &ntriggered);
+     bvar::PerSecond<bvar::PassiveStatus<size_t> > ntriggered_second(&ntriggered_var);
+-    double busy_seconds = 0;
++    butil::atomic<double> busy_seconds(0.0);
+     bvar::PassiveStatus<double> busy_seconds_var(deref_value<double>, &busy_seconds);
+     bvar::PerSecond<bvar::PassiveStatus<double> > busy_seconds_second(&busy_seconds_var);
+     if (!_options.bvar_prefix.empty()) {
+@@ -351,7 +354,8 @@
+         // Pull tasks from buckets.
+         for (size_t i = 0; i < _options.num_buckets; ++i) {
+             Bucket& bucket = _buckets[i];
+-            for (Task* p = bucket.consume_tasks(); p != nullptr; ++nscheduled) {
++            for (Task* p = bucket.consume_tasks(); p != nullptr;
++                 nscheduled.fetch_add(1, butil::memory_order_relaxed)) {
+                 // p->next should be kept first
+                 // in case of the deletion of Task p which is unscheduled
+                 Task* next_task = p->next;
+@@ -391,7 +395,7 @@
+             std::pop_heap(tasks.begin(), tasks.end(), task_greater);
+             tasks.pop_back();
+             if (task1->run_and_delete()) {
+-                ++ntriggered;
++                ntriggered.fetch_add(1, butil::memory_order_relaxed);
+             }
+         }
+         if (pull_again) {
+@@ -427,7 +431,9 @@
+             next_timeout = butil::microseconds_to_timespec(next_run_time - now);
+             ptimeout = &next_timeout;
+         }
+-        busy_seconds += (now - last_sleep_time) / 1000000.0;
++        busy_seconds.store(busy_seconds.load(butil::memory_order_relaxed) +
++                               (now - last_sleep_time) / 1000000.0,
++                           butil::memory_order_relaxed);
+         futex_wait_private(&_nsignals, expected_nsignals, ptimeout);
+         last_sleep_time = butil::gettimeofday_us();
+     }
+diff -ruN a/src/bthread/work_stealing_queue.h b/src/bthread/work_stealing_queue.h
+--- a/src/bthread/work_stealing_queue.h	2026-12-12 17:14:29.698659968 +0800
++++ b/src/bthread/work_stealing_queue.h	2026-12-12 17:14:30.662667806 +0800
+@@ -57,7 +57,7 @@
+                        << " which must be power of 2";
+             return -1;
+         }
+-        _buffer = new(std::nothrow) T[capacity];
++        _buffer = new(std::nothrow) butil::atomic<T>[capacity];
+         if (NULL == _buffer) {
+             return -1;
+         }
+@@ -75,7 +75,7 @@
+         if (b >= t + _capacity) { // Full queue.
+             return false;
+         }
+-        _buffer[b & (_capacity - 1)] = x;
++        _buffer[b & (_capacity - 1)].store(x, butil::memory_order_relaxed);
+         _bottom.store(b + 1, butil::memory_order_release);
+         return true;
+     }
+@@ -100,7 +100,7 @@
+             _bottom.store(b, butil::memory_order_relaxed);
+             return false;
+         }
+-        *val = _buffer[newb & (_capacity - 1)];
++        *val = _buffer[newb & (_capacity - 1)].load(butil::memory_order_relaxed);
+         if (t != newb) {
+             return true;
+         }
+@@ -127,7 +127,7 @@
+             if (t >= b) {
+                 return false;
+             }
+-            *val = _buffer[t & (_capacity - 1)];
++            *val = _buffer[t & (_capacity - 1)].load(butil::memory_order_relaxed);
+         } while (!_top.compare_exchange_strong(t, t + 1,
+                                                butil::memory_order_seq_cst,
+                                                butil::memory_order_relaxed));
+@@ -148,7 +148,7 @@
+ 
+     butil::atomic<size_t> _bottom;
+     size_t _capacity;
+-    T* _buffer;
++    butil::atomic<T>* _buffer;
+     BAIDU_CACHELINE_ALIGNMENT butil::atomic<size_t> _top;
+ };
+ 
+diff -ruN a/src/butil/compiler_specific.h b/src/butil/compiler_specific.h
+--- a/src/butil/compiler_specific.h	2026-12-12 17:14:29.070654862 +0800
++++ b/src/butil/compiler_specific.h	2026-12-12 17:14:30.663667814 +0800
+@@ -201,6 +201,27 @@
+ // If available, it would look like:
+ //   __attribute__((format(wprintf, format_param, dots_param)))
+ 
++#if defined(__has_feature)
++#define BUTIL_HAS_FEATURE(FEATURE) __has_feature(FEATURE)
++#else
++#define BUTIL_HAS_FEATURE(FEATURE) 0
++#endif
++
++#if BUTIL_HAS_FEATURE(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
++#define BUTIL_USE_ASAN 1
++#endif
++
++#if BUTIL_HAS_FEATURE(thread_sanitizer) || defined(__SANITIZE_THREAD__)
++#define BUTIL_USE_TSAN 1
++#endif
++
++#if BUTIL_HAS_FEATURE(memory_sanitizer) || defined(MEMORY_SANITIZER)
++#define BUTIL_USE_MSAN 1
++#ifndef MEMORY_SANITIZER
++#define MEMORY_SANITIZER 1
++#endif
++#endif
++
+ // MemorySanitizer annotations.
+ #if defined(MEMORY_SANITIZER) && !defined(OS_NACL)
+ #include <sanitizer/msan_interface.h>
+diff -ruN a/src/butil/iobuf.cpp b/src/butil/iobuf.cpp
+--- a/src/butil/iobuf.cpp	2026-12-12 17:14:29.123655293 +0800
++++ b/src/butil/iobuf.cpp	2026-12-12 17:14:30.714668229 +0800
+@@ -257,8 +257,7 @@
+         
+     void dec_ref() {
+         check_abi();
+-        if (nshared.fetch_sub(1, butil::memory_order_release) == 1) {
+-            butil::atomic_thread_fence(butil::memory_order_acquire);
++        if (nshared.fetch_sub(1, butil::memory_order_acq_rel) == 1) {
+             if (!flags) {
+                 iobuf::g_nblock.fetch_sub(1, butil::memory_order_relaxed);
+                 iobuf::g_blockmem.fetch_sub(cap + sizeof(Block),
+diff -ruN a/src/butil/object_pool_inl.h b/src/butil/object_pool_inl.h
+--- a/src/butil/object_pool_inl.h	2026-12-12 17:14:29.439657862 +0800
++++ b/src/butil/object_pool_inl.h	2026-12-12 17:14:30.663667814 +0800
+@@ -25,7 +25,8 @@
+ #include <iostream>                      // std::ostream
+ #include <pthread.h>                     // pthread_mutex_t
+ #include <algorithm>                     // std::max, std::min
+-#include "butil/atomicops.h"              // butil::atomic
++#include "butil/atomicops.h"
++#include "butil/compiler_specific.h"              // butil::atomic
+ #include "butil/macros.h"                 // BAIDU_CACHELINE_ALIGNMENT
+ #include "butil/scoped_lock.h"            // BAIDU_SCOPED_LOCK
+ #include "butil/thread_local.h"           // BAIDU_THREAD_LOCAL
+@@ -453,9 +454,11 @@
+     bool pop_free_chunk(FreeChunk& c) {
+         // Critical for the case that most return_object are called in
+         // different threads of get_object.
++#ifndef BUTIL_USE_TSAN
+         if (_free_chunks.empty()) {
+             return false;
+         }
++#endif
+         pthread_mutex_lock(&_free_chunks_mutex);
+         if (_free_chunks.empty()) {
+             pthread_mutex_unlock(&_free_chunks_mutex);
+diff -ruN a/src/butil/resource_pool_inl.h b/src/butil/resource_pool_inl.h
+--- a/src/butil/resource_pool_inl.h	2026-12-12 17:14:29.376657350 +0800
++++ b/src/butil/resource_pool_inl.h	2026-12-12 17:14:30.663667814 +0800
+@@ -25,7 +25,8 @@
+ #include <iostream>                      // std::ostream
+ #include <pthread.h>                     // pthread_mutex_t
+ #include <algorithm>                     // std::max, std::min
+-#include "butil/atomicops.h"              // butil::atomic
++#include "butil/atomicops.h"
++#include "butil/compiler_specific.h"              // butil::atomic
+ #include "butil/macros.h"                 // BAIDU_CACHELINE_ALIGNMENT
+ #include "butil/scoped_lock.h"            // BAIDU_SCOPED_LOCK
+ #include "butil/thread_local.h"           // thread_atexit
+@@ -114,7 +115,7 @@
+     // To support cache-aligned objects, align Block.items by cacheline.
+     struct BAIDU_CACHELINE_ALIGNMENT Block {
+         char items[sizeof(T) * BLOCK_NITEM];
+-        size_t nitem;
++        butil::atomic<size_t> nitem;
+ 
+         Block() : nitem(0) {}
+     };
+@@ -181,26 +182,34 @@
+             return unsafe_address_resource(free_id);                    \
+         }                                                               \
+         /* Fetch memory from local block */                             \
+-        if (_cur_block && _cur_block->nitem < BLOCK_NITEM) {            \
+-            id->value = _cur_block_index * BLOCK_NITEM + _cur_block->nitem; \
+-            T* p = new ((T*)_cur_block->items + _cur_block->nitem) T CTOR_ARGS; \
+-            if (!ResourcePoolValidator<T>::validate(p)) {               \
+-                p->~T();                                                \
+-                return NULL;                                            \
++        if (_cur_block) {                                               \
++            const size_t cur_nitem =                                    \
++                _cur_block->nitem.load(butil::memory_order_relaxed);    \
++            if (cur_nitem < BLOCK_NITEM) {                              \
++                id->value = _cur_block_index * BLOCK_NITEM + cur_nitem; \
++                T* p = new ((T*)_cur_block->items + cur_nitem) T CTOR_ARGS; \
++                if (!ResourcePoolValidator<T>::validate(p)) {           \
++                    p->~T();                                            \
++                    return NULL;                                        \
++                }                                                       \
++                _cur_block->nitem.store(cur_nitem + 1,                  \
++                                        butil::memory_order_release);   \
++                return p;                                               \
+             }                                                           \
+-            ++_cur_block->nitem;                                        \
+-            return p;                                                   \
+         }                                                               \
+         /* Fetch a Block from global */                                 \
+         _cur_block = add_block(&_cur_block_index);                      \
+         if (_cur_block != NULL) {                                       \
+-            id->value = _cur_block_index * BLOCK_NITEM + _cur_block->nitem; \
+-            T* p = new ((T*)_cur_block->items + _cur_block->nitem) T CTOR_ARGS; \
++            const size_t cur_nitem =                                    \
++                _cur_block->nitem.load(butil::memory_order_relaxed);    \
++            id->value = _cur_block_index * BLOCK_NITEM + cur_nitem;     \
++            T* p = new ((T*)_cur_block->items + cur_nitem) T CTOR_ARGS; \
+             if (!ResourcePoolValidator<T>::validate(p)) {               \
+                 p->~T();                                                \
+                 return NULL;                                            \
+             }                                                           \
+-            ++_cur_block->nitem;                                        \
++            _cur_block->nitem.store(cur_nitem + 1,                      \
++                                    butil::memory_order_release);       \
+             return p;                                                   \
+         }                                                               \
+         return NULL;                                                    \
+@@ -267,7 +276,7 @@
+                            .load(butil::memory_order_consume);
+                 if (__builtin_expect(b != NULL, 1)) {
+                     const size_t offset = id.value - block_index * BLOCK_NITEM;
+-                    if (__builtin_expect(offset < b->nitem, 1)) {
++                    if (__builtin_expect(offset < b->nitem.load(butil::memory_order_acquire), 1)) {
+                         return (T*)b->items + offset;
+                     }
+                 }
+@@ -349,7 +358,7 @@
+             for (size_t j = 0; j < nblock; ++j) {
+                 Block* b = bg->blocks[j].load(butil::memory_order_consume);
+                 if (NULL != b) {
+-                    info.item_num += b->nitem;
++                    info.item_num += b->nitem.load(butil::memory_order_relaxed);
+                 }
+             }
+         }
+@@ -491,7 +500,8 @@
+                 if (NULL == b) {
+                     continue;
+                 }
+-                for (size_t k = 0; k < b->nitem; ++k) {
++                const size_t nitem = b->nitem.load(butil::memory_order_relaxed);
++                for (size_t k = 0; k < nitem; ++k) {
+                     T* const objs = (T*)b->items;
+                     objs[k].~T();
+                 }
+@@ -508,9 +518,11 @@
+     bool pop_free_chunk(FreeChunk& c) {
+         // Critical for the case that most return_object are called in
+         // different threads of get_object.
++#ifndef BUTIL_USE_TSAN
+         if (_free_chunks.empty()) {
+             return false;
+         }
++#endif
+         pthread_mutex_lock(&_free_chunks_mutex);
+         if (_free_chunks.empty()) {
+             pthread_mutex_unlock(&_free_chunks_mutex);
+diff -ruN a/src/butil/third_party/dynamic_annotations/dynamic_annotations.c b/src/butil/third_party/dynamic_annotations/dynamic_annotations.c
+--- a/src/butil/third_party/dynamic_annotations/dynamic_annotations.c	2026-12-12 17:14:29.274656521 +0800
++++ b/src/butil/third_party/dynamic_annotations/dynamic_annotations.c	2026-12-12 17:14:30.663667814 +0800
+@@ -167,7 +167,7 @@
+ {DYNAMIC_ANNOTATIONS_IMPL}
+ 
+ void DYNAMIC_ANNOTATIONS_NAME(AnnotateBenignRaceSized)(
+-    const char *file, int line, const volatile void *mem, long size,
++    const char *file, int line, const volatile void *mem, size_t size,
+     const char *description)
+ {DYNAMIC_ANNOTATIONS_IMPL}
+ 
+diff -ruN a/src/butil/third_party/dynamic_annotations/dynamic_annotations.h b/src/butil/third_party/dynamic_annotations/dynamic_annotations.h
+--- a/src/butil/third_party/dynamic_annotations/dynamic_annotations.h	2026-12-12 17:14:29.211656009 +0800
++++ b/src/butil/third_party/dynamic_annotations/dynamic_annotations.h	2026-12-12 17:14:30.664667823 +0800
+@@ -50,6 +50,8 @@
+ #ifndef __DYNAMIC_ANNOTATIONS_H__
+ #define __DYNAMIC_ANNOTATIONS_H__
+ 
++#include <stddef.h>
++
+ #ifndef DYNAMIC_ANNOTATIONS_PREFIX
+ # define DYNAMIC_ANNOTATIONS_PREFIX
+ #endif
+@@ -498,7 +500,7 @@
+     const char *file, int line, const volatile void *mem,
+     const char *description) DYNAMIC_ANNOTATIONS_ATTRIBUTE_WEAK;
+ void DYNAMIC_ANNOTATIONS_NAME(AnnotateBenignRaceSized)(
+-    const char *file, int line, const volatile void *mem, long size,
++    const char *file, int line, const volatile void *mem, size_t size,
+     const char *description) DYNAMIC_ANNOTATIONS_ATTRIBUTE_WEAK;
+ void DYNAMIC_ANNOTATIONS_NAME(AnnotateMutexIsUsedAsCondVar)(
+     const char *file, int line,
+diff -ruN a/src/bvar/window.h b/src/bvar/window.h
+--- a/src/bvar/window.h	2026-12-12 17:14:29.472658131 +0800
++++ b/src/bvar/window.h	2026-12-12 17:14:30.664667823 +0800
+@@ -85,11 +85,7 @@
+     }
+     
+     ~WindowBase() {
+-        hide();
+-        if (_series_sampler) {
+-            _series_sampler->destroy();
+-            _series_sampler = NULL;
+-        }
++        destroy_sampler();
+     }
+ 
+     bool get_span(time_t window_size, detail::Sample<value_type>* result) const {
+@@ -141,6 +137,14 @@
+     }
+ 
+ protected:
++    void destroy_sampler() {
++        hide();
++        if (_series_sampler) {
++            _series_sampler->destroy();
++            _series_sampler = NULL;
++        }
++    }
++
+     int expose_impl(const butil::StringPiece& prefix,
+                     const butil::StringPiece& name,
+                     DisplayFilter display_filter) override {
+@@ -188,6 +192,9 @@
+         : Base(var, window_size) {
+         this->expose_as(prefix, name);
+     }
++    ~Window() {
++        this->destroy_sampler();
++    }
+ };
+ 
+ // Get data per second within a time window.
+@@ -219,6 +226,9 @@
+         : Base(var, window_size) {
+         this->expose_as(prefix, name);
+     }
++    ~PerSecond() {
++        this->destroy_sampler();
++    }
+ 
+     value_type get_value(time_t window_size) const override {
+         detail::Sample<value_type> s;

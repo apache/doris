@@ -1311,7 +1311,6 @@ build_arrow() {
         -DSnappy_SOURCE=SYSTEM \
         -DBoost_ROOT="${TP_INSTALL_DIR}" --no-warn-unused-cli \
         -DARROW_JEMALLOC=OFF -DARROW_MIMALLOC=OFF \
-        -DJEMALLOC_HOME="${TP_INSTALL_DIR}" \
         -DARROW_THRIFT_USE_SHARED=OFF \
         -DThrift_SOURCE=SYSTEM \
         -DThrift_ROOT="${TP_INSTALL_DIR}" ..
@@ -1922,8 +1921,10 @@ build_jemalloc_doris() {
             --with-jemalloc-prefix=je --enable-prof \
             --disable-cxx --disable-libdl --disable-shared
     else
+        # Keep gettid() disabled even on glibc >= 2.30 hosts so jemalloc uses
+        # syscall(SYS_gettid) and preserves Doris's GLIBC_2.17 runtime baseline.
         CPPFLAGS="-I${TP_INCLUDE_DIR}" CFLAGS="${cflags}" LDFLAGS="-L${TP_LIB_DIR}" \
-            LIBS="-llzma -lz" \
+            LIBS="-llzma -lz" je_cv_gettid=no \
             ../configure --prefix="${TP_INSTALL_DIR}" \
             --with-install-suffix="_doris" "${WITH_LG_PAGE}" \
             --with-jemalloc-prefix=je --enable-prof --enable-prof-libunwind \

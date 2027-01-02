@@ -54,8 +54,8 @@
 #include <string>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
-#ifdef THREAD_SANITIZER
-/// Thread sanitizer does not intercept mremap. The usage of mremap will lead to false positives.
+#if defined(THREAD_SANITIZER) || defined(MEMORY_SANITIZER)
+/// Thread and Memory sanitizers do not intercept mremap. Using mremap directly would lose shadow state.
 #define DISABLE_MREMAP 1
 #endif
 #include "common/exception.h"

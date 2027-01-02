@@ -200,6 +200,18 @@ TEST_F(StringUtilTest, normal) {
     }
 }
 
+// The FE identifies the disks of a BE by these values. They come from a build with libstdc++ and must
+// not change with the C++ standard library.
+TEST_F(StringUtilTest, hash_of_path_keeps_values) {
+    auto hash = [](const std::string& identifier, const std::string& path) {
+        return static_cast<int64_t>(hash_of_path(identifier, path));
+    };
+    EXPECT_EQ(hash("192.168.1.1", "/home/disk1/palo2.HDD"), -7732298230533900726);
+    EXPECT_EQ(hash("192.168.1.2", "/home/disk1/palo2.HDD/"), 3181281670185431268);
+    EXPECT_EQ(hash("192.168.1.1", "/"), -1349990476648205217);
+    EXPECT_EQ(hash("fe80::1", "/data 1/doris-storage-with-a-long-name.SSD/x"), 7122756630694215776);
+}
+
 TEST_F(StringUtilTest, safe_stoll) {
     EXPECT_EQ(0, safe_stoll("0", "content-length").value());
     EXPECT_EQ(-1, safe_stoll("-1", "content-length").value());

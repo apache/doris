@@ -118,8 +118,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Find clang-tidy
-CLANG_TIDY="${CLANG_TIDY_BINARY:-$(command -v clang-tidy 2>/dev/null || true)}"
+# Find clang-tidy (prefer the exact DORIS_CLANG_HOME toolchain that build.sh
+# used to emit compile_commands.json and precompiled headers).
+CLANG_TIDY="${CLANG_TIDY_BINARY:-}"
+if [[ -z "${CLANG_TIDY}" ]]; then
+    if [[ -z "${DORIS_CLANG_HOME:-}" && -f "${DORIS_HOME}/env.sh" ]]; then
+        DORIS_CLANG_HOME="$(source "${DORIS_HOME}/env.sh" >/dev/null 2>&1 && printf '%s' "${DORIS_CLANG_HOME:-}" || true)"
+    fi
+    if [[ -n "${DORIS_CLANG_HOME:-}" && -x "${DORIS_CLANG_HOME}/bin/clang-tidy" ]]; then
+        CLANG_TIDY="${DORIS_CLANG_HOME}/bin/clang-tidy"
+    else
+        CLANG_TIDY="$(command -v clang-tidy 2>/dev/null || true)"
+    fi
+fi
 if [[ -z "${CLANG_TIDY}" ]]; then
     echo "Error: clang-tidy not found. Please install clang-tidy or set CLANG_TIDY_BINARY."
     exit 1
@@ -131,6 +142,11 @@ echo "  Version: $("${CLANG_TIDY}" --version 2>&1 | head -1)"
 # Find compile_commands.json
 if [[ -z "${BUILD_DIR}" ]]; then
     for candidate in \
+        "${DORIS_HOME}/build_ASAN" \
+        "${DORIS_HOME}/build_Release" \
+        "${DORIS_HOME}/build_RELEASE" \
+        "${DORIS_HOME}/build_MSAN" \
+        "${DORIS_HOME}/build_DEBUG" \
         "${DORIS_HOME}/be/build_ASAN" \
         "${DORIS_HOME}/be/build_Release" \
         "${DORIS_HOME}/be/ut_build_ASAN" \
@@ -295,6 +311,19 @@ TIDY_ARGS=(
     -p "${BUILD_DIR}"
     --config-file="${DORIS_HOME}/.clang-tidy"
 )
+TIDY_DIR="$(dirname "${CLANG_TIDY}")"
+TIDY_CXX="${TIDY_DIR}/clang++"
+if [[ -x "${TIDY_CXX}" ]]; then
+    CLANG_RESOURCE_DIR="$("${TIDY_CXX}" --print-resource-dir 2>/dev/null || true)"
+    if [[ -n "${CLANG_RESOURCE_DIR}" && -d "${CLANG_RESOURCE_DIR}" ]]; then
+        CLANG_RESOURCE_DIR="$(cd "${CLANG_RESOURCE_DIR}" && pwd)"
+        TIDY_ARGS+=(--extra-arg="-resource-dir=${CLANG_RESOURCE_DIR}")
+    fi
+    if [[ -f "${TIDY_DIR}/../include/stdio.h" ]] && grep -q -- '--sysroot' "${TIDY_CXX}" 2>/dev/null; then
+        TIDY_SYSROOT="$(cd "${TIDY_DIR}/.." && pwd)"
+        TIDY_ARGS+=(--extra-arg="--sysroot=${TIDY_SYSROOT}")
+    fi
+fi
 
 if [[ -n "${FIX_MODE}" ]]; then
     TIDY_ARGS+=("${FIX_MODE}")

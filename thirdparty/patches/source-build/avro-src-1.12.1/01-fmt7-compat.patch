@@ -1,0 +1,33 @@
+--- a/lang/c++/include/avro/Exception.hh
++++ b/lang/c++/include/avro/Exception.hh
+@@ -33,7 +33,7 @@ public:
+     explicit Exception(const std::string &msg) : std::runtime_error(msg) {}
+ 
+     template<typename... Args>
+-    Exception(fmt::format_string<Args...> fmt, Args &&...args)
++    Exception(const char* fmt, Args &&...args)
+         : std::runtime_error(fmt::format(fmt, std::forward<Args>(args)...)) {}
+ };
+ 
+--- a/lang/c++/include/avro/Node.hh
++++ b/lang/c++/include/avro/Node.hh
+@@ -225,7 +225,7 @@ namespace std {
+ template<>
+ struct fmt::formatter<avro::Name> : fmt::formatter<std::string> {
+     template<typename FormatContext>
+-    constexpr auto format(const avro::Name &n, FormatContext &ctx) const {
++    constexpr auto format(const avro::Name &n, FormatContext &ctx) {
+         return fmt::formatter<std::string>::format(n.fullname(), ctx);
+     }
+ };
+--- a/lang/c++/include/avro/Types.hh
++++ b/lang/c++/include/avro/Types.hh
+@@ -113,7 +113,7 @@ std::ostream &operator<<(std::ostream &os, const Null &null);
+ template<>
+ struct fmt::formatter<avro::Type> : fmt::formatter<std::string> {
+     template<typename FormatContext>
+-    constexpr auto format(avro::Type t, FormatContext &ctx) const {
++    constexpr auto format(avro::Type t, FormatContext &ctx) {
+         return fmt::formatter<std::string>::format(avro::toString(t), ctx);
+     }
+ };

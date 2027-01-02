@@ -34,6 +34,20 @@ namespace doris {
 
 ALWAYS_INLINE inline void memcpy_inlined(void* __restrict _dst, const void* __restrict _src,
                                          size_t size) {
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(MEMORY_SANITIZER) || \
+        defined(THREAD_SANITIZER)
+    // Raw inline `rep movsb` assembly below bypasses compiler sanitizer instrumentation:
+    // under MSan it leaves the destination shadow poisoned (e.g. faststring::append of
+    // 512 KiB..2 MiB slices), and under ASan/TSan it hides out-of-bounds or racy copies.
+    __builtin_memcpy(_dst, _src, size);
+    return;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || \
+        __has_feature(thread_sanitizer)
+    __builtin_memcpy(_dst, _src, size);
+    return;
+#endif
+#endif
     auto dst = static_cast<uint8_t*>(_dst);
     auto src = static_cast<const uint8_t*>(_src);
 

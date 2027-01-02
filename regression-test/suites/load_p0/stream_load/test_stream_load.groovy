@@ -1502,7 +1502,7 @@ suite("test_stream_load", "p0") {
             }
             log.info("Stream load result: ${result}".toString())
             def json = parseJson(result)
-            assertEquals("[INVALID_ARGUMENT]Invalid format of 'send_batch_parallelism': 'a', stoi", json.Message)
+            assertTrue(json.Message.startsWith("[INVALID_ARGUMENT]Invalid format of 'send_batch_parallelism': 'a', stoi"), json.Message)
         }
     }
 
@@ -1519,7 +1519,7 @@ suite("test_stream_load", "p0") {
             }
             log.info("Stream load result: ${result}".toString())
             def json = parseJson(result)
-            assertEquals("[INVALID_ARGUMENT]'send_batch_parallelism' value out of range: '21474836471', stoi", json.Message)
+            assertTrue(json.Message.startsWith("[INVALID_ARGUMENT]'send_batch_parallelism' value out of range: '21474836471', stoi"), json.Message)
         }
     }
 

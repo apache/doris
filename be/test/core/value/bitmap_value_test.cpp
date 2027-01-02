@@ -1754,7 +1754,9 @@ TEST(BitmapValueTest, deserialize_set_v2_to_bitmap) {
 
 TEST(BitmapValueTest, invalid_data) {
     BitmapValue bitmap;
-    char data[] = {0x02, static_cast<char>(0xff), 0x03};
+    // BitmapValue::deserialize(const char*) is unsized; CRoaring reads a 4-byte
+    // cookie after the 1-byte type tag (0x02 = BITMAP32).
+    char data[] = {0x02, static_cast<char>(0xff), 0x03, 0x00, 0x00};
     EXPECT_FALSE(bitmap.deserialize(data));
     EXPECT_EQ(bitmap.deserialize_with_size(data), 0);
 }

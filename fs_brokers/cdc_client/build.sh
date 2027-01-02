@@ -25,7 +25,11 @@ export DORIS_HOME="${ROOT}/../.."
 
 export CDC_CLIENT_HOME="${ROOT}"
 
-bash "${DORIS_HOME}"/generated-source.sh noclean
+# The top-level build has already staged the generators from its own CMake graph.
+if [[ "${1:-}" != --java-prepared ]]; then
+    bash "${DORIS_HOME}/generated-source.sh" --java
+fi
+DORIS_GEN_JAVA_ONLY=1 bash "${DORIS_HOME}/gensrc/script/gen_build_version.sh"
 cd "${DORIS_HOME}/fe"
 "${MVN_CMD}" -Pflatten install -pl fe-common -am -Dskip.doc=true -DskipTests -Dmaven.build.cache.enabled=false
 

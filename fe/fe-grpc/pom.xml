@@ -32,20 +32,8 @@ under the License.
     <description>GRPC for Doris Frontend modules</description>
     <properties>
         <doris.home>${basedir}/../../</doris.home>
-        <doris.thirdparty>${basedir}/../../thirdparty</doris.thirdparty>
     </properties>
     <profiles>
-        <profile>
-            <id>protoc_command</id>
-            <activation>
-                <file>
-                    <exists>${doris.thirdparty}/installed/bin/protoc</exists>
-                </file>
-            </activation>
-            <properties>
-                <protoc.command>${doris.thirdparty}/installed/bin/protoc</protoc.command>
-            </properties>
-        </profile>
         <profile>
             <id>protoc_rosetta</id>
             <activation>
@@ -55,7 +43,6 @@ under the License.
                 </os>
             </activation>
             <properties>
-                <protoc.artifact>com.google.protobuf:protoc:${protobuf.version}:exe:osx-x86_64</protoc.artifact>
                 <grpc.java.artifact>io.grpc:protoc-gen-grpc-java:${grpc-java.version}:exe:osx-x86_64</grpc.java.artifact>
             </properties>
         </profile>
@@ -124,10 +111,7 @@ under the License.
                             <goal>run</goal>
                         </goals>
                         <configuration>
-                            <protocCommand>${protoc.command}</protocCommand>
-                            <!--You can use following protocArtifact instead of protocCommand, so that you don't need to install protobuf tools-->
-                            <protocArtifact>${protoc.artifact}</protocArtifact>
-                            <protocVersion>${protobuf.version}</protocVersion>
+                            <protocCommand>${project.basedir}/../../thirdparty/installed/bin/protoc</protocCommand>
                             <inputDirectories>
                                 <include>${doris.home}/gensrc/proto</include>
                             </inputDirectories>

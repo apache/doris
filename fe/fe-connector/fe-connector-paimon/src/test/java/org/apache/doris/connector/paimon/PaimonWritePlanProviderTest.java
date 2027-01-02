@@ -46,6 +46,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class PaimonWritePlanProviderTest {
@@ -68,6 +69,9 @@ public class PaimonWritePlanProviderTest {
         Assertions.assertEquals(Optional.of("rust_writer_disabled"), PaimonWritePlanProvider.rustWriterFallbackReason(
                 new PropertySession(Collections.singletonMap("enable_paimon_rust_writer", "false")),
                 table, columns, Collections.emptyMap(), TPaimonWriteMode.OVERWRITE, List.of()));
+        Assertions.assertEquals(Optional.of("backend_without_rust"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                new PropertySession(Collections.emptyMap(), Collections.emptySet()),
+                table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
         table.options().put("changelog-producer", "input");
         Assertions.assertEquals(Optional.of("automatic_compaction"), PaimonWritePlanProvider.rustWriterFallbackReason(
                 enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
@@ -499,9 +503,20 @@ public class PaimonWritePlanProviderTest {
     /** A session holding boolean session variables, read as ConnectorSessionImpl reads them. */
     private static final class PropertySession implements ConnectorSession {
         private final Map<String, String> properties;
+        private final Set<String> backendCapabilities;
 
         PropertySession(Map<String, String> properties) {
+            this(properties, Collections.singleton("paimon-rust-reader"));
+        }
+
+        PropertySession(Map<String, String> properties, Set<String> backendCapabilities) {
             this.properties = properties;
+            this.backendCapabilities = backendCapabilities;
+        }
+
+        @Override
+        public Set<String> getBackendCapabilities() {
+            return backendCapabilities;
         }
 
         @Override

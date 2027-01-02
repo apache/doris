@@ -19,17 +19,15 @@
 set(LIBRARY_OUTPUT_PATH "${BUILD_DIR}/src/gen_cpp")
 
 set (GEN_CPP_DIR ${GENSRC_DIR}/gen_cpp)
-file(GLOB SRC_FILES CONFIGURE_DEPENDS
-    ${GEN_CPP_DIR}/*.cpp
-    ${GEN_CPP_DIR}/*.cc
-)
-list(FILTER SRC_FILES EXCLUDE REGEX "_server\\.skeleton\\.cpp$")
+set(SRC_FILES ${DORIS_GENSRC_SRCS})
+set_source_files_properties(${SRC_FILES} PROPERTIES GENERATED TRUE)
 
 add_compile_options(-Wno-return-type)
 
 # keep everything in one library, the object files reference
 # each other
 add_library(DorisGen STATIC ${SRC_FILES})
+add_dependencies(DorisGen doris_gensrc)
 
 # Unity build for the thrift-generated .cpp half (pre-scanned clean: no
 # file-scope macros or duplicate statics). Generated sources cannot be edited,
@@ -53,10 +51,3 @@ if (COMPILER_CLANG)
     -Wno-shorten-64-to-32
     )
 endif()
-
-# Setting these files as code-generated lets make clean and incremental builds work
-# correctly
-# set_source_files_properties(${SRC_FILES} PROPERTIES GENERATED TRUE)
-
-#add_dependencies(DorisGen thrift-cpp)
-#add_dependencies(Opcode function)

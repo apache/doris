@@ -1,0 +1,50 @@
+--- a/src/glog/vlog_is_on.h.in
++++ b/src/glog/vlog_is_on.h.in
+@@ -74,8 +74,9 @@
+   __extension__  \
+   ({ static @ac_google_namespace@::SiteFlag vlocal__ = {NULL, NULL, 0, NULL};       \
+      @ac_google_namespace@::int32 verbose_level__ = (verboselevel);                    \
+-     (vlocal__.level == NULL ? @ac_google_namespace@::InitVLOG3__(&vlocal__, &FLAGS_v, \
+-                        __FILE__, verbose_level__) : *vlocal__.level >= verbose_level__); \
++     @ac_google_namespace@::int32* vlevel_ptr__ = __atomic_load_n(&vlocal__.level, __ATOMIC_ACQUIRE); \
++     (vlevel_ptr__ == NULL ? @ac_google_namespace@::InitVLOG3__(&vlocal__, &FLAGS_v, \
++                        __FILE__, verbose_level__) : __atomic_load_n(vlevel_ptr__, __ATOMIC_RELAXED) >= verbose_level__); \
+   })
+ #else
+ // GNU extensions not available, so we do not support --vmodule.
+--- a/src/vlog_is_on.cc
++++ b/src/vlog_is_on.cc
+@@ -176,7 +176,7 @@
+           result = info->vlog_level;
+           found = true;
+         }
+-        info->vlog_level = log_level;
++        __atomic_store_n(&const_cast<VModuleInfo*>(info)->vlog_level, log_level, __ATOMIC_RELAXED);
+       } else if (!found  &&
+                  SafeFNMatch_(info->module_pattern.c_str(),
+                               info->module_pattern.size(),
+@@ -201,7 +201,7 @@
+         if (SafeFNMatch_(module_pattern, pattern_len, item->base_name,
+                          item->base_len)) {
+           // Redirect the cached value to its module override.
+-          item->level = &info->vlog_level;
++          __atomic_store_n(&item->level, &info->vlog_level, __ATOMIC_RELEASE);
+           *item_ptr = item->next;  // Remove the item from the list.
+         } else {
+           item_ptr = &item->next;
+@@ -276,7 +276,6 @@
+                        "*site_flag may be written by several threads,"
+                        " but the value will be the same");
+   if (read_vmodule_flag) {
+-    site_flag->level = site_flag_value;
+     // If VLOG flag has been cached to the default site pointer,
+     // we want to add to the cached list in order to invalidate in case
+     // SetVModule is called afterwards with new modules.
+@@ -287,6 +286,7 @@
+       site_flag->next = cached_site_list;
+       cached_site_list = site_flag;
+     }
++    __atomic_store_n(&site_flag->level, site_flag_value, __ATOMIC_RELEASE);
+   }
+ 
+   // restore the errno in case something recoverable went wrong during

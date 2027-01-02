@@ -37,7 +37,7 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
 DORIS_HOME="${DORIS_HOME:-${ROOT}}"
-if [[ -z "${DORIS_THIRDPARTY}" ]]; then
+if [[ -z "${DORIS_THIRDPARTY}" ]] || [[ ! -f "${DORIS_THIRDPARTY}/vars.sh" && ! -d "${DORIS_THIRDPARTY}/src" && ! -d "${DORIS_THIRDPARTY}/installed" ]]; then
     DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
 fi
 
@@ -52,10 +52,10 @@ TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
 
 find_juicefs_hadoop_jar() {
     juicefs_find_hadoop_jar_by_globs \
-        "${DORIS_THIRDPARTY}/installed/juicefs_libs/juicefs-hadoop-[0-9]*.jar" \
         "${DORIS_THIRDPARTY}/src/juicefs-hadoop-[0-9]*.jar" \
-        "${DORIS_HOME}/thirdparty/installed/juicefs_libs/juicefs-hadoop-[0-9]*.jar" \
-        "${DORIS_HOME}/thirdparty/src/juicefs-hadoop-[0-9]*.jar"
+        "${DORIS_HOME}/thirdparty/src/juicefs-hadoop-[0-9]*.jar" \
+        "${DORIS_THIRDPARTY}/installed/juicefs_libs/juicefs-hadoop-[0-9]*.jar" \
+        "${DORIS_HOME}/thirdparty/installed/juicefs_libs/juicefs-hadoop-[0-9]*.jar"
 }
 
 detect_juicefs_version() {
@@ -66,7 +66,7 @@ detect_juicefs_version() {
 
 download_juicefs_hadoop_jar() {
     local juicefs_version="$1"
-    local cache_dir="${DORIS_HOME}/thirdparty/installed/juicefs_libs"
+    local cache_dir="${DORIS_THIRDPARTY}/src"
     juicefs_download_hadoop_jar_to_cache "${juicefs_version}" "${cache_dir}"
 }
 
@@ -140,7 +140,19 @@ install_jindofs() {
     fi
 
     install -d "${target_dir}"
-    jindofs_copy_jars "${DORIS_THIRDPARTY}/installed/jindofs_libs" "${target_dir}" \
+    local jindofs_src_dir=""
+    local candidate
+    for candidate in "${DORIS_THIRDPARTY}/src"/jindofs-* "${DORIS_THIRDPARTY}/installed/jindofs_libs"; do
+        if [[ -d "${candidate}" ]]; then
+            jindofs_src_dir="${candidate}"
+            break
+        fi
+    done
+    if [[ -z "${jindofs_src_dir}" ]]; then
+        echo "WARN: skip copying JindoFS jars, no jindofs-* directory found under ${DORIS_THIRDPARTY}/src"
+        return 0
+    fi
+    jindofs_copy_jars "${jindofs_src_dir}" "${target_dir}" \
         "${TARGET_SYSTEM}" "${TARGET_ARCH}"
 }
 

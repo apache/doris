@@ -20,11 +20,9 @@
 # define COMMON_THIRDPARTY list variable
 set(COMMON_THIRDPARTY)
 
-# define add_thirdparty function, append thirdparty libraries to COMMON_THIRDPARTY variable, and pass arg too add_library
-# if arg exist lib64, use lib64, else use lib
-# if arg exist noadd, not append to COMMON_THIRDPARTY variable
-# if arg exist libname, use libname to find library
-# if arg exist wholelibpath, use wholelibpath to find library
+# Aggregate the in-graph third-party targets defined by
+# add_subdirectory(${DORIS_REPO_DIR}/thirdparty ...) into COMMON_THIRDPARTY,
+# preserving Doris's static link order.
 function(add_thirdparty)
     cmake_parse_arguments(DORIS_THIRDPARTY
         "NOTADD;LIB64"
@@ -33,22 +31,13 @@ function(add_thirdparty)
         ${ARGN})
 
     set(DORIS_THIRDPARTY_NAME ${DORIS_THIRDPARTY_UNPARSED_ARGUMENTS})
-    add_library(${DORIS_THIRDPARTY_NAME} STATIC IMPORTED)
+    if (NOT TARGET ${DORIS_THIRDPARTY_NAME})
+        message(FATAL_ERROR "Third-party target '${DORIS_THIRDPARTY_NAME}' was not defined by thirdparty/CMakeLists.txt")
+    endif()
 
     if (NOT DORIS_THIRDPARTY_NOTADD)
-        set(COMMON_THIRDPARTY ${COMMON_THIRDPARTY} ${DORIS_THIRDPARTY_NAME} PARENT_SCOPE)
+        set(COMMON_THIRDPARTY ${COMMON_THIRDPARTY} $<LINK_ONLY:${DORIS_THIRDPARTY_NAME}> PARENT_SCOPE)
     endif()
-
-    if (DORIS_THIRDPARTY_LIB64)
-        set(DORIS_THIRDPARTY_LIBPATH ${THIRDPARTY_DIR}/lib64/lib${DORIS_THIRDPARTY_NAME}.a)
-    elseif (DORIS_THIRDPARTY_LIBNAME)
-        set(DORIS_THIRDPARTY_LIBPATH ${THIRDPARTY_DIR}/${DORIS_THIRDPARTY_LIBNAME})
-    elseif (DORIS_THIRDPARTY_WHOLELIBPATH)
-        set(DORIS_THIRDPARTY_LIBPATH ${DORIS_THIRDPARTY_WHOLELIBPATH})
-    else()
-        set(DORIS_THIRDPARTY_LIBPATH ${THIRDPARTY_DIR}/lib/lib${DORIS_THIRDPARTY_NAME}.a)
-    endif()
-    set_target_properties(${DORIS_THIRDPARTY_NAME} PROPERTIES IMPORTED_LOCATION ${DORIS_THIRDPARTY_LIBPATH})
 endfunction()
 
 add_thirdparty(gflags)
@@ -202,29 +191,7 @@ add_thirdparty(icudata LIB64)
 
 add_thirdparty(pugixml LIB64)
 
-# Prepare explicit targets without enabling a reader or requiring new prebuilt libraries yet.
-# For example, existing BE targets keep working until a MongoDB reader links mongoc2/bson2.
+# Explicit targets linked directly by format readers (mongo_c_driver.cmake, avro.cmake).
 add_thirdparty(bson2 LIB64 NOTADD)
-set_target_properties(bson2 PROPERTIES
-    INTERFACE_INCLUDE_DIRECTORIES "${THIRDPARTY_DIR}/include/bson-2.0"
-    INTERFACE_COMPILE_DEFINITIONS BSON_STATIC)
 add_thirdparty(mongoc2 LIB64 NOTADD)
-set_target_properties(mongoc2 PROPERTIES
-    INTERFACE_INCLUDE_DIRECTORIES "${THIRDPARTY_DIR}/include/mongoc-2.0"
-    INTERFACE_COMPILE_DEFINITIONS MONGOC_STATIC)
-# Threads and the platform DNS resolver are OS/toolchain components, not vendored libraries.
-find_package(Threads REQUIRED)
-target_link_libraries(mongoc2 INTERFACE
-    bson2 snappy zstd libz cyrus-sasl gssapi_krb5 krb5 k5crypto com_err krb5support
-    openssl crypto Threads::Threads ${CMAKE_DL_LIBS})
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(mongoc2 INTERFACE m resolv)
-elseif(OS_MACOSX)
-    target_link_libraries(mongoc2 INTERFACE resolv)
-endif()
-
-# The native Avro reader shares the same statically linked codecs as other file readers.
 add_thirdparty(avrocpp_s NOTADD)
-set_target_properties(avrocpp_s PROPERTIES
-    INTERFACE_COMPILE_DEFINITIONS "SNAPPY_CODEC_AVAILABLE;ZSTD_CODEC_AVAILABLE")
-target_link_libraries(avrocpp_s INTERFACE snappy zstd libz)

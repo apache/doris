@@ -1,0 +1,39 @@
+--- a/src/butil/iobuf.cpp
++++ b/src/butil/iobuf.cpp
+@@ -38,6 +38,12 @@
+ #include "butil/fd_guard.h"                 // butil::fd_guard
+ #include "butil/iobuf.h"
+ 
++#if defined(__has_feature)
++#if __has_feature(memory_sanitizer)
++#include <sanitizer/msan_interface.h>
++#endif
++#endif
++
+ namespace butil {
+ namespace iobuf {
+ 
+@@ -1621,6 +1627,12 @@
+     size_t total_len = nr;
+     do {
+         const size_t len = std::min(total_len, _block->left_space());
++#if defined(__has_feature)
++#if __has_feature(memory_sanitizer)
++        // get_preadv_func() invokes raw syscall(SYS_preadv, ...), bypassing MSan's libc interceptor.
++        __msan_unpoison(_block->data + _block->size, len);
++#endif
++#endif
+         total_len -= len;
+         const IOBuf::BlockRef r = { _block->size, (uint32_t)len, _block };
+         _push_back_ref(r);
+--- a/src/bvar/default_variables.cpp
++++ b/src/bvar/default_variables.cpp
+@@ -665,7 +665,7 @@
+ BVAR_DEFINE_PROC_STAT_FIELD2(pgrp, "pgrp");
+ 
+ static void get_username(std::ostream& os, void*) {
+-    char buf[32];
++    char buf[32] = {};
+     if (getlogin_r(buf, sizeof(buf)) == 0) {
+         buf[sizeof(buf)-1] = '\0';
+         os << buf;

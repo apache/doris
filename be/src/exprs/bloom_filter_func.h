@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstring>
+#include <numbers>
 
 #include "common/exception.h"
 #include "common/status.h"

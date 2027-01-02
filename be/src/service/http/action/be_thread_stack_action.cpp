@@ -19,7 +19,7 @@
 
 #include <fmt/format.h>
 
-#ifdef __linux__
+#if defined(__linux__) && defined(USE_UNWIND) && USE_UNWIND
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/syscall.h>
@@ -69,7 +69,7 @@ namespace {
 
 constexpr std::string_view HEADER_TEXT = "text/plain; charset=utf-8";
 
-#ifdef __linux__
+#if defined(__linux__) && defined(USE_UNWIND) && USE_UNWIND
 
 constexpr int STACK_TRACE_SIGNAL_OFFSET = 6;
 constexpr int DEFAULT_TIMEOUT_MS = 100;
@@ -910,7 +910,7 @@ void append_thread_result(std::stringstream& out, const ThreadInfo& thread,
     out << '\n';
 }
 
-#endif // __linux__
+#endif // defined(__linux__) && defined(USE_UNWIND) && USE_UNWIND
 
 } // namespace
 

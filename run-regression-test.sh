@@ -228,6 +228,10 @@ fi
 
 if ! test -f ${RUN_JAR:+${RUN_JAR}}; then
     echo "===== Build Regression Test Framework ====="
+    if [[ ! -w "${DORIS_THIRDPARTY}" ]]; then
+        export DORIS_THIRDPARTY="${DORIS_HOME}/thirdparty"
+    fi
+    bash "${DORIS_HOME}/generated-source.sh" --java
 
     # Configure Maven for better network resilience
     export MAVEN_OPTS="${MAVEN_OPTS:-} -Dmaven.wagon.http.retryHandler.count=3 -Dmaven.wagon.httpconnectionManager.ttlSeconds=25 -Dmaven.wagon.http.retryHandler.class=standard"

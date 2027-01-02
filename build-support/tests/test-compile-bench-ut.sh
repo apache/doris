@@ -137,6 +137,13 @@ check("shared common/cpp TU", report.area_of("common/cpp/aws_sdk.cpp"), "common"
 check("generated non-unity source under the src mirror stays other",
       report.area_of("be/ut_build_ASAN/src/gen_cpp/foo.cpp"), "other")
 check("generated thrift TU", report.area_of("gensrc/build/gen_cpp/Types_types.cpp"), "gensrc")
+check("in-build-tree generated thrift TU",
+      report.area_of("be/ut_build_ASAN_compile_bench/gensrc/gen_cpp/Types_types.cpp"), "gensrc")
+check("unified root build-tree generated thrift TU",
+      report.area_of("build_RELEASE/gensrc/gen_cpp/Types_types.cpp"), "gensrc")
+check("unified root build-tree BE unity TU",
+      report.group_keys("build_RELEASE/be/src/exec/CMakeFiles/Exec.dir/Unity/unity_1_cxx.cxx"),
+      ("be/src/exec", "be/src/exec"))
 check("a look-alike root is not be/test", report.group_keys("be/testdata/x.cpp")[0], "be")
 check("BE build tree unity is unchanged",
       report.group_keys("be/build_Release_compile_bench/src/exec/CMakeFiles/Exec.dir/Unity/unity_1_cxx.cxx"),

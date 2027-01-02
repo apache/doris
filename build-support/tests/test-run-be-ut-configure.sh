@@ -39,6 +39,13 @@ BUILD_TYPE_UT=ASAN
 CMAKE_BUILD_DIR="${DORIS_HOME}/be/ut_build_ASAN"
 EXTRA_BE_MODULES=''
 EOF
+# Preparation downloads sources only. No separate compiler bootstrap is installed.
+mkdir -p "${fixture}/repo/thirdparty"
+cat >"${fixture}/repo/thirdparty/download-thirdparty.sh" <<'EOF'
+[[ "$1" == --ensure && "${DORIS_TP_SOURCE_DIR}" == "${FIXTURE}/repo/thirdparty/src" ]] || exit 1
+touch "${FIXTURE}/sources-ready"
+EOF
+export DORIS_THIRDPARTY="${fixture}/repo/thirdparty"
 cat >"${fixture}/repo/build-support/check-build-hygiene.sh" <<'EOF'
 echo hygiene >>"${FIXTURE}/events"
 test ! -e "${FIXTURE}/fail-hygiene"
@@ -60,6 +67,7 @@ case "${0##*/}" in
         esac
         ;;
     cmake)
+        test -f "${FIXTURE}/sources-ready"
         echo configure >>"${FIXTURE}/events"
         printf '%s\n' "$@" >"${FIXTURE}/configure-args"
         test ! -e "${FIXTURE}/fail-configure"
@@ -68,15 +76,11 @@ case "${0##*/}" in
         mkdir -p CMakeFiles
         printf '%s\n' 'rule RERUN_CMAKE' >CMakeFiles/rules.ninja
         ;;
-    make)
-        echo gensrc >>"${FIXTURE}/events"
-        test ! -e "${FIXTURE}/fail-gensrc"
-        ;;
     ninja) echo build >>"${FIXTURE}/events" ;;
 esac
 EOF
 chmod +x "${fixture}/bin/record"
-for command in git cmake make ninja; do
+for command in git cmake ninja; do
     ln -s record "${fixture}/bin/${command}"
 done
 printf '%s\n' ' 1234567 contrib/apache-orc' >"${fixture}/pinned"
@@ -105,7 +109,7 @@ check_configure_arg() {
 }
 
 normal='update update update update update update configure build'
-warm='hygiene gensrc build'
+warm='hygiene build'
 check_run 'first invocation configures' 0 "${normal}" env
 check_configure_arg '-DENABLE_BE_UT_UNITY=ON'
 check_configure_arg '-DENABLE_BE_UT_PCH=OFF'
@@ -128,9 +132,6 @@ check_run 'missing native regeneration falls back to configure' 0 "${normal}" en
 touch "${fixture}/fail-hygiene"
 check_run 'hygiene failure stops a warm build' 1 'hygiene' env
 rm "${fixture}/fail-hygiene"
-touch "${fixture}/fail-gensrc"
-check_run 'generation failure stops a warm build' 1 'hygiene gensrc' env
-rm "${fixture}/fail-gensrc"
 touch "${fixture}/fail-configure"
 check_run 'failed configure stops the build' 1 "${normal% build}" env USE_AVX2=OFF
 rm "${fixture}/fail-configure"

@@ -27,15 +27,15 @@ For **BE** files:
 ```bash
 ./build.sh --be -j${DORIS_PARALLELISM}
 ```
-This generates `compile_commands.json` in `be/build_Release/` or `be/build_ASAN/`.
+This generates `compile_commands.json` in `build_Release/` or `build_ASAN/`.
 
 For **Cloud** files:
 ```bash
 ./build.sh --cloud -j${DORIS_PARALLELISM}
 ```
-This generates `compile_commands.json` in `cloud/build_Release/` or `cloud/build_ASAN/`.
+This generates `compile_commands.json` in the same `build_Release/` or `build_ASAN/`.
 
-**Note**: A single compilation database typically covers only one module (BE or Cloud). If your changes span both modules, you may need to run clang-tidy twice with different `--build-dir` values.
+**Note**: BE and Cloud share one build directory, and its compilation database covers the modules of the last `build.sh` run. If your changes span both modules, build with `./build.sh --be --cloud`.
 
 ### Step 2: Run clang-tidy on changed files
 
@@ -62,11 +62,11 @@ build-support/run-clang-tidy.sh --files be/src/vec/functions/my_new_func.cpp
 # Report ALL warnings in changed files (no line filtering)
 build-support/run-clang-tidy.sh --full
 
-# Specify build directory explicitly (required for Cloud if BE build dir was auto-detected)
-build-support/run-clang-tidy.sh --build-dir be/build_ASAN
+# Specify build directory explicitly
+build-support/run-clang-tidy.sh --build-dir build_ASAN
 
-# Check Cloud files with Cloud compilation database
-build-support/run-clang-tidy.sh --build-dir cloud/build_ASAN
+# Check Cloud files with the compilation database of the Cloud unit tests
+build-support/run-clang-tidy.sh --build-dir cloud/ut_build_ASAN
 
 # Apply auto-fixes where possible (note: fixes may apply beyond changed lines)
 build-support/run-clang-tidy.sh --fix

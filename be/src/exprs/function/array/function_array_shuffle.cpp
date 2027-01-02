@@ -17,7 +17,6 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -37,6 +36,7 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
+#include "util/seeded_random.h"
 
 namespace doris {
 class FunctionContext;
@@ -124,7 +124,7 @@ private:
             auto last_offset = src_offsets[i - 1];
             auto src_offset = src_offsets[i];
 
-            std::shuffle(&permutation[last_offset], &permutation[src_offset], g);
+            seeded_shuffle(&permutation[last_offset], src_offset - last_offset, g);
         }
         return ColumnArray::create(src_nested_column->permute(permutation, 0),
                                    src_column_array.get_offsets_ptr());

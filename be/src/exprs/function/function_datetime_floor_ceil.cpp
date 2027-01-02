@@ -24,7 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#if !defined(__APPLE__)
+#if !defined(__APPLE__) && !defined(_LIBCPP_VERSION)
 #include <experimental/bits/simd.h>
 #endif
 #include <map>
