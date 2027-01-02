@@ -425,6 +425,155 @@ public class PredicatesTest extends SqlTestBase {
     }
 
     @Test
+    public void testCompensateRangeAndNullRejectingPredicatesImplyIsNotNull() {
+        PredicateRewriteContext greaterThanContext = buildRewriteContext(
+                SELECT_ALL_TEST_COLUMNS + "score is not null",
+                SELECT_ALL_TEST_COLUMNS + "score > 10");
+        PredicateCompensation greaterThanCompensation = compensatePredicates(greaterThanContext);
+        Assertions.assertNotNull(greaterThanCompensation);
+        Assertions.assertTrue(greaterThanCompensation.getEquals().isEmpty());
+        assertPredicateSqlEquals(greaterThanCompensation.getRanges(), "(score > 10)");
+        Assertions.assertTrue(greaterThanCompensation.getResiduals().isEmpty());
+
+        String[] implyingRangeQueries = {
+                "score >= 10",
+                "score < 10",
+                "score <= 10",
+                "score = 10",
+                "10 < score",
+                "score in (1, 2)"
+        };
+        for (String queryPredicate : implyingRangeQueries) {
+            PredicateRewriteContext rewriteContext = buildRewriteContext(
+                    SELECT_ALL_TEST_COLUMNS + "score is not null",
+                    SELECT_ALL_TEST_COLUMNS + queryPredicate);
+            PredicateCompensation compensation = compensatePredicates(rewriteContext);
+            Assertions.assertNotNull(compensation, "query predicate: " + queryPredicate);
+            Assertions.assertFalse(compensation.getRanges().isEmpty(), "query predicate: " + queryPredicate);
+            Assertions.assertTrue(compensation.getResiduals().isEmpty(), "query predicate: " + queryPredicate);
+        }
+
+        String[] implyingResidualQueries = {
+                "score != 0",
+                "score not in (1, 2)"
+        };
+        for (String queryPredicate : implyingResidualQueries) {
+            PredicateRewriteContext rewriteContext = buildRewriteContext(
+                    SELECT_ALL_TEST_COLUMNS + "score is not null",
+                    SELECT_ALL_TEST_COLUMNS + queryPredicate);
+            PredicateCompensation compensation = compensatePredicates(rewriteContext);
+            Assertions.assertNotNull(compensation, "query predicate: " + queryPredicate);
+            Assertions.assertFalse(compensation.getResiduals().isEmpty(), "query predicate: " + queryPredicate);
+        }
+
+        PredicateRewriteContext columnEqualContext = buildRewriteContext(
+                SELECT_ALL_TEST_COLUMNS + "score is not null",
+                SELECT_ALL_TEST_COLUMNS + "id = score");
+        PredicateCompensation columnEqualCompensation = compensatePredicates(columnEqualContext);
+        Assertions.assertNotNull(columnEqualCompensation);
+        Assertions.assertFalse(columnEqualCompensation.getEquals().isEmpty());
+        Assertions.assertTrue(columnEqualCompensation.getResiduals().isEmpty());
+    }
+
+    @Test
+    public void testCompensateRejectsNonImplyingPredicatesForIsNotNull() {
+        String[] nonImplyingQueries = {
+                "id > 10",
+                "score <=> id",
+                "score <=> null",
+                "not (score <=> 10)"
+        };
+        for (String queryPredicate : nonImplyingQueries) {
+            PredicateRewriteContext rewriteContext = buildRewriteContext(
+                    SELECT_ALL_TEST_COLUMNS + "score is not null",
+                    SELECT_ALL_TEST_COLUMNS + queryPredicate);
+            Assertions.assertNull(compensatePredicates(rewriteContext), "query predicate: " + queryPredicate);
+        }
+    }
+
+    @Test
+    public void testCompensateRangeAndInPredicatesImplyNotEqual() {
+        PredicateRewriteContext greaterThanContext = buildRewriteContext(
+                SELECT_ALL_TEST_COLUMNS + "id != 0",
+                SELECT_ALL_TEST_COLUMNS + "id > 10");
+        PredicateCompensation greaterThanCompensation = compensatePredicates(greaterThanContext);
+        Assertions.assertNotNull(greaterThanCompensation);
+        Assertions.assertTrue(greaterThanCompensation.getEquals().isEmpty());
+        assertPredicateSqlEquals(greaterThanCompensation.getRanges(), "(id > 10)");
+        Assertions.assertTrue(greaterThanCompensation.getResiduals().isEmpty());
+
+        String[][] positiveCases = {
+                {"id != 10", "id > 10"},
+                {"id != 10", "id < 10"},
+                {"id != 0", "id >= 10"},
+                {"id != 0", "id <= -1"},
+                {"id != 0", "id = 5"},
+                {"0 != id", "id > 10"},
+                {"id != 0", "10 < id"},
+                {"id != 0", "id in (1, 2)"},
+                {"event_date != date '2024-01-01'", "event_date > date '2024-01-01'"},
+                {"amount != 10.50", "amount < 10.50"},
+                {"tag != 'a'", "tag > 'm'"}
+        };
+        for (String[] testCase : positiveCases) {
+            PredicateRewriteContext rewriteContext = buildRewriteContext(
+                    SELECT_ALL_TEST_COLUMNS + testCase[0],
+                    SELECT_ALL_TEST_COLUMNS + testCase[1]);
+            PredicateCompensation compensation = compensatePredicates(rewriteContext);
+            Assertions.assertNotNull(compensation,
+                    "view predicate: " + testCase[0] + ", query predicate: " + testCase[1]);
+            Assertions.assertFalse(compensation.getRanges().isEmpty(),
+                    "view predicate: " + testCase[0] + ", query predicate: " + testCase[1]);
+            Assertions.assertTrue(compensation.getResiduals().isEmpty(),
+                    "view predicate: " + testCase[0] + ", query predicate: " + testCase[1]);
+        }
+    }
+
+    @Test
+    public void testCompensateRejectsNonImplyingPredicatesForNotEqual() {
+        String[][] negativeCases = {
+                {"id != 10", "id >= 10"},
+                {"id != 10", "id <= 10"},
+                {"id != 5", "id > 0"},
+                {"id != 5", "id < 10"},
+                {"id != 5", "id = 5"},
+                {"id != 0", "id in (0, 1)"},
+                {"id != 0", "score > 10"},
+                {"id != 0", "id <=> score"},
+                {"id != 0", "not (id <=> 0)"},
+                {"event_date != date '2024-01-01'", "event_date >= date '2024-01-01'"},
+                {"tag != 'm'", "tag >= 'm'"}
+        };
+        for (String[] testCase : negativeCases) {
+            PredicateRewriteContext rewriteContext = buildRewriteContext(
+                    SELECT_ALL_TEST_COLUMNS + testCase[0],
+                    SELECT_ALL_TEST_COLUMNS + testCase[1]);
+            Assertions.assertNull(compensatePredicates(rewriteContext),
+                    "view predicate: " + testCase[0] + ", query predicate: " + testCase[1]);
+        }
+    }
+
+    @Test
+    public void testCompensateDnfBranchesAndReversePruningWithIsNotNullAndNotEqual() {
+        assertResidualCompensationSucceeds(
+                "score is not null or id != 0",
+                "score > 10 or id < -5");
+        assertResidualCompensationFails(
+                "score is not null or id != 0",
+                "score > 10 or id >= 0");
+
+        // View enforces score != 0, which implies score IS NOT NULL, so redundant IS NOT NULL is pruned
+        // while the stronger range predicate score > 10 is kept.
+        PredicateRewriteContext reversePruneContext = buildRewriteContext(
+                SELECT_ALL_TEST_COLUMNS + "score != 0",
+                SELECT_ALL_TEST_COLUMNS + "score > 10 and score is not null");
+        PredicateCompensation reversePruneCompensation = compensatePredicates(reversePruneContext);
+        Assertions.assertNotNull(reversePruneCompensation);
+        assertPredicateSqlEquals(reversePruneCompensation.getRanges(), "(score > 10)");
+        Assertions.assertTrue(reversePruneCompensation.getResiduals().isEmpty());
+    }
+
+    @Test
     public void testCompensateCandidatesByViewResidualKeepsExactResidualWhenDnfBranchesOverflow() {
         String overflowResidual = buildDnfOverflowResidual();
         String sql = "select id, score from T1 where " + overflowResidual;

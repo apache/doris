@@ -29,15 +29,24 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
+import org.apache.doris.nereids.trees.expressions.InPredicate;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
+import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.MaxLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.Utils;
 
@@ -69,7 +78,9 @@ public class Predicates {
     private static final int MAX_DNF_BRANCHES = 1024;
     private static final List<PredicateImplicationRule> PREDICATE_IMPLICATION_RULES = ImmutableList.of(
             new SameExpressionImplicationRule(),
-            new ComparablePredicateImplicationRule());
+            new ComparablePredicateImplicationRule(),
+            new NotNullImplicationRule(),
+            new NotEqualImplicationRule());
 
     // Predicates that can be pulled up
     private final Set<Expression> pulledUpPredicates;
@@ -542,6 +553,22 @@ public class Predicates {
         return predicate;
     }
 
+    private static ComparableLiteral extractComparableLiteral(Expression expression) {
+        if (!(expression instanceof ComparableLiteral)
+                || expression instanceof NullLiteral
+                || expression instanceof MaxLiteral
+                || expression instanceof ArrayLiteral) {
+            return null;
+        }
+        if (expression instanceof FloatLiteral && Float.isNaN(((FloatLiteral) expression).getValue())) {
+            return null;
+        }
+        if (expression instanceof DoubleLiteral && Double.isNaN(((DoubleLiteral) expression).getValue())) {
+            return null;
+        }
+        return (ComparableLiteral) expression;
+    }
+
     private interface PredicateImplicationRule {
         boolean proves(Expression source, Expression target);
     }
@@ -564,79 +591,180 @@ public class Predicates {
             ComparablePredicateRange targetRange = ComparablePredicateRange.from(target);
             return sourceRange != null && targetRange != null && sourceRange.implies(targetRange);
         }
+    }
 
-        private static final class ComparablePredicateRange {
-            private final Expression input;
-            private final Bound lowerBound;
-            private final Bound upperBound;
-
-            private ComparablePredicateRange(Expression input, Bound lowerBound, Bound upperBound) {
-                this.input = input;
-                this.lowerBound = lowerBound;
-                this.upperBound = upperBound;
+    /*
+     * Prove implication to "x IS NOT NULL" from null-rejecting atomic predicates on x.
+     * For example, "a > 10", "a = b", "a != 0", and "a IN (1, 2)" all imply "a IS NOT NULL".
+     */
+    private static final class NotNullImplicationRule implements PredicateImplicationRule {
+        @Override
+        public boolean proves(Expression source, Expression target) {
+            Expression targetInput = extractNotNullInput(target);
+            if (targetInput == null || targetInput.containsVolatileExpression()) {
+                return false;
             }
+            return rejectsNullForInput(source, targetInput);
+        }
 
-            private static ComparablePredicateRange from(Expression expression) {
-                if (!(expression instanceof ComparisonPredicate)) {
-                    return null;
+        private static Expression extractNotNullInput(Expression expression) {
+            if (expression instanceof Not && ((Not) expression).child() instanceof IsNull) {
+                return ((IsNull) ((Not) expression).child()).child();
+            }
+            return null;
+        }
+
+        private static boolean rejectsNullForInput(Expression source, Expression targetInput) {
+            if (source instanceof ComparisonPredicate && !(source instanceof NullSafeEqual)) {
+                ComparisonPredicate comparison = (ComparisonPredicate) source;
+                return comparison.left().equals(targetInput) || comparison.right().equals(targetInput);
+            }
+            if (source instanceof InPredicate) {
+                return ((InPredicate) source).getCompareExpr().equals(targetInput);
+            }
+            if (source instanceof Not) {
+                Expression child = ((Not) source).child();
+                if (child instanceof IsNull) {
+                    return ((IsNull) child).child().equals(targetInput);
                 }
-                ComparisonPredicate normalized = normalizeComparisonPredicate((ComparisonPredicate) expression);
-                if (!(normalized.right() instanceof ComparableLiteral)) {
-                    return null;
+                if (child instanceof ComparisonPredicate && !(child instanceof NullSafeEqual)) {
+                    ComparisonPredicate comparison = (ComparisonPredicate) child;
+                    return comparison.left().equals(targetInput) || comparison.right().equals(targetInput);
                 }
-                ComparableLiteral literal = (ComparableLiteral) normalized.right();
-                if (normalized instanceof EqualTo) {
-                    Bound bound = new Bound(literal, true);
-                    return new ComparablePredicateRange(normalized.left(), bound, bound);
+                if (child instanceof InPredicate) {
+                    InPredicate inPredicate = (InPredicate) child;
+                    return !inPredicate.getOptions().isEmpty()
+                            && inPredicate.getCompareExpr().equals(targetInput);
                 }
-                if (normalized instanceof GreaterThan) {
-                    return new ComparablePredicateRange(normalized.left(), new Bound(literal, false), null);
+            }
+            return false;
+        }
+    }
+
+    /*
+     * Prove implication to "x != literal" when the source predicate strictly excludes that literal.
+     * For example, "a > 10" implies "a != 0" and "a != 10", and "a IN (1, 2)" implies "a != 0".
+     */
+    private static final class NotEqualImplicationRule implements PredicateImplicationRule {
+        @Override
+        public boolean proves(Expression source, Expression target) {
+            if (!(target instanceof Not) || !(((Not) target).child() instanceof EqualTo)) {
+                return false;
+            }
+            ComparisonPredicate targetEqual = normalizeComparisonPredicate((EqualTo) ((Not) target).child());
+            ComparableLiteral targetLiteral = extractComparableLiteral(targetEqual.right());
+            if (targetLiteral == null || targetEqual.left().containsVolatileExpression()) {
+                return false;
+            }
+            Expression targetInput = targetEqual.left();
+            ComparablePredicateRange sourceRange = ComparablePredicateRange.from(source);
+            if (sourceRange != null) {
+                return sourceRange.input.equals(targetInput) && sourceRange.excludes(targetLiteral);
+            }
+            if (source instanceof InPredicate) {
+                InPredicate inPredicate = (InPredicate) source;
+                if (!inPredicate.getCompareExpr().equals(targetInput) || inPredicate.getOptions().isEmpty()) {
+                    return false;
                 }
-                if (normalized instanceof GreaterThanEqual) {
-                    return new ComparablePredicateRange(normalized.left(), new Bound(literal, true), null);
+                for (Expression option : inPredicate.getOptions()) {
+                    ComparableLiteral optionLiteral = extractComparableLiteral(option);
+                    if (optionLiteral == null || optionLiteral.compareTo(targetLiteral) == 0) {
+                        return false;
+                    }
                 }
-                if (normalized instanceof LessThan) {
-                    return new ComparablePredicateRange(normalized.left(), null, new Bound(literal, false));
-                }
-                if (normalized instanceof LessThanEqual) {
-                    return new ComparablePredicateRange(normalized.left(), null, new Bound(literal, true));
-                }
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static final class ComparablePredicateRange {
+        private final Expression input;
+        private final Bound lowerBound;
+        private final Bound upperBound;
+
+        private ComparablePredicateRange(Expression input, Bound lowerBound, Bound upperBound) {
+            this.input = input;
+            this.lowerBound = lowerBound;
+            this.upperBound = upperBound;
+        }
+
+        private static ComparablePredicateRange from(Expression expression) {
+            if (!(expression instanceof ComparisonPredicate)) {
                 return null;
             }
-
-            private boolean implies(ComparablePredicateRange target) {
-                return input.equals(target.input)
-                        && impliesLowerBound(target.lowerBound)
-                        && impliesUpperBound(target.upperBound);
+            ComparisonPredicate normalized = normalizeComparisonPredicate((ComparisonPredicate) expression);
+            ComparableLiteral literal = extractComparableLiteral(normalized.right());
+            if (literal == null || normalized.left().containsVolatileExpression()) {
+                return null;
             }
+            if (normalized instanceof EqualTo) {
+                Bound bound = new Bound(literal, true);
+                return new ComparablePredicateRange(normalized.left(), bound, bound);
+            }
+            if (normalized instanceof GreaterThan) {
+                return new ComparablePredicateRange(normalized.left(), new Bound(literal, false), null);
+            }
+            if (normalized instanceof GreaterThanEqual) {
+                return new ComparablePredicateRange(normalized.left(), new Bound(literal, true), null);
+            }
+            if (normalized instanceof LessThan) {
+                return new ComparablePredicateRange(normalized.left(), null, new Bound(literal, false));
+            }
+            if (normalized instanceof LessThanEqual) {
+                return new ComparablePredicateRange(normalized.left(), null, new Bound(literal, true));
+            }
+            return null;
+        }
 
-            private boolean impliesLowerBound(Bound targetLowerBound) {
-                if (targetLowerBound == null) {
+        private boolean implies(ComparablePredicateRange target) {
+            return input.equals(target.input)
+                    && impliesLowerBound(target.lowerBound)
+                    && impliesUpperBound(target.upperBound);
+        }
+
+        private boolean excludes(ComparableLiteral literal) {
+            if (lowerBound != null) {
+                int compareResult = literal.compareTo(lowerBound.literal);
+                if (compareResult < 0 || (compareResult == 0 && !lowerBound.inclusive)) {
                     return true;
                 }
-                if (lowerBound == null) {
-                    return false;
-                }
-                int compareResult = lowerBound.literal.compareTo(targetLowerBound.literal);
-                if (compareResult != 0) {
-                    return compareResult > 0;
-                }
-                return !lowerBound.inclusive || targetLowerBound.inclusive;
             }
-
-            private boolean impliesUpperBound(Bound targetUpperBound) {
-                if (targetUpperBound == null) {
+            if (upperBound != null) {
+                int compareResult = literal.compareTo(upperBound.literal);
+                if (compareResult > 0 || (compareResult == 0 && !upperBound.inclusive)) {
                     return true;
                 }
-                if (upperBound == null) {
-                    return false;
-                }
-                int compareResult = upperBound.literal.compareTo(targetUpperBound.literal);
-                if (compareResult != 0) {
-                    return compareResult < 0;
-                }
-                return !upperBound.inclusive || targetUpperBound.inclusive;
             }
+            return false;
+        }
+
+        private boolean impliesLowerBound(Bound targetLowerBound) {
+            if (targetLowerBound == null) {
+                return true;
+            }
+            if (lowerBound == null) {
+                return false;
+            }
+            int compareResult = lowerBound.literal.compareTo(targetLowerBound.literal);
+            if (compareResult != 0) {
+                return compareResult > 0;
+            }
+            return !lowerBound.inclusive || targetLowerBound.inclusive;
+        }
+
+        private boolean impliesUpperBound(Bound targetUpperBound) {
+            if (targetUpperBound == null) {
+                return true;
+            }
+            if (upperBound == null) {
+                return false;
+            }
+            int compareResult = upperBound.literal.compareTo(targetUpperBound.literal);
+            if (compareResult != 0) {
+                return compareResult < 0;
+            }
+            return !upperBound.inclusive || targetUpperBound.inclusive;
         }
 
         private static final class Bound {
