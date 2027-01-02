@@ -23,7 +23,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <type_traits>
 
 #include "common/global_types.h"
 #include "core/data_type/data_type.h"
@@ -411,6 +413,64 @@ Status ScanLocalState<Derived>::_normalize_conjuncts(RuntimeState* state) {
     return Status::OK();
 }
 
+// Only consider runtime IN on a single cast of a slot. Check the original set size
+// before dropping out-of-range values so the usual pushdown limit still applies.
+static std::shared_ptr<HybridSetBase> get_cast_in_filter(const VExprSPtr& root,
+                                                         const VExprSPtr& expr, int limit) {
+    if (expr->node_type() != TExprNodeType::IN_PRED || expr->get_num_children() != 1 ||
+        !root->is_rf_wrapper()) {
+        return {};
+    }
+    const auto& cast = expr->get_child(0);
+    if (cast->node_type() != TExprNodeType::CAST_EXPR || cast->get_num_children() != 1 ||
+        !cast->get_child(0)->is_slot_ref() || !is_int(cast->result_type())) {
+        return {};
+    }
+    auto set = expr->get_set_func();
+    if (!set || set->null_aware() || set->size() > limit) {
+        return {};
+    }
+    return set;
+}
+
+// A widening signed integer cast is injective. Its IN preimage contains only build
+// values representable by the slot. Always read the set at its original width.
+template <PrimitiveType T>
+static Status intersect_integer_in_filter(ColumnValueRange<T>& range, bool nullable,
+                                          PrimitiveType build_type, HybridSetBase& set) {
+    if constexpr (is_int(T)) {
+        using Probe = typename PrimitiveTypeTraits<T>::CppType;
+        auto intersect = [&]<typename Build>() -> Status {
+            if constexpr (sizeof(Build) > sizeof(Probe)) {
+                auto keys = ColumnValueRange<T>::create_empty_column_value_range(
+                        nullable, range.precision(), range.scale());
+                for (auto* it = set.begin(); it->has_next(); it->next()) {
+                    const auto value = *static_cast<const Build*>(it->get_value());
+                    if (value >= std::numeric_limits<Probe>::lowest() &&
+                        value <= std::numeric_limits<Probe>::max()) {
+                        RETURN_IF_ERROR(keys.add_fixed_value(static_cast<Probe>(value)));
+                    }
+                }
+                range.intersection(keys);
+            }
+            return Status::OK();
+        };
+        switch (build_type) {
+        case TYPE_SMALLINT:
+            return intersect.template operator()<int16_t>();
+        case TYPE_INT:
+            return intersect.template operator()<int32_t>();
+        case TYPE_BIGINT:
+            return intersect.template operator()<int64_t>();
+        case TYPE_LARGEINT:
+            return intersect.template operator()<Int128>();
+        default:
+            break;
+        }
+    }
+    return Status::OK();
+}
+
 template <typename Derived>
 Status ScanLocalState<Derived>::_normalize_predicate(VExprContext* context, const VExprSPtr& root,
                                                      VExprSPtr& output_expr) {
@@ -504,6 +564,23 @@ Status ScanLocalState<Derived>::_normalize_predicate(VExprContext* context, cons
                 },
                 *range);
         RETURN_IF_ERROR(status);
+    } else if constexpr (std::is_same_v<Derived, OlapScanLocalState>) {
+        auto set = get_cast_in_filter(root, expr_root, _max_pushdown_conditions_per_column);
+        if (set &&
+            _is_predicate_acting_on_slot(expr_root->get_child(0)->children(), &slot, &range) &&
+            slot->is_key() && !slot->get_virtual_column_expr() &&
+            is_int(slot->type()->get_primitive_type())) {
+            // Keep the original RF for inexact ranges. A wider set must never be passed
+            // to a storage predicate for the narrower slot.
+            output_expr = root;
+            const auto build_type = expr_root->get_child(0)->result_type();
+            return std::visit(
+                    [&](auto& r) {
+                        return intersect_integer_in_filter(r, slot->is_nullable(), build_type,
+                                                           *set);
+                    },
+                    *range);
+        }
     }
     if (pdt == PushDownType::ACCEPTABLE && slotref != nullptr &&
         slotref->data_type()->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
