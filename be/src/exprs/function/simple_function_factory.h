@@ -217,6 +217,8 @@ public:
 
         temporary_function_update(be_version, key_str);
 
+        const std::string resolved_name = key_str;
+
         // if function is variadic, added types_str as key
         if (function_variadic_set.count(key_str)) {
             for (const auto& arg : arguments) {
@@ -230,8 +232,8 @@ public:
 
         auto iter0 = array_function_creators.find(key_str);
         if (iter0 == array_function_creators.end()) {
-            // use original name as signature without variadic arguments
-            iter0 = array_function_creators.find(name);
+            // use original name or alias as signature without variadic arguments
+            iter0 = array_function_creators.find(resolved_name);
         }
         if (iter0 != array_function_creators.end()) {
             return iter0->second(return_type)->build(arguments, return_type);
@@ -239,8 +241,8 @@ public:
 
         auto iter = function_creators.find(key_str);
         if (iter == function_creators.end()) {
-            // use original name as signature without variadic arguments
-            iter = function_creators.find(name);
+            // use original name or alias as signature without variadic arguments
+            iter = function_creators.find(resolved_name);
             if (iter == function_creators.end()) {
                 LOG(WARNING) << fmt::format("Function signature {} is not found", key_str);
                 return nullptr;
