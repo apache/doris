@@ -35,7 +35,7 @@
 namespace doris::segment_v2 {
 
 Status SparseColumnMergeIterator::seek_to_ordinal(ordinal_t ord) {
-    RETURN_IF_ERROR(_sparse_column_cache->seek_to_ordinal(ord));
+    RETURN_IF_ERROR(BaseBinaryColumnProcessor::seek_to_ordinal(ord));
     for (auto& entry : _src_subcolumns_for_sparse) {
         RETURN_IF_ERROR(entry->data.iterator->seek_to_ordinal(ord));
     }

@@ -24,16 +24,21 @@
 #include <thread>
 #include <vector>
 
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "core/field.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_predicate.h"
+#include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/comparison_predicate.h"
+#include "storage/predicate/null_predicate.h"
 #include "storage/row_cursor.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
@@ -46,6 +51,10 @@ namespace {
 constexpr auto kTestDir = "./ut_dir/topn_runtime_ranges";
 constexpr int kRows = 131072;
 constexpr int kBound = kRows / 2 - 1;
+constexpr auto kDenseSelectorTestDir = "./ut_dir/dense_selector_integration";
+constexpr int kDenseSelectorRows = 128;
+constexpr int kDenseSelectorBlockRows = 32;
+constexpr int kDenseSelectorLimit = 10;
 
 struct ScanResult {
     std::vector<int32_t> ids;
@@ -327,6 +336,238 @@ TEST_F(SegmentIteratorTopNRuntimeFilterTest, ConcurrentSnapshotsPairEachVersionW
     }
     writer.join();
     EXPECT_EQ(1001, shared->version());
+}
+
+class SegmentIteratorDenseSelectorIntegrationTest : public testing::Test {
+protected:
+    void SetUp() override {
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->delete_directory(kDenseSelectorTestDir).ok());
+        ASSERT_TRUE(fs->create_directory(kDenseSelectorTestDir).ok());
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->append_column(*create_int_key(0, false));
+        _tablet_schema->append_column(
+                *create_int_value(1, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, true));
+        _tablet_schema->append_column(*create_int_key(2, false));
+        _tablet_schema->set_storage_page_size(4096);
+        _schema = std::make_shared<ReadSchema>(_tablet_schema->columns());
+        ASSERT_NO_FATAL_FAILURE(write_segment());
+    }
+
+    void TearDown() override {
+        _reader.reset();
+        _segment.reset();
+        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kDenseSelectorTestDir).ok());
+    }
+
+    void write_segment() {
+        const auto path = std::string(kDenseSelectorTestDir) + "/segment.dat";
+        auto fs = io::global_local_filesystem();
+        io::FileWriterPtr file;
+        ASSERT_TRUE(fs->create_file(path, &file).ok());
+        VerticalSegmentWriterOptions options;
+        options.num_rows_per_block = kDenseSelectorBlockRows;
+        TestVerticalSegmentWriter writer(file.get(), 7, _tablet_schema, nullptr, nullptr, options,
+                                         nullptr);
+        ASSERT_TRUE(writer.init().ok());
+        RowCursor row;
+        std::vector<Field> fields(_tablet_schema->num_columns(), Field(PrimitiveType::TYPE_NULL));
+        ASSERT_TRUE(row.init_scan_key(_tablet_schema, std::move(fields)).ok());
+        for (int rid = 0; rid < kDenseSelectorRows; ++rid) {
+            row.mutable_field(0) = Field::create_field<TYPE_INT>(rid);
+            if (rid % 8 == 0) {
+                row.mutable_field(1) = Field();
+            } else {
+                row.mutable_field(1) = Field::create_field<TYPE_INT>(rid * 10);
+            }
+            row.mutable_field(2) = Field::create_field<TYPE_INT>(rid + 1000);
+            ASSERT_TRUE(writer.append_row(row).ok());
+        }
+        uint64_t index_size = 0;
+        uint64_t file_size = 0;
+        ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+        ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
+        ASSERT_TRUE(file->close().ok());
+        ASSERT_TRUE(Segment::open(fs, path, 100, 7, RowsetId {.version = 1}, _tablet_schema,
+                                  io::FileReaderOptions {}, &_segment)
+                            .ok());
+    }
+
+    void check_fragmented_deferred_predicate_seeks(bool enable_profile) {
+        SCOPED_TRACE(enable_profile);
+        _reader.reset();
+        _stats = OlapReaderStatistics {};
+        auto query_options = _state.query_options();
+        query_options.__set_enable_profile(enable_profile);
+        _state.set_query_options(query_options);
+        StorageReadOptions options(_stats);
+        options.runtime_state = &_state;
+        options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        options.block_row_max = 8;
+        auto deferred = NullPredicate::create_shared(1, "c1", false, TYPE_INT);
+        options.column_predicates = {
+                ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                        0, "c0", Field::create_field<TYPE_INT>(3)),
+                deferred};
+        ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+        auto block = _schema->create_read_block();
+        ASSERT_TRUE(_reader->next_batch(&block).ok());
+        const auto& scan = assert_cast<const SegmentIterator&>(*_reader);
+        ASSERT_EQ(scan._dense_short_circuit_predicates.size(), 1);
+        EXPECT_EQ(scan._dense_short_circuit_predicates.front(), deferred);
+        EXPECT_EQ(_stats.rows_vec_cond_filtered, 1);
+        EXPECT_EQ(deferred->_predicate_input_rows_counter->value(), 7);
+        const std::vector<int32_t> expected_ids {1, 2, 4, 5, 6, 7};
+        const auto& ids = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+        const auto& values = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_TRUE(std::ranges::equal(ids.get_data(), expected_ids));
+        EXPECT_FALSE(values.has_null());
+        EXPECT_TRUE(std::ranges::equal(
+                assert_cast<const ColumnInt32&>(values.get_nested_column()).get_data(),
+                expected_ids, [](int32_t value, int32_t id) { return value == id * 10; }));
+
+        // The selected rowids are fragmented but all fit on the same predicate page.
+        EXPECT_EQ(_stats.predicate_column_read_seek_num, 1);
+        EXPECT_EQ(_stats.block_lazy_read_seek_num, 1);
+        EXPECT_EQ(_stats.block_lazy_read_seek_ns > 0, enable_profile);
+    }
+
+    TabletSchemaSPtr _tablet_schema;
+    ReadSchemaSPtr _schema;
+    std::shared_ptr<Segment> _segment;
+    std::unique_ptr<RowwiseIterator> _reader;
+    OlapReaderStatistics _stats;
+    MockRuntimeState _state;
+};
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseSelectorSurvivesReverseLimit) {
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.block_row_max = kDenseSelectorBlockRows;
+    options.read_orderby_key_reverse = true;
+    options.read_limit = kDenseSelectorLimit;
+    options.column_predicates = {
+            ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(105)),
+            NullPredicate::create_shared(1, "c1", false, TYPE_INT)};
+    auto block_predicate = AndBlockColumnPredicate::create_shared();
+    block_predicate->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(options.column_predicates.front()));
+    options.col_id_to_predicates.emplace(0, std::move(block_predicate));
+    ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+    auto block = _schema->create_read_block();
+    ASSERT_TRUE(_reader->next_batch(&block).ok());
+    ASSERT_EQ(block.rows(), kDenseSelectorLimit);
+
+    const auto& c0 = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+    const auto& nullable_c1 = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    const auto& c1 = assert_cast<const ColumnInt32&>(nullable_c1.get_nested_column());
+    const auto& c2 = assert_cast<const ColumnInt32&>(*block.get_by_position(2).column);
+    const std::vector<int32_t> expected_ids {127, 126, 125, 124, 123, 122, 121, 119, 118, 117};
+    ASSERT_EQ(c0.size(), expected_ids.size());
+    for (size_t i = 0; i < expected_ids.size(); ++i) {
+        const int32_t id = expected_ids[i];
+        EXPECT_EQ(c0.get_data()[i], id);
+        ASSERT_FALSE(nullable_c1.is_null_at(i));
+        EXPECT_EQ(c1.get_data()[i], id * 10);
+        EXPECT_EQ(c2.get_data()[i], id + 1000);
+    }
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, FragmentedDeferredPredicateCountsSeeks) {
+    _schema = std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {
+            _tablet_schema->columns()[0], _tablet_schema->columns()[1]});
+
+    ASSERT_NO_FATAL_FAILURE(check_fragmented_deferred_predicate_seeks(false));
+    ASSERT_NO_FATAL_FAILURE(check_fragmented_deferred_predicate_seeks(true));
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitSurvivesDeleteFiltering) {
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.block_row_max = kDenseSelectorBlockRows;
+    options.column_predicates = {
+            ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(5)),
+            NullPredicate::create_shared(1, "c1", false, TYPE_INT)};
+    auto block_predicate = AndBlockColumnPredicate::create_shared();
+    block_predicate->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(options.column_predicates.front()));
+    options.col_id_to_predicates.emplace(0, std::move(block_predicate));
+    options.delete_condition_predicates->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(
+                    ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                            2, "c2", Field::create_field<TYPE_INT>(1003))));
+    ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+    auto block = _schema->create_read_block();
+    std::vector<int32_t> actual_ids;
+    while (true) {
+        const auto status = _reader->next_batch(&block);
+        if (status.is<ErrorCode::END_OF_FILE>()) {
+            break;
+        }
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& c0 = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+        const auto& nullable_c1 =
+                assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        const auto& c1 = assert_cast<const ColumnInt32&>(nullable_c1.get_nested_column());
+        const auto& c2 = assert_cast<const ColumnInt32&>(*block.get_by_position(2).column);
+        ASSERT_EQ(c0.size(), nullable_c1.size());
+        ASSERT_EQ(c0.size(), c2.size());
+        for (size_t i = 0; i < c0.size(); ++i) {
+            const int32_t id = c0.get_data()[i];
+            actual_ids.push_back(id);
+            EXPECT_FALSE(nullable_c1.is_null_at(i));
+            EXPECT_EQ(c1.get_data()[i], id * 10);
+            EXPECT_EQ(c2.get_data()[i], id + 1000);
+        }
+    }
+
+    // The vectorized exclusion (5), DELETE exclusion (3), and NULLs all make holes in
+    // the first batch. Missing survivors anywhere in the scan must fail the test.
+    std::vector<int32_t> expected_ids;
+    for (int32_t id = 0; id < kDenseSelectorRows; ++id) {
+        if (id % 8 != 0 && id != 3 && id != 5) {
+            expected_ids.push_back(id);
+        }
+    }
+    EXPECT_EQ(actual_ids, expected_ids);
+    EXPECT_EQ(_stats.rows_vec_cond_filtered, 1);
+    EXPECT_EQ(_stats.rows_vec_del_cond_filtered, 1);
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest,
+       EmptyBatchAdvancesRuntimeFilterSamplingViaScan) {
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.block_row_max = kDenseSelectorBlockRows;
+
+    auto vec_pred = ComparisonPredicateBase<TYPE_INT, PredicateType::EQ>::create_shared(
+            0, "c0", Field::create_field<TYPE_INT>(-1));
+    auto rf_pred = NullPredicate::create_shared(1, "c1", false, TYPE_INT);
+    rf_pred->attach_profile_counter(7, std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0),
+                                    std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0),
+                                    std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0),
+                                    RuntimeFilterSelectivity());
+    rf_pred->_rf_selectivity.set_sampling_frequency(3);
+
+    auto deferred_pred = NullPredicate::create_shared(2, "c2", false, TYPE_INT);
+    options.column_predicates = {vec_pred, rf_pred, deferred_pred};
+    ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+    auto block = _schema->create_read_block();
+    ASSERT_TRUE(_reader->next_batch(&block).ok());
+    ASSERT_EQ(block.rows(), 0);
+    EXPECT_EQ(rf_pred->_rf_selectivity._judge_counter, 1);
+    const auto& scan = assert_cast<const SegmentIterator&>(*_reader);
+    EXPECT_EQ(scan._dense_short_circuit_predicates,
+              (std::vector<std::shared_ptr<ColumnPredicate>> {deferred_pred}));
 }
 
 } // namespace doris::segment_v2
