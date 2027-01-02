@@ -33,6 +33,7 @@ struct TNormalizedOlapScanNode {
   6: optional string rollup_name
   7: optional string sort_column
   8: optional list<string> select_columns
+  9: optional bool enable_mor_value_predicate_pushdown
 }
 
 struct TNormalizedAggregateNode {

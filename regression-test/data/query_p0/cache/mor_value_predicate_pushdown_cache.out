@@ -24,3 +24,13 @@ old	100	1
 
 -- !condition_cache_on_first_off --
 
+-- !query_cache_before_rename --
+100	1
+
+-- !condition_cache_before_rename --
+1	100	old
+
+-- !condition_cache_after_rename --
+
+-- !query_cache_after_rename --
+

@@ -98,9 +98,52 @@ suite("mor_value_predicate_pushdown_cache") {
     // The scan looks up the cache for the second rowset only when a predicate filters it, which without the pushdown
     // takes one on a key column, and one that does not become a key range.
     useOnly("enable_condition_cache")
-    def conditionCacheOnFirst = "SELECT * FROM mor_value_predicate_pushdown_cache WHERE k1 != 7 AND v1 = 100"
+    def conditionCacheOnFirst = "SELECT * FROM mor_value_predicate_pushdown_cache WHERE k1 != 3 AND v1 = 100"
     pushdownOn()
     order_qt_condition_cache_on_first_on conditionCacheOnFirst
     pushdownOff()
     order_qt_condition_cache_on_first_off conditionCacheOnFirst
+
+    // The variable lists tables by name. After this rename it has the same text but no longer applies to the table, so
+    // the query cache and the condition cache must not serve what they kept before it.
+    sql "DROP DATABASE IF EXISTS mor_value_predicate_pushdown_cache_old_db FORCE"
+    sql "DROP DATABASE IF EXISTS mor_value_predicate_pushdown_cache_new_db FORCE"
+    sql "CREATE DATABASE mor_value_predicate_pushdown_cache_old_db"
+    sql """
+        CREATE TABLE mor_value_predicate_pushdown_cache_old_db.mor_table (
+            k1 INT,
+            v1 INT,
+            v2 VARCHAR(100)
+        ) UNIQUE KEY(k1)
+        DISTRIBUTED BY HASH(k1) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "enable_unique_key_merge_on_write" = "false",
+            "disable_auto_compaction" = "true"
+        )
+    """
+    sql """
+        INSERT INTO mor_value_predicate_pushdown_cache_old_db.mor_table
+        VALUES (1, 100, 'old'), (2, 200, 'keep'), (3, 300, 'keep')
+    """
+    sql "INSERT INTO mor_value_predicate_pushdown_cache_old_db.mor_table VALUES (1, 500, 'new'), (4, 50, 'other')"
+    sql """
+        set enable_mor_value_predicate_pushdown_tables = 'mor_value_predicate_pushdown_cache_old_db.mor_table'
+    """
+    useOnly("enable_query_cache")
+    order_qt_query_cache_before_rename """
+        SELECT v1, COUNT(*) FROM mor_value_predicate_pushdown_cache_old_db.mor_table WHERE v1 = 100 GROUP BY v1
+    """
+    useOnly("enable_condition_cache")
+    order_qt_condition_cache_before_rename """
+        SELECT * FROM mor_value_predicate_pushdown_cache_old_db.mor_table WHERE k1 != 3 AND v1 = 100
+    """
+    sql "ALTER DATABASE mor_value_predicate_pushdown_cache_old_db RENAME mor_value_predicate_pushdown_cache_new_db"
+    order_qt_condition_cache_after_rename """
+        SELECT * FROM mor_value_predicate_pushdown_cache_new_db.mor_table WHERE k1 != 3 AND v1 = 100
+    """
+    useOnly("enable_query_cache")
+    order_qt_query_cache_after_rename """
+        SELECT v1, COUNT(*) FROM mor_value_predicate_pushdown_cache_new_db.mor_table WHERE v1 = 100 GROUP BY v1
+    """
 }

@@ -1529,13 +1529,9 @@ public class OlapScanNode extends ScanNode {
 
         // Set MOR value predicate pushdown flag based on session variable
         if (olapTable.isMorTable() && ConnectContext.get() != null) {
-            String dbName = olapTable.getQualifiedDbName();
-            String tblName = olapTable.getName();
-            boolean enabled = ConnectContext.get().getSessionVariable()
-                    .isMorValuePredicatePushdownEnabled(dbName, tblName);
-            msg.olap_scan_node.setEnableMorValuePredicatePushdown(enabled);
+            msg.olap_scan_node.setEnableMorValuePredicatePushdown(isMorValuePredicatePushdownEnabled());
             if (ConnectContext.get().getSessionVariable()
-                    .isReadMorAsDupEnabled(dbName, tblName)) {
+                    .isReadMorAsDupEnabled(olapTable.getQualifiedDbName(), olapTable.getName())) {
                 msg.olap_scan_node.setReadMorAsDup(true);
             }
         }
@@ -1842,12 +1838,23 @@ public class OlapScanNode extends ScanNode {
         normalizedOlapScanNode.setIsPreaggregation(isPreAggregation);
         normalizedOlapScanNode.setSortColumn(sortColumn);
         normalizedOlapScanNode.setRollupName(olapTable.getIndexNameById(selectIndexId));
+        normalizedOlapScanNode.setEnableMorValuePredicatePushdown(isMorValuePredicatePushdownEnabled());
 
         normalizeSchema(normalizedOlapScanNode);
         normalizeSelectColumns(normalizedOlapScanNode, normalizer);
 
         normalizedPlan.setNodeType(TPlanNodeType.OLAP_SCAN_NODE);
         normalizedPlan.setOlapScanNode(normalizedOlapScanNode);
+    }
+
+    /**
+     * Whether enable_mor_value_predicate_pushdown_tables applies to this table. The variable lists tables by name, so a
+     * rename of the table or of its database can change the answer while the text of the variable stays the same.
+     */
+    private boolean isMorValuePredicatePushdownEnabled() {
+        return olapTable.isMorTable() && ConnectContext.get() != null
+                && ConnectContext.get().getSessionVariable().isMorValuePredicatePushdownEnabled(
+                        olapTable.getQualifiedDbName(), olapTable.getName());
     }
 
     private void normalizeSelectColumns(TNormalizedOlapScanNode normalizedOlapScanNode, Normalizer normalizer) {

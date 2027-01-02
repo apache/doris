@@ -44,6 +44,8 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/data_type/data_type_number.h"
+#include "core/field.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/obj-storage/parser/obj_storage_config.h"
 #include "cpp/sync_point.h"
@@ -56,6 +58,8 @@
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
+#include "storage/predicate/column_predicate.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
@@ -70,6 +74,7 @@
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/scoped_condition_cache.h"
 #include "testutil/test_config.h"
 
 namespace Aws {
@@ -912,6 +917,51 @@ TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
 
     auto context = unique_merge_context(*tablet_schema, nullptr);
     EXPECT_EQ(read_keys(rowset.get(), context), expected_keys);
+}
+
+// A scan can have the same digest with and without the pushdown of the value predicates to a
+// merge-on-read rowset, but must not use the same entries of the condition cache. With the pushdown,
+// no row of this rowset matches v = 100, and the read caches that. Without it, the read must return
+// every row: they hide the older versions of their keys in other rowsets.
+TEST_F(BetaRowsetTest, ConditionCacheKeepsReadsWithValuePredicatePushdownApart) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    create_unique_tablet_schema(tablet_schema);
+    // The zone map of v does not rule out 100, so the predicate is checked row by row.
+    std::vector<std::vector<std::array<int32_t, 3>>> segments(1);
+    segments[0].push_back({1, 1, 500});
+    segments[0].push_back({4, 4, 50});
+    const std::vector<std::pair<int32_t, int32_t>> all_keys {{1, 1}, {4, 4}};
+    EngineOptions options;
+    StorageEngine engine(options);
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(engine, tablet_schema, segments, &rowset));
+
+    const auto int_type = std::make_shared<DataTypeInt32>();
+    const std::vector<std::shared_ptr<ColumnPredicate>> key_predicates {
+            create_comparison_predicate<PredicateType::NE>(
+                    0, "k1", int_type, Field::create_field<TYPE_INT>(3), false)};
+    const std::vector<std::shared_ptr<ColumnPredicate>> value_predicates {
+            create_comparison_predicate<PredicateType::EQ>(
+                    2, "v", int_type, Field::create_field<TYPE_INT>(100), false)};
+    segment_v2::ScopedConditionCache condition_cache;
+    auto read = [&](bool push_down_value_predicates, bool expect_hit) {
+        auto context = unique_merge_context(*tablet_schema, nullptr);
+        context.predicates = &key_predicates;
+        context.value_predicates = &value_predicates;
+        context.enable_mor_value_predicate_pushdown = push_down_value_predicates;
+        // Like a real digest, a 64-bit hash. The key of a rowset is a hash that starts from it, and
+        // a small number such as 1 can make that 0, which means that the cache is not used.
+        context.condition_cache_digest = 0x9e3779b97f4a7c15;
+        const auto hits = _stats.condition_cache_hit_seg_nums;
+        auto keys = read_keys(rowset.get(), context);
+        EXPECT_EQ(_stats.condition_cache_hit_seg_nums - hits, expect_hit ? 1 : 0);
+        return keys;
+    };
+    EXPECT_TRUE(read(true, false).empty());
+    EXPECT_EQ(read(false, false), all_keys);
+    // Each read finds the entry that the read of its kind has left.
+    EXPECT_TRUE(read(true, true).empty());
+    EXPECT_EQ(read(false, true), all_keys);
 }
 
 } // namespace doris
