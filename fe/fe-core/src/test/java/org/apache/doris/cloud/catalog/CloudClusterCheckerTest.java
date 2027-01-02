@@ -22,6 +22,7 @@ import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.UserException;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.resource.Tag;
@@ -52,6 +53,7 @@ class CloudClusterCheckerTest {
     private String originalCloudUniqueId;
     private CloudSystemInfoService service;
     private CloudEnv env;
+    private CloudUpgradeMgr upgradeMgr;
     private MockedStatic<Env> mockedEnv;
 
     @BeforeEach
@@ -60,10 +62,12 @@ class CloudClusterCheckerTest {
         Config.cloud_unique_id = "test_cloud";
         service = Mockito.spy(new CloudSystemInfoService());
         env = Mockito.mock(CloudEnv.class);
+        upgradeMgr = Mockito.mock(CloudUpgradeMgr.class);
         AtomicLong nextId = new AtomicLong(10000);
         Mockito.when(env.getNextId()).thenAnswer(invocation -> nextId.incrementAndGet());
         Mockito.when(env.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
         Mockito.when(env.getCacheHotspotMgr()).thenReturn(Mockito.mock(CacheHotspotManager.class));
+        Mockito.when(env.getCloudUpgradeMgr()).thenReturn(upgradeMgr);
         mockedEnv = mockEnv();
     }
 
@@ -126,6 +130,55 @@ class CloudClusterCheckerTest {
         Assertions.assertTrue(be.isDecommissioning());
         Assertions.assertEquals("rotated", be.getCloudUniqueId());
         Mockito.verify(env.getEditLog(), Mockito.never()).logDropBackend(be);
+    }
+
+    @Test
+    void testDecommissioningRegistersWaterShedTxnIdOnlyOnce() throws Exception {
+        Cloud.ClusterPB.Builder group = physical("cg", "group", "127.0.0.1").toBuilder();
+        syncPhysical(group.build());
+        Backend be = service.getBackendsByClusterId("cg").get(0);
+        Assertions.assertFalse(be.isDecommissioning());
+        Assertions.assertFalse(be.isDecommissioned());
+
+        group.getNodesBuilder(0).setStatus(Cloud.NodeStatusPB.NODE_STATUS_DECOMMISSIONING);
+        syncPhysical(group.build());
+        Assertions.assertTrue(be.isDecommissioning());
+        Assertions.assertFalse(be.isDecommissioned());
+        Mockito.verify(upgradeMgr, Mockito.times(1)).registerWaterShedTxnId(be.getId());
+
+        // Subsequent checker cycles while the BE remains DECOMMISSIONING must not re-register.
+        syncPhysical(group.build());
+        syncPhysical(group.build());
+        Assertions.assertTrue(be.isDecommissioning());
+        Mockito.verify(upgradeMgr, Mockito.times(1)).registerWaterShedTxnId(be.getId());
+    }
+
+    @Test
+    void testDecommissioningRetriesRegisterWaterShedTxnIdOnException() throws Exception {
+        Cloud.ClusterPB.Builder group = physical("cg", "group", "127.0.0.1").toBuilder();
+        syncPhysical(group.build());
+        Backend be = service.getBackendsByClusterId("cg").get(0);
+
+        Mockito.doThrow(new UserException("transient error"))
+                .doNothing()
+                .when(upgradeMgr).registerWaterShedTxnId(be.getId());
+
+        group.getNodesBuilder(0).setStatus(Cloud.NodeStatusPB.NODE_STATUS_DECOMMISSIONING);
+
+        // First cycle fails: BE must stay non-decommissioning so the next cycle retries.
+        syncPhysical(group.build());
+        Assertions.assertFalse(be.isDecommissioning());
+        Mockito.verify(upgradeMgr, Mockito.times(1)).registerWaterShedTxnId(be.getId());
+
+        // Second cycle retries and succeeds.
+        syncPhysical(group.build());
+        Assertions.assertTrue(be.isDecommissioning());
+        Mockito.verify(upgradeMgr, Mockito.times(2)).registerWaterShedTxnId(be.getId());
+
+        // Third cycle does not re-register once decommissioning is set.
+        syncPhysical(group.build());
+        Assertions.assertTrue(be.isDecommissioning());
+        Mockito.verify(upgradeMgr, Mockito.times(2)).registerWaterShedTxnId(be.getId());
     }
 
     @ParameterizedTest
