@@ -17,10 +17,7 @@
 
 package org.apache.doris.nereids.rules.expression.rules;
 
-import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
-import org.apache.doris.nereids.rules.expression.ExpressionNormalizationAndOptimization;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteTestHelper;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleExecutor;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -30,14 +27,12 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
-import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -71,8 +66,6 @@ import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.nereids.util.TypeCoercionUtils;
-import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -83,27 +76,6 @@ import java.math.BigInteger;
 import java.util.List;
 
 class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
-    @Test
-    void testExplicitDecimalToFloatingCastKeepsResultRange() {
-        executor = new ExpressionRuleExecutor(ImmutableList.of(
-                bottomUp(SimplifyComparisonPredicate.INSTANCE)));
-        SlotReference decimal = new SlotReference("v", DecimalV3Type.createDecimalV3Type(38, 38));
-        Expression cast = new Cast(decimal, DoubleType.INSTANCE);
-        Expression comparison = new LessThan(cast, new DoubleLiteral(1.0));
-        Assertions.assertEquals(comparison, executor.rewrite(comparison, context));
-    }
-
-    @Test
-    void testSingletonInKeepsDecimalSourceRange() {
-        SlotReference decimal = new SlotReference("v", DecimalV3Type.createDecimalV3Type(38, 37), false);
-        InPredicate in = (InPredicate) TypeCoercionUtils.processInPredicate(
-                new InPredicate(decimal, ImmutableList.of(new IntegerLiteral(10))));
-        Assertions.assertTrue(((Cast) in.getCompareExpr()).isComparisonCoercion());
-        ExpressionNormalizationAndOptimization rules = ExpressionNormalizationAndOptimization.NO_MIN_MAX_RANGE_INSTANCE;
-        Assertions.assertEquals(BooleanLiteral.FALSE, rules.rewrite(in, context));
-        Assertions.assertEquals(new Not(BooleanLiteral.FALSE), rules.rewrite(new Not(in), context));
-    }
-
     @Test
     void testSimplifyComparisonPredicateRule() {
         executor = new ExpressionRuleExecutor(ImmutableList.of(
@@ -1085,62 +1057,6 @@ class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
                 new EqualTo(new Cast(decimalSlot, DecimalV3Type.createDecimalV3Type(4, 1)), new DecimalV3Literal(new BigDecimal("123.4"))));
     }
 
-    @Test
-    void scaleReducingDecimalCastKeepsRoundedBoundary() {
-        DecimalV3Type sourceType = DecimalV3Type.createDecimalV3Type(38, 38);
-        DecimalV3Type targetType = DecimalV3Type.createDecimalV3Type(38, 37);
-        SlotReference source = new SlotReference("v", sourceType);
-        Cast rounded = new Cast(source, targetType, true);
-        DecimalV3Literal one = new DecimalV3Literal(targetType, BigDecimal.ONE.setScale(37));
-        ComparisonPredicate predicate = new EqualTo(rounded, one);
-        Assertions.assertEquals(predicate, SimplifyComparisonPredicate.simplify(predicate));
-        Cast projection = new Cast(source, targetType);
-        ComparisonPredicate projectedPredicate = new EqualTo(projection, one);
-        Assertions.assertEquals(projectedPredicate, SimplifyComparisonPredicate.simplify(projectedPredicate));
-        Cast coerced = projection.asComparisonCoercion();
-        Assertions.assertNotEquals(projection, coerced);
-        Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
-                SimplifyComparisonPredicate.simplify(new EqualTo(coerced, one)));
-
-        DecimalV3Literal minusOne = new DecimalV3Literal(targetType, BigDecimal.ONE.negate().setScale(37));
-        ComparisonPredicate negativeExplicit = new EqualTo(rounded, minusOne);
-        Assertions.assertEquals(negativeExplicit, SimplifyComparisonPredicate.simplify(negativeExplicit));
-        ComparisonPredicate negativeProjection = new EqualTo(projection, minusOne);
-        Assertions.assertEquals(negativeProjection, SimplifyComparisonPredicate.simplify(negativeProjection));
-        Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
-                SimplifyComparisonPredicate.simplify(new EqualTo(coerced, minusOne)));
-    }
-
-    @Test
-    void outOfRangeIntegerComparisonKeepsOriginalDecimalBounds() {
-        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 37);
-        SlotReference source = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
-                new OlapTable(), new Column("v", type.toCatalogDataType()), ImmutableList.of());
-        boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
-        try {
-            for (boolean newBehavior : ImmutableList.of(false, true)) {
-                GlobalVariable.enableNewTypeCoercionBehavior = newBehavior;
-                ComparisonPredicate equality = (ComparisonPredicate) FoldConstantRuleOnFE.evaluate(
-                        TypeCoercionUtils.processComparisonPredicate(new EqualTo(source, new IntegerLiteral(10))),
-                        context);
-                ComparisonPredicate lessThan = (ComparisonPredicate) FoldConstantRuleOnFE.evaluate(
-                        TypeCoercionUtils.processComparisonPredicate(new LessThan(source, new IntegerLiteral(10))),
-                        context);
-                ComparisonPredicate greaterThan = (ComparisonPredicate) FoldConstantRuleOnFE.evaluate(
-                        TypeCoercionUtils.processComparisonPredicate(new GreaterThan(source, new IntegerLiteral(-10))),
-                        context);
-                Assertions.assertEquals(ExpressionUtils.falseOrNull(source),
-                        SimplifyComparisonPredicate.simplify(equality));
-                Assertions.assertEquals(ExpressionUtils.trueOrNull(source),
-                        SimplifyComparisonPredicate.simplify(lessThan));
-                Assertions.assertEquals(ExpressionUtils.trueOrNull(source),
-                        SimplifyComparisonPredicate.simplify(greaterThan));
-            }
-        } finally {
-            GlobalVariable.enableNewTypeCoercionBehavior = previous;
-        }
-    }
-
     private enum RangeLimitResult {
         TRUE, // eval to true
         FALSE, // eval to false
@@ -1371,8 +1287,7 @@ class SimplifyComparisonPredicateTest extends ExpressionRewriteTestHelper {
             }
             Expression left = slot;
             if (!left.getDataType().equals(right.getDataType())) {
-                // These casts model comparison coercion, which retains the unrounded column bounds.
-                left = new Cast(slot, right.getDataType()).asComparisonCoercion();
+                left = new Cast(slot, right.getDataType());
             }
             Expression originExpr = cp.withChildren(left, right);
             Expression rewrittenExpr = executor.rewrite(originExpr, context);

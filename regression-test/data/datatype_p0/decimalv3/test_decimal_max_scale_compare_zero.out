@@ -17,4 +17,7 @@
 3	0	0
 4	\N	\N
 
+-- !folded_zero --
+true	false	true	false
+
 -- !divide_by_zero --

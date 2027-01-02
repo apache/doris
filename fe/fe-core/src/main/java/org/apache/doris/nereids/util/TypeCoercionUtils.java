@@ -46,9 +46,7 @@ import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
-import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.Abs;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Ceil;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
@@ -71,10 +69,8 @@ import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Result;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeV2Literal;
@@ -143,7 +139,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.ListIterator;
@@ -599,161 +594,6 @@ public class TypeCoercionUtils {
      */
     public static Expression castForCommonType(Expression input, DataType targetType) {
         return castWithCalendarRangeCheck(input, targetType, TypeCoercionUtils::castIfNotSameType);
-    }
-
-    private enum ComparisonRangeMode {
-        NONE, DEFERRED, DISTINCT
-    }
-
-    private static Expression castForComparisonType(Expression input, DataType targetType,
-            ComparisonRangeMode rangeMode) {
-        Expression cast = castForCommonType(input, targetType);
-        if (rangeMode != ComparisonRangeMode.NONE && !input.isConstant() && cast instanceof Cast
-                && input.getDataType() instanceof DecimalV3Type
-                && (targetType.isFloatLikeType() || targetType instanceof DecimalV3Type
-                && ((DecimalV3Type) targetType).getScale() < ((DecimalV3Type) input.getDataType()).getScale())) {
-            // Only column-bearing implicit casts need a source domain after later bound substitution.
-            return rangeMode == ComparisonRangeMode.DISTINCT
-                    ? ((Cast) cast).asComparisonCoercion() : ((Cast) cast).asDeferredComparisonRange();
-        }
-        return cast;
-    }
-
-    private static boolean isSafeFoldableBound(Expression expression) {
-        // Binding must not execute arbitrary foldable functions before normal short-circuit rewrites.
-        return expression.allMatch(node -> {
-            Expression candidate = (Expression) node;
-            if (!candidate.foldable()) {
-                return false;
-            }
-            if (candidate instanceof StringLikeLiteral) {
-                return ((StringLikeLiteral) candidate).getValue().length() <= 128;
-            }
-            return candidate instanceof Literal || candidate instanceof Cast
-                    || candidate instanceof BinaryArithmetic || candidate instanceof Abs
-                    || candidate instanceof CaseWhen || candidate instanceof WhenClause;
-        });
-    }
-
-    private static Expression foldSafeBound(Expression expression) {
-        if (!isSafeFoldableBound(expression)) {
-            return expression;
-        }
-        try {
-            return ExpressionUtils.foldConstantArgument(expression);
-        } catch (RuntimeException ignored) {
-            // An invalid constant cast must retain the conservative comparison range.
-        }
-        return expression;
-    }
-
-    private static Optional<BigDecimal> exactDecimalBound(Expression expression, Expression folded) {
-        Optional<BigDecimal> exact = exactDecimalBoundFromLiterals(expression);
-        if (exact.isPresent()) {
-            return exact;
-        }
-        if (folded instanceof IntegerLikeLiteral || folded instanceof DecimalV3Literal) {
-            return Optional.of(((NumericLiteral) folded).getBigDecimalValue());
-        }
-        return Optional.empty();
-    }
-
-    private static Optional<BigDecimal> exactDecimalBoundFromLiterals(Expression expression) {
-        if (expression instanceof IntegerLikeLiteral || expression instanceof DecimalV3Literal) {
-            return Optional.of(((NumericLiteral) expression).getBigDecimalValue());
-        }
-        if (expression.getClass() != Cast.class) {
-            return Optional.empty();
-        }
-        Optional<BigDecimal> child = exactDecimalBoundFromLiterals(expression.child(0));
-        if (!child.isPresent()) {
-            return Optional.empty();
-        }
-        // Each explicit cast may round or overflow; skipping an inner cast would misclassify the bound.
-        DataType target = expression.getDataType();
-        if (target instanceof DecimalV3Type) {
-            DecimalV3Type decimal = (DecimalV3Type) target;
-            BigDecimal rounded = child.get().setScale(decimal.getScale(), RoundingMode.HALF_UP);
-            return rounded.precision() <= decimal.getPrecision() ? Optional.of(rounded) : Optional.empty();
-        }
-        if (target.isIntegralType() && child.get().stripTrailingZeros().scale() <= 0) {
-            Optional<Pair<BigDecimal, BigDecimal>> bounds = getDataTypeMinMaxValue(target);
-            if (bounds.isPresent() && child.get().compareTo(bounds.get().first) >= 0
-                    && child.get().compareTo(bounds.get().second) <= 0) {
-                return child;
-            }
-        }
-        return Optional.empty();
-    }
-
-    private static boolean isInteriorDecimalBound(
-            Optional<BigDecimal> exact, DataType sourceType, DataType targetType) {
-        if (!(sourceType instanceof DecimalV3Type) || (!targetType.isFloatLikeType()
-                && (!(targetType instanceof DecimalV3Type)
-                || ((DecimalV3Type) targetType).getScale() >= ((DecimalV3Type) sourceType).getScale()))) {
-            return false;
-        }
-        if (!exact.isPresent()) {
-            return false;
-        }
-        BigDecimal numeric = exact.get();
-        if (targetType instanceof DecimalV3Type) {
-            DecimalV3Type target = (DecimalV3Type) targetType;
-            numeric = numeric.setScale(target.getScale(), RoundingMode.HALF_UP);
-            if (numeric.precision() > target.getPrecision()) {
-                return false;
-            }
-            // Coarser target scale cannot express the source's all-nines endpoint.
-            return numeric.signum() == 0 || numeric.precision() - numeric.scale()
-                    <= ((DecimalV3Type) sourceType).getRange();
-        }
-        if (targetType.isFloatType()) {
-            float rounded = numeric.floatValue();
-            if (!Float.isFinite(rounded)) {
-                return false;
-            }
-            numeric = new BigDecimal(Float.toString(rounded));
-        } else {
-            double rounded = numeric.doubleValue();
-            if (!Double.isFinite(rounded)) {
-                return false;
-            }
-            numeric = BigDecimal.valueOf(rounded);
-        }
-        Optional<Pair<BigDecimal, BigDecimal>> bounds = getDataTypeMinMaxValue(sourceType);
-        return bounds.isPresent() && numeric.compareTo(bounds.get().first) > 0
-                && numeric.compareTo(bounds.get().second) < 0;
-    }
-
-    private static boolean needsDecimalSourceRange(Expression input, DataType targetType) {
-        return input.getDataType() instanceof DecimalV3Type
-                && (targetType.isFloatLikeType() || targetType instanceof DecimalV3Type
-                && ((DecimalV3Type) targetType).getScale()
-                        < ((DecimalV3Type) input.getDataType()).getScale());
-    }
-
-    private static ComparisonRangeMode comparisonRangeMode(Expression input, DataType targetType,
-            boolean oppositeCandidate, Optional<BigDecimal> oppositeExact) {
-        if (!needsDecimalSourceRange(input, targetType) || !oppositeCandidate
-                || isInteriorDecimalBound(oppositeExact, input.getDataType(), targetType)) {
-            return ComparisonRangeMode.NONE;
-        }
-        return oppositeExact.isPresent() ? ComparisonRangeMode.DISTINCT : ComparisonRangeMode.DEFERRED;
-    }
-
-    private static ComparisonRangeMode comparisonRangeMode(
-            Expression input, Expression opposite, DataType targetType) {
-        if (!needsDecimalSourceRange(input, targetType) || opposite.getDataType().isFloatLikeType()) {
-            return ComparisonRangeMode.NONE;
-        }
-        if (!opposite.isConstant()) {
-            // A later equality substitution can expose an out-of-range bound after GROUP BY binding.
-            return ComparisonRangeMode.DEFERRED;
-        }
-        Expression folded = foldSafeBound(opposite);
-        // A typed NULL cannot constrain the decimal range, even behind an explicit cast.
-        return comparisonRangeMode(input, targetType, !folded.isNullLiteral(),
-                exactDecimalBound(opposite, folded));
     }
 
     /** Materialize a common type with exact target matching, including character lengths. */
@@ -1685,25 +1525,16 @@ public class TypeCoercionUtils {
         return Optional.empty();
     }
 
-    private static Optional<Cast> exactIntegerForDecimalSlot(
-            Expression decimalColumn, Expression integerConstant, DataType commonType) {
-        if (!decimalColumn.isColumnFromTable() || !(decimalColumn.getDataType() instanceof DecimalV3Type)
-                || !(integerConstant instanceof IntegerLikeLiteral)) {
-            return Optional.empty();
+    private static boolean needsExactDecimalZero(DataType type, Expression other, DataType commonType) {
+        if (!(type instanceof DecimalV3Type) || !(other instanceof IntegerLikeLiteral)
+                || !((IntegerLikeLiteral) other).isZero()) {
+            return false;
         }
-        DecimalV3Type type = (DecimalV3Type) decimalColumn.getDataType();
-        if (!commonType.isDoubleType() && (!(commonType instanceof DecimalV3Type)
-                || ((DecimalV3Type) commonType).getScale() >= type.getScale())) {
-            return Optional.empty();
-        }
-        // A wide persisted decimal can outlive enable_decimal256; its literal must use the normal fallback.
-        if (!DecimalV3Type.narrowToDecimal128IfDisabled(type).equals(type)) {
-            return Optional.empty();
-        }
-        BigDecimal value = ((IntegerLikeLiteral) integerConstant).getBigDecimalValue().setScale(type.getScale());
-        // Keep the implicit cast until folding so grouping expressions retain their original identity.
-        return value.precision() <= type.getPrecision()
-                ? Optional.of(new Cast(integerConstant, type).asComparisonCoercion()) : Optional.empty();
+        DecimalV3Type decimal = (DecimalV3Type) type;
+        // With no integer digits, reserving space for integer zero can round the smallest nonzero value to zero.
+        return decimal.getRange() == 0 && DecimalV3Type.narrowToDecimal128IfDisabled(decimal).equals(decimal)
+                && (commonType.isDoubleType() || commonType instanceof DecimalV3Type
+                && ((DecimalV3Type) commonType).getScale() < decimal.getScale());
     }
 
     /**
@@ -1791,24 +1622,18 @@ public class TypeCoercionUtils {
         }
 
         if (commonType.isPresent()) {
-            Optional<Cast> rightDecimal = exactIntegerForDecimalSlot(left, right, commonType.get());
-            if (rightDecimal.isPresent()) {
-                return comparisonPredicate.withChildren(left, rightDecimal.get());
-            }
-            Optional<Cast> leftDecimal = exactIntegerForDecimalSlot(right, left, commonType.get());
-            if (leftDecimal.isPresent()) {
-                return comparisonPredicate.withChildren(leftDecimal.get(), right);
-            }
             if (!supportCompare(commonType.get(), false)) {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
             }
-            // An unresolved bound may later expose source values lost by an explicit narrowing cast.
-            Expression originalLeft = left;
-            left = castForComparisonType(left, commonType.get(),
-                    comparisonRangeMode(left, right, commonType.get()));
-            right = castForComparisonType(right, commonType.get(),
-                    comparisonRangeMode(right, originalLeft, commonType.get()));
+            if (needsExactDecimalZero(left.getDataType(), right, commonType.get())) {
+                return comparisonPredicate.withChildren(left, left.getDataType().zeroValue().get());
+            }
+            if (needsExactDecimalZero(right.getDataType(), left, commonType.get())) {
+                return comparisonPredicate.withChildren(right.getDataType().zeroValue().get(), right);
+            }
+            left = castForCommonType(left, commonType.get());
+            right = castForCommonType(right, commonType.get());
         } else {
             throw new AnalysisException("unsupported comparison predicate " + comparisonPredicate.toSql());
         }
@@ -1885,32 +1710,11 @@ public class TypeCoercionUtils {
 
         return optionalCommonType
                 .map(commonType -> {
-                    Expression compare = fmtInPredicate.getCompareExpr();
-                    ComparisonRangeMode compareMode = ComparisonRangeMode.NONE;
-                    for (Expression option : fmtInPredicate.getOptions()) {
-                        ComparisonRangeMode mode = comparisonRangeMode(compare, option, commonType);
-                        if (mode.ordinal() > compareMode.ordinal()) {
-                            compareMode = mode;
-                        }
-                        if (compareMode == ComparisonRangeMode.DISTINCT) {
-                            break;
-                        }
-                    }
-                    boolean compareRelevant = fmtInPredicate.getOptions().stream()
-                            .anyMatch(option -> needsDecimalSourceRange(option, commonType))
-                            && !compare.getDataType().isFloatLikeType();
-                    boolean compareConstant = compareRelevant && compare.isConstant();
-                    Expression foldedCompare = compareConstant ? foldSafeBound(compare) : compare;
-                    boolean compareCandidate = compareRelevant && !foldedCompare.isNullLiteral();
-                    Optional<BigDecimal> compareExact = compareConstant && compareCandidate
-                            ? exactDecimalBound(compare, foldedCompare) : Optional.empty();
-                    ImmutableList.Builder<Expression> children = ImmutableList.builder();
-                    children.add(castForComparisonType(compare, commonType, compareMode));
-                    for (Expression option : fmtInPredicate.getOptions()) {
-                        children.add(castForComparisonType(option, commonType,
-                                comparisonRangeMode(option, commonType, compareCandidate, compareExact)));
-                    }
-                    return fmtInPredicate.withChildren(children.build());
+                    List<Expression> newChildren = fmtInPredicate.children().stream()
+                            .map(e -> TypeCoercionUtils.castForCommonType(
+                                    e, commonType))
+                            .collect(ImmutableList.toImmutableList());
+                    return fmtInPredicate.withChildren(newChildren);
                 })
                 .orElse(fmtInPredicate);
     }

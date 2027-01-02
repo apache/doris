@@ -46,13 +46,10 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -123,20 +120,12 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
             return false;
         }
 
-        // Decimal division can truncate or return NULL for zero; multiplication is not its inverse.
-        if (cmp.left() instanceof Divide && cmp.left().child(0).getDataType().isDecimalLikeType()) {
+        // Keeping the decimal scale exposes division here. Multiplying by the divisor would lose
+        // both a rounded zero quotient and the NULL result of division by zero.
+        if (cmp.left() instanceof Divide && cmp.right() instanceof DecimalV3Literal
+                && ((DecimalV3Type) cmp.right().getDataType()).getRange() == 0
+                && ((DecimalV3Literal) cmp.right()).getValue().signum() == 0) {
             return false;
-        }
-
-        if ((cmp.left() instanceof Add || cmp.left() instanceof Subtract)
-                && cmp.left().getDataType() instanceof DecimalV3Type) {
-            int maxPrecision = ConnectContext.get() != null
-                    && ConnectContext.get().getSessionVariable().isEnableDecimal256()
-                    ? DecimalV3Type.MAX_DECIMAL256_PRECISION : DecimalV3Type.MAX_DECIMAL128_PRECISION;
-            // A capped decimal result may overflow; inverse arithmetic would hide that error.
-            if (((DecimalV3Type) cmp.left().getDataType()).getPrecision() >= maxPrecision) {
-                return false;
-            }
         }
 
         // Date functions must opt in to exact inverse comparisons for their bound input domain.
@@ -175,25 +164,6 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
             newChild = FoldConstantRuleOnFE.evaluate(
                     TypeCoercionUtils.processBoundFunction((BoundFunction) newChild), context);
             if (!(newChild instanceof DateLiteral)) {
-                return null;
-            }
-        }
-
-        if ((left instanceof Add || left instanceof Subtract) && leftExpr.getDataType() instanceof DecimalV3Type) {
-            // A nonfoldable or out-of-range inverse can turn a false comparison into a runtime overflow.
-            Expression folded = FoldConstantRuleOnFE.evaluate(newChild, context);
-            if (!(folded instanceof DecimalV3Literal)) {
-                return null;
-            }
-            DecimalV3Type type = (DecimalV3Type) leftExpr.getDataType();
-            try {
-                BigDecimal value = ((DecimalV3Literal) folded).getValue()
-                        .setScale(type.getScale(), RoundingMode.UNNECESSARY);
-                if (value.precision() > type.getPrecision()) {
-                    return null;
-                }
-                newChild = new DecimalV3Literal(type, value);
-            } catch (RuntimeException e) {
                 return null;
             }
         }

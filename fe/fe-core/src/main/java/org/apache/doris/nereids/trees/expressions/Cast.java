@@ -20,8 +20,6 @@ package org.apache.doris.nereids.trees.expressions;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.functions.Monotonic;
 import org.apache.doris.nereids.trees.expressions.functions.MonotonicityUtils;
-import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -42,12 +40,8 @@ import org.apache.doris.nereids.util.TemporalConversionProperties;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
-import java.math.BigDecimal;
-import java.math.BigInteger;
-import java.math.RoundingMode;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * cast function.
@@ -60,10 +54,6 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     // Some system-inserted casts are part of correctness-sensitive normalization and must fail
     // instead of producing NULL, independently of the session's enable_strict_cast setting.
     protected final boolean isStrict;
-    // Comparison-inserted casts retain the source range when folding an out-of-domain literal.
-    protected final boolean isComparisonCoercion;
-    // An unresolved bound needs the source range after folding; its cast stays distinct from an explicit cast.
-    protected final boolean deferredComparisonRange;
 
     protected final DataType targetType;
 
@@ -76,7 +66,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     public Cast(Expression child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(ImmutableList.of(child), targetType, isExplicitType, isStrict, false, false);
+        this(ImmutableList.of(child), targetType, isExplicitType, isStrict);
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType) {
@@ -84,17 +74,10 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(child, targetType, isExplicitType, isStrict, false, false);
-    }
-
-    protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict,
-            boolean isComparisonCoercion, boolean deferredComparisonRange) {
         super(child);
         this.targetType = Objects.requireNonNull(targetType, "targetType can not be null");
         this.isExplicitType = isExplicitType;
         this.isStrict = isStrict;
-        this.isComparisonCoercion = isComparisonCoercion;
-        this.deferredComparisonRange = deferredComparisonRange;
     }
 
     @Override
@@ -134,117 +117,6 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
         return sourceType.isTimeType() && targetType.isDateLikeType();
     }
 
-    public boolean requiresBeDecimalCast() {
-        return containsBeDecimalCast(child().getDataType(), targetType);
-    }
-
-    /** Whether FE folding this decimal literal to FLOAT or DOUBLE produces the BE cast's exact bits. */
-    public boolean hasSameFeAndBeFloatingValue(DecimalV3Literal literal) {
-        Optional<Double> beValue = getBeFloatingValue(literal);
-        if (!beValue.isPresent()) {
-            return false;
-        }
-        if (targetType.isFloatType()) {
-            return Float.floatToRawIntBits(beValue.get().floatValue())
-                    == Float.floatToRawIntBits(literal.getBigDecimalValue().floatValue());
-        }
-        return Double.doubleToRawLongBits(beValue.get())
-                == Double.doubleToRawLongBits(literal.getBigDecimalValue().doubleValue());
-    }
-
-    /** Compute the BE floating value when the decimal storage conversion is known exactly. */
-    public Optional<Double> getBeFloatingValue(DecimalV3Literal literal) {
-        if (!(child().getDataType() instanceof DecimalV3Type) || !targetType.isFloatLikeType()) {
-            return Optional.empty();
-        }
-        DecimalV3Type sourceType = (DecimalV3Type) child().getDataType();
-        if (sourceType.getPrecision() <= 0 || sourceType.getScale() < 0) {
-            return Optional.empty();
-        }
-        BigDecimal value = literal.getBigDecimalValue();
-        if (value.stripTrailingZeros().scale() > sourceType.getScale()) {
-            return Optional.empty();
-        }
-        BigInteger unscaled = value.setScale(sourceType.getScale(), RoundingMode.UNNECESSARY).unscaledValue();
-        BigInteger scaleMultiplier = BigInteger.TEN.pow(sourceType.getScale());
-        if (unscaled.abs().compareTo(BigInteger.TEN.pow(sourceType.getPrecision())) >= 0) {
-            return Optional.empty();
-        }
-        if (sourceType.getPrecision() > 38) {
-            // Wide integers pass through long double in BE; only stable final double bits prove this division.
-            boolean stableOperands = hasStableWideToDouble(unscaled)
-                    && hasStableWideToDouble(scaleMultiplier);
-            if (!stableOperands && unscaled.signum() != 0 && !unscaled.abs().equals(scaleMultiplier)) {
-                return Optional.empty();
-            }
-        }
-        double beValue = unscaled.doubleValue() / scaleMultiplier.doubleValue();
-        if (targetType.isFloatType()) {
-            float floatValue = (float) beValue;
-            return Float.isFinite(floatValue) ? Optional.of((double) floatValue) : Optional.empty();
-        }
-        return Double.isFinite(beValue) ? Optional.of(beValue) : Optional.empty();
-    }
-
-    private static boolean isExactSingleLimbDouble(BigInteger value) {
-        BigInteger magnitude = value.abs();
-        return magnitude.signum() == 0 || (magnitude.bitLength() <= 64
-                && magnitude.bitLength() - magnitude.getLowestSetBit() <= 53);
-    }
-
-    private static boolean hasStableWideToDouble(BigInteger value) {
-        BigInteger magnitude = value.abs();
-        if (isExactSingleLimbDouble(magnitude)) {
-            return true;
-        }
-        BigDecimal exact = new BigDecimal(magnitude);
-        // Four limbs use at most twelve rounded operations; at precision >= 64 their relative error is < 2^-59.
-        BigDecimal error = exact.divide(new BigDecimal(BigInteger.ONE.shiftLeft(59)));
-        long roundedBits = Double.doubleToRawLongBits(magnitude.doubleValue());
-        if (Double.doubleToRawLongBits(exact.subtract(error).doubleValue()) != roundedBits
-                || Double.doubleToRawLongBits(exact.add(error).doubleValue()) != roundedBits) {
-            return false;
-        }
-        // When long double has only binary64 precision, reproduce BE's limb recurrence directly.
-        BigInteger limbMask = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
-        double base = limbMask.doubleValue();
-        double lowPrecision = 0;
-        for (int i = 3; i >= 0; i--) {
-            double previous = lowPrecision;
-            lowPrecision *= base;
-            lowPrecision += previous;
-            lowPrecision += magnitude.shiftRight(64 * i).and(limbMask).doubleValue();
-        }
-        return Double.doubleToRawLongBits(lowPrecision) == roundedBits;
-    }
-
-    private static boolean containsBeDecimalCast(DataType source, DataType target) {
-        if (source.isDecimalV3Type()) {
-            // FE and BE may round DecimalV3 to floating point differently; BE also owns V2 cast errors.
-            return target.isFloatLikeType() || target.isDecimalV2Type();
-        }
-        if (source instanceof ArrayType && target instanceof ArrayType) {
-            return containsBeDecimalCast(((ArrayType) source).getItemType(), ((ArrayType) target).getItemType());
-        }
-        if (source instanceof MapType && target instanceof MapType) {
-            return containsBeDecimalCast(((MapType) source).getKeyType(), ((MapType) target).getKeyType())
-                    || containsBeDecimalCast(((MapType) source).getValueType(), ((MapType) target).getValueType());
-        }
-        if (source instanceof StructType && target instanceof StructType) {
-            List<StructField> sourceFields = ((StructType) source).getFields();
-            List<StructField> targetFields = ((StructType) target).getFields();
-            if (sourceFields.size() != targetFields.size()) {
-                return true;
-            }
-            for (int i = 0; i < sourceFields.size(); i++) {
-                if (containsBeDecimalCast(sourceFields.get(i).getDataType(), targetFields.get(i).getDataType())) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     @Override
     public boolean foldable() {
         return isDeterministic();
@@ -256,22 +128,6 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     public boolean isStrict() {
         return isStrict;
-    }
-
-    public boolean isComparisonCoercion() {
-        return isComparisonCoercion;
-    }
-
-    public Cast asComparisonCoercion() {
-        return new Cast(children, targetType, isExplicitType, isStrict, true, false);
-    }
-
-    public Cast asDeferredComparisonRange() {
-        return new Cast(children, targetType, isExplicitType, isStrict, false, true);
-    }
-
-    public boolean preservesComparisonRange() {
-        return isComparisonCoercion || deferredComparisonRange;
     }
 
     @Override
@@ -286,15 +142,6 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     @Override
     public boolean nullable() {
-        if (isComparisonCoercion && child() instanceof IntegerLikeLiteral && targetType instanceof DecimalV3Type) {
-            IntegerLikeLiteral literal = (IntegerLikeLiteral) child();
-            int integerDigits = literal.getBigDecimalValue().precision();
-            if (literal.getBigDecimalValue().signum() == 0
-                    || integerDigits <= ((DecimalV3Type) targetType).getRange()) {
-                // A representable comparison constant cannot become NULL just because its source type is wide.
-                return false;
-            }
-        }
         return castNullable(child().nullable(), child().getDataType(), targetType);
     }
 
@@ -508,15 +355,13 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     @Override
     public Cast withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
-        return new Cast(children, targetType, isExplicitType, isStrict,
-                isComparisonCoercion, deferredComparisonRange);
+        return new Cast(children, targetType, isExplicitType, isStrict);
     }
 
     /** Return this cast with a different immutable target type. */
     public Cast withTargetType(DataType targetType) {
         return this.targetType.equals(targetType)
-                ? this : new Cast(children, targetType, isExplicitType, isStrict,
-                        isComparisonCoercion, deferredComparisonRange);
+                ? this : new Cast(children, targetType, isExplicitType, isStrict);
     }
 
     @Override
@@ -551,15 +396,12 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
             return false;
         }
         Cast cast = (Cast) o;
-        return isStrict == cast.isStrict && isComparisonCoercion == cast.isComparisonCoercion
-                && deferredComparisonRange == cast.deferredComparisonRange
-                && Objects.equals(targetType, cast.targetType);
+        return isStrict == cast.isStrict && Objects.equals(targetType, cast.targetType);
     }
 
     @Override
     public int computeHashCode() {
-        return Objects.hash(super.computeHashCode(), targetType, isStrict,
-                isComparisonCoercion, deferredComparisonRange);
+        return Objects.hash(super.computeHashCode(), targetType, isStrict);
     }
 
     @Override
@@ -574,7 +416,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     @Override
     public Expression withConstantArgs(Expression literal) {
-        return withChildren(ImmutableList.of(literal));
+        return new Cast(literal, targetType, isExplicitType, isStrict);
     }
 
     @Override

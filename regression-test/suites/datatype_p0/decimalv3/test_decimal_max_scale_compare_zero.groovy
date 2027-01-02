@@ -35,7 +35,10 @@ suite("test_decimal_max_scale_compare_zero", "p0") {
         order_qt_zero_eq "SELECT id FROM decimal_max_scale_zero WHERE 0 = v ORDER BY id"
         order_qt_all_signs """SELECT id, CAST(v < 0 AS INT), CAST(v = 0 AS INT)
                               FROM decimal_max_scale_zero ORDER BY id"""
-        // A derived decimal slot may hide division; coercion must not expose an unsafe inverse rewrite.
+        order_qt_folded_zero """
+            SELECT v < 0, v = 0, v < CAST(0 AS DECIMAL(38,38)), v = CAST(0 AS DECIMAL(38,38))
+            FROM (SELECT CAST('-0.00000000000000000000000000000000000001' AS DECIMAL(38,38)) AS v) t
+        """
         order_qt_divide_by_zero """SELECT id FROM
                                     (SELECT id, v / 0 AS q FROM decimal_max_scale_zero) t
                                   WHERE q = 0 ORDER BY id"""

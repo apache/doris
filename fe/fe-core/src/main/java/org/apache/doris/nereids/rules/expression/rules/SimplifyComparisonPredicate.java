@@ -561,11 +561,6 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
         if (left instanceof Cast) {
             Cast cast = (Cast) left;
             left = cast.child();
-            if (!cast.preservesComparisonRange() && left.getDataType().isDecimalV3Type()
-                    && (cast.getDataType().isFloatLikeType() || cast.getDataType().isDecimalV2Type())) {
-                // An explicit cast can round or fail, so the source decimal bounds do not describe its result.
-                return cp;
-            }
             if (!Cast.castNullable(false, left.getDataType(), cast.getDataType())) {
                 nullabilityExpression = left;
             }
@@ -573,22 +568,11 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
                 Optional<Pair<BigDecimal, BigDecimal>> minMaxOpt =
                         TypeCoercionUtils.getDataTypeMinMaxValue(left.getDataType());
                 if (minMaxOpt.isPresent()) {
-                    BigDecimal childMin = minMaxOpt.get().first;
-                    BigDecimal childMax = minMaxOpt.get().second;
-                    if (!cast.preservesComparisonRange() && left.getDataType().isDecimalV3Type()
-                            && cast.getDataType().isDecimalV3Type()
-                            && ((DecimalV3Type) cast.getDataType()).getScale()
-                                    < ((DecimalV3Type) left.getDataType()).getScale()) {
-                        // Compare against rounded child bounds: a cast can carry its maximum past the raw bound.
-                        int scale = ((DecimalV3Type) cast.getDataType()).getScale();
-                        childMin = childMin.setScale(scale, RoundingMode.HALF_UP);
-                        childMax = childMax.setScale(scale, RoundingMode.HALF_UP);
+                    if (typeMinValue == null || typeMinValue.compareTo(minMaxOpt.get().first) < 0) {
+                        typeMinValue = minMaxOpt.get().first;
                     }
-                    if (typeMinValue == null || typeMinValue.compareTo(childMin) < 0) {
-                        typeMinValue = childMin;
-                    }
-                    if (typeMaxValue == null || typeMaxValue.compareTo(childMax) > 0) {
-                        typeMaxValue = childMax;
+                    if (typeMaxValue == null || typeMaxValue.compareTo(minMaxOpt.get().second) > 0) {
+                        typeMaxValue = minMaxOpt.get().second;
                     }
                 }
             }
@@ -644,15 +628,6 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
             }
         }
         return cp;
-    }
-
-    /** Simplify a range-preserving implicit comparison using an exact known decimal bound. */
-    public static Optional<Expression> simplifyKnownDecimalRange(ComparisonPredicate cp, DecimalV3Literal bound) {
-        if (!(cp.left() instanceof Cast) || !((Cast) cp.left()).preservesComparisonRange()) {
-            return Optional.empty();
-        }
-        Expression result = processTypeRangeLimitComparison(cp, cp.left(), bound);
-        return result instanceof ComparisonPredicate ? Optional.empty() : Optional.of(result);
     }
 
     private static Optional<Expression> convertDecimalToSmallerDecimalV3Type(ComparisonPredicate comparisonPredicate,

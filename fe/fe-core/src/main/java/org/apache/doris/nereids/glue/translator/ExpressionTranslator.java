@@ -114,13 +114,10 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdtf;
 import org.apache.doris.nereids.trees.expressions.functions.window.Ntile;
 import org.apache.doris.nereids.trees.expressions.functions.window.WindowFunction;
-import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.thrift.TDictFunction;
 
 import com.google.common.collect.ImmutableList;
@@ -466,12 +463,6 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
 
     @Override
     public Expr visitCast(Cast cast, PlanTranslatorContext context) {
-        if (cast.isComparisonCoercion() && cast.child() instanceof IntegerLikeLiteral
-                && cast.getDataType() instanceof DecimalV3Type && !cast.nullable()) {
-            // BE may wrap an integer cast in a nullable column by source width even when this literal fits.
-            return new DecimalV3Literal((DecimalV3Type) cast.getDataType(),
-                    ((IntegerLikeLiteral) cast.child()).getBigDecimalValue()).toLegacyLiteral();
-        }
         // left child of cast is expression, right child of cast is target type
         CastExpr castExpr = new CastExpr(cast.getDataType().toCatalogDataType(),
                 cast.child().accept(this, context), cast.nullable());
