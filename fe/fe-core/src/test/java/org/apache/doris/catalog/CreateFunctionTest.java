@@ -23,6 +23,7 @@ import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.URI;
 import org.apache.doris.journal.JournalEntity;
@@ -67,6 +68,7 @@ import java.io.DataOutputStream;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -459,6 +461,103 @@ public class CreateFunctionTest extends TestWithFeService {
         } finally {
             Env.getCurrentEnv().setEditLog(editLog);
         }
+    }
+
+    @Test
+    public void testGlobalFunctionIgnoreDbNameWhenDrop() throws Exception {
+        GlobalFunctionMgr mgr = Env.getCurrentEnv().getGlobalFunctionMgr();
+        // created with a db name, dropped with another db name
+        Function created = createJavaUdf("testA", "global_ignore_db_fn1", Type.STRING);
+        mgr.addFunction(created, false);
+        Assertions.assertNull(created.getFunctionName().getDb());
+        Function dropDesc = createJavaUdf("testB", "global_ignore_db_fn1", Type.STRING);
+        Assertions.assertEquals(ImmutableList.of(created.getId()), mgr.dropFunction(searchDesc(dropDesc), false));
+        Assertions.assertTrue(mgr.getFunctions().stream()
+                .noneMatch(f -> f.getFunctionName().getFunction().equals("global_ignore_db_fn1")));
+
+        // created without db name, dropped with a db name
+        Function created2 = createJavaUdf(null, "global_ignore_db_fn1", Type.STRING);
+        mgr.addFunction(created2, false);
+        Assertions.assertEquals(ImmutableList.of(created2.getId()), mgr.dropFunction(searchDesc(dropDesc), false));
+
+        // look up with any db name
+        Function created3 = createJavaUdf("testA", "global_ignore_db_fn1", Type.STRING);
+        mgr.addFunction(created3, false);
+        Assertions.assertSame(created3, mgr.getFunction(searchDesc(dropDesc)));
+        mgr.dropFunction(searchDesc(created3), false);
+    }
+
+    @Test
+    public void testGlobalFunctionWithAndWithoutDbNameAreDuplicated() throws Exception {
+        GlobalFunctionMgr mgr = Env.getCurrentEnv().getGlobalFunctionMgr();
+        Function withDb = createJavaUdf("testA", "global_dup_db_fn", Type.STRING);
+        mgr.addFunction(withDb, false);
+        try {
+            Function withoutDb = createJavaUdf(null, "global_dup_db_fn", Type.STRING);
+            UserException e = Assertions.assertThrows(UserException.class, () -> mgr.addFunction(withoutDb, false));
+            Assertions.assertTrue(e.getMessage().contains("already exists"));
+            // IF NOT EXISTS silently skips the duplicated function
+            mgr.addFunction(withoutDb, true);
+            Assertions.assertEquals(1, mgr.getFunctions().stream()
+                    .filter(f -> f.getFunctionName().getFunction().equals("global_dup_db_fn")).count());
+        } finally {
+            mgr.dropFunction(searchDesc(withDb), true);
+        }
+    }
+
+    @Test
+    public void testLoadImageKeepsNewestFunctionForSameSignature() throws Exception {
+        GlobalFunctionMgr mgr = new GlobalFunctionMgr();
+        // the legacy state found online: an old entry with a db name and a newer one without db name
+        Function oldWithDb = createJavaUdf("testA", "global_image_dup_fn", Type.STRING);
+        oldWithDb.setId(100L);
+        Function newWithoutDb = createJavaUdf(null, "global_image_dup_fn", Type.STRING);
+        newWithoutDb.setId(200L);
+        Function other = createJavaUdf("testA", "global_image_other_fn", Type.STRING);
+        other.setId(300L);
+        ConcurrentMap<String, ImmutableList<Function>> name2Function = Deencapsulation.getField(mgr, "name2Function");
+        name2Function.put("global_image_dup_fn", ImmutableList.of(oldWithDb, newWithoutDb));
+        name2Function.put("global_image_other_fn", ImmutableList.of(other));
+
+        mgr.gsonPostProcess();
+
+        List<Function> functions = mgr.getFunctions();
+        Assertions.assertEquals(2, functions.size());
+        Function kept = mgr.getFunction(searchDesc("anydb", "global_image_dup_fn", Type.STRING));
+        Assertions.assertEquals(200L, kept.getId());
+        Assertions.assertNull(kept.getFunctionName().getDb());
+        // all functions have no db name after loading
+        Assertions.assertTrue(functions.stream().allMatch(f -> f.getFunctionName().getDb() == null));
+        // the registry only has one builder for the signature, and it is the newest one
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        List<?> builders = registry.getName2UdfBuilders().get(registry.getGlobalFunctionDbName())
+                .get("global_image_dup_fn");
+        Assertions.assertEquals(1, builders.size());
+        FunctionUtil.dropFromNereids(null, searchDesc(kept));
+        FunctionUtil.dropFromNereids(null, searchDesc(other));
+    }
+
+    @Test
+    public void testReplayAddSameSignatureReplacesOldFunction() throws Exception {
+        GlobalFunctionMgr mgr = Env.getCurrentEnv().getGlobalFunctionMgr();
+        // legacy edit logs: create with db name, then create the same signature without db name
+        Function oldWithDb = createJavaUdf("testA", "global_replay_dup_fn", Type.STRING);
+        oldWithDb.setId(100L);
+        Function newWithoutDb = createJavaUdf(null, "global_replay_dup_fn", Type.STRING);
+        newWithoutDb.setId(200L);
+        mgr.replayAddFunction(oldWithDb);
+        mgr.replayAddFunction(newWithoutDb);
+
+        Assertions.assertEquals(1, mgr.getFunctions().stream()
+                .filter(f -> f.getFunctionName().getFunction().equals("global_replay_dup_fn")).count());
+        Assertions.assertEquals(200L, mgr.getFunction(searchDesc(oldWithDb)).getId());
+        // a replayed drop without db name removes it completely
+        mgr.replayDropFunction(searchDesc(newWithoutDb));
+        Assertions.assertTrue(mgr.getFunctions().stream()
+                .noneMatch(f -> f.getFunctionName().getFunction().equals("global_replay_dup_fn")));
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        Assertions.assertNull(registry.getName2UdfBuilders().get(registry.getGlobalFunctionDbName())
+                .get("global_replay_dup_fn"));
     }
 
     @Test

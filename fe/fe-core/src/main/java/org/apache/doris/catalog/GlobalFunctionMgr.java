@@ -24,6 +24,7 @@ import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
@@ -33,6 +34,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
 
 /**
@@ -58,6 +60,15 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
     }
 
     public void gsonPostProcess() throws IOException {
+        // A global function has no database, the db name carried by some legacy entries must not be part of its
+        // identity. Normalize it and keep only one entry (the newest one) for each signature, then rebuild the
+        // nereids registry from the cleaned list so that every FE ends up with the same function.
+        for (Map.Entry<String, ImmutableList<Function>> entry : name2Function.entrySet()) {
+            ImmutableList<Function> cleaned = dedupBySignature(entry.getValue());
+            if (cleaned.size() != entry.getValue().size()) {
+                name2Function.put(entry.getKey(), cleaned);
+            }
+        }
         // translate function to nereids
         for (ImmutableList<Function> functions : name2Function.values()) {
             for (Function function : functions) {
@@ -70,7 +81,48 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
         }
     }
 
+    private static ImmutableList<Function> dedupBySignature(List<Function> functions) {
+        List<Function> result = Lists.newArrayList();
+        for (Function function : functions) {
+            normalize(function);
+            int idx = -1;
+            for (int i = 0; i < result.size(); i++) {
+                if (function.isIdentical(result.get(i))) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) {
+                result.add(function);
+            } else if (function.getId() >= result.get(idx).getId()) {
+                LOG.warn("found duplicated global function {}, drop the old one with id {} and keep id {}",
+                        function.signatureString(), result.get(idx).getId(), function.getId());
+                result.set(idx, function);
+            } else {
+                LOG.warn("found duplicated global function {}, drop the old one with id {} and keep id {}",
+                        function.signatureString(), function.getId(), result.get(idx).getId());
+            }
+        }
+        return ImmutableList.copyOf(result);
+    }
+
+    // Global functions do not belong to any database, so ignore the db name everywhere.
+    private static void normalize(Function function) {
+        if (function.getFunctionName().getDb() != null) {
+            function.setName(new FunctionName(null, function.getFunctionName().getFunction()));
+        }
+    }
+
+    private static FunctionSearchDesc normalize(FunctionSearchDesc desc) {
+        if (desc.getName().getDb() == null) {
+            return desc;
+        }
+        return new FunctionSearchDesc(new FunctionName(null, desc.getName().getFunction()),
+                desc.getArgTypes(), desc.isVariadic());
+    }
+
     public synchronized void addFunction(Function function, boolean ifNotExists) throws UserException {
+        normalize(function);
         function.setGlobal(true);
         function.checkWritable();
         if (FunctionUtil.addFunctionImpl(function, ifNotExists, false, name2Function)) {
@@ -88,7 +140,11 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
 
     public synchronized void replayAddFunction(Function function) {
         try {
+            normalize(function);
             function.setGlobal(true);
+            // Old edit logs may contain functions with the same signature but different db names, the newer one
+            // replaces the older one.
+            removeIdentical(function);
             FunctionUtil.addFunctionImpl(function, false, true, name2Function);
             FunctionUtil.translateToNereids(null, function);
         } catch (UserException e) {
@@ -96,7 +152,26 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
         }
     }
 
+    private void removeIdentical(Function function) throws UserException {
+        List<Function> existFuncs = name2Function.get(function.getFunctionName().getFunction());
+        if (existFuncs == null) {
+            return;
+        }
+        for (Function existFunc : existFuncs) {
+            if (function.isIdentical(existFunc)) {
+                LOG.warn("replace global function {}, old id {}, new id {}", function.signatureString(),
+                        existFunc.getId(), function.getId());
+                FunctionSearchDesc desc = new FunctionSearchDesc(existFunc.getFunctionName(), existFunc.getArgs(),
+                        existFunc.hasVarArgs());
+                FunctionUtil.dropFunctionImpl(desc, true, name2Function);
+                FunctionUtil.dropFromNereids(null, desc);
+                return;
+            }
+        }
+    }
+
     public synchronized List<Long> dropFunction(FunctionSearchDesc function, boolean ifExists) throws UserException {
+        function = normalize(function);
         Function droppedFunction = null;
         try {
             droppedFunction = FunctionUtil.getFunction(function, name2Function);
@@ -112,6 +187,7 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
     }
 
     public synchronized void replayDropFunction(FunctionSearchDesc functionSearchDesc) {
+        functionSearchDesc = normalize(functionSearchDesc);
         try {
             FunctionUtil.dropFunctionImpl(functionSearchDesc, true, name2Function);
             FunctionUtil.dropFromNereids(null, functionSearchDesc);
@@ -121,7 +197,7 @@ public class GlobalFunctionMgr extends MetaObject implements GsonPostProcessable
     }
 
     public synchronized Function getFunction(FunctionSearchDesc function) throws AnalysisException {
-        return FunctionUtil.getFunction(function, name2Function);
+        return FunctionUtil.getFunction(normalize(function), name2Function);
     }
 
     public synchronized List<Function> getFunctions() {
