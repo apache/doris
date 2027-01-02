@@ -135,29 +135,13 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     }
 
     // Check cluster id
-    if (_cluster_info->cluster_id == -1) {
-        LOG(INFO) << "get first heartbeat. update cluster id";
-        // write and update cluster id
-        RETURN_IF_ERROR(_engine.set_cluster_id(master_info.cluster_id));
-
-        _cluster_info->cluster_id = master_info.cluster_id;
-        LOG(INFO) << "record cluster id. host: " << master_info.network_address.hostname
-                  << ". port: " << master_info.network_address.port
-                  << ". cluster id: " << master_info.cluster_id
-                  << ". frontend_infos: " << PrintFrontendInfos(master_info.frontend_infos);
-    } else {
-        if (_cluster_info->cluster_id != master_info.cluster_id) {
-            return Status::InternalError(
-                    "invalid cluster id. ignore. Record cluster id ={}, record frontend info {}. "
-                    "Invalid cluster_id={}, invalid frontend info {}",
-                    _cluster_info->cluster_id,
-                    PrintFrontendInfos(ExecEnv::GetInstance()->get_frontends()),
-                    master_info.cluster_id, PrintFrontendInfos(master_info.frontend_infos));
-        }
-    }
-
-    if (master_info.__isset.token && _cluster_info->token.empty()) {
-        _cluster_info->token = master_info.token;
+    if (_cluster_info->cluster_id != -1 && _cluster_info->cluster_id != master_info.cluster_id) {
+        return Status::InternalError(
+                "invalid cluster id. ignore. Record cluster id ={}, record frontend info {}. "
+                "Invalid cluster_id={}, invalid frontend info {}",
+                _cluster_info->cluster_id,
+                PrintFrontendInfos(ExecEnv::GetInstance()->get_frontends()), master_info.cluster_id,
+                PrintFrontendInfos(master_info.frontend_infos));
     }
 
     if (master_info.__isset.backend_ip) {
@@ -212,6 +196,24 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
             LOG(WARNING) << "update localhost done, the new localhost is "
                          << BackendOptions::get_localhost();
         }
+    }
+
+    // Join the cluster only now that the heartbeat is known to be for this host. This address may
+    // have belonged to a BE of another cluster, whose FE still sends heartbeats to it.
+    if (_cluster_info->cluster_id == -1) {
+        LOG(INFO) << "get first heartbeat. update cluster id";
+        // write and update cluster id
+        RETURN_IF_ERROR(_engine.set_cluster_id(master_info.cluster_id));
+
+        _cluster_info->cluster_id = master_info.cluster_id;
+        LOG(INFO) << "record cluster id. host: " << master_info.network_address.hostname
+                  << ". port: " << master_info.network_address.port
+                  << ". cluster id: " << master_info.cluster_id
+                  << ". frontend_infos: " << PrintFrontendInfos(master_info.frontend_infos);
+    }
+
+    if (master_info.__isset.token && _cluster_info->token.empty()) {
+        _cluster_info->token = master_info.token;
     }
 
     bool need_report = false;
