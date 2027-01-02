@@ -786,6 +786,11 @@ public abstract class ScanNode extends PlanNode implements SplitGenerator {
         return selectedSplitNum;
     }
 
+    /** Estimated rows for SQL block rules, independent of post-filter output estimates. */
+    public long getEstimatedScanRows() {
+        return hasLimit() ? Math.min(getCardinality(), getLimit()) : getCardinality();
+    }
+
     public ScanContext getScanContext() {
         return scanContext;
     }

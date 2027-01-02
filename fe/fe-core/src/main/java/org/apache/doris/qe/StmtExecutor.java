@@ -958,15 +958,10 @@ public class StmtExecutor {
         List<ScanNode> scanNodeList = planner.getScanNodes();
         for (ScanNode scanNode : scanNodeList) {
             if (scanNode instanceof OlapScanNode || scanNode instanceof FileScanNode) {
-                long cardinality = scanNode.getCardinality();
-                if (scanNode instanceof FileScanNode && scanNode.hasLimit()) {
-                    // File scans keep their uncapped estimate, even when the scan itself enforces a limit.
-                    cardinality = Math.min(cardinality, scanNode.getLimit());
-                }
                 Env.getCurrentEnv().getSqlBlockRuleMgr().checkLimitations(
                         scanNode.getSelectedPartitionNum(),
                         scanNode.getSelectedSplitNum(),
-                        cardinality,
+                        scanNode::getEstimatedScanRows,
                         scanNode.isPartitionedTable(),
                         scanNode.hasPartitionPredicate(),
                         context.getQualifiedUser());
