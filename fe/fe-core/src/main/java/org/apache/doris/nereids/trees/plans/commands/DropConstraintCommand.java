@@ -25,6 +25,7 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.info.TableNameInfoUtils;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -95,10 +96,13 @@ public class DropConstraintCommand extends Command implements ForwardWithSync {
                 : Env.getCurrentEnv().getConstraintManager().getCascadeDropTables(constraint)) {
             checkAlterPriv(ctx, fkTableInfo);
         }
+        List<BaseTableInfo> affectedTables = MTMVUtil.getConstraintRelatedBaseTables(tableNameInfo, constraint);
         List<MTMV> dependentMtmvs = MTMVUtil.getDependentMtmvsByConstraint(tableNameInfo, constraint);
         Env.getCurrentEnv().getConstraintManager().dropConstraint(tableNameInfo, name, false);
         MTMVUtil.invalidateRewriteCachesBestEffort(dependentMtmvs,
                 String.format("after drop constraint %s on table %s", constraint.getName(), tableNameInfo));
+        affectedTables.forEach(table -> Env.getCurrentEnv().onTableChanged(
+                table.getCtlName(), table.getDbName(), table.getTableName(), Env.SQL_ONLY_CACHES));
     }
 
     private void checkAlterPriv(ConnectContext ctx, TableNameInfo tableNameInfo)

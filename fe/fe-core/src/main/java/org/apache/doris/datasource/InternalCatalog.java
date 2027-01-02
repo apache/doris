@@ -727,6 +727,8 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (shouldSweepSqlCache) {
             Env.getCurrentEnv().sweepSqlCacheAboutTable(recoveredTableId, recoveredFullName);
         }
+        Env.getCurrentEnv().invalidateMtmvRewriteCaches(
+                INTERNAL_CATALOG_NAME, recoveredFullName.db, recoveredFullName.table);
     }
 
     public void recoverPartition(String dbName, String tableName, String partitionName,
@@ -1602,6 +1604,17 @@ public class InternalCatalog implements CatalogIf<Database> {
                                              List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
                                              boolean enforceAutoPartitionLimit)
             throws DdlException {
+        addPartition(db, tableName, addPartitionOp, isCreateTable, generatedPartitionId,
+                writeEditLog, batchPartitions, enforceAutoPartitionLimit, true);
+    }
+
+    public boolean addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
+                                             boolean isCreateTable, long generatedPartitionId,
+                                             boolean writeEditLog,
+                                             List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
+                                             boolean enforceAutoPartitionLimit,
+                                             boolean notifyTableChanged)
+            throws DdlException {
         // in cloud mode, isCreateTable == true, create dynamic partition use, so partitionId must have been generated.
         // isCreateTable == false, other case, partitionId generate in below, must be set 0
         if (!FeConstants.runningUnitTest && Config.isCloudMode()
@@ -1631,7 +1644,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 if (singlePartitionDesc.isSetIfNotExists()) {
                     LOG.info("table[{}] add partition[{}] which already exists", olapTable.getName(), partitionName);
                     if (!DebugPointUtil.isEnable("InternalCatalog.addPartition.noCheckExists")) {
-                        return;
+                        return false;
                     }
                 } else {
                     ErrorReport.reportDdlException(ErrorCode.ERR_SAME_NAME_PARTITION, partitionName);
@@ -1818,7 +1831,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 db, tableName, olapTable, partitionName, singlePartitionDesc);
         if (ownerFutureOr.isErr()) {
             if (ownerFutureOr.unwrapErr() == null) {
-                return;
+                return false;
             } else {
                 throw ownerFutureOr.unwrapErr();
             }
@@ -1850,6 +1863,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         boolean partitionInfoUpdated = false;
         boolean editLogWritten = false;
         boolean partitionPublished = false;
+        boolean formalPartitionAdded = false;
         long partitionId = -1L;
         try {
             partitionId = Config.isCloudMode() && !FeConstants.runningUnitTest && isCreateTable
@@ -1878,7 +1892,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                     LOG.info("table[{}] add partition[{}] which already exists", olapTable.getName(), partitionName);
                     if (singlePartitionDesc.isSetIfNotExists()) {
                         failedCleanCallback.run();
-                        return;
+                        return false;
                     } else {
                         ErrorReport.reportDdlException(ErrorCode.ERR_SAME_NAME_PARTITION, partitionName);
                     }
@@ -1997,8 +2011,16 @@ public class InternalCatalog implements CatalogIf<Database> {
                     editLogWritten = true;
                     if (isTempPartition) {
                         olapTable.addTempPartition(partition);
-                    } else {
+                    } else if (Config.isCloudMode()) {
+                        // Cloud partition commit retries can succeed without returning table_version, and a
+                        // BE-direct Stream Load can commit into the new partition before its async version
+                        // report reaches the leader. Bump sqlCacheTopologyVersion under the lock so concurrent
+                        // lookups fence immediately, then evict derived caches after releasing the write lock.
                         olapTable.addPartition(partition);
+                        formalPartitionAdded = true;
+                    } else {
+                        olapTable.addEmptyPartition(partition);
+                        formalPartitionAdded = true;
                     }
                     partitionPublished = true;
                     LOG.info("succeed in creating partition[{}], temp: {}", partitionId, isTempPartition);
@@ -2009,6 +2031,10 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             } finally {
                 olapTable.writeUnlock();
+            }
+            if (formalPartitionAdded && notifyTableChanged) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
             }
         } catch (DdlException e) {
             rollbackPartitionInfoOnCreatePartitionFailure(db, tableName, partitionId, partitionInfoUpdated,
@@ -2040,6 +2066,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.completePartitionCreationFuture(partitionName, ownerFuture, creationThrowable);
             }
         }
+        return formalPartitionAdded;
     }
 
     private void rollbackPartitionInfoOnCreatePartitionFailure(Database db, String tableName, long partitionId,
@@ -2113,8 +2140,12 @@ public class InternalCatalog implements CatalogIf<Database> {
             PartitionInfo partitionInfo = olapTable.getPartitionInfo();
             if (info.isTempPartition()) {
                 olapTable.addTempPartition(partition);
-            } else {
+            } else if (Config.isCloudMode()) {
+                // Cloud version sync can install a newer table version before OP_ADD_PARTITION replays,
+                // so cloud replay must bump sqlCacheTopologyVersion to reject stale SQL cache entries.
                 olapTable.addPartition(partition);
+            } else {
+                olapTable.addEmptyPartition(partition);
             }
 
             PartitionItem partitionItem = null;
@@ -2223,8 +2254,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.updateVisibleVersionAndTime(version, versionTime);
             }
         }
-        if (partition != null && !isTempPartition) {
-            Env.getCurrentEnv().onTableChanged(olapTable);
+        if (partition != null) {
+            Env.getCurrentEnv().onTableChanged(olapTable,
+                    isTempPartition ? Env.SQL_ONLY_CACHES : Env.ALL_DERIVED_CACHES);
         }
 
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -2259,15 +2291,16 @@ public class InternalCatalog implements CatalogIf<Database> {
         try {
             Partition partition = null;
             if (info.isTempPartition()) {
-                olapTable.dropTempPartition(info.getPartitionName(), true);
+                partition = olapTable.dropTempPartition(info.getPartitionName(), true);
             } else {
                 partition = olapTable.dropPartition(info.getDbId(), info.getPartitionName(), info.isForceDrop());
                 if (!info.isForceDrop() && partition != null && info.getRecycleTime() != 0) {
                     Env.getCurrentRecycleBin().setRecycleTimeByIdForReplay(partition.getId(), info.getRecycleTime());
                 }
             }
-            if (partition != null && !info.isTempPartition()) {
-                Env.getCurrentEnv().onTableChanged(olapTable);
+            if (partition != null) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        info.isTempPartition() ? Env.SQL_ONLY_CACHES : Env.ALL_DERIVED_CACHES);
             }
             olapTable.updateVisibleVersionAndTime(info.getVersion(), info.getVersionTime());
             // Replay set new partition loaded flag to true for auto analyze.

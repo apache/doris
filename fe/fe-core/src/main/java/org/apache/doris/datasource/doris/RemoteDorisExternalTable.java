@@ -20,6 +20,7 @@ package org.apache.doris.datasource.doris;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
@@ -36,8 +37,11 @@ import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 
@@ -46,6 +50,8 @@ public class RemoteDorisExternalTable extends ExternalTable {
     private volatile List<Partition> partitions = Lists.newArrayList();
     private volatile List<Partition> tempPartitions = Lists.newArrayList();
     private volatile long tableId = -1;
+    private volatile Set<Long> formalPartitionIds = Collections.emptySet();
+    private volatile long partitionTopologyVersion = -1L;
     private transient RefreshTask latestRefreshTask;
 
     public RemoteDorisExternalTable(long id, String name, String remoteName,
@@ -110,11 +116,22 @@ public class RemoteDorisExternalTable extends ExternalTable {
             olapTable.setCatalog((RemoteDorisExternalCatalog) catalog);
             olapTable.setDatabase((RemoteDorisExternalDatabase) db);
 
-            tableId = olapTable.getId();
+            long remoteTableId = olapTable.getId();
+            PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+            Set<Long> newFormalPartitionIds = partitionInfo == null
+                    ? Collections.emptySet()
+                    : new HashSet<>(partitionInfo.getIdToItem(false).keySet());
+            if (partitionTopologyVersion < 0L || remoteTableId != tableId
+                    || !formalPartitionIds.equals(newFormalPartitionIds)) {
+                partitionTopologyVersion = RemoteOlapTable.nextPartitionTopologyVersion();
+                formalPartitionIds = newFormalPartitionIds;
+            }
+            tableId = remoteTableId;
             partitions = Lists.newArrayList(olapTable.getPartitions());
             tempPartitions = Lists.newArrayList(olapTable.getTempPartitions().getPartitions());
 
             olapTable.setId(id); // change id in case of possible conflicts
+            olapTable.setRemoteTopologyVersion(partitionTopologyVersion);
             olapTable.invalidateBackendsIfNeed();
             return olapTable;
         } catch (RuntimeException e) {

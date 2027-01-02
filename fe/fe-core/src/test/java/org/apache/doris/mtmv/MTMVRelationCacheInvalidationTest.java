@@ -58,6 +58,30 @@ class MTMVRelationCacheInvalidationTest {
     }
 
     @Test
+    void excludeSelfPreservesRefreshedMtmvWhileInvalidatingDependents() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        BaseTableInfo refreshedInfo = name("internal", "views", "refreshed");
+        addDependency(manager, refreshedInfo, "dependent");
+        MTMV refreshed = Mockito.mock(MTMV.class);
+        MTMV dependent = Mockito.mock(MTMV.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        Mockito.when(catalog.getDbNullable("views")).thenReturn(database);
+        Mockito.when(database.getTableNullable("refreshed")).thenReturn(refreshed);
+        Mockito.when(database.getTableNullable("dependent")).thenReturn(dependent);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            manager.invalidateRewriteCaches("internal", "views", "refreshed", false);
+            Mockito.verify(dependent).invalidateRewriteCache();
+            Mockito.verify(refreshed, Mockito.never()).invalidateRewriteCache();
+
+            manager.invalidateRewriteCaches("internal", "views", "refreshed", true);
+            Mockito.verify(dependent, Mockito.times(2)).invalidateRewriteCache();
+            Mockito.verify(refreshed).invalidateRewriteCache();
+        }
+    }
+
+    @Test
     void namespaceInvalidationDoesNotRequireWarmBaseObjects() {
         MTMVRelationManager manager = new MTMVRelationManager();
         addDependency(manager, name("lake", "first", "t"), "dependent");

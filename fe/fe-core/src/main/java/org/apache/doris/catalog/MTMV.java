@@ -503,7 +503,15 @@ public class MTMV extends OlapTable {
             if (!isReplay && ivmInfo.isEnableIvm()) {
                 snapshotsToWrite = snapshotsOfCleanPartitions(partitionSnapshots);
             }
-            this.refreshSnapshot.updateSnapshots(snapshotsToWrite, getPartitionNames());
+            Set<String> partitionNames = getPartitionNames();
+            boolean checkCoverageChange = task.getStatus() != TaskStatus.SUCCESS;
+            boolean hadFullSnapshotCoverage = checkCoverageChange && hasFullSnapshotCoverage(partitionNames);
+            this.refreshSnapshot.updateSnapshots(snapshotsToWrite, partitionNames);
+            if (checkCoverageChange && hadFullSnapshotCoverage != hasFullSnapshotCoverage(partitionNames)) {
+                // A failed task can still merge snapshots for committed partition rebuilds and change
+                // full snapshot coverage, which gates output predicates on cached rewrite plans.
+                invalidateRewriteCache();
+            }
             if (publishCache) {
                 // Publish only after the refreshed partitions have been recorded. A partial
                 // refresh may restore NORMAL while other partitions still use the old definition.
@@ -1918,11 +1926,18 @@ public class MTMV extends OlapTable {
         this.mvRwLock.writeLock().unlock();
     }
 
+    private boolean hasFullSnapshotCoverage() {
+        return hasFullSnapshotCoverage(getPartitionNames());
+    }
+
+    private boolean hasFullSnapshotCoverage(Set<String> partitionNames) {
+        return refreshSnapshot.getPartitionSnapshots().keySet().containsAll(partitionNames);
+    }
+
     private MTMVCache cacheWithValidOutputPredicates(MTMVCache cache) {
         // A cache built from the current definition can prove facts about stored rows only after
         // every partition has been refreshed. Callers hold the MV lock while publishing it.
-        if (status.getState() == MTMVState.SCHEMA_CHANGE
-                || !refreshSnapshot.getPartitionSnapshots().keySet().containsAll(getPartitionNames())) {
+        if (status.getState() == MTMVState.SCHEMA_CHANGE || !hasFullSnapshotCoverage()) {
             return cache.withoutOutputPredicates();
         }
         return cache;

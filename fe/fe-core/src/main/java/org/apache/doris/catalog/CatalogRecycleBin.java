@@ -1004,6 +1004,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             Env.getCurrentEnv().invalidateSqlMetadataVersionsAboutTable(table.getId(), recoveredFullName);
             if (table.getType() == TableType.OLAP) {
                 Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutTable(table.getId(), recoveredFullName);
+                Env.getCurrentEnv().invalidateSimpleAggCache(table.getId());
             }
             db.registerTable(table);
             if (isReplay) {
