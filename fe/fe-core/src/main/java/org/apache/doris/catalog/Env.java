@@ -4258,8 +4258,8 @@ public class Env {
             }
         }
 
-        // sequence type
-        if (olapTable.hasSequenceCol()) {
+        // sequence type (hide internal IVM sequence column on IVM materialized views)
+        if (olapTable.hasSequenceCol() && !isIvmMtmv) {
             if (olapTable.getSequenceMapCol() != null) {
                 sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_FUNCTION_COLUMN + "."
                         + PropertyAnalyzer.PROPERTIES_SEQUENCE_COL).append("\" = \"");
@@ -4422,8 +4422,9 @@ public class Env {
             sb.append(olapTable.getGroupCommitMode()).append("\"");
         }
 
-        // enable delete on delete predicate
-        if (olapTable.getKeysType() == KeysType.UNIQUE_KEYS && olapTable.getEnableUniqueKeyMergeOnWrite()) {
+        // enable delete on delete predicate (hide internal MOW property on IVM materialized views)
+        if (olapTable.getKeysType() == KeysType.UNIQUE_KEYS
+                && olapTable.getEnableUniqueKeyMergeOnWrite() && !isIvmMtmv) {
             sb.append(",\n\"").append(PropertyAnalyzer.PROPERTIES_ENABLE_MOW_LIGHT_DELETE)
                     .append("\" = \"");
             sb.append(olapTable.getEnableMowLightDelete()).append("\"");
