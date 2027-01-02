@@ -2135,6 +2135,28 @@ Status BaseTablet::check_rowid_conversion(
 Status BaseTablet::update_delete_bitmap_without_lock(
         const BaseTabletSPtr& self, const RowsetSharedPtr& rowset,
         const std::vector<RowsetSharedPtr>* specified_base_rowsets) {
+    RowsetIdUnorderedSet base_ids;
+    std::vector<RowsetSharedPtr> base_rowsets;
+    if (rowset->num_segments() > 0) {
+        if (specified_base_rowsets == nullptr) {
+            RETURN_IF_ERROR(self->get_all_rs_id_unlocked(rowset->start_version() - 1, &base_ids));
+            base_rowsets = self->get_rowset_by_ids(&base_ids);
+        } else {
+            base_rowsets = *specified_base_rowsets;
+        }
+    }
+    auto delete_bitmap = std::make_shared<DeleteBitmap>(self->tablet_id());
+    RETURN_IF_ERROR(
+            calc_delete_bitmap_for_rowset(self, rowset, base_rowsets, base_ids, delete_bitmap));
+    self->merge_delete_bitmap_for_rowset(*delete_bitmap, rowset->start_version());
+    return Status::OK();
+}
+
+Status BaseTablet::calc_delete_bitmap_for_rowset(const BaseTabletSPtr& self,
+                                                 const RowsetSharedPtr& rowset,
+                                                 std::vector<RowsetSharedPtr>& base_rowsets,
+                                                 const RowsetIdUnorderedSet& base_ids,
+                                                 const DeleteBitmapPtr& delete_bitmap) {
     DBUG_EXECUTE_IF("BaseTablet.update_delete_bitmap_without_lock.random_failed", {
         auto rnd = rand() % 100;
         auto percent = dp->param("percent", 0.1);
@@ -2160,47 +2182,38 @@ Status BaseTablet::update_delete_bitmap_without_lock(
     }
 
     // calculate delete bitmap between segments if necessary.
-    DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(self->tablet_id());
     RETURN_IF_ERROR(self->calc_delete_bitmap_between_segments(
             rowset->tablet_schema(), rowset->rowset_id(), segments, delete_bitmap));
 
-    // get all base rowsets to calculate on
-    std::vector<RowsetSharedPtr> specified_rowsets;
-    RowsetIdUnorderedSet cur_rowset_ids;
-    if (specified_base_rowsets == nullptr) {
-        RETURN_IF_ERROR(self->get_all_rs_id_unlocked(cur_version - 1, &cur_rowset_ids));
-        specified_rowsets = self->get_rowset_by_ids(&cur_rowset_ids);
-    } else {
-        specified_rowsets = *specified_base_rowsets;
-    }
-
     OlapStopWatch watch;
     auto token = self->calc_delete_bitmap_executor()->create_token();
-    RETURN_IF_ERROR(calc_delete_bitmap(self, rowset, segments, specified_rowsets, delete_bitmap,
+    RETURN_IF_ERROR(calc_delete_bitmap(self, rowset, segments, base_rowsets, delete_bitmap,
                                        cur_version - 1, token.get()));
     RETURN_IF_ERROR(token->wait());
     size_t total_rows = std::accumulate(
             segments.begin(), segments.end(), 0,
             [](size_t sum, const segment_v2::SegmentSharedPtr& s) { return sum += s->num_rows(); });
     LOG(INFO) << "[Schema Change or Clone] construct delete bitmap tablet: " << self->tablet_id()
-              << ", rowset_ids: " << cur_rowset_ids.size() << ", cur max_version: " << cur_version
+              << ", rowset_ids: " << base_ids.size() << ", cur max_version: " << cur_version
               << ", transaction_id: " << -1 << ", cost: " << watch.get_elapse_time_us()
               << "(us), total rows: " << total_rows;
     if (config::enable_merge_on_write_correctness_check) {
         // check if all the rowset has ROWSET_SENTINEL_MARK
         auto st = self->check_delete_bitmap_correctness(delete_bitmap, cur_version - 1, -1,
-                                                        cur_rowset_ids, &specified_rowsets);
+                                                        base_ids, &base_rowsets);
         if (!st.ok()) {
             LOG(WARNING) << fmt::format("delete bitmap correctness check failed in publish phase!");
         }
         delete_bitmap->remove_sentinel_marks();
     }
-    for (auto& iter : delete_bitmap->delete_bitmap) {
-        self->_tablet_meta->delete_bitmap().merge(
-                {std::get<0>(iter.first), std::get<1>(iter.first), cur_version}, iter.second);
-    }
-
     return Status::OK();
+}
+
+void BaseTablet::merge_delete_bitmap_for_rowset(const DeleteBitmap& delete_bitmap,
+                                                int64_t version) {
+    for (const auto& [key, bitmap] : delete_bitmap.delete_bitmap) {
+        _tablet_meta->delete_bitmap().merge({std::get<0>(key), std::get<1>(key), version}, bitmap);
+    }
 }
 
 void BaseTablet::agg_delete_bitmap_for_stale_rowsets(

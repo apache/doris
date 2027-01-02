@@ -385,7 +385,8 @@ void Tablet::save_meta() {
 // Caller should hold _meta_lock.
 Status Tablet::revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
                                   const std::vector<RowsetSharedPtr>& to_delete,
-                                  bool is_incremental_clone) {
+                                  bool is_incremental_clone, const DeleteBitmap* prepared_bitmap) {
+    DCHECK(!prepared_bitmap || (is_incremental_clone && to_add.size() == 1));
     LOG(INFO) << "begin to revise tablet. tablet_id=" << tablet_id();
     // 1. for incremental clone, we have to add the rowsets first to make it easy to compute
     //    all the delete bitmaps, and it's easy to delete them if we end up with a failure
@@ -406,7 +407,8 @@ Status Tablet::revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
         normal_rowsets.push_back(rs);
         base_rowsets_for_full_clone.push_back(rs);
     }
-    while (keys_type() == UNIQUE_KEYS && enable_unique_key_merge_on_write()) {
+    while (prepared_bitmap == nullptr && keys_type() == UNIQUE_KEYS &&
+           enable_unique_key_merge_on_write()) {
         std::vector<RowsetSharedPtr> calc_delete_bitmap_rowsets;
         int64_t to_add_min_version = INT64_MAX;
         int64_t to_add_max_version = INT64_MIN;
@@ -467,7 +469,7 @@ Status Tablet::revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
                 }
             }
         }
-        break; // while (keys_type() == UNIQUE_KEYS && enable_unique_key_merge_on_write())
+        break;
     }
 
     DBUG_EXECUTE_IF("Tablet.revise_tablet_meta_fail", {
@@ -490,6 +492,12 @@ Status Tablet::revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
                          << calc_bm_status.msg() << ", will not update tablet meta.";
         }
         return calc_bm_status;
+    }
+
+    // Merge only after the last failure point, under the same header lock that
+    // protects the new rowset and version tracker.
+    if (prepared_bitmap != nullptr) {
+        merge_delete_bitmap_for_rowset(*prepared_bitmap, to_add.front()->start_version());
     }
 
     // full clone, calculate delete bitmap succeeded, update rowset

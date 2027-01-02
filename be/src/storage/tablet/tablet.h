@@ -147,10 +147,12 @@ public:
     void deregister_tablet_from_dir();
 
     void save_meta();
-    // Used in clone task, to update local meta when finishing a clone job
+    // Called under the header lock. A prepared bitmap is valid only when appending
+    // one rowset to the same prefix used to compute it.
     Status revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
                               const std::vector<RowsetSharedPtr>& to_delete,
-                              bool is_incremental_clone);
+                              bool is_incremental_clone,
+                              const DeleteBitmap* prepared_bitmap = nullptr);
 
     int64_t cumulative_layer_point() const;
     void set_cumulative_layer_point(int64_t new_point);
