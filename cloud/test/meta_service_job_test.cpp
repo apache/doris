@@ -5834,7 +5834,9 @@ TEST(MetaServiceJobTest, IdempotentCompactionJob) {
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
 
         // Provide input and output rowset info
-        int64_t input_version_start = dist(rng);
+        // A BASE range starting below 50 and ending at or above it would advance the
+        // cumulative point. BaseCompactionAdvancesPointPastOutput covers that case.
+        const int64_t input_version_start = tablet_meta_pb.cumulative_layer_point();
         int64_t input_version_end = input_version_start + 100;
         compaction->add_input_versions(input_version_start);
         compaction->add_input_versions(input_version_end);
