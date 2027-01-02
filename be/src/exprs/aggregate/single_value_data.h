@@ -148,6 +148,20 @@ public:
         }
         return false;
     }
+
+    void set_if_smaller(const ValueType& v) {
+        if (!has() || Compare::less(v, value)) {
+            has_value = true;
+            value = v;
+        }
+    }
+
+    void set_if_greater(const ValueType& v) {
+        if (!has() || Compare::greater(v, value)) {
+            has_value = true;
+            value = v;
+        }
+    }
 };
 
 /// Stores short strings inline and allocates a separate buffer for long strings.

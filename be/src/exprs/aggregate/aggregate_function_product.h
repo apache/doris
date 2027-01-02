@@ -28,7 +28,6 @@
 #include "core/string_buffer.hpp"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
-#include "exprs/function/cast/cast_to_string.h"
 
 namespace doris {
 
@@ -54,14 +53,7 @@ struct AggregateFunctionProductData {
         }
     }
 
-    void add(typename PrimitiveTypeTraits<T>::CppType value) {
-        add_impl(value, product);
-        if constexpr (std::is_same_v<typename PrimitiveTypeTraits<T>::CppType, int128_t>) {
-            VLOG_DEBUG << "product: " << CastToString::from_int128(product);
-        } else {
-            VLOG_DEBUG << "product: " << product;
-        }
-    }
+    void add(typename PrimitiveTypeTraits<T>::CppType value) { add_impl(value, product); }
 
     void merge(const AggregateFunctionProductData& other) { add(other.product); }
 

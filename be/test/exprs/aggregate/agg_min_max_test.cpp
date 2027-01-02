@@ -20,6 +20,8 @@
 #include <gtest/gtest-test-part.h>
 #include <stddef.h>
 
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -508,6 +510,164 @@ TEST(AggMinMaxTest, any_value_nullable_streaming_agg_test) {
         EXPECT_EQ(values[i], result_nested.get_element(0))
                 << "Row " << i << " mismatch for any_value";
         agg_function->destroy(place);
+    }
+}
+
+TEST(AggMinMaxTest, add_batch_range_differential_test) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_minmax(factory);
+
+    auto run_diff = [&](const std::string& agg_name, const DataTypePtr& data_type,
+                        const IColumn& col, const std::vector<std::pair<size_t, size_t>>& ranges) {
+        DataTypes data_types = {data_type};
+        auto agg_fn = factory.get(agg_name, data_types, nullptr, false, -1);
+        ASSERT_NE(agg_fn, nullptr) << "Failed to create " << agg_name;
+
+        Arena arena_batch;
+        Arena arena_scalar;
+        std::unique_ptr<char[]> mem_batch(new char[agg_fn->size_of_data()]);
+        std::unique_ptr<char[]> mem_scalar(new char[agg_fn->size_of_data()]);
+        AggregateDataPtr place_batch = mem_batch.get();
+        AggregateDataPtr place_scalar = mem_scalar.get();
+        agg_fn->create(place_batch);
+        agg_fn->create(place_scalar);
+
+        const IColumn* columns[1] = {&col};
+        for (const auto& [begin, end] : ranges) {
+            agg_fn->add_batch_range(begin, end, place_batch, columns, arena_batch, false);
+            if (begin <= end) {
+                for (size_t i = begin; i <= end; ++i) {
+                    agg_fn->add(place_scalar, columns, static_cast<ssize_t>(i), arena_scalar);
+                }
+            }
+        }
+
+        auto res_batch = data_type->create_column();
+        auto res_scalar = data_type->create_column();
+        agg_fn->insert_result_into(place_batch, *res_batch);
+        agg_fn->insert_result_into(place_scalar, *res_scalar);
+
+        ASSERT_EQ(res_batch->size(), 1u);
+        ASSERT_EQ(res_scalar->size(), 1u);
+
+        if (data_type->get_primitive_type() == TYPE_DOUBLE) {
+            double vb = assert_cast<const ColumnFloat64&>(*res_batch).get_element(0);
+            double vs = assert_cast<const ColumnFloat64&>(*res_scalar).get_element(0);
+            if (std::isnan(vs)) {
+                EXPECT_TRUE(std::isnan(vb)) << "agg=" << agg_name << " expected NaN, got " << vb;
+            } else {
+                EXPECT_EQ(std::memcmp(&vb, &vs, sizeof(double)), 0)
+                        << "agg=" << agg_name << " vb=" << vb << " vs=" << vs
+                        << " signbit(vb)=" << std::signbit(vb)
+                        << " signbit(vs)=" << std::signbit(vs);
+            }
+        } else {
+            EXPECT_EQ((*res_batch)[0], (*res_scalar)[0]) << "agg=" << agg_name;
+        }
+
+        agg_fn->destroy(place_batch);
+        agg_fn->destroy(place_scalar);
+    };
+
+    // 1. Consecutive add_batch_range on INT (existing state improved, unchanged, tied, empty range)
+    {
+        auto col = ColumnInt32::create();
+        for (int32_t i = 0; i < 100; ++i) {
+            col->insert_value((i * 37) % 101 - 50);
+        }
+        col->insert_value(std::numeric_limits<int32_t>::min());
+        col->insert_value(std::numeric_limits<int32_t>::max());
+        auto dt = std::make_shared<DataTypeInt32>();
+        for (const auto& name : {"min", "max", "any"}) {
+            run_diff(name, dt, *col, {{0, 31}, {32, 63}, {64, 99}});
+            run_diff(name, dt, *col, {{10, 50}, {5, 4}, {51, 101}});
+            run_diff(name, dt, *col, {{100, 101}, {0, 99}});
+        }
+    }
+
+    // 2. Consecutive add_batch_range on DECIMAL64
+    {
+        auto col = ColumnDecimal64::create(0, 2);
+        std::vector<int64_t> raw = {500, -1200, 300, 99999, -99999, 0, 42, -42, 123456};
+        for (int64_t v : raw) {
+            col->insert_value(Decimal64(v));
+        }
+        auto dt = std::make_shared<DataTypeDecimal64>(18, 2);
+        for (const auto& name : {"min", "max", "any"}) {
+            run_diff(name, dt, *col, {{0, 2}, {3, 5}, {6, 8}});
+            run_diff(name, dt, *col, {{4, 6}, {0, 3}});
+        }
+    }
+
+    // 3. DOUBLE NaN, +/-Inf, +/-0.0, and consecutive ranges
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        const double ninf = -std::numeric_limits<double>::infinity();
+        auto col = ColumnFloat64::create();
+        std::vector<double> vals = {
+                nan,   1.0,  -2.5, inf, ninf, // 0..4: NaN at start
+                3.0,   nan,  -1.0,            // 5..7: NaN in middle
+                2.0,   5.0,  nan,             // 8..10: NaN at end
+                nan,   nan,  nan,             // 11..13: all NaN
+                -0.0,  +0.0,                  // 14..15: -0.0 before +0.0
+                +0.0,  -0.0,                  // 16..17: +0.0 before -0.0
+                -10.0, 10.0                   // 18..19: finite bounds
+        };
+        for (double v : vals) {
+            col->insert_value(v);
+        }
+        auto dt = std::make_shared<DataTypeFloat64>();
+        for (const auto& name : {"min", "max", "any"}) {
+            run_diff(name, dt, *col, {{0, 4}});
+            run_diff(name, dt, *col, {{5, 7}});
+            run_diff(name, dt, *col, {{8, 10}});
+            run_diff(name, dt, *col, {{11, 13}});
+            run_diff(name, dt, *col, {{14, 15}});
+            run_diff(name, dt, *col, {{16, 17}});
+            // Consecutive ranges across existing state: finite -> NaN, NaN -> finite, +/-0.0
+            run_diff(name, dt, *col, {{18, 19}, {8, 10}});
+            run_diff(name, dt, *col, {{11, 13}, {18, 19}});
+            run_diff(name, dt, *col, {{14, 14}, {15, 15}});
+            run_diff(name, dt, *col, {{16, 16}, {17, 17}});
+            run_diff(name, dt, *col, {{1, 3}, {4, 4}, {0, 0}});
+        }
+    }
+
+    // 4. String sub-ranges (empty, short, 15/16/17B boundary, long > arena threshold, high bytes)
+    {
+        auto col = ColumnString::create();
+        std::string s15(15, 'a');
+        std::string s16(16, 'a');
+        std::string s17 = s16 + "b";
+        std::string long_a(64, 'm');
+        std::string long_b = std::string(63, 'm') + 'z';
+        std::vector<std::string> vals = {
+                "",
+                "prefix_b",
+                "prefix_a",
+                "prefix_ab",
+                s15,
+                s16,
+                s17,
+                long_a,
+                long_b,
+                std::string("", 1),
+                std::string("", 1),
+                std::string("ÿ", 1),
+        };
+        for (const auto& s : vals) {
+            col->insert_data(s.data(), s.size());
+        }
+        auto dt = std::make_shared<DataTypeString>();
+        for (const auto& name : {"min", "max", "any"}) {
+            run_diff(name, dt, *col, {{0, 0}});
+            run_diff(name, dt, *col, {{1, 4}});
+            run_diff(name, dt, *col, {{4, 8}});
+            run_diff(name, dt, *col, {{7, 11}});
+            run_diff(name, dt, *col, {{1, 3}, {4, 8}, {9, 11}});
+            run_diff(name, dt, *col, {{9, 11}, {1, 3}, {0, 0}});
+        }
     }
 }
 

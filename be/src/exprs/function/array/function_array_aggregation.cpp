@@ -115,19 +115,20 @@ struct ArrayAggregateFunctionCreator {
     template <PrimitiveType T>
     using Function = typename Derived::template TypeTraits<T>::Function;
 
-    static auto create(const DataTypePtr& data_type_ptr, const AggregateFunctionAttr& attr)
-            -> AggregateFunctionPtr {
+    static auto create(const DataTypePtr& data_type_ptr, const AggregateFunctionAttr& attr,
+                       bool nullable = true) -> AggregateFunctionPtr {
+        DataTypePtr arg_type = nullable ? data_type_ptr : remove_nullable(data_type_ptr);
         if constexpr (AggOp == AggregateOperation::MIN || AggOp == AggregateOperation::MAX) {
-            return creator_with_type_list<
-                    TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT, TYPE_LARGEINT, TYPE_FLOAT,
-                    TYPE_DOUBLE, TYPE_DECIMAL32, TYPE_DECIMAL64, TYPE_DECIMAL128I,
-                    TYPE_DECIMAL256>::create<Function>(DataTypes {make_nullable(data_type_ptr)},
-                                                       true, attr);
+            return creator_with_type_list<TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT,
+                                          TYPE_LARGEINT, TYPE_FLOAT, TYPE_DOUBLE, TYPE_DECIMAL32,
+                                          TYPE_DECIMAL64, TYPE_DECIMAL128I,
+                                          TYPE_DECIMAL256>::create<Function>(DataTypes {arg_type},
+                                                                             nullable, attr);
         } else {
-            return creator_with_type_list<
-                    TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT, TYPE_LARGEINT, TYPE_FLOAT,
-                    TYPE_DOUBLE>::create<Function>(DataTypes {make_nullable(data_type_ptr)}, true,
-                                                   attr);
+            return creator_with_type_list<TYPE_TINYINT, TYPE_SMALLINT, TYPE_INT, TYPE_BIGINT,
+                                          TYPE_LARGEINT, TYPE_FLOAT,
+                                          TYPE_DOUBLE>::create<Function>(DataTypes {arg_type},
+                                                                         nullable, attr);
         }
     }
 };
@@ -208,38 +209,45 @@ struct ArrayAggregateImpl {
         using Function =
                 ArrayAggregateFunctionCreator<operation, AggregateFunctionTraits<operation>>;
 
+        const auto& nullable_data = assert_cast<const ColumnNullable&>(*data);
         const ColumnType* column =
-                is_column_nullable(*data)
-                        ? check_and_get_column<ColumnType>(
-                                  static_cast<const ColumnNullable*>(data)->get_nested_column())
-                        : check_and_get_column<ColumnType>(&*data);
+                check_and_get_column<ColumnType>(nullable_data.get_nested_column());
         if (!column) {
             return false;
         }
 
+        const bool has_null = nullable_data.has_null();
         ColumnPtr res_column = create_column_func(column);
         res_column = make_nullable(res_column);
-        assert_cast<ColumnNullable&>(res_column->assert_mutable_ref()).reserve(offsets.size());
+        auto& nullable_res = assert_cast<ColumnNullable&>(res_column->assert_mutable_ref());
+        nullable_res.reserve(offsets.size());
+        if (!has_null) {
+            nullable_res.get_null_map_data().resize_fill(offsets.size(), 0);
+        }
 
-        auto function = Function::create(type, {.is_window_function = false, .column_names = {}});
+        auto function =
+                Function::create(type, {.is_window_function = false, .column_names = {}}, has_null);
         auto guard = AggregateFunctionGuard(function.get());
         Arena arena;
-        auto nullable_column = make_nullable(data->get_ptr());
-        const IColumn* columns[] = {nullable_column.get()};
+        const IColumn* columns[] = {has_null ? data : static_cast<const IColumn*>(column)};
+        IColumn& target_column =
+                has_null ? static_cast<IColumn&>(nullable_res) : nullable_res.get_nested_column();
         function->check_input_columns_type(columns);
-        function->check_result_column_type(*res_column);
+        function->check_result_column_type(target_column);
         for (int64_t i = 0; i < offsets.size(); ++i) {
             auto start = offsets[i - 1]; // -1 is ok.
             auto end = offsets[i];
             bool is_empty = (start == end);
             if (is_empty) {
-                res_column->assert_mutable()->insert_default();
+                target_column.insert_default();
+                if (!has_null) {
+                    nullable_res.get_null_map_data()[i] = 1;
+                }
                 continue;
             }
             function->reset(guard.data());
-            function->add_batch_range(start, end - 1, guard.data(), columns, arena,
-                                      is_column_nullable(*data));
-            function->insert_result_into(guard.data(), res_column->assert_mutable_ref());
+            function->add_batch_range(start, end - 1, guard.data(), columns, arena, has_null);
+            function->insert_result_into(guard.data(), target_column);
         }
         res_ptr = std::move(res_column);
         return true;
@@ -295,11 +303,11 @@ struct NameArrayMin {
 template <>
 struct ArrayAggregateFunctionCreator<AggregateOperation::MIN,
                                      AggregateFunctionTraits<AggregateOperation::MIN>> {
-    static auto create(const DataTypePtr& data_type_ptr, const AggregateFunctionAttr& attr)
-            -> AggregateFunctionPtr {
+    static auto create(const DataTypePtr& data_type_ptr, const AggregateFunctionAttr& attr,
+                       bool nullable = true) -> AggregateFunctionPtr {
+        DataTypePtr arg_type = nullable ? data_type_ptr : remove_nullable(data_type_ptr);
         return create_aggregate_function_single_value<AggregateFunctionMinData>(
-                NameArrayMin::name, {make_nullable(data_type_ptr)}, make_nullable(data_type_ptr),
-                true, attr);
+                NameArrayMin::name, {arg_type}, arg_type, nullable, attr);
     }
 };
 
@@ -310,11 +318,11 @@ struct NameArrayMax {
 template <>
 struct ArrayAggregateFunctionCreator<AggregateOperation::MAX,
                                      AggregateFunctionTraits<AggregateOperation::MAX>> {
-    static auto create(const DataTypePtr& data_type_ptr, const AggregateFunctionAttr& attr)
-            -> AggregateFunctionPtr {
+    static auto create(const DataTypePtr& data_type_ptr, const AggregateFunctionAttr& attr,
+                       bool nullable = true) -> AggregateFunctionPtr {
+        DataTypePtr arg_type = nullable ? data_type_ptr : remove_nullable(data_type_ptr);
         return create_aggregate_function_single_value<AggregateFunctionMaxData>(
-                NameArrayMax::name, {make_nullable(data_type_ptr)}, make_nullable(data_type_ptr),
-                true, attr);
+                NameArrayMax::name, {arg_type}, arg_type, nullable, attr);
     }
 };
 
@@ -375,13 +383,14 @@ struct ArrayAggregateFunctionCreatorWithResultType {
     using Function = typename Derived::template TypeTraits<InputType, ResultType>::Function;
 
     static auto create(const DataTypePtr& data_type_ptr, const DataTypePtr& result_type_ptr,
-                       const AggregateFunctionAttr& attr) -> AggregateFunctionPtr {
+                       const AggregateFunctionAttr& attr, bool nullable = true)
+            -> AggregateFunctionPtr {
+        DataTypePtr arg_type = nullable ? data_type_ptr : remove_nullable(data_type_ptr);
+        DataTypePtr res_type = nullable ? result_type_ptr : remove_nullable(result_type_ptr);
         return creator_with_type_list<
                 TYPE_DECIMAL32, TYPE_DECIMAL64, TYPE_DECIMAL128I,
-                TYPE_DECIMAL256>::creator_with_result_type<Function>("",
-                                                                     DataTypes {make_nullable(
-                                                                             data_type_ptr)},
-                                                                     result_type_ptr, true, attr);
+                TYPE_DECIMAL256>::creator_with_result_type<Function>("", DataTypes {arg_type},
+                                                                     res_type, nullable, attr);
     }
 };
 template <AggregateOperation operation, PrimitiveType ResultType>
@@ -434,39 +443,45 @@ struct ArrayAggregateImplDecimalV3<operation, ResultType> {
         using Function = ArrayAggregateFunctionCreatorWithResultType<
                 AggregateFunctionTraitsWithResultType<operation>>;
 
+        const auto& nullable_data = assert_cast<const ColumnNullable&>(*data);
         const ColumnType* column =
-                is_column_nullable(*data)
-                        ? check_and_get_column<ColumnType>(
-                                  static_cast<const ColumnNullable*>(data)->get_nested_column())
-                        : check_and_get_column<ColumnType>(&*data);
+                check_and_get_column<ColumnType>(nullable_data.get_nested_column());
         if (!column) {
             return false;
         }
 
+        const bool has_null = nullable_data.has_null();
         ColumnPtr res_column = create_column_func(column);
         res_column = make_nullable(res_column);
-        assert_cast<ColumnNullable&>(res_column->assert_mutable_ref()).reserve(offsets.size());
+        auto& nullable_res = assert_cast<ColumnNullable&>(res_column->assert_mutable_ref());
+        nullable_res.reserve(offsets.size());
+        if (!has_null) {
+            nullable_res.get_null_map_data().resize_fill(offsets.size(), 0);
+        }
 
-        auto function = Function::create(type, result_type,
-                                         {.is_window_function = false, .column_names = {}});
+        auto function = Function::create(
+                type, result_type, {.is_window_function = false, .column_names = {}}, has_null);
         auto guard = AggregateFunctionGuard(function.get());
         Arena arena;
-        auto nullable_column = make_nullable(data->get_ptr());
-        const IColumn* columns[] = {nullable_column.get()};
+        const IColumn* columns[] = {has_null ? data : static_cast<const IColumn*>(column)};
+        IColumn& target_column =
+                has_null ? static_cast<IColumn&>(nullable_res) : nullable_res.get_nested_column();
         function->check_input_columns_type(columns);
-        function->check_result_column_type(*res_column);
+        function->check_result_column_type(target_column);
         for (int64_t i = 0; i < offsets.size(); ++i) {
             auto start = offsets[i - 1]; // -1 is ok.
             auto end = offsets[i];
             bool is_empty = (start == end);
             if (is_empty) {
-                res_column->assert_mutable()->insert_default();
+                target_column.insert_default();
+                if (!has_null) {
+                    nullable_res.get_null_map_data()[i] = 1;
+                }
                 continue;
             }
             function->reset(guard.data());
-            function->add_batch_range(start, end - 1, guard.data(), columns, arena,
-                                      is_column_nullable(*data));
-            function->insert_result_into(guard.data(), res_column->assert_mutable_ref());
+            function->add_batch_range(start, end - 1, guard.data(), columns, arena, has_null);
+            function->insert_result_into(guard.data(), target_column);
         }
         res_ptr = std::move(res_column);
         return true;
