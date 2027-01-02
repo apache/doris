@@ -42,5 +42,8 @@ public enum ProcedureExecutionMode {
      * the distributed execution loop stays in the engine. Such procedures are NOT routed through
      * {@link ConnectorProcedureOps#execute} (whose single-result contract cannot express them).
      */
-    DISTRIBUTED
+    DISTRIBUTED,
+
+    /** A coordinator-only export of physical file references requiring unfiltered SELECT in addition to ALTER. */
+    SNAPSHOT_EXPORT
 }

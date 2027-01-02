@@ -290,8 +290,9 @@ final class DeltaLakePredicateConverter {
             if (type instanceof BooleanType && value instanceof Boolean) {
                 return Literal.ofBoolean((Boolean) value);
             }
-            if (type instanceof StringType && ((StringType) type).isUTF8BinaryCollated()
-                    && value instanceof String) {
+            // Never infer a collation or its version from a literal. A collated string can
+            // still use nullCount via IS NULL, but comparisons stay in the Doris residual.
+            if (type instanceof StringType && !DeltaLakeCollations.nonBinary(type) && value instanceof String) {
                 return Literal.ofString((String) value);
             }
             if (type instanceof BinaryType && value instanceof byte[]) {

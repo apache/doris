@@ -56,6 +56,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Engine-side {@link ExecuteAction} adapter that routes {@code ALTER TABLE t EXECUTE proc(...)} on a
@@ -140,6 +142,9 @@ public class ConnectorExecuteAction implements ExecuteAction {
         // The execution mode (the connector decides; no instanceof Iceberg, no procedure name hard-coded in the
         // engine) gates BOTH the WHERE handling and the dispatch arm.
         ProcedureExecutionMode mode = procedureOps.getExecutionMode(actionType);
+        if (mode == ProcedureExecutionMode.SNAPSHOT_EXPORT) {
+            checkSnapshotRead(catalog.getName(), metadata, session, tableHandle);
+        }
 
         // WHERE handling is mode-split. Only a DISTRIBUTED rewrite (rewrite_data_files) scopes its work by a
         // WHERE; the eight pure-SDK SINGLE_CALL procedures reject any WHERE (fail-loud over silently dropping a
@@ -180,7 +185,9 @@ public class ConnectorExecuteAction implements ExecuteAction {
         try {
             result = procedureOps.execute(
                     session, tableHandle, actionType, properties, null, partitionNames);
-            Env.getCurrentEnv().getRefreshManager().refreshTableAfterExternalMutation(table);
+            if (mode != ProcedureExecutionMode.SNAPSHOT_EXPORT) {
+                Env.getCurrentEnv().getRefreshManager().refreshTableAfterExternalMutation(table);
+            }
         } catch (DorisConnectorException e) {
             // Surface connector failures from either the procedure or post-commit connector cache invalidation as
             // a checked UserException so ExecuteActionCommand.run() re-wraps them with the legacy
@@ -190,6 +197,28 @@ public class ConnectorExecuteAction implements ExecuteAction {
             throw new UserException(e.getMessage(), e);
         }
         return wrapResult(result);
+    }
+
+    private void checkSnapshotRead(String catalog, ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorTableHandle handle) throws UserException {
+        ConnectContext ctx = ConnectContext.get();
+        var access = Env.getCurrentEnv().getAccessManager();
+        String database = table.getDatabase().getFullName();
+        String name = table.getName();
+        if (!access.checkTblPriv(ctx, catalog, database, name, PrivPredicate.SELECT)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "SELECT",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), name);
+        }
+        UserIdentity user = ctx.getCurrentUserIdentity();
+        if (!user.isSystemUser()) {
+            Set<String> columns = metadata.getTableSchema(session, handle).getColumns().stream()
+                    .map(ConnectorColumn::getName).collect(Collectors.toSet());
+            table.getFullSchema().stream().map(Column::getName).forEach(columns::add);
+            if (!access.evalRowFilterPolicies(user, catalog, database, name).isEmpty()
+                    || !access.evalDataMaskPolicies(user, catalog, database, name, columns).isEmpty()) {
+                throw new DdlException("Cannot export a snapshot with row filters or column masks");
+            }
+        }
     }
 
     /**

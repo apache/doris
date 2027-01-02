@@ -19,6 +19,7 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -63,6 +64,35 @@ class DeltaLakeRestoreTest extends DeltaLakeWriteTestBase {
     private Map<String, Object> file(String name) {
         return new HashMap<>(Map.of("path", name, "size", 42L, "partitionValues", Map.of(),
                 "dataChange", true, "modificationTime", 7L, "tags", Map.of("tag", "preserved")));
+    }
+
+    @Test
+    void restoreChecksCollationModeOnBothSnapshotsBeforeCommitting() throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        var collated = new StringType("SPARK.UTF8_LCASE");
+        var properties = DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString(),
+                DeltaLakeCatalogProperties.COLLATION_MODE, "utf8_binary"));
+        try (var binary = new DeltaLakeRuntime(properties, new RecordingConnectorContext())) {
+            DeltaKernelCompat.createTable(binary.engine, location, DATA.add("label", collated),
+                    DataLayoutSpec.noDataLayout(), Map.of("delta.columnMapping.mode", "name",
+                            "delta.feature.domainMetadata", "supported"), null);
+            DeltaLakeAlterTable.dropColumn(DeltaKernelCompat.AlterTarget.filesystem(binary.engine, location,
+                    DeltaKernelCompat.tableId(latest())), ConnectorColumnPath.of("label"));
+            Assertions.assertEquals(List.of("id"), latest().getSchema().fieldNames());
+            var target = Assertions.assertThrows(DorisConnectorException.class, () -> restore(0));
+            Assertions.assertTrue(target.getMessage().contains("collation_mode=utf8_binary"), target::getMessage);
+            Assertions.assertEquals(1, latest().getVersion());
+            Assertions.assertEquals(0, invalidations.get());
+
+            DeltaRestoreAction.execute(binary, new DeltaLakeTableHandle("db", "t", latest()),
+                    DeltaLakeProcedureOps.restoreTarget(null, Map.of("version", "0")), invalidations::incrementAndGet);
+            Assertions.assertEquals(collated, latest().getSchema().get("label").getDataType());
+            var current = Assertions.assertThrows(DorisConnectorException.class, () -> restore(1));
+            Assertions.assertTrue(current.getMessage().contains("collation_mode=utf8_binary"), current::getMessage);
+            Assertions.assertEquals(2, latest().getVersion());
+            Assertions.assertEquals(1, invalidations.get());
+        }
     }
 
     @Test

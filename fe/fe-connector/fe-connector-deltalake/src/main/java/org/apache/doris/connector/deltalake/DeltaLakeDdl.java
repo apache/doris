@@ -79,7 +79,13 @@ final class DeltaLakeDdl {
         if (request.getBucketSpec() != null || !request.getSortOrder().isEmpty()) {
             throw new DorisConnectorException("Bucketing and ORDER BY are not supported for Delta Lake CREATE TABLE");
         }
-        StructType schema = new StructType(request.getColumns().stream().map(DeltaLakeDdl::toField).toList());
+        Map<String, String> supplied = new LinkedHashMap<>(request.getProperties());
+        if (allowLocation) {
+            supplied.keySet().removeIf("location"::equalsIgnoreCase);
+        }
+        Map<String, String> properties = validatedProperties(supplied, true);
+        StructType schema = DeltaLakeCollations.forCreate(
+                new StructType(request.getColumns().stream().map(DeltaLakeDdl::toField).toList()), properties);
         Map<String, StructField> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Map<String, FieldMetadata> columnMetadata = new LinkedHashMap<>();
         Map<String, String> generated = new LinkedHashMap<>(request.getGeneratedColumns());
@@ -107,11 +113,6 @@ final class DeltaLakeDdl {
         if (!generated.isEmpty()) {
             throw new DorisConnectorException("Unknown generated Delta Lake columns: " + generated.keySet());
         }
-        Map<String, String> supplied = new LinkedHashMap<>(request.getProperties());
-        if (allowLocation) {
-            supplied.keySet().removeIf("location"::equalsIgnoreCase);
-        }
-        Map<String, String> properties = validatedProperties(supplied, true);
         String clustering = properties.remove(CLUSTERING_COLUMNS);
         DataLayoutSpec layout = DataLayoutSpec.noDataLayout();
         ConnectorPartitionSpec spec = request.getPartitionSpec();
@@ -169,6 +170,8 @@ final class DeltaLakeDdl {
             }
             String key = entry.getKey().toLowerCase(Locale.ROOT);
             if ("location".equals(key) || CLUSTERING_COLUMNS.equalsIgnoreCase(key)
+                    || DeltaLakeCatalogProperties.COLLATION_MODE.equals(key)
+                    || !creating && DeltaLakeCollations.isProperty(key)
                     || "delta.columnmapping.maxcolumnid".equals(key)
                     || DeltaKernelCompat.PROTECTION_BOUNDARY.equalsIgnoreCase(key)
                     || key.startsWith("delta.incommittimestampenablement")
@@ -207,7 +210,7 @@ final class DeltaLakeDdl {
             }
             DataType type = field.getDataType();
             if (type instanceof ArrayType || type instanceof MapType || type instanceof StructType
-                    || type instanceof VariantType) {
+                    || type instanceof VariantType || DeltaLakeCollations.nonBinary(type)) {
                 throw new DorisConnectorException("Unsupported Delta layout column type for " + name + ": " + type);
             }
             columns.add(new Column(field.getName()));

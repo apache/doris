@@ -358,6 +358,11 @@ final class DeltaLakeMetadataDelete {
         if (nulls > allNull) {
             throw new DorisConnectorException("Invalid Delta null count for " + field.getName());
         }
+        if (DeltaLakeCollations.nonBinary(type)) {
+            // NULL counts are independent of collation. An untagged string bound must never
+            // serve as evidence for removing a file or rejecting a possible match.
+            return new Bounds(null, null, nulls != 0, nulls != allNull);
+        }
         JsonNode min = file.stats.path("minValues").path(column.key);
         JsonNode max = file.stats.path("maxValues").path(column.key);
         // A tight bound witnesses a non-null value even for a truncated string. Wide DV bounds

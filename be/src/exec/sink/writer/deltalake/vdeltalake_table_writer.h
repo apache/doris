@@ -56,6 +56,9 @@ public:
                                      const std::optional<std::string>& value, Field* result);
     static void append_hidden(schema::external::TSchema& schema, const std::string& name,
                               TPrimitiveType::type type);
+    static size_t data_field_count(const TDeltaLakeTableSink& sink);
+    static void append_tracking(schema::external::TSchema& schema, const TDeltaLakeTableSink& sink,
+                                bool include_version);
 
 private:
     struct Partition;
@@ -72,7 +75,7 @@ private:
 
     const std::shared_ptr<const TDeltaLakeTableSink> _spec;
     const TDeltaLakeTableSink& _sink;
-    const schema::external::TSchema& _input_schema;
+    schema::external::TSchema _input_schema;
     std::optional<ImageOutput> _images;
     bool _rewrite_row_tracking = false;
     VExprContextSPtrs _file_exprs;

@@ -74,6 +74,23 @@ class DeltaLakeMetadataDeleteTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void neverProvesAStringComparisonFromCollatedBounds() throws Exception {
+        DeltaLakeTestTables.commit(table, 0, "collation-delete", DATA.add("p", new StringType("SPARK.UTF8_LCASE")),
+                List.of(), Map.of("minReaderVersion", 1, "minWriterVersion", 7,
+                        "writerFeatures", List.of("domainMetadata", "collations")));
+        Snapshot base = latest();
+        String stats = "{\"numRecords\":3,\"minValues\":{\"p\":\"b\"},\"maxValues\":{\"p\":\"b\"},"
+                + "\"statsWithCollation\":{\"SPARK.UTF8_LCASE.75\":{\"minValues\":{\"p\":\"B\"}}},"
+                + "\"nullCount\":{\"p\":0}}";
+        for (var op : Operator.values()) {
+            var cmp = new ConnectorComparison(op, P, ConnectorLiteral.ofString("B"));
+            Assertions.assertTrue(proof(base, cmp).deletedRows(Map.of(), stats, 0).isEmpty());
+        }
+        Assertions.assertEquals(OptionalLong.of(0),
+                proof(base, new ConnectorIsNull(P, false)).deletedRows(Map.of(), stats, 0));
+    }
+
+    @Test
     void combinesSqlTruthBeforeClassifyingTheEntirePredicate() {
         Snapshot base = create();
         String allNull = "{\"numRecords\":5,\"nullCount\":{\"id\":5}}";

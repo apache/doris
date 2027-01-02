@@ -123,7 +123,9 @@ final class DeltaLakeTypeMapping {
         if (primitive != null) {
             return ConnectorType.of(primitive);
         }
-        if (type instanceof StringType && ((StringType) type).isUTF8BinaryCollated()) {
+        if (type instanceof StringType) {
+            // Catalog policy is checked against the complete pinned schema before exposing it.
+            // Collation affects comparisons, never the UTF-8 payload of the column.
             return ConnectorType.of("STRING");
         }
         if (type instanceof BinaryType) {

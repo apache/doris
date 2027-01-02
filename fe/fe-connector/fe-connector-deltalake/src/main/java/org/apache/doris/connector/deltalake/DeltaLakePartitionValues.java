@@ -137,15 +137,21 @@ final class DeltaLakePartitionValues {
 
     static Map<String, String> normalize(StructType schema, List<String> partitions,
             boolean mapped, Map<String, String> rawValues, ZoneId zone, Consumer<String> requireNormalizedFilter) {
+        return normalize(fields(schema, partitions), mapped, rawValues, Optional.of(zone), requireNormalizedFilter);
+    }
+
+    static Map<String, String> normalize(List<StructField> partitions, boolean mapped, Map<String, String> rawValues,
+            Optional<ZoneId> legacyTimestampZone, Consumer<String> requireNormalizedFilter) {
         Map<String, String> result = new LinkedHashMap<>();
-        for (StructField field : fields(schema, partitions)) {
+        for (StructField field : partitions) {
             String name = field.getName();
             String key = logKey(field, mapped);
             if (!rawValues.containsKey(key)) {
                 throw new DorisConnectorException("Delta file has no partition value for column " + name);
             }
             try {
-                result.put(name, normalizeValue(field, rawValues.get(key), zone, requireNormalizedFilter));
+                result.put(name, normalizeValue(field, rawValues.get(key), legacyTimestampZone,
+                        requireNormalizedFilter));
             } catch (IllegalArgumentException | DateTimeException e) {
                 throw new DorisConnectorException("Invalid Delta partition value for column " + name
                         + " of type " + field.getDataType(), e);
@@ -167,6 +173,11 @@ final class DeltaLakePartitionValues {
 
     static String normalizeValue(StructField field, String value, ZoneId zone,
             Consumer<String> requireNormalizedFilter) {
+        return normalizeValue(field, value, Optional.of(zone), requireNormalizedFilter);
+    }
+
+    private static String normalizeValue(StructField field, String value, Optional<ZoneId> legacyTimestampZone,
+            Consumer<String> requireNormalizedFilter) {
         DataType type = field.getDataType();
         if (value == null || type instanceof StringType || type instanceof BinaryType) {
             // Delta serializes binary partition values as UTF-8 strings, not base64. Do not
@@ -184,7 +195,11 @@ final class DeltaLakePartitionValues {
             if (parsed instanceof OffsetDateTime) {
                 timestamp = (OffsetDateTime) parsed;
             } else {
-                // Spark interprets legacy wall-clock strings in the reader's session zone. Kernel uses UTC.
+                // A read can use the session zone. A static export has no reliable writer zone and
+                // guessing one could put the file in the wrong Iceberg identity partition.
+                ZoneId zone = legacyTimestampZone.orElseThrow(() -> new DorisConnectorException(
+                        "Iceberg export requires an explicit UTC offset for Delta TIMESTAMP partition "
+                                + field.getName()));
                 requireNormalizedFilter.accept(field.getName());
                 timestamp = ((LocalDateTime) parsed).atZone(zone).toOffsetDateTime();
             }

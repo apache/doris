@@ -87,6 +87,11 @@ import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.hook.CheckpointHook;
 import io.delta.kernel.internal.hook.ChecksumFullHook;
+import io.delta.kernel.internal.icebergcompat.IcebergCompatV2MetadataValidatorAndUpdater;
+import io.delta.kernel.internal.icebergcompat.IcebergCompatV3MetadataValidatorAndUpdater;
+import io.delta.kernel.internal.icebergcompat.IcebergUniversalFormatMetadataValidatorAndUpdater;
+import io.delta.kernel.internal.icebergcompat.IcebergWriterCompatV1MetadataValidatorAndUpdater;
+import io.delta.kernel.internal.icebergcompat.IcebergWriterCompatV3MetadataValidatorAndUpdater;
 import io.delta.kernel.internal.lang.Lazy;
 import io.delta.kernel.internal.metrics.SnapshotQueryContext;
 import io.delta.kernel.internal.replay.ActionWrapper;
@@ -312,6 +317,8 @@ final class DeltaKernelCompat {
             // After a rename or drop that name can still identify a different column in older Parquet files.
             Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
             Metadata mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true).orElse(proposed);
+            DeltaLakeIcebergCompat.validateMapKeys(snapshot.getSchema(), mapped.getSchema(),
+                    snapshot.getTableProperties());
             if (snapshot.getProtocol().supportsFeature(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE)
                     || DeltaLakeColumnDefaults.present(updated) || DeltaLakeWriteRules.required(snapshot)) {
                 return updateMappedSchema((SnapshotImpl) snapshot, mapped);
@@ -327,6 +334,16 @@ final class DeltaKernelCompat {
 
     static void updateProperties(AlterTarget target, Map<String, String> properties) {
         alterTable(target, false, snapshot -> {
+            // A property change cannot install missing IDs or partition values in old Parquet files.
+            properties.forEach((key, value) -> {
+                for (String property : List.of(DeltaLakeIcebergCompat.V2, DeltaLakeIcebergCompat.V3,
+                        DeltaLakeIcebergCompat.WRITER_V1, DeltaLakeIcebergCompat.WRITER_V3)) {
+                    if (key.equalsIgnoreCase(property) && Boolean.parseBoolean(value)
+                            != Boolean.parseBoolean(snapshot.getTableProperties().get(property))) {
+                        throw new DorisConnectorException("Changing " + property + " requires a table rewrite");
+                    }
+                }
+            });
             if (!DeltaLakeWriteRules.required(snapshot)) {
                 return prepareProperties(target.engine(), snapshot, properties);
             }
@@ -566,7 +583,8 @@ final class DeltaKernelCompat {
         // Use the same by-ID validation and history builder as Kernel's mapped schema update.
         // The native writer handles column expressions on the final typed row.
         StructType schema = mapped.getSchema();
-        SchemaUtils.validateSchema(DeltaLakeColumnDefaults.withoutDefaults(schema), true, false, false);
+        SchemaUtils.validateSchema(DeltaLakeColumnDefaults.withoutDefaults(schema), true, false,
+                TableConfig.ICEBERG_COMPAT_V3_ENABLED.fromMetadata(mapped));
         SchemaUtils.validatePartitionColumns(schema, snapshot.getPartitionColumnNames());
         Set<String> clustering = new HashSet<>();
         for (Column column : snapshot.getPhysicalClusteringColumns().orElse(List.of())) {
@@ -826,6 +844,35 @@ final class DeltaKernelCompat {
         }
     }
 
+    static StructType withCollations(StructType schema, Map<String, StringType> requested) {
+        SchemaIterable columns = new SchemaIterable(schema);
+        var iterator = columns.newMutableIterator();
+        while (iterator.hasNext()) {
+            var element = iterator.next();
+            StringType collated = requested.remove(element.getNamePath());
+            if (collated != null) {
+                StructField field = element.getField();
+                if (!(field.getDataType() instanceof StringType)) {
+                    throw new DorisConnectorException("Expected a Delta string field at " + element.getNamePath());
+                }
+                element.updateField(field.withDataType(collated));
+            }
+        }
+        if (!requested.isEmpty()) {
+            throw new DorisConnectorException("Unknown Delta collation columns " + requested.keySet());
+        }
+        return columns.getSchema();
+    }
+
+    static void visitCollations(StructType schema, java.util.function.BiConsumer<String, StringType> visit) {
+        for (var element : new SchemaIterable(schema)) {
+            DataType type = element.getField().getDataType();
+            if (DeltaLakeCollations.nonBinary(type)) {
+                visit.accept(element.getNamePath(), (StringType) type);
+            }
+        }
+    }
+
     static void validateGlobalRowIdNames(StructType schema) {
         // PluginDrivenScanNode recognizes the logical prefix, and TableColumnMapper checks physical
         // names before field IDs. A collision can change a predicate or replace data during a rewrite.
@@ -917,7 +964,8 @@ final class DeltaKernelCompat {
     }
 
     static boolean materializesPartitionColumns(Snapshot snapshot) {
-        return snapshot.getProtocol().supportsFeature(TableFeatures.MATERIALIZE_PARTITION_COLUMNS_W_FEATURE);
+        return snapshot.getProtocol().supportsFeature(TableFeatures.MATERIALIZE_PARTITION_COLUMNS_W_FEATURE)
+                || DeltaLakeIcebergCompat.active(snapshot.getTableProperties());
     }
 
     static boolean hasColumnMapping(Snapshot snapshot) {
@@ -1137,6 +1185,17 @@ final class DeltaKernelCompat {
         if (latest.getCommitter() instanceof CatalogCommitter catalog) {
             config.putAll(catalog.getRequiredTableProperties());
         }
+        if (DeltaLakeIcebergCompat.active(previous) || DeltaLakeIcebergCompat.active(config)) {
+            for (String key : List.of(DeltaLakeIcebergCompat.V2, DeltaLakeIcebergCompat.V3,
+                    DeltaLakeIcebergCompat.WRITER_V1, DeltaLakeIcebergCompat.WRITER_V3)) {
+                if (Boolean.parseBoolean(previous.get(key)) != Boolean.parseBoolean(config.get(key))) {
+                    throw new DorisConnectorException("Cannot RESTORE across an Iceberg compatibility change: " + key);
+                }
+            }
+            if (!latest.getPartitionColumnNames().equals(target.getPartitionColumnNames())) {
+                throw new DorisConnectorException("Cannot RESTORE a different Iceberg partition specification");
+            }
+        }
         Metadata metadata = target.getMetadata().withReplacedConfiguration(config);
         MaterializedRowTrackingColumn.validateRowTrackingConfigsNotMissing(metadata, latest.getPath());
         MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(metadata);
@@ -1355,16 +1414,16 @@ final class DeltaKernelCompat {
         }
     }
 
-    record OptimizeFileTracking(long baseRowId, long defaultRowCommitVersion) {
+    record FileRowTracking(long baseRowId, long defaultRowCommitVersion) {
     }
 
-    static Optional<OptimizeFileTracking> optimizeFileTracking(Row scanRow) {
+    static Optional<FileRowTracking> optimizeFileTracking(Row scanRow) {
         Optional<Long> baseId = InternalScanFileUtils.getBaseRowId(scanRow);
         Optional<Long> defaultVer = InternalScanFileUtils.getDefaultRowCommitVersion(scanRow);
         if (baseId.isEmpty() || defaultVer.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(new OptimizeFileTracking(baseId.get(), defaultVer.get()));
+        return Optional.of(new FileRowTracking(baseId.get(), defaultVer.get()));
     }
 
     static List<OptimizeSourceFile> collectActiveOptimizeFiles(Engine engine, Snapshot snapshot,
@@ -1852,8 +1911,37 @@ final class DeltaKernelCompat {
             throw new DorisConnectorException("Delta requires FileIO to verify the physical row count");
         }
         String path = dataPath(base.getPath(), add.getPath());
-        var source = delta.fileIO().newInputFile(path, add.getSize());
-        InputFile input = new InputFile() {
+        try (var reader = ParquetFileReader.open(parquetInput(delta.fileIO(), path, add.getSize()))) {
+            return reader.getRecordCount();
+        } catch (IOException e) {
+            throw new DorisConnectorException("Cannot verify Delta physical row count for " + add.getPath(), e);
+        }
+    }
+
+    static void verifyIcebergTracking(DeltaLakeFileIO io, Snapshot snapshot, TDeltaLakeCommitData file,
+            boolean includesVersion) throws IOException {
+        // A mixed-version worker may understand row tracking but omit the two Iceberg field IDs.
+        // Do not commit that output, even when a worker reports the expected row count.
+        RowTrackingColumns tracking = rowTrackingColumns(snapshot);
+        try (var reader = ParquetFileReader.open(parquetInput(io, file.getFilePath(), file.getFileSize()))) {
+            var schema = reader.getFooter().getFileMetaData().getSchema();
+            requireTrackingField(schema, tracking.id(), DeltaLakeIcebergCompat.ROW_ID);
+            if (includesVersion) {
+                requireTrackingField(schema, tracking.version(), DeltaLakeIcebergCompat.ROW_VERSION);
+            }
+        }
+    }
+
+    private static void requireTrackingField(org.apache.parquet.schema.MessageType schema, String name, int expected) {
+        if (!schema.containsField(name) || schema.getType(name).getId() == null
+                || schema.getType(name).getId().intValue() != expected) {
+            throw new DorisConnectorException("icebergCompatV3 requires field ID " + expected + " for " + name);
+        }
+    }
+
+    private static InputFile parquetInput(DeltaLakeFileIO io, String path, long size) {
+        var source = io.newInputFile(path, size);
+        return new InputFile() {
             @Override
             public long getLength() throws IOException {
                 return source.length();
@@ -1875,11 +1963,6 @@ final class DeltaKernelCompat {
                 };
             }
         };
-        try (var reader = ParquetFileReader.open(input)) {
-            return reader.getRecordCount();
-        } catch (IOException e) {
-            throw new DorisConnectorException("Cannot verify Delta physical row count for " + add.getPath(), e);
-        }
     }
 
     static Optional<RowChanges> metadataDelete(Engine engine, Snapshot base, DeltaLakeMetadataDelete predicate,
@@ -2260,7 +2343,7 @@ final class DeltaKernelCompat {
             } else if (nullCounts) {
                 type = LongType.LONG;
             } else if (type instanceof ArrayType || type instanceof MapType || type instanceof BinaryType
-                    || type instanceof VariantType) {
+                    || type instanceof VariantType || DeltaLakeCollations.nonBinary(type)) {
                 continue;
             }
             fields = fields.add(ColumnMapping.getPhysicalName(field), type);
@@ -3088,6 +3171,52 @@ final class DeltaKernelCompat {
         return Optional.of(result);
     }
 
+    private static void validateIcebergCompat(Protocol protocol, Metadata metadata) {
+        Map<String, String> options = metadata.getConfiguration();
+        DeltaLakeIcebergCompat.validateProtocol(protocol.getMinWriterVersion(), protocol.getWriterFeatures(), options);
+        IcebergUniversalFormatMetadataValidatorAndUpdater.validate(metadata);
+        if (!DeltaLakeIcebergCompat.active(options)) {
+            return;
+        }
+        visitCollations(metadata.getSchema(), (name, type) -> {
+            throw new DorisConnectorException("Iceberg cannot preserve Delta collation "
+                    + type.getCollationIdentifier() + " on " + name);
+        });
+        // Validate the final metadata even on connector-prepared transactions (defaults, CHECK and RESTORE).
+        // A validator proposing to repair missing IDs on an existing snapshot is not permission to use them.
+        try {
+            DeltaLakeIcebergCompat.validateMapping(metadata.getSchema(), options);
+            Optional<Metadata> changes;
+            Optional<Protocol> previous = Optional.of(protocol);
+            if (TableConfig.ICEBERG_WRITER_COMPAT_V1_ENABLED.fromMetadata(metadata)) {
+                changes = IcebergWriterCompatV1MetadataValidatorAndUpdater
+                        .validateAndUpdateIcebergWriterCompatV1Metadata(false, metadata, protocol, previous);
+            } else if (TableConfig.ICEBERG_WRITER_COMPAT_V3_ENABLED.fromMetadata(metadata)) {
+                changes = IcebergWriterCompatV3MetadataValidatorAndUpdater
+                        .validateAndUpdateIcebergWriterCompatV3Metadata(false, metadata, protocol, previous);
+            } else if (TableConfig.ICEBERG_COMPAT_V3_ENABLED.fromMetadata(metadata)) {
+                changes = IcebergCompatV3MetadataValidatorAndUpdater
+                        .validateAndUpdateIcebergCompatV3Metadata(false, metadata, protocol, previous);
+            } else {
+                changes = IcebergCompatV2MetadataValidatorAndUpdater
+                        .validateAndUpdateIcebergCompatV2Metadata(false, metadata, protocol, previous);
+            }
+            if (changes.isPresent() && !metadata.equals(changes.get())) {
+                throw new DorisConnectorException("Incomplete Delta Lake Iceberg compatibility metadata");
+            }
+            if (TableConfig.ICEBERG_COMPAT_V3_ENABLED.fromMetadata(metadata)) {
+                MaterializedRowTrackingColumn.validateRowTrackingConfigsNotMissing(metadata, metadata.getId());
+                MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(metadata);
+                if (Boolean.parseBoolean(options.get("delta.rowTrackingSuspended"))) {
+                    throw new DorisConnectorException("icebergCompatV3 requires active row tracking");
+                }
+            }
+        } catch (IllegalArgumentException | io.delta.kernel.exceptions.KernelException error) {
+            throw new DorisConnectorException("Invalid Delta Iceberg compatibility metadata: " + error.getMessage(),
+                    error);
+        }
+    }
+
     static void checkWriterFeatures(Protocol protocol, Metadata metadata, DeltaLakeCatalogType catalogType) {
         String boundary = metadata.getConfiguration().get(PROTECTION_BOUNDARY);
         if (boundary != null) {
@@ -3103,9 +3232,13 @@ final class DeltaKernelCompat {
             }
         }
         // Read raw feature names so future features reach the connector's fail-closed diagnostic.
+        boolean hasChecks = !DeltaLakeWriteRules.checks(metadata.getConfiguration()).isEmpty();
         DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
-                protocol.getWriterFeatures(), !DeltaLakeWriteRules.checks(metadata.getConfiguration()).isEmpty(),
+                protocol.getWriterFeatures(), hasChecks,
                 new SchemaIterable(metadata.getSchema()).stream().map(SchemaIterable.SchemaElement::getField));
+        validateIcebergCompat(protocol, metadata);
+        DeltaLakeCollations.checkWrite(protocol.getMinWriterVersion(), protocol.getWriterFeatures(),
+                metadata.getSchema(), metadata.getPartitionColNames(), hasChecks);
         for (var element : new SchemaIterable(metadata.getSchema())) {
             StructField field = element.getField();
             FieldMetadata attributes = field.getMetadata();
@@ -3151,6 +3284,101 @@ final class DeltaKernelCompat {
 
     record VacuumReferences(Set<String> actionPaths, Set<String> diskVectorPaths,
             OptionalLong latestVersionOutsideRetention, OptionalLong earliestAvailableVersion) {
+    }
+
+    record IcebergDataFile(String path, long size, long records, Map<String, String> partitions,
+            FileRowTracking tracking, TDeltaLakeDeletionVectorDesc vector) {
+    }
+
+    @FunctionalInterface
+    interface IcebergFileConsumer {
+        void accept(IcebergDataFile file) throws IOException;
+    }
+
+    static void exportFiles(Engine engine, DeltaLakeFileIO io, Snapshot snapshot, boolean v3,
+            IcebergFileConsumer consumer) throws IOException {
+        long high = v3 ? DeltaLakeDeleteConflictChecker.highWatermark(snapshot) : -1;
+        try {
+            visitFiles(engine, snapshot, file -> true, file -> {
+                try {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new IOException("Delta Iceberg export interrupted");
+                    }
+                    String raw = file.getPath();
+                    URI relative = URI.create(raw);
+                    if (raw.isEmpty() || relative.isAbsolute() || relative.getAuthority() != null
+                            || relative.getPath().startsWith("/")
+                            || relative.getQuery() != null || relative.getFragment() != null
+                            || List.of(relative.getPath().split("/")).contains("..")) {
+                        throw new DorisConnectorException("Iceberg export requires relative Delta data paths");
+                    }
+                    String path = dataPath(snapshot.getPath(), raw);
+                    long records;
+                    try (var reader = ParquetFileReader.open(parquetInput(io, path, file.getSize()))) {
+                        records = reader.getRecordCount();
+                        if (records < 0 || file.getNumRecords().filter(n -> n != records).isPresent()) {
+                            throw new DorisConnectorException("Inconsistent Delta record count for " + raw);
+                        }
+                        var physical = reader.getFooter().getFileMetaData().getSchema();
+                        DeltaLakeIcebergSchema.validateFile(snapshot, physical);
+                        if (v3) {
+                            RowTrackingColumns tracking = rowTrackingColumns(snapshot);
+                            if (physical.containsField(tracking.id())) {
+                                requireTrackingField(physical, tracking.id(), DeltaLakeIcebergCompat.ROW_ID);
+                            }
+                            if (physical.containsField(tracking.version())) {
+                                requireTrackingField(physical, tracking.version(), DeltaLakeIcebergCompat.ROW_VERSION);
+                            }
+                        }
+                    }
+                    FileRowTracking tracking = null;
+                    if (v3) {
+                        long first = file.getBaseRowId().orElseThrow(() ->
+                                new DorisConnectorException("Missing Iceberg V3 base row ID for " + raw));
+                        if (first < 0 || first > Long.MAX_VALUE - records || first + records - 1 > high) {
+                            throw new DorisConnectorException("Invalid Iceberg V3 base row ID for " + raw);
+                        }
+                        long version = file.getDefaultRowCommitVersion().orElse(-1L);
+                        if (version < 0 || version > snapshot.getVersion()) {
+                            throw new DorisConnectorException("Invalid Iceberg V3 row commit version for " + raw);
+                        }
+                        tracking = new FileRowTracking(first, version);
+                    }
+                    TDeltaLakeDeletionVectorDesc vector = null;
+                    if (file.getDeletionVector().isPresent()) {
+                        if (!v3) {
+                            throw new DorisConnectorException("Iceberg V2 cannot expose active deletion vectors");
+                        }
+                        DeletionVectorDescriptor descriptor = file.getDeletionVector().get();
+                        long deletedCount = descriptor.getCardinality();
+                        if (deletedCount < 0 || deletedCount > records || descriptor.getSizeInBytes() < 0) {
+                            throw new DorisConnectorException("Invalid Delta deletion vector for " + raw);
+                        }
+                        if (descriptor.isOnDisk()) {
+                            URI root = new Path(snapshot.getPath()).toUri().normalize();
+                            URI dv = new Path(descriptor.getAbsolutePath(snapshot.getPath())).toUri().normalize();
+                            if (!java.util.Objects.equals(root.getScheme(), dv.getScheme())
+                                    || !java.util.Objects.equals(root.getAuthority(), dv.getAuthority())
+                                    || !dv.getPath().startsWith(root.getPath().replaceFirst("/+$", "") + "/")) {
+                                throw new DorisConnectorException("Iceberg export requires table-local vectors");
+                            }
+                        }
+                        vector = encodeDeletionVector(descriptor, snapshot.getPath()).orElse(null);
+                    }
+                    consumer.accept(new IcebergDataFile(path, file.getSize(), records,
+                            stringMap(file.getPartitionValues()), tracking, vector));
+                    return true;
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            });
+        } catch (java.io.UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    static void publishIcebergMetadata(DeltaLakeFileIO io, String path, String json) throws IOException {
+        io.newOutputFile(path).writeAtomically(Utils.singletonCloseableIterator(json), false);
     }
 
     static boolean icebergUniformEnabled(Snapshot snapshot) {

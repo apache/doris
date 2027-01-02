@@ -246,7 +246,11 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     }
 
     Snapshot snapshot(DeltaLakeRuntime runtime) {
-        return snapshot == null ? snapshot(runtime.engine(reference), runtime.resolver) : snapshot;
+        Snapshot pinned = snapshot == null ? snapshot(runtime.engine(reference), runtime.resolver) : snapshot;
+        if (kind() == DeltaLakeTableKind.DATA) {
+            DeltaLakeCollations.checkAccess(pinned, runtime.properties);
+        }
+        return pinned;
     }
 
     Snapshot snapshot(Engine engine, DeltaLakeTableResolver resolver) {

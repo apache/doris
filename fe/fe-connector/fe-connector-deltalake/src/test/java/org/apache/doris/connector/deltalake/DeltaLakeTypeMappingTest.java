@@ -154,8 +154,12 @@ class DeltaLakeTypeMappingTest {
     }
 
     @Test
-    void rejectsUnsupportedCollation() {
-        Assertions.assertThrows(DorisConnectorException.class, () -> map(new StringType("SPARK.UTF8_LCASE")));
+    void preservesUtf8StorageForCollatedStringsAtEveryDepth() {
+        StringType lower = new StringType("SPARK.UTF8_LCASE");
+        Assertions.assertEquals(ConnectorType.of("STRING"), map(lower));
+        Assertions.assertEquals(ConnectorType.of("STRING"),
+                map(new MapType(StringType.STRING, new ArrayType(lower, true), true))
+                        .getChildren().get(1).getChildren().get(0));
     }
 
     private static ConnectorType map(DataType type) {

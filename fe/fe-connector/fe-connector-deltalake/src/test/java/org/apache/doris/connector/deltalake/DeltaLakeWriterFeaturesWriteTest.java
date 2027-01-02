@@ -285,7 +285,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
 
     @ParameterizedTest
     @ValueSource(strings = {"none", "name"})
-    void materializedPartitionKeepsItsPhysicalStatsAndUsesNullForEmpty(String mapping) throws Exception {
+    void materializedPartitionKeepsItsNullValueButHasNoFileStats(String mapping) throws Exception {
         create(DATA.add("p", StringType.STRING), DataLayoutSpec.partitioned(List.of(new Column("p"))),
                 Map.of("delta.columnMapping.mode", mapping, "delta.feature.materializePartitionColumns", "supported"));
         Snapshot base = latest();
@@ -294,17 +294,26 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         binding.configure(sink);
         String field = sink.getPartitionColumnPhysicalNames().get(0);
         Assertions.assertTrue(sink.isMaterializePartitionColumns());
-        Assertions.assertTrue(sink.getStatsNullCountPaths().contains(field));
-        Assertions.assertTrue(sink.getStatsMinMaxPaths().contains(field));
+        String id = sink.getWriteSchema().getRootField().getFields().get(0).getFieldPtr().getName();
+        Assertions.assertEquals(List.of(id), sink.getStatsNullCountPaths());
+        Assertions.assertEquals(List.of(id), sink.getStatsMinMaxPaths());
         var writer = txn(base, QUERY);
         String relative = ("name".equals(mapping) ? "01/" : "p=__HIVE_DEFAULT_PARTITION__/") + name(QUERY, 1);
         var data = data(relative, List.of("")).setPartitionNullMask(List.of(true));
-        data.setColumnStats(new TDeltaLakeColumnStats().setNullCounts(Map.of(field, 1L)));
+        data.setColumnStats(new TDeltaLakeColumnStats().setNullCounts(Map.of(field, 1L, id, 0L))
+                .setMinValues(Map.of(id, "17")).setMaxValues(Map.of(id, "17")));
         writer.addCommitData(serialize(data));
         writer.commit();
         JsonNode add = actions(1, "add").get(0);
         Assertions.assertTrue(add.path("partitionValues").get(field).isNull());
-        Assertions.assertEquals(1, JSON.readTree(add.path("stats").asText()).path("nullCount").path(field).asLong());
+        JsonNode stats = JSON.readTree(add.path("stats").asText());
+        Assertions.assertEquals(1, stats.path("numRecords").asLong());
+        Assertions.assertEquals(0, stats.path("nullCount").path(id).asLong(-1));
+        Assertions.assertFalse(stats.path("nullCount").has(field));
+        for (String bounds : List.of("minValues", "maxValues")) {
+            Assertions.assertEquals(17, stats.path(bounds).path(id).asInt());
+            Assertions.assertFalse(stats.path(bounds).has(field));
+        }
     }
 
     @ParameterizedTest
@@ -369,7 +378,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
     @ParameterizedTest
     @ValueSource(strings = {"invariants", "checkConstraints", "generatedColumns", "identityColumns",
             "allowColumnDefaults", "icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
-            "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "checkpointProtection",
+            "icebergWriterCompatV3", "geospatial", "checkpointProtection",
             "futureWriterFeature", "unsupportedWidening"})
     void requiresBoundGeneratedWritesAndRejectsUnsupportedWriterFeatures(String feature)
             throws Exception {

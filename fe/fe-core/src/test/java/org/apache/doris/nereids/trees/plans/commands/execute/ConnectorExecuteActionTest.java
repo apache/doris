@@ -426,6 +426,35 @@ public class ConnectorExecuteActionTest {
     // -------- validate(): engine keeps the ALTER privilege check --------
 
     @Test
+    public void physicalSnapshotExportRequiresSelectBeforeDispatchAndDoesNotInvalidateDelta() throws Exception {
+        Fixture f = new Fixture();
+        Mockito.when(f.db.getFullName()).thenReturn("db");
+        Mockito.when(f.procedureOps.getExecutionMode("export")).thenReturn(ProcedureExecutionMode.SNAPSHOT_EXPORT);
+        Mockito.when(f.procedureOps.execute(f.session, f.handle, "export", Map.of(), null, List.of()))
+                .thenReturn(new ConnectorProcedureResult(Collections.emptyList(), Collections.emptyList()));
+        var action = new ConnectorExecuteAction("export", Map.of(), Optional.empty(), Optional.empty(), f.table);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        UserIdentity user = Mockito.mock(UserIdentity.class);
+        Mockito.when(user.isSystemUser()).thenReturn(true);
+        Mockito.when(ctx.getCurrentUserIdentity()).thenReturn(user);
+        Mockito.when(ctx.getQualifiedUser()).thenReturn("reader");
+        Mockito.when(ctx.getRemoteIP()).thenReturn("127.0.0.1");
+        Mockito.when(ctx.getState()).thenReturn(Mockito.mock(QueryState.class));
+        try (MockedStatic<ConnectContext> current = Mockito.mockStatic(ConnectContext.class)) {
+            current.when(ConnectContext::get).thenReturn(ctx);
+            Assertions.assertThrows(AnalysisException.class, () -> action.execute(f.table));
+            Mockito.verify(f.procedureOps, Mockito.never()).execute(Mockito.any(), Mockito.any(),
+                    Mockito.anyString(), Mockito.anyMap(), Mockito.any(), Mockito.anyList());
+            Mockito.when(access.checkTblPriv(ctx, CATALOG, "db", "local_tbl", PrivPredicate.SELECT)).thenReturn(true);
+            action.execute(f.table);
+            Mockito.verify(f.procedureOps).execute(f.session, f.handle, "export", Map.of(), null, List.of());
+            Mockito.verifyNoInteractions(refreshManager);
+        }
+    }
+
+    @Test
     public void validateEnforcesAlterPrivilege() {
         Fixture f = new Fixture();
         TableNameInfo tableName = new TableNameInfo(CATALOG, "db", "tbl");

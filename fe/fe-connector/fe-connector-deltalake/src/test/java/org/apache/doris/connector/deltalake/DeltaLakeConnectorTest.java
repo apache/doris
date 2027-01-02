@@ -65,7 +65,7 @@ class DeltaLakeConnectorTest {
     @Test
     void exposesMaintenanceProcedures() throws Exception {
         try (Connector delta = connector()) {
-            Assertions.assertEquals(List.of("optimize", "vacuum", "restore"),
+            Assertions.assertEquals(List.of("optimize", "vacuum", "restore", "export_iceberg"),
                     delta.getProcedureOps().getSupportedProcedures());
         }
     }

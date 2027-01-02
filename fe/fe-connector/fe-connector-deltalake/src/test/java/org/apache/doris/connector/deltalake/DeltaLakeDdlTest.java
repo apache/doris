@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorBucketSpec;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionField;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
@@ -180,6 +181,62 @@ class DeltaLakeDdlTest {
             ConnectorTableHandle handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
             Assertions.assertEquals("134217728", metadata.getTableSchema(null, handle).getProperties()
                     .get("delta.targetFileSize"));
+        }
+    }
+
+    @Test
+    void collatedDdlRequiresExplicitBinarySemanticsAndPreservesMappedPaths() throws Exception {
+        String mode = DeltaLakeCatalogProperties.COLLATION_MODE;
+        String prefix = DeltaLakeCollations.PREFIX;
+        Assertions.assertThrows(IllegalArgumentException.class, () -> DeltaLakeCatalogProperties.of(
+                Map.of("warehouse", warehouse.toString(), mode, "automatic")));
+        var label = new ConnectorColumn("Label", ConnectorType.of("STRING"), "", true, null);
+        var list = new ConnectorColumn("xs", ConnectorType.arrayOf(ConnectorType.of("STRING"), true), "", true, null);
+        var request = table("labels").columns(List.of(ID, label, list))
+                .properties(Map.of("delta.columnMapping.mode", "name", prefix + "label", "spark.UTF8_LCASE",
+                        prefix + "xs.element", "icu.UNICODE")).build();
+        try (Connector connector = connect(); ConnectorMetadata metadata = connector.getMetadata(null)) {
+            metadata.createDatabase(null, "db", Map.of());
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.createTable(null, request));
+            Assertions.assertFalse(Files.exists(warehouse.resolve("db/labels")));
+        }
+        try (Connector connector = new DeltaLakeConnectorProvider().create(
+                Map.of("warehouse", warehouse.toString(), mode, "UTF8_BINARY"), new RecordingConnectorContext());
+                ConnectorMetadata metadata = connector.getMetadata(null)) {
+            for (var invalid : List.of(Map.of(prefix + "ID", "spark.UTF8_LCASE"),
+                    Map.of(prefix + "missing", "ICU.UNICODE"), Map.of(prefix + "label", "unknown.name"))) {
+                Assertions.assertThrows(DorisConnectorException.class, () -> metadata.createTable(null,
+                        table("bad").columns(List.of(ID, label)).properties(invalid).build()));
+                Assertions.assertFalse(Files.exists(warehouse.resolve("db/bad")));
+            }
+            metadata.createTable(null, request);
+            var actions = versionZero("labels");
+            var features = actions.get("protocol").get("writerFeatures").toString();
+            Assertions.assertTrue(features.contains("\"collations\""));
+            Assertions.assertTrue(features.contains("\"domainMetadata\""));
+            JsonNode fields = JSON.readTree(actions.get("metaData").get("schemaString").asText()).get("fields");
+            Assertions.assertEquals("SPARK.UTF8_LCASE", fields.at("/1/metadata/__COLLATIONS/Label").textValue());
+            Assertions.assertEquals("ICU.UNICODE", fields.at("/2/metadata/__COLLATIONS/xs.element").textValue());
+            Assertions.assertFalse(actions.get("metaData").get("configuration").toString().contains(prefix));
+            var handle = metadata.getTableHandle(null, "db", "labels").orElseThrow();
+            metadata.renameColumn(null, handle, "xs", "names");
+            metadata.modifyColumn(null, handle, label, ConnectorColumnPosition.FIRST);
+            var updated = metadata.getTableHandle(null, "db", "labels").orElseThrow();
+            var shown = metadata.getTableSchema(null, updated);
+            Assertions.assertEquals("Label", shown.getColumns().get(0).getName());
+            Assertions.assertEquals("SPARK.UTF8_LCASE", shown.getProperties().get(prefix + "Label"));
+            Assertions.assertEquals("ICU.UNICODE", shown.getProperties().get(prefix + "names.element"));
+            Assertions.assertFalse(shown.getProperties().containsKey(prefix + "xs.element"));
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.setTableProperties(null, updated, Map.of(prefix + "Label", "icu.UNICODE")));
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.createTable(null, table("dual")
+                    .columns(List.of(ID, label)).properties(Map.of(prefix + "label", "spark.UTF8_LCASE",
+                            "delta.columnMapping.mode", "name", "delta.enableIcebergCompatV2", "true")).build()));
+            Assertions.assertFalse(Files.exists(warehouse.resolve("db/dual").resolve(VERSION_ZERO)));
+        }
+        try (Connector connector = connect(); ConnectorMetadata metadata = connector.getMetadata(null)) {
+            var handle = metadata.getTableHandle(null, "db", "labels").orElseThrow();
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.getTableSchema(null, handle));
         }
     }
 

@@ -482,6 +482,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
                 throw new DorisConnectorException("Delta replacement size mismatch: " + file.getFilePath());
             }
         }
+        if ((reports != null || optimizePlan != null)
+                && Boolean.parseBoolean(base.getTableProperties().get(DeltaLakeIcebergCompat.V3))) {
+            for (TDeltaLakeCommitData file : files.values()) {
+                DeltaKernelCompat.verifyIcebergTracking(storage.io(), base, file,
+                        optimizePlan != null || file.isSetReferencedDataFilePath());
+            }
+        }
         Predicate<Map<String, String>> target = overwrite == null ? null : overwrite.targets(base, files.values());
         DeltaLakeUnityCatalog catalog = managed() ? (DeltaLakeUnityCatalog) runtime.resolver : null;
         String fingerprint = DeltaKernelCompat.writeFingerprint(base);

@@ -854,6 +854,44 @@ TEST_F(VDeltaLakeTableWriterTest, OuterCancellationAfterEosDeletesAllFiles) {
     EXPECT_FALSE(fs::exists(physical(files[0])));
 }
 
+TEST_F(VDeltaLakeTableWriterTest, IcebergV3PreservesRowLineageFieldIdsAndMaterializedPartitions) {
+    auto target = sink(true, true, TDeltaLakeColumnMappingMode::ID);
+    auto& delta = target.deltalake_table_sink;
+    delta.__set_materialized_row_id_column_name("_rid");
+    delta.__set_materialized_row_commit_version_column_name("_ver");
+    auto& fields = delta.write_schema.root_field.fields;
+    fields.push_back(deltalake::test::field("_rid", TPrimitiveType::BIGINT, true, 2147483540));
+    fields.push_back(deltalake::test::field("_ver", TPrimitiveType::BIGINT, true, 2147483539));
+    EXPECT_EQ(2, VDeltaLakeTableWriter::data_field_count(delta));
+
+    DataTypes tracked_types = types;
+    for (int i = 0; i < 2; ++i) {
+        tracked_types.push_back(make_nullable(std::make_shared<DataTypeInt64>()));
+    }
+    auto tracked_exprs = MockSlotRef::create_mock_contexts(tracked_types);
+    VDeltaLakeTableWriter writer(target, tracked_exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({"p1", "p1"});
+    for (int i = 0; i < 2; ++i) {
+        auto values = ColumnInt64::create();
+        values->insert_value(i + 3);
+        values->insert_value(i + 7);
+        block.insert(
+                {make_nullable(std::move(values)), tracked_types[2 + i], i == 0 ? "_rid" : "_ver"});
+    }
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+    const auto files = commits();
+    ASSERT_EQ(1, files.size());
+    auto reader = ::parquet::ParquetFileReader::OpenFile(physical(files.front()).string(), false);
+    const auto* schema = reader->metadata()->schema();
+    ASSERT_EQ(4, schema->num_columns());
+    EXPECT_EQ(1, schema->Column(0)->schema_node()->field_id());
+    EXPECT_EQ(2, schema->Column(1)->schema_node()->field_id());
+    EXPECT_EQ(2147483540, schema->Column(2)->schema_node()->field_id());
+    EXPECT_EQ(2147483539, schema->Column(3)->schema_node()->field_id());
+}
+
 TEST_F(VDeltaLakeTableWriterTest,
        OptimizeRewriteMaterializesHiddenRowTrackingColumnsAndExcludesStats) {
     auto target = sink(true, false);

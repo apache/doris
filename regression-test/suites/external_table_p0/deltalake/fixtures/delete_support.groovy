@@ -58,9 +58,11 @@ class DeltaDeleteSupport {
                 's3.region'='us-east-1','s3.access_key'='admin','s3.secret_key'='password','use_path_style'='true'"""
     }
 
-    void filesystem(String catalog, String db, String root = warehouse) {
+    void filesystem(String catalog, String db, String root = warehouse, boolean binaryCollation = false) {
         suite.sql "drop catalog if exists ${catalog}"
-        suite.sql """create catalog ${catalog} properties ('type'='deltalake', 'warehouse'='${root}'${storage(root)})"""
+        String mode = binaryCollation ? ", 'deltalake.collation_mode'='utf8_binary'" : ""
+        suite.sql """create catalog ${catalog} properties
+                     ('type'='deltalake', 'warehouse'='${root}'${storage(root)}${mode})"""
         suite.sql "create database if not exists ${catalog}.${db}"
         suite.sql "use ${catalog}.${db}"
     }
