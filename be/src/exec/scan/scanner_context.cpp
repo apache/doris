@@ -169,9 +169,7 @@ int ScannerContext::_available_pickup_scanner_count() {
     // the query's scan budget is shared by more scan nodes, and grows back when they are not. Take
     // the whole ceiling. Clamping the previous value into [minimum, ceiling] instead never raises
     // it above the minimum, since expected_scanners starts at zero, so every scan would keep a
-    // single scanner however much memory there is. The ceiling still wins over the minimum, and a
-    // scheduler without slack still holds the Context at its minimum in _get_margin() and
-    // can_admit_scan_task().
+    // single scanner however much memory there is.
     scanners = max_scanners;
     VLOG_DEBUG << fmt::format(
             "_available_pickup_scanner_count. context = {}, old_scanners = {}, scanners = {}",
@@ -656,14 +654,6 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
     }
     if (low_memory_mode()) {
         effective_max_concurrency = std::min(effective_max_concurrency, low_memory_mode_scanners());
-    }
-    // Mirror the scheduler-wide budget of _get_margin(): once the pool has no slack, a Context is
-    // held at its minimum outstanding scanners instead of ramping to its maximum. Both counters are
-    // read here under _transfer_lock exactly as the TaskExecutor path reads them.
-    if (_scanner_scheduler->get_active_threads() + _scanner_scheduler->get_queue_size() >=
-        _min_scan_concurrency_of_scan_scheduler) {
-        effective_max_concurrency =
-                std::min(effective_max_concurrency, std::max(1, _min_scan_concurrency));
     }
 
     // Completed blocks still occupy a concurrency slot until the operator consumes them. Counting

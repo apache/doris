@@ -283,9 +283,8 @@ public:
 
     // Return whether a Context worker can currently admit one pending scanner. This check has no
     // side effects, so the scheduler can avoid submitting a runnable that would immediately exit.
-    // It always admits one scanner when nothing is progressing so the operator can be woken, and it
-    // holds the Context at max(1, _min_scan_concurrency) while the scheduler pool has no slack,
-    // like _get_margin() on the TaskExecutor path. The caller must hold _transfer_lock.
+    // ThreadPool admission counts in-flight and completed tasks against the Context limit.
+    // With neither, one task can always make progress. The caller must hold _transfer_lock.
     bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const;
 
     // Atomically check whether this context can start another scan task, move one task from
@@ -386,10 +385,7 @@ protected:
 
     ScannerScheduler* _scanner_scheduler = nullptr;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency_of_scan_scheduler = 0;
-    // The overall target of our system is to make full utilization of the resources.
-    // At the same time, we dont want too many tasks are queued by scheduler, that is not necessary.
-    // Each scan operator can submit _max_scan_concurrency scanner to scheduelr if scheduler has enough resource.
-    // So that for a single query, we can make sure it could make full utilization of the resource.
+    // Both schedulers use the maximum. Only TaskExecutor uses the two minima in _get_margin().
     int32_t _max_scan_concurrency = 0;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency = 1;
 
