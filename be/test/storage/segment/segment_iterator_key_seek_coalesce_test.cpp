@@ -37,9 +37,12 @@
 #include "runtime/runtime_state.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/comparison_predicate.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
+#include "storage/segment/adaptive_row_selection.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/test_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
@@ -141,6 +144,55 @@ protected:
     std::shared_ptr<Segment> _segment;
     RuntimeState _state;
 };
+
+TEST_F(SegmentIteratorKeySeekCoalesceTest, DeferredIntReadsRespectKeyHolesAndPredicateRows) {
+    ASSERT_TRUE(build_segment().ok());
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    options.block_row_max = 2048;
+    // The first batch crosses pages and misses two rows, one from the key ranges
+    // and one from a residual predicate. The next batch is contiguous.
+    RowCursor left, right;
+    ASSERT_TRUE(init_key(left, 2 * 512).ok());
+    ASSERT_TRUE(init_key(right, 2 * 514).ok());
+    options.key_ranges.emplace_back(nullptr, true, &left, true);
+    options.key_ranges.emplace_back(&right, true, nullptr, true);
+    options.column_predicates = {
+            std::make_shared<ComparisonPredicateBase<TYPE_INT, PredicateType::NE>>(
+                    0, "k", Field::create_field<TYPE_INT>(2 * 1500))};
+
+    auto block_predicate = AndBlockColumnPredicate::create_shared();
+    block_predicate->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(options.column_predicates.front()));
+    options.col_id_to_predicates.emplace(0, std::move(block_predicate));
+
+    auto* sync_point = SyncPoint::get_instance();
+    const bool was_enabled = sync_point->get_enable();
+    sync_point->enable_processing();
+    Defer restore_processing {[sync_point, was_enabled] {
+        if (!was_enabled) {
+            sync_point->disable_processing();
+        }
+    }};
+    using Mode = AdaptiveRowSelection::Mode;
+    std::vector<Mode> modes;
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "SegmentIterator::deferred_read",
+            [&](auto&& args) { modes.push_back(try_any_cast<Mode>(args[0])); }, &guard);
+
+    std::vector<int32_t> rows;
+    auto status = scan(options, rows);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<int32_t> expected;
+    for (int i = 0; i < 4096; ++i) {
+        if (i != 513 && i != 1500) {
+            expected.push_back(i);
+        }
+    }
+    EXPECT_EQ(rows, expected);
+    EXPECT_EQ(modes, (std::vector<Mode> {Mode::RANGE_FILTER, Mode::RANGE}));
+}
 
 TEST_F(SegmentIteratorKeySeekCoalesceTest, CoalescesAdjacentOrderedSeeksIntoSingleInterval) {
     ASSERT_TRUE(build_segment().ok());

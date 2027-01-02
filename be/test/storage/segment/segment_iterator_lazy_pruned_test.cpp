@@ -80,7 +80,7 @@ public:
     int finalize_count = 0;
 };
 
-TabletSchemaSPtr make_tablet_schema() {
+TabletSchemaSPtr make_lazy_pruned_tablet_schema() {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
     auto* col = schema_pb.add_column();
@@ -96,7 +96,7 @@ TabletSchemaSPtr make_tablet_schema() {
 }
 
 // Read schema covers all tablet columns in order, so ordinal == tablet cid.
-ReadSchemaSPtr make_read_schema(const TabletSchemaSPtr& tablet_schema) {
+ReadSchemaSPtr make_lazy_pruned_read_schema(const TabletSchemaSPtr& tablet_schema) {
     return std::make_shared<ReadSchema>(tablet_schema->columns());
 }
 
@@ -111,8 +111,8 @@ Block make_int_block() {
 class SegmentIteratorLazyPrunedTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        _tablet_schema = make_tablet_schema();
-        _read_schema = make_read_schema(_tablet_schema);
+        _tablet_schema = make_lazy_pruned_tablet_schema();
+        _read_schema = make_lazy_pruned_read_schema(_tablet_schema);
     }
 
     std::unique_ptr<SegmentIterator> make_iter(TrackingLazyColumnIterator** tracking_iter) {
@@ -135,9 +135,13 @@ protected:
 TEST_F(SegmentIteratorLazyPrunedTest, readsSelectedRowidsInLazyPhaseAndRestoresPhase) {
     TrackingLazyColumnIterator* tracking_iter = nullptr;
     auto iter = make_iter(&tracking_iter);
-    iter->_selected_size = 2;
     iter->_block_rowids = {10, 20, 30, 40};
-    iter->_sel_rowid_idx = {2, 0};
+    iter->_selection.reset(iter->_block_rowids);
+    iter->_selection.refine_selector([](uint16_t* sel, uint16_t) {
+        sel[0] = 2;
+        sel[1] = 0;
+        return uint16_t {2};
+    });
 
     auto block = make_int_block();
     auto st = iter->_read_lazy_pruned_columns(&block);
@@ -162,7 +166,6 @@ TEST_F(SegmentIteratorLazyPrunedTest, readsSelectedRowidsInLazyPhaseAndRestoresP
 TEST_F(SegmentIteratorLazyPrunedTest, emptySelectionStillFinalizesLazyPlaceholders) {
     TrackingLazyColumnIterator* tracking_iter = nullptr;
     auto iter = make_iter(&tracking_iter);
-    iter->_selected_size = 0;
 
     auto block = make_int_block();
     auto st = iter->_read_lazy_pruned_columns(&block);

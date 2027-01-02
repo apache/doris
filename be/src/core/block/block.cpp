@@ -43,6 +43,7 @@
 #include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/column/columns_common.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type_serde/data_type_serde.h"
@@ -913,6 +914,11 @@ void Block::update_hash(SipHash& hash) const {
 void Block::filter_block_internal(Block* block, const std::vector<uint32_t>& columns_to_filter,
                                   const IColumn::Filter& filter) {
     size_t count = filter.size() - simd::count_zero_num((int8_t*)filter.data(), filter.size());
+    filter_block_internal(block, columns_to_filter, filter, count);
+}
+
+void Block::filter_block_internal(Block* block, const std::vector<uint32_t>& columns_to_filter,
+                                  const IColumn::Filter& filter, size_t count) {
     for (const auto& col : columns_to_filter) {
         auto& column = block->get_by_position(col).column;
         if (column->size() == count) {
@@ -924,6 +930,21 @@ void Block::filter_block_internal(Block* block, const std::vector<uint32_t>& col
             } else {
                 column = column->clone_empty();
             }
+            continue;
+        }
+        // Filtering a constant or placeholder only changes its logical size.
+        // Their filter() methods would count the same mask once per column.
+        if (const auto* constant = check_and_get_column<ColumnConst>(column.get())) {
+            column_match_filter_size(column->size(), filter.size());
+            if (column->is_exclusive()) {
+                column->assert_mutable()->resize(count);
+            } else {
+                column = ColumnConst::create(constant->get_data_column_ptr(), count);
+            }
+            continue;
+        }
+        if (check_and_get_column<ColumnNothing>(column.get())) {
+            column = column->shrink(count);
             continue;
         }
         if (column->is_exclusive()) {

@@ -46,7 +46,68 @@ void check_selection(const std::array<uint8_t, MASK_ROWS>& flags, uint16_t base)
     EXPECT_EQ(output.front(), CANARY);
     EXPECT_EQ(output.back(), CANARY);
 }
+
+void check_filter_compaction(const std::vector<uint8_t>& filter) {
+    const auto size = static_cast<uint16_t>(filter.size());
+    std::vector<uint16_t> positions(size);
+    std::vector<uint32_t> rows(size);
+    std::vector<uint16_t> expected_indices;
+    std::vector<uint16_t> expected_positions;
+    std::vector<uint32_t> expected_rows;
+    for (uint16_t i = 0; i < size; ++i) {
+        positions[i] = static_cast<uint16_t>(size - i);
+        rows[i] = 0xf0000000U + 3U * i;
+        if (filter[i]) {
+            expected_indices.push_back(i);
+            expected_positions.push_back(positions[i]);
+            expected_rows.push_back(rows[i]);
+        }
+    }
+
+    std::vector<uint16_t> indices(size + 2, CANARY);
+    ASSERT_EQ(filter_to_selector(filter.data(), size, indices.data() + 1), expected_indices.size());
+    EXPECT_TRUE(std::equal(expected_indices.begin(), expected_indices.end(), indices.begin() + 1));
+    EXPECT_EQ(indices.front(), CANARY);
+    EXPECT_EQ(indices.back(), CANARY);
+
+    positions.push_back(CANARY);
+    ASSERT_EQ(filter_in_place(positions.data(), filter.data(), size), expected_positions.size());
+    EXPECT_TRUE(
+            std::equal(expected_positions.begin(), expected_positions.end(), positions.begin()));
+    EXPECT_EQ(positions.back(), CANARY);
+
+    // The out-of-place path has room for exactly the survivors, even for sparse masks.
+    std::vector<uint32_t> output(expected_rows.size() + 2, CANARY);
+    ASSERT_EQ(filter_to(rows.data(), filter.data(), size, output.data() + 1), expected_rows.size());
+    EXPECT_TRUE(std::equal(expected_rows.begin(), expected_rows.end(), output.begin() + 1));
+    EXPECT_EQ(output.front(), CANARY);
+    EXPECT_EQ(output.back(), CANARY);
+}
 } // namespace
+
+TEST(SelectionTest, FilterCompactionMatchesScalarAtBoundaries) {
+    std::mt19937 random(31943);
+    for (const size_t size :
+         std::array<size_t, 9> {0, 1, MASK_ROWS - 1, MASK_ROWS, MASK_ROWS + 1, 2 * MASK_ROWS,
+                                3 * MASK_ROWS + 7, 4096, 65535}) {
+        SCOPED_TRACE(size);
+        std::vector<uint8_t> filter(size);
+        for (const auto rate : {0, 1, 50, 99, 100}) {
+            SCOPED_TRACE(rate);
+            for (auto& flag : filter) {
+                flag = random() % 100 < rate;
+            }
+            ASSERT_NO_FATAL_FAILURE(check_filter_compaction(filter));
+        }
+    }
+}
+
+TEST(SelectionTest, FilterCompactionOverlappingFullGroup) {
+    std::vector<uint8_t> filter(3 * MASK_ROWS + 1, 1);
+    filter[0] = 0; // The next full group must move left by one element.
+    std::fill_n(filter.begin() + 2 * MASK_ROWS, MASK_ROWS, 0);
+    ASSERT_NO_FATAL_FAILURE(check_filter_compaction(filter));
+}
 
 TEST(SelectionTest, EmptyFullAndSingleBit) {
     std::array<uint8_t, MASK_ROWS> flags {};
