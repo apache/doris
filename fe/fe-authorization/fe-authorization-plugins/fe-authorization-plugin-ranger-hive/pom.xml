@@ -57,15 +57,6 @@ under the License.
             <groupId>org.apache.ranger</groupId>
             <artifactId>ranger-plugins-common</artifactId>
         </dependency>
-        <!--
-          The audit configuration this plugin builds is a hadoop Configuration, which the Ranger audit API
-          takes. Declared rather than left to arrive through ranger-plugins-common, so that the version this
-          module compiles against is the one fe/pom.xml manages.
-        -->
-        <dependency>
-            <groupId>org.apache.hadoop</groupId>
-            <artifactId>hadoop-client-api</artifactId>
-        </dependency>
         <dependency>
             <groupId>com.google.guava</groupId>
             <artifactId>guava</artifactId>
