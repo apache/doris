@@ -777,22 +777,18 @@ void TabletIndex::init_from_thrift(const TOlapTableIndex& index,
                                    const TabletSchema& tablet_schema) {
     _index_id = index.index_id;
     _index_name = index.index_name;
-    // init col_unique_id in index at be side, since col_unique_id may be -1 at fe side
-    // get column unique id by name
-    std::vector<int32_t> col_unique_ids(index.columns.size());
+    // Resolve names first because FE column IDs can be -1. Older FEs skip missing rollup
+    // columns in the ID list, so [a, b] with only the ID of b has no positional fallback.
+    const bool has_positional_ids = index.__isset.column_unique_ids &&
+                                    index.column_unique_ids.size() == index.columns.size();
+    std::vector<int32_t> col_unique_ids(index.columns.size(), -1);
     for (size_t i = 0; i < index.columns.size(); i++) {
         auto column_idx = tablet_schema.field_index(index.columns[i]);
         if (column_idx >= 0) {
             col_unique_ids[i] = tablet_schema.column(column_idx).unique_id();
-        } else {
-            // if column unique id not found by column name, find by column unique id
-            // column unique id can not found means this column is a new column added by light schema change
-            if (index.__isset.column_unique_ids && !index.column_unique_ids.empty() &&
-                tablet_schema.has_column_unique_id(index.column_unique_ids[i])) {
-                col_unique_ids[i] = index.column_unique_ids[i];
-            } else {
-                col_unique_ids[i] = -1;
-            }
+        } else if (has_positional_ids &&
+                   tablet_schema.has_column_unique_id(index.column_unique_ids[i])) {
+            col_unique_ids[i] = index.column_unique_ids[i];
         }
     }
     _col_unique_ids = std::move(col_unique_ids);

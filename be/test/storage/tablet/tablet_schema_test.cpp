@@ -297,6 +297,32 @@ TEST_F(TabletSchemaTest, test_tablet_index_init_from_thrift) {
     EXPECT_EQ("unicode", props.at("parser"));
 }
 
+TEST_F(TabletSchemaTest, test_index_column_ids_from_partial_rollup) {
+    TabletSchema rollup;
+    TabletColumn col;
+    col.set_name("embedding");
+    col.set_unique_id(17);
+    col.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+    rollup.append_column(col);
+
+    TOlapTableIndex index;
+    index.__set_index_type(TIndexType::ANN);
+    index.__set_columns({"missing", "embedding"});
+    index.__set_column_unique_ids({17});
+    TabletIndex result;
+    result.init_from_thrift(index, rollup);
+    ASSERT_EQ(result.col_unique_ids(), (std::vector<int32_t> {-1, 17}));
+
+    index.__set_columns({"embedding", "missing"});
+    result.init_from_thrift(index, rollup);
+    EXPECT_EQ(result.col_unique_ids(), (std::vector<int32_t> {17, -1}));
+
+    // A complete list still resolves a column whose name has changed.
+    index.__set_columns({"old_name"});
+    result.init_from_thrift(index, rollup);
+    EXPECT_EQ(result.col_unique_ids(), (std::vector<int32_t> {17}));
+}
+
 TEST_F(TabletSchemaTest, test_tablet_schema_inverted_indexs) {
     TabletSchema schema;
 
