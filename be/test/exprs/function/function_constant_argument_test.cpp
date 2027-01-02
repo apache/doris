@@ -560,6 +560,29 @@ TEST_F(FunctionConstantArgumentTest, sha2_rejects_null_digest_length) {
     EXPECT_NE(status.to_string().find("digest length"), std::string::npos) << status.to_string();
 }
 
+TEST_F(FunctionConstantArgumentTest, split_by_regexp_invalid_pattern) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto return_type = std::make_shared<DataTypeArray>(make_nullable(string_type));
+
+    // Use identical patterns in both representations across consecutive blocks.
+    std::vector<Block> blocks(2);
+    blocks[0].insert({strings({"abc", "xyz"}), string_type, "s"});
+    blocks[0].insert({ColumnConst::create(strings({"["}), 2), string_type, "pattern"});
+    blocks[1].insert({strings({"abc", "xyz"}), string_type, "s"});
+    blocks[1].insert({strings({"[", "["}), string_type, "pattern"});
+    Status status = execute("split_by_regexp", blocks, return_type, {nullptr, nullptr});
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    for (const auto& block : blocks) {
+        const auto& result = assert_cast<const ColumnArray&>(*block.get_by_position(2).column);
+        ASSERT_EQ(result.size(), 2);
+        ASSERT_EQ(result.get_data().size(), 2);
+        for (size_t i = 0; i < result.size(); ++i) {
+            EXPECT_EQ(result.get_offsets()[i], i + 1);
+            EXPECT_TRUE(result.get_data().is_null_at(i));
+        }
+    }
+}
+
 TEST_F(FunctionConstantArgumentTest, split_by_regexp_limit) {
     auto string_type = std::make_shared<DataTypeString>();
     auto int_type = std::make_shared<DataTypeInt32>();

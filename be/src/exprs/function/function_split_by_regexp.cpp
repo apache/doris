@@ -17,6 +17,9 @@
 
 #include <fmt/format.h>
 #include <glog/logging.h>
+#include <re2/re2.h>
+
+#include <memory>
 
 #include "common/status.h"
 #include "core/column/column_array.h"
@@ -38,7 +41,7 @@ struct Match {
 
 class RegexpSplit {
 public:
-    void init(re2::RE2* re2, int32_t max_splits);
+    bool init(const StringRef& pattern, const RE2::Options& opts, int32_t max_splits);
     void set(const char* pos, const char* end);
     bool get(const char*& token_begin, const char*& token_end);
 
@@ -50,7 +53,7 @@ private:
     std::int32_t _max_splits = 0;
     std::vector<Match> _matches;
     int32_t _splits;
-    re2::RE2* _re2 = nullptr;
+    std::unique_ptr<re2::RE2> _re2;
     unsigned _number_of_subpatterns = 0;
 
     unsigned match(const char* subject, size_t subject_size, size_t start_pos,
@@ -86,12 +89,17 @@ unsigned RegexpSplit::match(const char* subject, size_t subject_size, size_t sta
     }
 }
 
-void RegexpSplit::init(re2::RE2* re2, int32_t max_splits) {
+bool RegexpSplit::init(const StringRef& pattern, const RE2::Options& opts, int32_t max_splits) {
     _max_splits = max_splits;
-    _re2 = re2;
+    // An empty pattern splits the string into UTF-8 characters.
+    _re2 = pattern.empty() ? nullptr : std::make_unique<re2::RE2>(pattern.to_string_view(), opts);
     if (_re2) {
+        if (!_re2->ok()) {
+            return false;
+        }
         _number_of_subpatterns = _re2->NumberOfCapturingGroups();
     }
+    return true;
 }
 
 // Called for each next string.
@@ -200,7 +208,6 @@ public:
 };
 
 struct ExecuteImpl {
-    using NullMapType = PaddedPODArray<UInt8>;
     static Status execute_impl(FunctionContext* context, Block& block,
                                const ColumnNumbers& arguments, uint32_t result,
                                size_t input_rows_count) {
@@ -217,142 +224,38 @@ struct ExecuteImpl {
         auto nullable_string_type = make_nullable(std::make_shared<DataTypeString>());
         auto dest_column_ptr = ColumnArray::create(nullable_string_type->create_column(),
                                                    ColumnArray::ColumnOffsets::create());
-        IColumn* dest_nested_column = &dest_column_ptr->get_data();
-        auto& dest_offsets = dest_column_ptr->get_offsets();
-        DCHECK(dest_nested_column != nullptr);
+        auto& elements = assert_cast<ColumnNullable&>(dest_column_ptr->get_data());
+        auto& strings = assert_cast<ColumnString&>(elements.get_nested_column());
+        auto& null_map = elements.get_null_map_data();
+        auto& offsets = dest_column_ptr->get_offsets();
+        offsets.reserve(input_rows_count);
 
-        NullMapType* dest_nested_null_map = nullptr;
-        auto* dest_nullable_col = assert_cast<ColumnNullable*>(dest_nested_column);
-        auto& dest_column_string =
-                assert_cast<ColumnString&>(*(dest_nullable_col->get_nested_column_ptr()));
-        dest_nested_null_map = &dest_nullable_col->get_null_map_column().get_data();
         RE2::Options opts;
         opts.set_never_nl(false);
         opts.set_dot_nl(true);
-        // split_by_regexp(ColumnString, "xxx")
-        if (right_const) {
-            // The source is a constant too when the limit is a constant BE evaluates to a full
-            // column, such as uniform(...).
-            RETURN_IF_ERROR(_execute_constant_pattern(
-                    src_column, left_const, pattern_column.get_data_at(0), dest_column_string,
-                    dest_offsets, dest_nested_null_map, limit_value, input_rows_count, &opts));
-        } else if (left_const) {
-            // split_by_regexp("xxx", ColumnString)
-            _execute_constant_src_string(src_column.get_data_at(0), pattern_column,
-                                         dest_column_string, dest_offsets, dest_nested_null_map,
-                                         limit_value, input_rows_count, &opts);
-        } else {
-            // split_by_regexp(ColumnString, ColumnString)
-            _execute_vector_vector(src_column, pattern_column, dest_column_string, dest_offsets,
-                                   dest_nested_null_map, limit_value, input_rows_count, &opts);
+        RegexpSplit splitter;
+        bool valid_pattern = true;
+        for (size_t row = 0; row < input_rows_count; ++row) {
+            // Reuse the compilation result, including failures, for a constant pattern.
+            if (row == 0 || !right_const) {
+                valid_pattern = splitter.init(pattern_column.get_data_at(row), opts, limit_value);
+            }
+            if (!valid_pattern) {
+                elements.insert_default();
+            } else {
+                const auto src = src_column.get_data_at(index_check_const(row, left_const));
+                splitter.set(src.begin(), src.end());
+                const char* begin = nullptr;
+                const char* end = nullptr;
+                while (splitter.get(begin, end)) {
+                    strings.insert_data(begin, end - begin);
+                    null_map.push_back(false);
+                }
+            }
+            offsets.push_back(null_map.size());
         }
-
         block.replace_by_position(result, std::move(dest_column_ptr));
         return Status::OK();
-    }
-
-private:
-    static Status _execute_constant_pattern(const ColumnString& src_column_string, bool src_const,
-                                            const StringRef& pattern_ref,
-                                            ColumnString& dest_column_string,
-                                            ColumnArray::Offsets64& dest_offsets,
-                                            NullMapType* dest_nested_null_map, Int32 limit_value,
-                                            size_t input_rows_count, RE2::Options* opts) {
-        const char* token_begin = nullptr;
-        const char* token_end = nullptr;
-        UInt64 index = 0;
-        std::unique_ptr<re2::RE2> re2_ptr = nullptr;
-        if (pattern_ref.size) {
-            re2_ptr = std::make_unique<re2::RE2>(pattern_ref.to_string_view(), *opts);
-        }
-        RegexpSplit RegexpSplit;
-        RegexpSplit.init(re2_ptr.get(), limit_value);
-        for (int row = 0; row < input_rows_count; ++row) {
-            auto str_data = src_column_string.get_data_at(index_check_const(row, src_const));
-            RegexpSplit.set(str_data.begin(), str_data.end());
-            while (RegexpSplit.get(token_begin, token_end)) {
-                size_t token_size = token_end - token_begin;
-                dest_column_string.insert_data(token_begin, token_size);
-                dest_nested_null_map->push_back(false);
-                index += 1;
-            }
-            dest_offsets.push_back(index);
-        }
-        return Status::OK();
-    }
-
-    static void _execute_constant_src_string(const StringRef& str_ref,
-                                             const ColumnString& pattern_column,
-                                             ColumnString& dest_column_string,
-                                             ColumnArray::Offsets64& dest_offsets,
-                                             NullMapType* dest_nested_null_map, Int32 limit_value,
-                                             size_t input_rows_count, RE2::Options* opts) {
-        const char* token_begin = nullptr;
-        const char* token_end = nullptr;
-        UInt64 index = 0;
-        RegexpSplit RegexpSplit;
-
-        for (int row = 0; row < input_rows_count; ++row) {
-            std::unique_ptr<re2::RE2> re2_ptr = nullptr;
-            auto pattern = pattern_column.get_data_at(row);
-            if (pattern.size) {
-                re2_ptr = std::make_unique<re2::RE2>(pattern.to_string_view(), *opts);
-                if (!re2_ptr->ok()) {
-                    dest_column_string.insert_default();
-                    dest_nested_null_map->push_back(true);
-                    index += 1;
-                    dest_offsets.push_back(index);
-                    continue;
-                }
-            }
-
-            RegexpSplit.init(re2_ptr.get(), limit_value);
-            RegexpSplit.set(str_ref.begin(), str_ref.end());
-            while (RegexpSplit.get(token_begin, token_end)) {
-                size_t token_size = token_end - token_begin;
-                dest_column_string.insert_data(token_begin, token_size);
-                dest_nested_null_map->push_back(false);
-                index += 1;
-            }
-            dest_offsets.push_back(index);
-        }
-    }
-
-    static void _execute_vector_vector(const ColumnString& src_column_string,
-                                       const ColumnString& pattern_column,
-                                       ColumnString& dest_column_string,
-                                       ColumnArray::Offsets64& dest_offsets,
-                                       NullMapType* dest_nested_null_map, Int32 limit_value,
-                                       size_t input_rows_count, RE2::Options* opts) {
-        const char* token_begin = nullptr;
-        const char* token_end = nullptr;
-        UInt64 index = 0;
-        RegexpSplit RegexpSplit;
-
-        for (int row = 0; row < input_rows_count; ++row) {
-            std::unique_ptr<re2::RE2> re2_ptr = nullptr;
-            auto str_data = src_column_string.get_data_at(row);
-            auto pattern = pattern_column.get_data_at(row);
-            if (pattern.size) {
-                re2_ptr = std::make_unique<re2::RE2>(pattern.to_string_view(), *opts);
-                if (!re2_ptr->ok()) {
-                    dest_column_string.insert_default();
-                    dest_nested_null_map->push_back(true);
-                    index += 1;
-                    dest_offsets.push_back(index);
-                    continue;
-                }
-            }
-            RegexpSplit.init(re2_ptr.get(), limit_value);
-            RegexpSplit.set(str_data.begin(), str_data.end());
-            while (RegexpSplit.get(token_begin, token_end)) {
-                size_t token_size = token_end - token_begin;
-                dest_column_string.insert_data(token_begin, token_size);
-                dest_nested_null_map->push_back(false);
-                index += 1;
-            }
-            dest_offsets.push_back(index);
-        }
     }
 };
 
