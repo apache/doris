@@ -84,6 +84,7 @@ void register_aggregate_function_ai_agg(AggregateFunctionSimpleFactory& factory)
 void register_aggregate_function_bool_union(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_sem(AggregateFunctionSimpleFactory& factory);
 void register_aggregate_function_ema(AggregateFunctionSimpleFactory& factory);
+void register_aggregate_function_counter_increase(AggregateFunctionSimpleFactory& factory);
 
 AggregateFunctionSimpleFactory& AggregateFunctionSimpleFactory::instance() {
     static std::once_flag oc;
@@ -145,6 +146,7 @@ AggregateFunctionSimpleFactory& AggregateFunctionSimpleFactory::instance() {
         register_aggregate_function_bool_union(instance);
         register_aggregate_function_sem(instance);
         register_aggregate_function_ema(instance);
+        register_aggregate_function_counter_increase(instance);
         // Register foreach and foreachv2 functions
         register_aggregate_function_combinator_foreach(instance);
         register_aggregate_function_combinator_foreachv2(instance);

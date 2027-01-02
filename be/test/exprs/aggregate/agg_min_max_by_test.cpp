@@ -39,7 +39,7 @@ namespace doris {
 class IColumn;
 } // namespace doris
 
-const int agg_test_batch_size = 4096;
+const int agg_min_max_by_test_batch_size = 4096;
 
 namespace doris {
 // declare function
@@ -56,9 +56,10 @@ TEST_P(AggMinMaxByTest, min_max_by_test) {
     auto column_vector_key_str = ColumnString::create();
     auto max_pair = std::make_pair<std::string, int32_t>("foo_0", 0);
     auto min_pair = max_pair;
-    for (int i = 0; i < agg_test_batch_size; i++) {
+    for (int i = 0; i < agg_min_max_by_test_batch_size; i++) {
         column_vector_value->insert(Field::create_field<TYPE_INT>(i));
-        column_vector_key_int32->insert(Field::create_field<TYPE_INT>(agg_test_batch_size - i));
+        column_vector_key_int32->insert(
+                Field::create_field<TYPE_INT>(agg_min_max_by_test_batch_size - i));
         std::string str_val = fmt::format("foo_{}", i);
         if (max_pair.first < str_val) {
             max_pair.first = str_val;
@@ -89,7 +90,7 @@ TEST_P(AggMinMaxByTest, min_max_by_test) {
         const IColumn* columns[2] = {column_vector_value.get(),
                                      i == 0 ? (IColumn*)column_vector_key_int32.get()
                                             : (IColumn*)column_vector_key_str.get()};
-        for (int j = 0; j < agg_test_batch_size; j++) {
+        for (int j = 0; j < agg_min_max_by_test_batch_size; j++) {
             agg_function->add(place, columns, j, arena);
         }
 
@@ -98,7 +99,7 @@ TEST_P(AggMinMaxByTest, min_max_by_test) {
         agg_function->insert_result_into(place, ans);
         if (i == 0) {
             // Key type is int32.
-            EXPECT_EQ(min_max_by_type == "max_by" ? 0 : agg_test_batch_size - 1,
+            EXPECT_EQ(min_max_by_type == "max_by" ? 0 : agg_min_max_by_test_batch_size - 1,
                       ans.get_element(0));
         } else {
             // Key type is string.

@@ -69,6 +69,7 @@ class AggregateFunctionVisitorTest {
                 aggregateClass("BoolXor"),
                 aggregateClass("Corr"),
                 aggregateClass("CorrWelford"),
+                aggregateClass("CounterIncrease"),
                 aggregateClass("Covar"),
                 aggregateClass("CovarSamp"),
                 aggregateClass("ExponentialMovingAverage"),

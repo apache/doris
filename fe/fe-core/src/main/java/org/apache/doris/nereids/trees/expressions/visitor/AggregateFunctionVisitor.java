@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountAtMax;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountAtMin;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountByEnum;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CounterIncrease;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Covar;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CovarSamp;
 import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllUnionAgg;
@@ -138,6 +139,10 @@ public interface AggregateFunctionVisitor<R, C> {
 
     default R visitBitmapAgg(BitmapAgg bitmapAgg, C context) {
         return visitAggregateFunction(bitmapAgg, context);
+    }
+
+    default R visitCounterIncrease(CounterIncrease counterIncrease, C context) {
+        return visitNullableAggregateFunction(counterIncrease, context);
     }
 
     default R visitExponentialMovingAverage(ExponentialMovingAverage ema, C context) {

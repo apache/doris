@@ -40,6 +40,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.CountAtMax;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountAtMin;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountByEnum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountMap;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CounterIncrease;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Covar;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CovarSamp;
 import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllUnionAgg;
@@ -157,6 +158,7 @@ public class BuiltinAggregateFunctions implements FunctionHelper {
                 agg(CountAtMax.class, "count_at_max"),
                 agg(CountByEnum.class, "count_by_enum"),
                 agg(CountMap.class, "count_map"),
+                agg(CounterIncrease.class, "counter_increase"),
                 agg(Covar.class, "covar", "covar_pop"),
                 agg(CovarSamp.class, "covar_samp"),
                 agg(GroupArrayIntersect.class, "group_array_intersect"),
