@@ -27,7 +27,6 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 class StreamSnapshotMetricsTest {
@@ -38,14 +37,14 @@ class StreamSnapshotMetricsTest {
         long expireNanos = TimeUnit.MILLISECONDS.toNanos(45_000L);
         ChangelogMonitorSnapshot snapshot = new ChangelogMonitorSnapshot(nowMs, List.of(), List.of(
                 new StreamHealth("sales", "s\"fresh", 10L, true, 90_000L,
-                        TimeUnit.MILLISECONDS.toNanos(90_000L), 12.5, Map.of()),
+                        TimeUnit.MILLISECONDS.toNanos(90_000L), 12.5),
                 new StreamHealth("sales", "s_exact_boundary", 14L, true, 55_000L,
-                        nowNanos - expireNanos, 3.0, Map.of()),
+                        nowNanos - expireNanos, 3.0),
                 new StreamHealth("sales", "s_unknown_fresh", 15L, true, 95_000L,
-                        TimeUnit.MILLISECONDS.toNanos(95_000L), -1.0, Map.of()),
+                        TimeUnit.MILLISECONDS.toNanos(95_000L), -1.0),
                 new StreamHealth("sales", "s_stale_sample", 12L, true, 40_000L,
-                        nowNanos - expireNanos - 1L, 5.0, Map.of()),
-                new StreamHealth("sales", "s_failed", 13L, false, 0L, 0L, -1.0, Map.of())));
+                        nowNanos - expireNanos - 1L, 5.0),
+                new StreamHealth("sales", "s_failed", 13L, false, 0L, 0L, -1.0)));
 
         MetricVisitor prometheus = new PrometheusMetricVisitor();
         StreamSnapshotMetrics.visit(prometheus, snapshot, nowNanos, expireNanos);

@@ -272,4 +272,56 @@ class StreamPendingAgeTrackerTest {
         Assertions.assertEquals(90_000L, StreamPendingAgeTracker.tsoTimeMs(100L, 90_000L));
         Assertions.assertEquals(0L, StreamPendingAgeTracker.tsoTimeMs(100L, 0L));
     }
+
+    @Test
+    void handlesObservedWriteEarlierThanCaughtUpStalledBoundAndDeferredRetentionExpiry() {
+        StreamPendingAgeTracker tracker = new StreamPendingAgeTracker();
+        long offset = TSOTimestamp.composePhysicalTimestamp(100_000L);
+
+        // 1. observedWriteTimeMs < previous.caughtUpTimeMs() uses observedWriteTimeMs in Math.min.
+        StreamPendingAgeTracker.Round r0 = tracker.beginRound(EXPIRE_NANOS);
+        r0.recordPartition(1L, 10L, true, offset, null, offset, 0L,
+                110_000L, 110_000L, TimeUnit.MILLISECONDS.toNanos(110_000L));
+        // 2. Partition 20 starts caught up at 100s; subsequent stalled committedTso (still 100s) must not extend TTL.
+        r0.recordPartition(1L, 20L, true, offset, null, offset, 0L,
+                100_000L, 100_000L, TimeUnit.MILLISECONDS.toNanos(100_000L));
+        // 3. Partition 30 receives a stale pre-failover committedTso (referenceTimeMs - caughtUpTsoTimeMs > 45s).
+        AgeMeasurement staleBound = r0.recordPartition(1L, 30L, true, offset, null, offset, 0L,
+                200_000L, 100_000L, TimeUnit.MILLISECONDS.toNanos(200_000L));
+        Assertions.assertEquals(0.0, staleBound.pendingAgeSeconds(), 1e-6);
+        Assertions.assertFalse(staleBound.caughtUp());
+        // 4. Stream 2 tests retainPreviousUnchangedForStream() preserving caught-up without extending expiry.
+        r0.recordPartition(2L, 40L, true, offset, null, offset, 0L,
+                100_000L, 100_000L, TimeUnit.MILLISECONDS.toNanos(100_000L));
+        r0.commit();
+
+        long earlierWrite = TSOTimestamp.composePhysicalTimestamp(105_000L);
+        long freshWrite = TSOTimestamp.composePhysicalTimestamp(120_000L);
+        StreamPendingAgeTracker.Round r1 = tracker.beginRound(EXPIRE_NANOS);
+        AgeMeasurement p10Min = r1.recordPartition(1L, 10L, true, offset, null, earlierWrite, 0L,
+                125_000L, 125_000L, TimeUnit.MILLISECONDS.toNanos(125_000L));
+        // Stalled committedTso=100s at t=130s must NOT refresh observedNanos from 100s to 130s.
+        AgeMeasurement p20Stalled = r1.recordPartition(1L, 20L, true, offset, null, offset, 0L,
+                130_000L, 100_000L, TimeUnit.MILLISECONDS.toNanos(130_000L));
+        // Stale pre-failover committedTso on p30 left no anchor -> lag reports -1.0.
+        AgeMeasurement p30Lag = r1.recordPartition(1L, 30L, true, offset, null, freshWrite, 0L,
+                205_000L, 205_000L, TimeUnit.MILLISECONDS.toNanos(205_000L));
+        r1.retainPreviousUnchangedForStream(2L);
+        r1.commit();
+
+        Assertions.assertEquals(105_000L, p10Min.oldestPendingTimeMs());
+        Assertions.assertEquals(20.0, p10Min.pendingAgeSeconds(), 1e-6);
+        Assertions.assertFalse(p20Stalled.caughtUp());
+        Assertions.assertEquals(-1.0, p30Lag.pendingAgeSeconds(), 1e-6);
+
+        // At t=150s (50s > 45s since t=100s): both p20 (stalled) and stream 2 p40 (deferred unchanged) expire to -1.0.
+        StreamPendingAgeTracker.Round r2 = tracker.beginRound(EXPIRE_NANOS);
+        AgeMeasurement p20Expired = r2.recordPartition(1L, 20L, true, offset, null, freshWrite, 0L,
+                150_000L, 150_000L, TimeUnit.MILLISECONDS.toNanos(150_000L));
+        AgeMeasurement p40Expired = r2.recordPartition(2L, 40L, true, offset, null, freshWrite, 0L,
+                150_000L, 150_000L, TimeUnit.MILLISECONDS.toNanos(150_000L));
+        r2.commit();
+        Assertions.assertEquals(-1.0, p20Expired.pendingAgeSeconds(), 1e-6);
+        Assertions.assertEquals(-1.0, p40Expired.pendingAgeSeconds(), 1e-6);
+    }
 }

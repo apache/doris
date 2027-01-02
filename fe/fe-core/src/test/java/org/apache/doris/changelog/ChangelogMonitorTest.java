@@ -44,7 +44,9 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 class ChangelogMonitorTest {
     @Test
@@ -388,12 +390,12 @@ class ChangelogMonitorTest {
                     Thread.currentThread().interrupt();
                 }
                 ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
-                        "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0, Map.of());
+                        "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0);
                 streamFinished.countDown();
                 return List.of(health);
             }
             ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
-                    "sales", "s1", 300L, true, 6_000L, 6_000_000_000L, 1.0, Map.of());
+                    "sales", "s1", 300L, true, 6_000L, 6_000_000_000L, 1.0);
             secondStreamFinished.countDown();
             return List.of(health);
         });
@@ -499,8 +501,7 @@ class ChangelogMonitorTest {
                         500L, 10L, true, tso1, null, tso1, 0L, sampleMs, sampleMs, sampleNs);
                 ageRound.commit();
                 return List.of(new ChangelogMonitorSnapshot.StreamHealth(
-                        "sales", "s_async", 500L, true, sampleMs, sampleNs,
-                        age.pendingAgeSeconds(), Map.of(10L, age.pendingAgeSeconds())));
+                        "sales", "s_async", 500L, true, sampleMs, sampleNs, age.pendingAgeSeconds()));
             }
             if (round == 3) {
                 round3Thrown.countDown();
@@ -512,8 +513,7 @@ class ChangelogMonitorTest {
             ageRound.commit();
             round4Done.countDown();
             return List.of(new ChangelogMonitorSnapshot.StreamHealth(
-                    "sales", "s_async", 500L, true, 4_000L, TimeUnit.SECONDS.toNanos(3),
-                    age.pendingAgeSeconds(), Map.of(10L, age.pendingAgeSeconds())));
+                    "sales", "s_async", 500L, true, 4_000L, TimeUnit.SECONDS.toNanos(3), age.pendingAgeSeconds()));
         });
 
         boolean enabled = Config.enable_changelog_monitor;
@@ -616,7 +616,7 @@ class ChangelogMonitorTest {
                 }
             }
             ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
-                    "db", "s_fresh", 401L, true, wall.getAsLong(), nano.getAsLong(), 0.0, Map.of());
+                    "db", "s_fresh", 401L, true, wall.getAsLong(), nano.getAsLong(), 0.0);
             round2Finished.countDown();
             return List.of(health);
         });
@@ -630,13 +630,11 @@ class ChangelogMonitorTest {
             monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
             Assertions.assertTrue(round1Started.await(5, TimeUnit.SECONDS));
 
-            // Disable & reset while round 1 is in flight, then re-enable.
-            Config.enable_changelog_monitor = false;
+            // Reset-only while still enabled signals cancellation to round 1.
             monitor.reset();
             releaseRound1.countDown();
             Assertions.assertTrue(round1ExitedEarly.await(5, TimeUnit.SECONDS));
 
-            Config.enable_changelog_monitor = true;
             monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(2), () -> 2_000L,
                     () -> TimeUnit.SECONDS.toNanos(2));
             Assertions.assertTrue(round2Finished.await(5, TimeUnit.SECONDS));
@@ -649,6 +647,178 @@ class ChangelogMonitorTest {
             Assertions.assertNotNull(monitor.getSnapshot().findStreamHealth(401L));
         } finally {
             releaseRound1.countDown();
+            Config.enable_changelog_monitor = enabled;
+            Config.changelog_monitor_interval_seconds = interval;
+        }
+    }
+
+    @Test
+    void asyncZeroStreamIvmFailureAndDisableWithoutResetSwapStateCleanly() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Database database = Mockito.mock(Database.class);
+        MTMV mv = Mockito.mock(MTMV.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of(database));
+        Mockito.when(database.getFullName()).thenReturn("sales");
+        Mockito.when(database.getTables()).thenReturn(List.of(mv));
+        Mockito.when(mv.isIvm()).thenReturn(true);
+        Mockito.when(mv.getId()).thenReturn(99L);
+        Mockito.when(mv.getName()).thenReturn("mv_zero_stream");
+
+        AtomicInteger collectorCall = new AtomicInteger(0);
+        CountDownLatch call1Done = new CountDownLatch(1);
+        CountDownLatch call2Done = new CountDownLatch(1);
+        CountDownLatch call3Done = new CountDownLatch(1);
+        CountDownLatch call4Done = new CountDownLatch(1);
+        CountDownLatch call5Done = new CountDownLatch(1);
+        CountDownLatch disableRoundStarted = new CountDownLatch(1);
+        CountDownLatch releaseDisableRound = new CountDownLatch(1);
+        CountDownLatch disableRoundDone = new CountDownLatch(1);
+        CountDownLatch postReenableDone = new CountDownLatch(1);
+        AtomicBoolean disableSawCancel = new AtomicBoolean(false);
+        AtomicReference<StreamPendingAgeTracker> disableRoundTracker = new AtomicReference<>();
+        AtomicReference<StreamPendingAgeTracker> postReenableTracker = new AtomicReference<>();
+
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, cancelled) -> {
+            int call = collectorCall.incrementAndGet();
+            if (call == 1) {
+                call1Done.countDown();
+                return List.of();
+            }
+            if (call == 2) {
+                call2Done.countDown();
+                return List.of();
+            }
+            if (call == 3) {
+                call3Done.countDown();
+                return List.of();
+            }
+            if (call == 4) {
+                call4Done.countDown();
+                return List.of(new ChangelogMonitorSnapshot.StreamHealth(
+                        "sales", "s_drop", 601L, true, wall.getAsLong(), nano.getAsLong(), 0.0));
+            }
+            if (call == 5) {
+                call5Done.countDown();
+                return List.of();
+            }
+            if (call == 6) {
+                disableRoundTracker.set(tracker);
+                disableRoundStarted.countDown();
+                try {
+                    releaseDisableRound.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                disableSawCancel.set(cancelled.getAsBoolean());
+                // Simulate a late write into the old tracker right as cancellation fires.
+                tracker.setNextCloudStreamIndex(7);
+                disableRoundDone.countDown();
+                return List.of();
+            }
+            postReenableTracker.set(tracker);
+            postReenableDone.countDown();
+            return List.of(new ChangelogMonitorSnapshot.StreamHealth(
+                    "sales", "s_fresh", 602L, true, wall.getAsLong(), nano.getAsLong(), 0.0));
+        });
+
+        boolean enabled = Config.enable_changelog_monitor;
+        int interval = Config.changelog_monitor_interval_seconds;
+        try {
+            Config.enable_changelog_monitor = true;
+            Config.changelog_monitor_interval_seconds = 1;
+
+            // 1. Tick 1: 0-stream IVM failure keeps getSnapshot() == null even after async stream finishes.
+            Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("tick1 ivm boom"));
+            monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
+            Assertions.assertTrue(call1Done.await(5, TimeUnit.SECONDS));
+            Thread.sleep(50);
+            Assertions.assertNull(monitor.getSnapshot());
+
+            // 2. Tick 2: IVM succeeds at 2_000ms.
+            Mockito.doReturn(new IvmRefreshSummary.MetricValues(0, 1, 0, true, 120L, 0, 0, 0))
+                    .when(mv).getIvmRefreshMetricValues();
+            long deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(1), () -> 2_000L,
+                        () -> TimeUnit.SECONDS.toNanos(1));
+                if (call2Done.await(20, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            }
+            Assertions.assertEquals(0, call2Done.getCount());
+            Assertions.assertEquals(2_000L, monitor.getSnapshot().sampleTimeMs());
+
+            // 3. Tick 3: 0-stream IVM failure preserves exact prior sampleTimeMs (2_000ms).
+            Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("tick3 ivm boom"));
+            deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(2), () -> 3_000L,
+                        () -> TimeUnit.SECONDS.toNanos(2));
+                if (call3Done.await(20, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            }
+            Assertions.assertEquals(0, call3Done.getCount());
+            Thread.sleep(50);
+            Assertions.assertEquals(2_000L, monitor.getSnapshot().sampleTimeMs());
+
+            // 4. Tick 4: a stream appears, then Tick 5 drops all streams during IVM failure -> clears streamHealths.
+            deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(3), () -> 4_000L,
+                        () -> TimeUnit.SECONDS.toNanos(3));
+                if (call4Done.await(20, TimeUnit.MILLISECONDS)
+                        && monitor.getSnapshot().findStreamHealth(601L) != null) {
+                    break;
+                }
+            }
+            Assertions.assertNotNull(monitor.getSnapshot().findStreamHealth(601L));
+
+            deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(4), () -> 5_000L,
+                        () -> TimeUnit.SECONDS.toNanos(4));
+                if (call5Done.await(20, TimeUnit.MILLISECONDS)
+                        && monitor.getSnapshot().streamHealths().isEmpty()) {
+                    break;
+                }
+            }
+            Assertions.assertTrue(monitor.getSnapshot().streamHealths().isEmpty());
+            Assertions.assertEquals(1, monitor.getSnapshot().ivmRefreshes().size());
+
+            // 5. Disable via config + sampleAsyncStream() (WITHOUT reset()) swaps SamplingState and isolates tracker.
+            Mockito.doReturn(new IvmRefreshSummary.MetricValues(0, 2, 0, true, 150L, 0, 0, 0))
+                    .when(mv).getIvmRefreshMetricValues();
+            deadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < deadline) {
+                monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(5), () -> 6_000L,
+                        () -> TimeUnit.SECONDS.toNanos(5));
+                if (disableRoundStarted.await(20, TimeUnit.MILLISECONDS)) {
+                    break;
+                }
+            }
+            Assertions.assertEquals(0, disableRoundStarted.getCount());
+
+            Config.enable_changelog_monitor = false;
+            monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(6), () -> 7_000L,
+                    () -> TimeUnit.SECONDS.toNanos(6));
+            releaseDisableRound.countDown();
+            Assertions.assertTrue(disableRoundDone.await(5, TimeUnit.SECONDS));
+            Assertions.assertTrue(disableSawCancel.get());
+
+            // Re-enable without reset(): fresh SamplingState has a distinct clean tracker (nextCloudStreamIndex == 0).
+            Config.enable_changelog_monitor = true;
+            monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(7), () -> 8_000L,
+                    () -> TimeUnit.SECONDS.toNanos(7));
+            Assertions.assertTrue(postReenableDone.await(5, TimeUnit.SECONDS));
+            Assertions.assertNotSame(disableRoundTracker.get(), postReenableTracker.get());
+            Assertions.assertEquals(0, postReenableTracker.get().getNextCloudStreamIndex());
+        } finally {
+            releaseDisableRound.countDown();
             Config.enable_changelog_monitor = enabled;
             Config.changelog_monitor_interval_seconds = interval;
         }

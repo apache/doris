@@ -94,12 +94,7 @@ public final class ChangelogMonitorSnapshot {
     }
 
     public record StreamHealth(String dbName, String streamName, long streamId, boolean sampledSuccessfully,
-            long sampleTimeMs, long sampleTimeNanos, double pendingAgeSeconds,
-            Map<Long, Double> partitionPendingAgeSeconds) {
-        public StreamHealth {
-            partitionPendingAgeSeconds = Map.copyOf(partitionPendingAgeSeconds);
-        }
-
+            long sampleTimeMs, long sampleTimeNanos, double pendingAgeSeconds) {
         /** Check freshness using monotonic nanoseconds to avoid wall-clock NTP jump artifacts. */
         public boolean isFreshAt(long nowNanos, long expireNanos) {
             return sampledSuccessfully && nowNanos - sampleTimeNanos <= expireNanos;

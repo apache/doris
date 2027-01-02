@@ -208,6 +208,9 @@ public class ChangelogMonitor extends MasterDaemon {
                 if (current != state || !isActive()) {
                     return;
                 }
+                if (streamHealths.isEmpty() && current.lastStreamHealths.isEmpty()) {
+                    return;
+                }
                 ChangelogMonitorSnapshot next = new ChangelogMonitorSnapshot(
                         wallClockMs.getAsLong(), current.lastIvmRefreshes, streamHealths);
                 current.lastStreamHealths = next.streamHealthById();

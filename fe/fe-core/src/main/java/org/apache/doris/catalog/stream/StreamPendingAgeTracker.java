@@ -23,6 +23,7 @@ import org.apache.doris.tso.TSOTimestamp;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lightweight in-memory per-(stream, partition) pending anchor tracker.
@@ -135,23 +136,29 @@ public final class StreamPendingAgeTracker {
                 long caughtUpTsoTimeMs, long sampleTimeNanos) {
             long baseline = baselineKey(offset, historicalTso);
             if (isCaughtUp(hasData, offset, historicalTso, endTso)) {
-                if (caughtUpTsoTimeMs > 0) {
+                Map<Long, PendingAnchor> prevStream = previousAnchorsByStream.get(streamId);
+                PendingAnchor prev = prevStream == null ? null : prevStream.get(partitionId);
+                boolean hasFreshPrevCaughtUp = prev != null && prev.caughtUp() && prev.baselineOffset() == baseline
+                        && prev.caughtUpTimeMs() > 0
+                        && sampleTimeNanos - prev.caughtUpObservedNanos() <= caughtUpExpireNanos;
+                long expireMs = TimeUnit.NANOSECONDS.toMillis(caughtUpExpireNanos);
+                boolean freshCaughtUpBound = caughtUpTsoTimeMs > 0
+                        && (referenceTimeMs <= 0 || referenceTimeMs - caughtUpTsoTimeMs <= expireMs);
+                boolean advancingBound = !hasFreshPrevCaughtUp || caughtUpTsoTimeMs > prev.caughtUpTimeMs();
+                if (freshCaughtUpBound && advancingBound) {
                     nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
                             .put(partitionId, new PendingAnchor(
                                     baseline, true, caughtUpTsoTimeMs, sampleTimeNanos, 0L));
                     return new AgeMeasurement(0.0, 0L, true, caughtUpTsoTimeMs);
                 }
-                Map<Long, PendingAnchor> prevStream = previousAnchorsByStream.get(streamId);
-                PendingAnchor prev = prevStream == null ? null : prevStream.get(partitionId);
-                if (prev != null && prev.caughtUp() && prev.baselineOffset() == baseline
-                        && prev.caughtUpTimeMs() > 0
-                        && sampleTimeNanos - prev.caughtUpObservedNanos() <= caughtUpExpireNanos) {
+                if (hasFreshPrevCaughtUp) {
                     // Carry forward a still-fresh caught-up anchor unchanged (without extending its expiry)
-                    // so transient publish windows or TSO gaps do not wipe an already-proven lower bound.
+                    // so transient publish windows, stalled committedTso, or TSO gaps do not wipe or falsely
+                    // refresh an already-proven lower bound.
                     nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>()).put(partitionId, prev);
                 }
-                // TSO uninitialized or unpublished committed txns exist: report 0.0 while caught up,
-                // without recording or refreshing a caught-up observation that could latch unpublished writes.
+                // TSO uninitialized, stale/stalled committedTso, or unpublished committed txns exist: report 0.0
+                // while caught up without recording or refreshing a caught-up observation.
                 return new AgeMeasurement(0.0, 0L, false, 0L);
             }
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
