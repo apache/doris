@@ -125,8 +125,14 @@ struct AggregateFunctionMaxData : public Data {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
             this->set_if_greater(find_extreme_fixed_in_range<false, Data>(column, begin, end));
         } else if constexpr (std::is_same_v<Data, SingleValueDataString>) {
-            this->change_if_better(
-                    column, find_extreme_string_row_in_range<false>(column, begin, end), arena);
+            if (!this->has()) {
+                this->change_if_better(
+                        column, find_extreme_string_row_in_range<false>(column, begin, end), arena);
+            } else {
+                for (size_t i = begin; i <= end; ++i) {
+                    this->change_if_better(column, i, arena);
+                }
+            }
         } else {
             for (size_t i = begin; i <= end; ++i) {
                 this->change_if_better(column, i, arena);
@@ -161,8 +167,14 @@ struct AggregateFunctionMinData : Data {
         if constexpr (Data::UsesFixedLengthStateSerialization) {
             this->set_if_smaller(find_extreme_fixed_in_range<true, Data>(column, begin, end));
         } else if constexpr (std::is_same_v<Data, SingleValueDataString>) {
-            this->change_if_better(
-                    column, find_extreme_string_row_in_range<true>(column, begin, end), arena);
+            if (!this->has()) {
+                this->change_if_better(
+                        column, find_extreme_string_row_in_range<true>(column, begin, end), arena);
+            } else {
+                for (size_t i = begin; i <= end; ++i) {
+                    this->change_if_better(column, i, arena);
+                }
+            }
         } else {
             for (size_t i = begin; i <= end; ++i) {
                 this->change_if_better(column, i, arena);
