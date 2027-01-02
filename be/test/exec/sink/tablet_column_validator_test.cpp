@@ -333,6 +333,83 @@ TEST_F(TabletColumnValidatorTest, NonStrictTruncationReplacesOnlyNestedString) {
     EXPECT_EQ(filter_map, (std::vector<char> {0}));
 }
 
+TEST_F(TabletColumnValidatorTest, NonStrictTruncationKeepsUtf8Boundary) {
+    RuntimeState non_strict(options(false), TQueryGlobals {});
+    context.state = &non_strict;
+    ColumnPtr column = strings({"中1234567890", "abcıdefghij", "正常数据", "ııııııııııı", "hello"});
+    auto type = std::make_shared<DataTypeString>(10, TYPE_VARCHAR);
+
+    column = TEST_TRY(validate(column, type));
+
+    const auto& result = assert_cast<const ColumnString&>(*column);
+    EXPECT_EQ(result.get_data_at(0).to_string(), "中1234567");
+    EXPECT_EQ(result.get_data_at(1).to_string(), "abcıdefgh");
+    EXPECT_EQ(result.get_data_at(2).to_string(), "正常数");
+    EXPECT_EQ(result.get_data_at(3).to_string(), "ııııı");
+    EXPECT_EQ(result.get_data_at(4).to_string(), "hello");
+    EXPECT_EQ(filter_map, (std::vector<char> {0, 0, 0, 0, 0}));
+}
+
+TEST_F(TabletColumnValidatorTest, NonStrictTruncationKeepsCompleteCharactersOnly) {
+    RuntimeState non_strict(options(false), TQueryGlobals {});
+    context.state = &non_strict;
+    ColumnPtr column = strings({"中"});
+    column = TEST_TRY(validate(column, std::make_shared<DataTypeString>(2, TYPE_VARCHAR)));
+    EXPECT_EQ(column->get_data_at(0).to_string(), "");
+    EXPECT_EQ(filter_map, (std::vector<char> {0}));
+
+    column = strings({"a😀b"});
+    column = TEST_TRY(validate(column, std::make_shared<DataTypeString>(5, TYPE_VARCHAR)));
+    EXPECT_EQ(column->get_data_at(0).to_string(), "a😀");
+    EXPECT_EQ(filter_map, (std::vector<char> {0}));
+}
+
+TEST_F(TabletColumnValidatorTest, NonStrictTruncationSkipsNullAndFilteredRows) {
+    RuntimeState non_strict(options(false), TQueryGlobals {});
+    context.state = &non_strict;
+    auto nulls = ColumnUInt8::create(5, 0);
+    nulls->get_data()[3] = 1;
+    ColumnPtr column = ColumnNullable::create(
+            strings({"😀abc", "a中", "abcdef", "null", "filtered"}), std::move(nulls));
+    filter_map = {0, 0, 0, 0, 1};
+    auto type = make_nullable(std::make_shared<DataTypeString>(3, TYPE_VARCHAR));
+    column = TEST_TRY(tablet_validate_column(column, type, context));
+    const auto& result = assert_cast<const ColumnNullable&>(*column).get_nested_column();
+    EXPECT_EQ(result.get_data_at(0).to_string(), "");
+    EXPECT_EQ(result.get_data_at(1).to_string(), "a");
+    EXPECT_EQ(result.get_data_at(2).to_string(), "abc");
+    EXPECT_EQ(result.get_data_at(3).to_string(), "null");
+    EXPECT_EQ(result.get_data_at(4).to_string(), "filtered");
+    EXPECT_EQ(filter_map, (std::vector<char> {0, 0, 0, 0, 1}));
+}
+
+TEST_F(TabletColumnValidatorTest, NonStrictTruncationDeduplicatesFinalMapKeys) {
+    RuntimeState non_strict(options(false), TQueryGlobals {});
+    context.state = &non_strict;
+    ColumnPtr column = ColumnMap::create(strings({"中a", "中b", "abc"}), strings({"", "last", ""}),
+                                         offsets({2, 3}));
+    ColumnPtr original = column;
+    auto type = std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(3, TYPE_VARCHAR),
+                                              std::make_shared<DataTypeJsonb>());
+    column = TEST_TRY(validate(column, type));
+    const auto& result = assert_cast<const ColumnMap&>(*column);
+    ASSERT_EQ(result.get_keys().size(), 2);
+    EXPECT_EQ(result.get_keys().get_data_at(0).to_string(), "中");
+    EXPECT_EQ(result.get_values().get_data_at(0).to_string(), "last");
+    EXPECT_EQ(result.get_offsets()[0], 1);
+    EXPECT_EQ(result.get_offsets()[1], 2);
+    EXPECT_EQ(filter_map, (std::vector<char> {0, 1}));
+    EXPECT_EQ(assert_cast<const ColumnMap&>(*original).get_keys().size(), 3);
+}
+
+TEST_F(TabletColumnValidatorTest, StrictStringLengthRejectsMultiByteValue) {
+    ColumnPtr column = strings({"中1234567890"});
+    auto before = snapshot(*column);
+    column = TEST_TRY(validate(column, std::make_shared<DataTypeString>(10, TYPE_VARCHAR)));
+    expect_same_storage(before, *column);
+    EXPECT_EQ(filter_map, (std::vector<char> {1}));
+}
+
 TEST_F(TabletColumnValidatorTest, StrictStringLengthFailurePreservesStorage) {
     ColumnPtr column = strings({"abcd"});
     auto before = snapshot(*column);
