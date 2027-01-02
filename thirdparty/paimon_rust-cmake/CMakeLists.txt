@@ -134,10 +134,23 @@ if (_paimon_cargo_ver VERSION_LESS _paimon_required_rust)
         "paimon_rust requires Rust/Cargo ${_paimon_required_rust} or newer, found ${_paimon_cargo_ver}.")
 endif()
 
-# Keep the pinned generator local to this build.
+# Resolve pinned cbindgen 0.29.4 via PAIMON_RUST_CBINDGEN, shared source cache,
+# or build-local installation without writing into TP_SOURCE_DIR.
 set(_paimon_cbindgen_ver "0.29.4")
 set(_paimon_cb_root "${_paimon_bin_dir}/cbindgen-${_paimon_cbindgen_ver}")
-set(_paimon_cbindgen_bin "${_paimon_cb_root}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
+set(_paimon_cbindgen_bin "${PAIMON_RUST_CBINDGEN}")
+if (NOT _paimon_cbindgen_bin AND DEFINED ENV{PAIMON_RUST_CBINDGEN} AND NOT "$ENV{PAIMON_RUST_CBINDGEN}" STREQUAL "")
+    set(_paimon_cbindgen_bin "$ENV{PAIMON_RUST_CBINDGEN}")
+endif()
+if (_paimon_cbindgen_bin)
+    if (NOT EXISTS "${_paimon_cbindgen_bin}")
+        message(FATAL_ERROR "PAIMON_RUST_CBINDGEN=${_paimon_cbindgen_bin} does not exist.")
+    endif()
+elseif (EXISTS "${TP_SOURCE_DIR}/.doris-cbindgen-${_paimon_cbindgen_ver}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_paimon_cbindgen_bin "${TP_SOURCE_DIR}/.doris-cbindgen-${_paimon_cbindgen_ver}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
+else()
+    set(_paimon_cbindgen_bin "${_paimon_cb_root}/bin/cbindgen${CMAKE_EXECUTABLE_SUFFIX}")
+endif()
 tp_cargo_host_linker_env(_paimon_host_linker_env "${_paimon_cargo_bin}" ${_paimon_rustup_env})
 
 if (NOT EXISTS "${_paimon_cbindgen_bin}")

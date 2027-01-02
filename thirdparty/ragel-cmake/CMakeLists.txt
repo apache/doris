@@ -31,6 +31,7 @@ file(CONFIGURE OUTPUT "${_ragel_cfg_dir}/config.h" CONTENT
 ")
 set(_rg "${TP_RAGEL_DIR}/ragel")
 add_executable(ragel
+    "${TP_CMAKE_DIR}/disable_lsan.c"
     "${_rg}/main.cpp"
     "${_rg}/parsetree.cpp"
     "${_rg}/parsedata.cpp"
