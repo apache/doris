@@ -17,12 +17,18 @@
 
 package org.apache.doris.fs;
 
+import org.apache.doris.connector.iceberg.IcebergCatalogFactory;
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.azurebfs.AbfsConfiguration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +49,195 @@ public class SpiBindRoutingParityTest {
     static void setUp() {
         manager = new FileSystemPluginManager();
         manager.loadBuiltins();
+    }
+
+    @Test
+    public void testS3ClientOptionsStayWithGuessedObjectStore() {
+        String key = "fs.s3a.path.style.access";
+        for (String endpoint : List.of("http://localhost:9000", "s3.us-east-1.amazonaws.com")) {
+            Map<String, String> props = new HashMap<>(Map.of("s3.endpoint", endpoint, "s3.region", "us-east-1",
+                    "warehouse", "s3a://warehouse/", key, "true", "fs.s3a.connection.maximum", "80"));
+            props.put("fs.s3a.connection.timeout", "5000");
+            List<FileSystemProperties> bindings = manager.bindAll(props);
+            Assertions.assertEquals("HDFS", bindings.get(0).providerName());
+            Assertions.assertFalse(bindings.get(0).rawProperties().containsKey("fs.s3a.connection.timeout"));
+            Assertions.assertEquals("5000", bindings.get(1).rawProperties().get("fs.s3a.connection.timeout"));
+            Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
+            Assertions.assertEquals("true", bindings.get(1).rawProperties().get(key));
+            Assertions.assertFalse(bindings.get(0).rawProperties().containsKey("fs.s3a.connection.maximum"));
+            Assertions.assertEquals("80", bindings.get(1).rawProperties().get("fs.s3a.connection.maximum"));
+            props.put(key, "${unresolved}");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+            props.put(key, "true");
+            props.put("fs.s3a.unlisted", "value");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+        }
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, "true")));
+    }
+
+    @Test
+    public void testS3aTimeoutsStayWithTheWarehouse() {
+        Map<String, String> timeouts = Map.of("fs.s3a.connection.request.timeout", "15000",
+                "fs.s3a.connection.establish.timeout", "2500", "fs.s3a.connection.timeout", "5000");
+        for (Map<String, String> store : List.of(
+                Map.of("s3.endpoint", "http://localhost:9000", "s3.region", "us-east-1"),
+                Map.of("s3.endpoint", "s3.us-east-1.amazonaws.com", "s3.region", "us-east-1"),
+                Map.of("obs.endpoint", "obs.cn-north-4.myhuaweicloud.com",
+                        "obs.access_key", "ak", "obs.secret_key", "sk"),
+                Map.of("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com",
+                        "oss.access_key", "ak", "oss.secret_key", "sk"),
+                Map.of("cos.endpoint", "cos.ap-guangzhou.myqcloud.com",
+                        "cos.access_key", "ak", "cos.secret_key", "sk"))) {
+            Map<String, String> props = new HashMap<>(store);
+            props.put("warehouse", "s3a://warehouse/");
+            props.putAll(timeouts);
+            List<FileSystemProperties> bindings = manager.bindAll(props);
+            Assertions.assertEquals("HDFS", bindings.get(0).providerName());
+            Map<String, String> merged = new HashMap<>();
+            IcebergCatalogFactory.selectEffectiveStorages(bindings).forEach(storage ->
+                    storage.toHadoopProperties().ifPresent(h -> merged.putAll(h.toHadoopConfigurationMap())));
+            var configuration = IcebergCatalogFactory.buildHadoopConfiguration(props, merged);
+            timeouts.forEach((key, value) -> {
+                Assertions.assertEquals(value, configuration.get(key));
+                Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
+                Assertions.assertEquals(value, bindings.get(1).rawProperties().get(key));
+            });
+            props.put("fs.s3a.connection.request.timeout", "${unresolved}");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+        }
+        timeouts.forEach((key, value) -> Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.bindAll(Map.of(key, value))));
+    }
+
+    @Test
+    public void testBlankXmlDoesNotSelectHdfsForS3() {
+        Map<String, String> nativeS3 = Map.of("s3.region", "us-east-1", "hadoop.config.resources", "site.xml");
+        for (String path : List.of("s3://bucket/out", "https://s3.us-east-1.amazonaws.com/bucket/out",
+                "http://s3.us-east-1.amazonaws.com/bucket/out")) {
+            Assertions.assertEquals("S3", manager.bindPrimary(nativeS3, path).providerName());
+        }
+        for (String empty : List.of("", "  ")) {
+            Map<String, String> props = Map.of("s3.region", "us-east-1", "hadoop.config.resources", empty);
+            Assertions.assertEquals("S3", manager.bindPrimary(props).providerName());
+            Assertions.assertEquals("S3", manager.bindPrimary(props, "s3://bucket/out").providerName());
+        }
+    }
+
+    @Test
+    public void testGcsClientOptionsStayOutOfHdfsCatalogBinding() {
+        Map<String, String> options = Map.of("fs.s3a.endpoint.region", "us-east-1",
+                "fs.s3a.connection.ssl.enabled", "false", "fs.s3a.retry.limit", "0",
+                "fs.s3a.attempts.maximum", "1", "fs.s3a.bucket.probe", "0");
+        Map<String, String> props = new HashMap<>(options);
+        props.putAll(Map.of("provider", "GCP", "warehouse", "gs://fixture-bucket/",
+                "gs.endpoint", "http://127.0.0.1:9000", "gs.access_key", "ak", "gs.secret_key", "sk"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "GCS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Map<String, String> backend = bindings.get(0).toBackendProperties().orElseThrow().toMap();
+        Assertions.assertTrue(options.keySet().stream().noneMatch(backend::containsKey));
+        Assertions.assertTrue(props.entrySet().containsAll(options.entrySet()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(options));
+        props.put("fs.s3a.unknown", "value");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+        props.remove("fs.s3a.unknown");
+        props.put("fs.s3a.retry.limit", "${unresolved}");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
+    public void testGcsClientOptionsStayOutOfOssHdfsBinding() {
+        Map<String, String> props = new HashMap<>(Map.of("fs.oss-hdfs.support", "true",
+                "oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com", "oss.access_key", "ak", "oss.secret_key", "sk",
+                "fs.gcs.support", "true", "gs.endpoint", "http://127.0.0.1:9000",
+                "gs.access_key", "gcs-ak", "gs.secret_key", "gcs-sk", "fs.s3a.endpoint.region", "us-east-1"));
+        assertGcsClientOptionIsolated(props, "OSS_HDFS");
+        // Explicit OSS-HDFS disables guessing, so the GCS endpoint alone cannot claim the option.
+        props.remove("fs.gcs.support");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
+    public void testGcsClientOptionsStayOutOfJuiceFsBinding() {
+        Map<String, String> props = new HashMap<>(Map.of("fs.defaultFS", "jfs://volume",
+                "iceberg.rest.uri", "http://127.0.0.1:8181", "iceberg.rest.vended-credentials-enabled", "false",
+                "gs.endpoint", "http://127.0.0.1:9000", "gs.access_key", "ak", "gs.secret_key", "sk",
+                "fs.s3a.endpoint.region", "us-east-1"));
+        assertGcsClientOptionIsolated(props, "JFS");
+        props.remove("gs.endpoint");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    private static void assertGcsClientOptionIsolated(Map<String, String> props, String hadoopProvider) {
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of(hadoopProvider, "GCS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        String key = "fs.s3a.endpoint.region";
+        Assertions.assertFalse(bindings.get(0).toBackendProperties().orElseThrow().toMap().containsKey(key));
+        Assertions.assertEquals("us-east-1", bindings.get(1).rawProperties().get(key));
+        Assertions.assertEquals("us-east-1", props.get(key));
+    }
+
+    @Test
+    public void testViewFsAndOssHdfsValidateTheirOwnCatalogDefaults() {
+        Map<String, String> props = new HashMap<>(Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.defaultFS", "viewfs://mounts",
+                "oss.hdfs.fs.defaultFS", "oss://bucket"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "OSS_HDFS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Assertions.assertEquals("viewfs://mounts",
+                bindings.get(0).toBackendProperties().orElseThrow().toMap().get("fs.defaultFS"));
+        Assertions.assertEquals("oss://bucket",
+                bindings.get(1).toBackendProperties().orElseThrow().toMap().get("fs.defaultFS"));
+        props.put("oss.hdfs.fs.defaultFS", "oss://user@bucket");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+        props.put("oss.hdfs.fs.defaultFS", "oss://bucket");
+        props.put("fs.defaultFS", "viewfs://user@mounts");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
+    public void testHdfsTvfRequiresCompatibleProvider() {
+        Assertions.assertEquals("JFS", StorageAdapter.ofHdfs(Map.of("fs.defaultFS", "jfs://vol"))
+                .getSpiProperties().providerName());
+        String path = "hdfs://ns/output_";
+        Assertions.assertEquals("HDFS", StorageAdapter.ofTvfSink("hdfs", Map.of(), path)
+                .getSpiProperties().providerName());
+        Map<String, String> local = Map.of("fs.local.support", "true");
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> StorageAdapter.ofHdfs(local));
+        Assertions.assertEquals("hdfs() requires an HDFS-compatible filesystem", error.getMessage());
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> StorageAdapter.ofTvfSink("hdfs", local, path));
+    }
+
+    @Test
+    public void testOssDefaultStaysWithItsCatalogProvider() {
+        Map<String, String> props = new HashMap<>(Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.defaultFS", "oss://bucket"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "OSS_HDFS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Assertions.assertFalse(bindings.get(0).toBackendProperties().orElseThrow().toMap().containsKey("fs.defaultFS"));
+        Assertions.assertEquals("oss://bucket",
+                bindings.get(1).toBackendProperties().orElseThrow().toMap().get("fs.defaultFS"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of("fs.defaultFS",
+                "oss://bucket")));
+        props.put("fs.defaultFS", "oss://user@bucket");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
+    public void testOssOptionsStayWithTheirProviderInMixedCatalogs() {
+        Map<String, String> props = Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.oss.upload.thread.concurrency", "16");
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "OSS_HDFS"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        String key = "fs.oss.upload.thread.concurrency";
+        Assertions.assertFalse(bindings.get(0).toBackendProperties().orElseThrow().toMap().containsKey(key));
+        Assertions.assertEquals("16", bindings.get(1).toBackendProperties().orElseThrow().toMap().get(key));
     }
 
     @Test
@@ -234,6 +429,41 @@ public class SpiBindRoutingParityTest {
                         "s3.access_key", "ak", "s3.secret_key", "sk")).providerName());
     }
 
+    @ParameterizedTest
+    @CsvSource({"gs,storage.googleapis.com,GCS", "cos,cos.ap-guangzhou.myqcloud.com,COS",
+            "oss,oss-cn-hangzhou.aliyuncs.com,OSS"})
+    public void testSharedXmlKeepsNativeProvider(String scheme, String endpoint, String provider) {
+        Map<String, String> props = new HashMap<>(Map.of("uri", scheme + "://bucket/data",
+                scheme + ".endpoint", "https://" + endpoint, scheme + ".access_key", "ak",
+                scheme + ".secret_key", "sk"));
+        Assertions.assertEquals(provider, manager.bindPrimary(props).providerName());
+        props.put("hadoop.config.resources", "site.xml");
+        Assertions.assertEquals(provider, manager.bindPrimary(props).providerName());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"fs.azure.readaheadqueue.depth,8", "fs.azure.read.request.size,8388608",
+            "fs.azure.read.readahead.blocksize,8388608"})
+    public void testAzureReadOptionsStayWithAzure(String key, String value) throws Exception {
+        Map<String, String> props = new HashMap<>(Map.of("azure.endpoint", "https://acct.blob.core.windows.net",
+                "azure.account_name", "acct", "azure.account_key", "key", key, value));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "AZURE"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
+        Map<String, String> azure = bindings.get(1).toHadoopProperties().orElseThrow().toHadoopConfigurationMap();
+        Assertions.assertEquals(value, azure.get(key));
+        Configuration conf = IcebergCatalogFactory.buildHadoopConfiguration(props, azure);
+        Assertions.assertEquals(Integer.parseInt(value), conf.getInt(key, -1));
+        if ("fs.azure.read.readahead.blocksize".equals(key)) {
+            Assertions.assertEquals(Integer.parseInt(value),
+                    new AbfsConfiguration(conf, "acct.dfs.core.windows.net").getReadAheadBlockSize());
+        }
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, value)));
+        props.put(key, "${unresolved}");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
     @Test
     public void testAzureGovCloudDfsEndpointBindsAzureNotMinio() {
         // The Azure claim is host-suffix based over the LIVE Config.azure_blob_host_suffixes
@@ -266,5 +496,27 @@ public class SpiBindRoutingParityTest {
             }
             return m;
         }
+    }
+
+    @Test
+    public void testOssHdfsKeepsOnlyItsOwnOptionsAlongsideViewFsOrJuiceFs() {
+        Map<String, String> props = new HashMap<>(Map.of("oss.endpoint", "cn-hangzhou.oss-dls.aliyuncs.com",
+                "oss.access_key", "ak", "oss.secret_key", "sk", "fs.defaultFS", "viewfs://mounts"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals("viewfs://mounts", bindings.get(0).matchedProperties().get("fs.defaultFS"));
+        Assertions.assertFalse(bindings.get(1).matchedProperties().containsKey("fs.defaultFS"));
+
+        props.put("fs.defaultFS", "jfs://volume");
+        props.put("fs.jfs.impl", "io.juicefs.JuiceFileSystem");
+        props.put("fs.AbstractFileSystem.jfs.impl", "io.juicefs.JuiceFS");
+        props.put("juicefs.volume.meta", "redis://localhost:6379/0");
+        props.put("oss.hdfs.fs.defaultFS", "oss://bucket");
+        bindings = manager.bindAll(props);
+        Assertions.assertEquals("JFS", bindings.get(0).providerName());
+        Assertions.assertEquals("redis://localhost:6379/0", bindings.get(0).matchedProperties().get("juicefs.volume.meta"));
+        Assertions.assertEquals("OSS_HDFS", bindings.get(1).providerName());
+        Assertions.assertFalse(bindings.get(1).rawProperties().containsKey("juicefs.volume.meta"));
+        props.put("juicefs.volume.unlisted", "unused");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
     }
 }

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import java.nio.file.Files
+
 suite("test_insert_into_hdfs_tvf", "p0,external") {
 
     String hdfs_port = context.config.otherConfigs.get("hive2HdfsPort")
@@ -490,6 +492,62 @@ suite("test_insert_into_hdfs_tvf", "p0,external") {
             ${hdfsReadProps("union_query/*", "csv")}
         ) ORDER BY c1;
     """
+
+    // An unnamed ViewFS path must use the same site mount for cleanup and writing.
+    if (context.config.otherConfigs.get("provisionViewfsFixture")?.toBoolean()) {
+        def frontends = sql_return_maparray("SHOW FRONTENDS")
+        if (frontends.size() != 1
+                || !NetworkInterface.getByInetAddress(InetAddress.getByName(frontends[0].Host))) {
+            throw new IllegalStateException("The ViewFS write fixture requires a single local FE")
+        }
+        def configDir = new File(getFeConfig("hadoop_config_dir")).toPath()
+        Files.createDirectories(configDir)
+        def resource = Files.createTempFile(configDir, "test_viewfs_overwrite_", ".xml")
+        try {
+            Files.writeString(resource, """<configuration>
+                <property><name>fs.defaultFS</name><value>viewfs://test-writes/prefix</value></property>
+                <property><name>fs.viewfs.mounttable.test-writes.link./warehouse</name>
+                    <value>${defaultFS}${hdfsBasePath}</value></property>
+            </configuration>""")
+            for (int row : [1, 2]) {
+                def root = row == 1 ? "viewfs:///" : "viewfs:/"
+                sql """INSERT INTO hdfs(
+                    "file_path" = "${root}warehouse/viewfs_overwrite/data_",
+                    "format" = "csv", "hadoop.username" = "${hdfsUserName}",
+                    "hadoop.config.resources" = "${resource.fileName}",
+                    "delete_existing_files" = "true") SELECT ${row}"""
+                def tag = row == 1 ? "viewfs_initial" : "viewfs_overwrite"
+                "order_qt_${tag}"("""SELECT * FROM hdfs(
+                    ${hdfsReadProps("viewfs_overwrite/*", "csv")})""")
+            }
+
+            // Exercise the unnamed mount even on FEs where EXPORT cannot delete existing files.
+            Files.writeString(resource, """<configuration>
+                <property><name>fs.defaultFS</name><value>viewfs:///</value></property>
+                <property><name>hadoop.username</name><value>${hdfsUserName}</value></property>
+                <property><name>fs.viewfs.mounttable.default.link./warehouse</name>
+                    <value>${defaultFS}${hdfsBasePath}</value></property>
+            </configuration>""")
+            def label = "viewfs_" + UUID.randomUUID().toString().replace("-", "")
+            def overwrite = getFeConfig("enable_delete_existing_files").toBoolean()
+            sql """EXPORT TABLE test_insert_into_hdfs_tvf_src WHERE c_int = 1000
+                TO "viewfs:/warehouse/viewfs_overwrite/export_"
+                PROPERTIES ("label" = "${label}", "columns" = "c_int", "delete_existing_files" = "${overwrite}")
+                WITH HDFS ("hadoop.config.resources" = "${resource.fileName}")"""
+            awaitUntil(60) {
+                def job = sql("SHOW EXPORT WHERE LABEL = '${label}'")[0]
+                if (job[2] == "CANCELLED") {
+                    throw new IllegalStateException("ViewFS export failed: ${job[10]}")
+                }
+                job[2] == "FINISHED"
+            }
+            // Read the whole directory on overwrite to catch any rows left by the preceding TVF write.
+            def files = overwrite ? "viewfs_overwrite/*" : "viewfs_overwrite/export_*"
+            order_qt_viewfs_export """SELECT * FROM hdfs(${hdfsReadProps(files, "csv")})"""
+        } finally {
+            Files.delete(resource)
+        }
+    }
 
     // ============ 23. Error: missing file_path ============
 

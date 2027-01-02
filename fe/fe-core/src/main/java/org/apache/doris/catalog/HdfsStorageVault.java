@@ -42,6 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * HDFS resource
@@ -76,6 +77,13 @@ public class HdfsStorageVault extends StorageVault {
         public static String HADOOP_KERBEROS_KEYTAB = AuthenticationConfig.HADOOP_KERBEROS_KEYTAB;
         public static String HADOOP_KERBEROS_PRINCIPAL = AuthenticationConfig.HADOOP_KERBEROS_PRINCIPAL;
     }
+
+    // Only the vault's own keys are case-insensitive. Preserve Hadoop keys such as HA node IDs.
+    private static final Map<String, String> VAULT_KEYS = Stream.of(
+            PropertyKey.HADOOP_FS_NAME, PropertyKey.VAULT_PATH_PREFIX, PropertyKey.HADOOP_USER_NAME,
+            PropertyKey.HADOOP_SECURITY_AUTHENTICATION, PropertyKey.HADOOP_KERBEROS_KEYTAB,
+            PropertyKey.HADOOP_KERBEROS_PRINCIPAL)
+            .collect(ImmutableMap.toImmutableMap(key -> key.toLowerCase(Locale.ROOT), key -> key));
 
     public static final HashSet<String> FORBID_ALTER_PROPERTIES = new HashSet<>(Arrays.asList(
             PropertyKey.VAULT_PATH_PREFIX,
@@ -122,22 +130,18 @@ public class HdfsStorageVault extends StorageVault {
             return;
         }
 
-        String hadoopFsName = null;
-        String pathPrefix = null;
-        for (Map.Entry<String, String> property : newProperties.entrySet()) {
-            if (property.getKey().equalsIgnoreCase(PropertyKey.HADOOP_FS_NAME)) {
-                hadoopFsName = property.getValue();
-            } else if (property.getKey().equalsIgnoreCase(PropertyKey.VAULT_PATH_PREFIX)) {
-                pathPrefix = property.getValue();
-            }
-        }
+        Map<String, String> inputs = Maps.newHashMap();
+        newProperties.forEach((key, value) -> inputs.put(VAULT_KEYS.getOrDefault(key.toLowerCase(Locale.ROOT), key),
+                value));
+        String hadoopFsName = inputs.get(PropertyKey.HADOOP_FS_NAME);
+        String pathPrefix = inputs.get(PropertyKey.VAULT_PATH_PREFIX);
         Preconditions.checkArgument(
                 !Strings.isNullOrEmpty(hadoopFsName), "%s is null or empty", PropertyKey.HADOOP_FS_NAME);
         Preconditions.checkArgument(
                 !Strings.isNullOrEmpty(pathPrefix), "%s is null or empty", PropertyKey.VAULT_PATH_PREFIX);
 
         try (FileSystem fs = FileSystemFactory.getFileSystem(
-                StorageAdapter.of(newProperties))) {
+                StorageAdapter.of(inputs))) {
             Long timestamp = System.currentTimeMillis();
             String remotePath = hadoopFsName + "/" + pathPrefix + "/doris-check-connectivity" + timestamp.toString();
             Location loc = Location.of(remotePath);

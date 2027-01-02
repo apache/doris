@@ -24,6 +24,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.Set;
 
 /**
  * Factory for filesystem instances.
@@ -97,19 +99,18 @@ public final class FileSystemFactory {
      */
     public static org.apache.doris.filesystem.FileSystem getFileSystem(Map<String, String> properties)
             throws IOException {
-        Map<String, String> normalizedProperties = StorageAdapter.withHadoopConfigDir(properties);
         FileSystemPluginManager mgr = pluginManager;
         if (mgr != null) {
-            return mgr.createFileSystem(normalizedProperties);
+            return mgr.createFileSystem(properties);
         }
         // Fallback: ServiceLoader discovery (unit-test / migration path)
         List<FileSystemProvider> providers = getProviders();
         List<String> tried = new ArrayList<>();
         for (FileSystemProvider provider : providers) {
-            if (provider.supports(normalizedProperties)) {
+            if (provider.supports(properties)) {
                 LOG.debug("FileSystemFactory: selected SPI provider '{}' for keys={}",
                         provider.name(), properties.keySet());
-                return provider.create(normalizedProperties);
+                return provider.create(properties);
             }
             tried.add(provider.name());
         }
@@ -132,21 +133,23 @@ public final class FileSystemFactory {
      */
     public static List<org.apache.doris.filesystem.properties.StorageProperties> bindAllStorageProperties(
             Map<String, String> properties) {
-        // Bridge the operator-configured hadoop config dir to filesystem plugins: a plugin leaf cannot import
-        // fe-core Config, so the HDFS plugin's config-resource loader reads this system property instead. Keep
-        // the key in sync with HdfsConfigFileLoader.CONFIG_DIR_PROPERTY ("doris.hadoop.config.dir").
-        System.setProperty("doris.hadoop.config.dir", Config.hadoop_config_dir);
-        Map<String, String> normalizedProperties = StorageAdapter.withHadoopConfigDir(properties);
+        return bindAllStorageProperties(properties, Set.of());
+    }
+
+    public static List<org.apache.doris.filesystem.properties.StorageProperties> bindAllStorageProperties(
+            Map<String, String> properties, Set<String> submitted) {
+        Set<String> inherited = CatalogProperty.inheritedHaKeys(properties, submitted);
         FileSystemPluginManager mgr = pluginManager;
         if (mgr != null) {
-            return new ArrayList<>(mgr.bindAll(normalizedProperties));
+            return new ArrayList<>(mgr.bindAll(properties, inherited));
         }
         // Fallback: ServiceLoader discovery (unit-test / migration path), mirroring getFileSystem(Map).
         List<org.apache.doris.filesystem.properties.StorageProperties> result = new ArrayList<>();
         for (FileSystemProvider provider : getProviders()) {
-            if (provider.supports(normalizedProperties)) {
+            if (provider.supports(properties)) {
                 try {
-                    result.add(provider.bind(normalizedProperties));
+                    result.add(inherited.isEmpty() ? provider.bind(properties)
+                            : provider.bindForCatalog(properties, inherited));
                 } catch (UnsupportedOperationException e) {
                     LOG.debug("FileSystemProvider {} has no typed binding; skipping in "
                             + "bindAllStorageProperties", provider.name());

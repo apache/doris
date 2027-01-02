@@ -19,6 +19,7 @@ package org.apache.doris.catalog;
 
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.proc.BaseProcResult;
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.rpc.HdfsParams;
 import org.apache.doris.thrift.THdfsParams;
 
@@ -26,6 +27,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
+import org.apache.commons.lang3.StringUtils;
 
 import java.util.Map;
 
@@ -73,10 +75,9 @@ public class HdfsResource extends Resource {
 
     @Override
     protected void setProperties(ImmutableMap<String, String> newProperties) throws DdlException {
-        // `dfs.client.read.shortcircuit` and `dfs.domain.socket.path` should be both set to enable short circuit read.
-        // We should disable short circuit read if they are not both set because it will cause performance down.
+        // XML may supply the socket path and the flag. Resolve the pair after merging SQL and XML.
         this.properties = Maps.newHashMap(newProperties);
-        if (!(enableShortCircuitRead(properties))) {
+        if (StringUtils.isBlank(properties.get("hadoop.config.resources")) && !enableShortCircuitRead(properties)) {
             this.properties.put(HADOOP_SHORT_CIRCUIT, "false");
         }
     }
@@ -97,6 +98,27 @@ public class HdfsResource extends Resource {
     public static boolean enableShortCircuitRead(Map<String, String> properties) {
         return "true".equalsIgnoreCase(properties.getOrDefault(HADOOP_SHORT_CIRCUIT, "false"))
                     && properties.containsKey(HADOOP_SOCKET_PATH);
+    }
+
+    /** Resolve FE-only XML after releasing the resource lock. Leave BE-local socket settings intact. */
+    public static THdfsParams storagePolicyParams(Map<String, String> snapshot) {
+        if (StringUtils.isNotBlank(snapshot.get("hadoop.config.resources"))) {
+            // Older resources could store a socket path inline. Only an operator's XML may
+            // supply its replacement. Otherwise let a fresh backend connect over TCP.
+            boolean inlineSocket = snapshot.remove(HADOOP_SOCKET_PATH) != null;
+            snapshot.putAll(StorageAdapter.hdfsStoragePolicyOverrides(snapshot));
+            if (!snapshot.containsKey(HADOOP_SOCKET_PATH)
+                    && !snapshot.containsKey("dfs.client.use.legacy.blockreader.local")) {
+                if (inlineSocket) {
+                    snapshot.put(HADOOP_SHORT_CIRCUIT, "false");
+                } else {
+                    // A lone true breaks fresh clients without a socket. Keep the BE's own
+                    // short-circuit configuration unless the resource explicitly disables it.
+                    snapshot.remove(HADOOP_SHORT_CIRCUIT, "true");
+                }
+            }
+        }
+        return generateHdfsParam(snapshot);
     }
 
     // Will be removed after BE unified storage params

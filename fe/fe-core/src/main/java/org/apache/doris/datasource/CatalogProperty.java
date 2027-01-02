@@ -29,6 +29,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -106,6 +107,25 @@ public class CatalogProperty {
 
     public Map<String, String> getProperties() {
         return Maps.newHashMap(properties);
+    }
+
+    private static boolean isHaOverride(String key) {
+        return key.startsWith("dfs.ha.namenodes.") || key.startsWith("dfs.namenode.rpc-address.")
+                || key.startsWith("dfs.client.failover.proxy.provider.");
+    }
+
+    public static boolean hasHaOverrides(String type, Map<String, String> inputs) {
+        return ("hms".equalsIgnoreCase(type) || "iceberg".equalsIgnoreCase(type) || "paimon".equalsIgnoreCase(type))
+                && inputs.keySet().stream().anyMatch(CatalogProperty::isHaOverride);
+    }
+
+    /** Preserve every newly submitted key for validation, even if its node has been retired. */
+    public static Set<String> inheritedHaKeys(Map<String, String> inputs, Set<String> submitted) {
+        if (!hasHaOverrides(inputs.get("type"), inputs)) {
+            return Set.of();
+        }
+        return inputs.keySet().stream().filter(CatalogProperty::isHaOverride)
+                .filter(key -> !submitted.contains(key)).collect(Collectors.toSet());
     }
 
     /**
@@ -195,7 +215,8 @@ public class CatalogProperty {
                     // today's behavior; for a plugin REST/vended catalog the bindings carry no static
                     // object-store creds (the connector supplies vended per-table), so ofAll yields only
                     // inert defaults the plugin storage consumers do not use.
-                    List<StorageAdapter> ordered = StorageAdapter.ofAll(mergeDerivedStorageDefaults());
+                    Map<String, String> inputs = mergeDerivedStorageDefaults();
+                    List<StorageAdapter> ordered = StorageAdapter.ofAll(inputs, inheritedHaKeys(inputs, Set.of()));
                     // LinkedHashMap in binding order (default HDFS pad first, explicit providers
                     // after): values() iteration drives last-writer-wins merging in
                     // getBackendStorageProperties/getHadoopProperties. The legacy enum-keyed HashMap
@@ -233,7 +254,6 @@ public class CatalogProperty {
         Map<String, String> storageProps = getProperties();
         Map<String, String> derived = resolveDerivedStorageDefaults();
         if (MapUtils.isNotEmpty(derived)) {
-            storageProps = new HashMap<>(storageProps);
             derived.forEach(storageProps::putIfAbsent);
         }
         return storageProps;

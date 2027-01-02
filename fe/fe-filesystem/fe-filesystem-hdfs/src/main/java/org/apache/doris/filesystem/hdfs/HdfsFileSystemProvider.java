@@ -19,7 +19,6 @@ package org.apache.doris.filesystem.hdfs;
 
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.hdfs.properties.HdfsProperties;
-import org.apache.doris.filesystem.spi.FileSystemProvider;
 
 import java.io.IOException;
 import java.net.URI;
@@ -38,7 +37,7 @@ import java.util.Set;
  * {@code hdfs}/{@code viewfs} are claimed here; the {@code _STORAGE_TYPE_} "HDFS" marker is only a
  * fallback when there is no uri scheme.</p>
  */
-public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties> {
+public class HdfsFileSystemProvider implements HdfsCompatibleProvider<HdfsProperties> {
 
     public static final Set<String> SUPPORTED_SCHEMES = Set.of("hdfs", "viewfs");
 
@@ -72,13 +71,8 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
     }
 
     @Override
-    public HdfsProperties bind(Map<String, String> properties) {
-        // Resolve raw user properties through the migrated HdfsProperties so that typed auth
-        // params (hdfs.authentication.*) are translated to Hadoop keys, xml resources are
-        // loaded, and defaults are injected — instead of passing raw keys straight through.
-        HdfsProperties hdfsProperties = new HdfsProperties(properties);
-        hdfsProperties.initNormalizeAndCheckProps();
-        return hdfsProperties;
+    public HdfsProperties newProperties(Map<String, String> properties, String destination) {
+        return new HdfsProperties(properties, destination);
     }
 
     @Override

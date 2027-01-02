@@ -34,6 +34,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public class PushStoragePolicyTask extends AgentTask {
     private static final Logger LOG = LogManager.getLogger(PushStoragePolicyTask.class);
@@ -78,26 +79,37 @@ public class PushStoragePolicyTask extends AgentTask {
             }
             tStoragePolicies.add(item);
         });
-        ret.setStoragePolicy(tStoragePolicies);
 
         List<TStorageResource> tStorageResources = new ArrayList<>();
         resource.forEach(r -> {
             TStorageResource item = new TStorageResource();
+            Map<String, String> properties;
             r.readLock();
             try {
                 item.setId(r.getId());
                 item.setName(r.getName());
                 item.setVersion(r.getVersion());
-                if (r.getType() == ResourceType.S3) {
-                    item.setS3StorageParam(S3ThriftAdapter.getS3TStorageParam(r.getCopiedProperties()));
-                } else if (r.getType() == ResourceType.HDFS) {
-                    item.setHdfsStorageParam(HdfsResource.generateHdfsParam(r.getCopiedProperties()));
-                }
+                properties = r.getCopiedProperties();
             } finally {
                 r.readUnlock();
             }
+            if (r.getType() == ResourceType.S3) {
+                item.setS3StorageParam(S3ThriftAdapter.getS3TStorageParam(properties));
+            } else if (r.getType() == ResourceType.HDFS) {
+                try {
+                    item.setHdfsStorageParam(HdfsResource.storagePolicyParams(properties));
+                } catch (RuntimeException e) {
+                    // Legacy resources can fail policy binding or XML loading. Leave them and their policies
+                    // pending for the next report without blocking other resources in the same batch.
+                    LOG.warn("Skipping HDFS storage resource {} on backend {} during policy push ({})",
+                            item.getName(), getBackendId(), e.getClass().getSimpleName());
+                    tStoragePolicies.removeIf(policy -> policy.getResourceId() == item.getId());
+                    return;
+                }
+            }
             tStorageResources.add(item);
         });
+        ret.setStoragePolicy(tStoragePolicies);
         ret.setResource(tStorageResources);
 
         ret.setDroppedStoragePolicy(droppedStoragePolicy);

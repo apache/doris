@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFTableSink;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.planner.TVFTableSink;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.QeProcessorImpl;
@@ -51,7 +52,6 @@ import org.apache.doris.thrift.TUniqueId;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -108,7 +108,8 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
                     sinkProps.getOrDefault("delete_existing_files", "false"));
 
             if (deleteExisting && !"local".equals(sinkTvfName)) {
-                deleteExistingFilesInFE(sinkTvfName, sinkProps);
+                // Reuse the planned writer's XML snapshot. A site file may change after planning.
+                deleteExistingFilesInFE((TVFTableSink) planner.getFragments().get(0).getSink());
             }
         }
 
@@ -170,23 +171,9 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
         return this.logicalQuery;
     }
 
-    private void deleteExistingFilesInFE(String tvfName, Map<String, String> props)
-            throws Exception {
-        // Copy props for building the storage adapter (exclude write-specific params)
-        Map<String, String> fsCopyProps = new HashMap<>(props);
-        fsCopyProps.remove("file_path");
-        fsCopyProps.remove("format");
-        fsCopyProps.remove("delete_existing_files");
-        fsCopyProps.remove("max_file_size");
-        fsCopyProps.remove("column_separator");
-        fsCopyProps.remove("line_delimiter");
-        fsCopyProps.remove("compression_type");
-        fsCopyProps.remove("compress_type");
-
-        StorageAdapter storageAdapter = StorageAdapter.of(fsCopyProps);
-        // Concrete filesystems only accept their native schemes; normalize legacy compatibility
-        // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
-        String filePath = storageAdapter.validateAndNormalizeUri(props.get("file_path"));
+    private void deleteExistingFilesInFE(TVFTableSink sink) throws Exception {
+        StorageAdapter storageAdapter = sink.getStorageAdapter();
+        String filePath = storageAdapter.validateAndNormalizeUri(sink.getFilePath());
         // Extract parent directory from prefix path: s3://bucket/path/to/prefix_ -> s3://bucket/path/to/
         String parentDir = FileSystemUtil.extractParentDirectory(filePath);
         LOG.info("TVF sink: deleting existing files in directory: {}", parentDir);

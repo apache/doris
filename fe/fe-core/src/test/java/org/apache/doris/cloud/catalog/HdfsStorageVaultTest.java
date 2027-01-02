@@ -28,6 +28,9 @@ import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.nereids.trees.plans.commands.CreateStorageVaultCommand;
 import org.apache.doris.system.SystemInfoService;
 
@@ -39,6 +42,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -240,6 +245,28 @@ public class HdfsStorageVaultTest {
             Assertions.assertTrue(mgr.getDefaultStorageVault() == null);
             mgr.setDefaultStorageVault(vault.getName());
             Assertions.assertTrue(mgr.getDefaultStorageVault().first.equals(vault.getName()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hadoop.username", "HADOOP.USERNAME"})
+    public void testConnectivityBindsCaseInsensitiveVaultProperties(String userKey) throws Exception {
+        FileSystem fs = Mockito.mock(FileSystem.class);
+        Mockito.when(fs.exists(Mockito.any(Location.class))).thenReturn(true);
+        try (MockedStatic<FileSystemFactory> factory = Mockito.mockStatic(FileSystemFactory.class)) {
+            factory.when(() -> FileSystemFactory.getFileSystem(Mockito.any(StorageAdapter.class)))
+                    .thenAnswer(invocation -> {
+                        StorageAdapter adapter = invocation.getArgument(0);
+                        Map<String, String> backend = adapter.getBackendConfigProperties();
+                        Assertions.assertEquals("hdfs://ns", backend.get("fs.defaultFS"));
+                        Assertions.assertEquals("etl", backend.get("hadoop.username"));
+                        return fs;
+                    });
+            createHdfsVault("VAULT", Map.of("TYPE", "HDFS", "FS.DEFAULTFS", "hdfs://ns",
+                    userKey, "etl", "PATH_PREFIX", "VAULT"));
+            Mockito.verify(fs).mkdirs(Mockito.any(Location.class));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> HdfsStorageVault.checkConnectivity(
+                    Map.of("FS.DEFAULTFS", "file:///", "PATH_PREFIX", "vault")));
         }
     }
 

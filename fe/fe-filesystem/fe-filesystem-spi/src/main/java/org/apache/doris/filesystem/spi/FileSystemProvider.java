@@ -116,6 +116,16 @@ public interface FileSystemProvider<P extends FileSystemProperties> extends Plug
         return false;
     }
 
+    /** Validate a resource snapshot and project the site options needed by the backend. */
+    default Map<String, String> storagePolicyOverrides(Map<String, String> resource) {
+        return Collections.emptyMap();
+    }
+
+    /** Only inherited topology keys may be retired when a catalog changes its active nodes. */
+    default P bindForCatalog(Map<String, String> properties, Set<String> inheritedKeys) {
+        return bind(properties);
+    }
+
     /**
      * Binds raw key-value storage configuration into a provider-owned typed properties model.
      *
@@ -126,6 +136,19 @@ public interface FileSystemProvider<P extends FileSystemProperties> extends Plug
     default P bind(Map<String, String> properties) {
         throw new UnsupportedOperationException(
                 name() + " does not support typed FileSystemProperties binding yet.");
+    }
+
+    /**
+     * Bind for an EXPORT or OUTFILE writer. The destination comes from the statement, never a
+     * property in the map. Most providers use their regular binding rules.
+     */
+    default P bindForExport(Map<String, String> properties, String destination) {
+        return bind(properties);
+    }
+
+    /** Revalidate an internal OUTFILE with the site settings captured by the original EXPORT. */
+    default P rebindForExport(Map<String, String> properties, String destination, P original) {
+        return bindForExport(properties, destination);
     }
 
     /**

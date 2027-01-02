@@ -802,7 +802,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         OutFileClause outFile = new OutFileClause(
                 fileSink.getFilePath(),
                 fileSink.getFormat(),
-                fileSink.getProperties()
+                fileSink.getProperties(),
+                context.getStatementContext().getExportStorageSnapshot()
         );
 
         List<Expr> outputExprs = translateOutputExprs(fileSink.getOutput());
