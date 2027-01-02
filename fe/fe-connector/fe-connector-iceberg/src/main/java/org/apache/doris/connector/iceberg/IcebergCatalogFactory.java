@@ -394,7 +394,7 @@ public final class IcebergCatalogFactory {
             case IcebergCatalogProperties.TYPE_DLF:
                 return "org.apache.doris.connector.iceberg.dlf.DLFCatalog";
             case IcebergCatalogProperties.TYPE_HADOOP:
-                return "org.apache.iceberg.hadoop.HadoopCatalog";
+                return DorisHadoopCatalog.class.getName();
             case IcebergCatalogProperties.TYPE_JDBC:
                 return "org.apache.iceberg.jdbc.JdbcCatalog";
             case IcebergCatalogProperties.TYPE_S3_TABLES:

@@ -26,10 +26,13 @@ import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.hadoop.HadoopTableOperations;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.transforms.Transforms;
@@ -126,10 +129,31 @@ public final class IcebergNestedColumnEvolution {
             return;
         }
 
-        // Use Iceberg's standard commit so column-scoped writer properties and name mappings are transformed.
-        // Direct catalogs atomically reject any metadata change after the refresh through their metadata CAS.
-        new BaseTable(operations, table.name()).updateSchema()
-                .deleteColumn(resolvedPath.getFullPath()).commit();
+        // A shared handle can advance after refresh. Stage the SDK's property and schema changes
+        // against exactly the field IDs and partition history that we just validated.
+        CapturingTableOperations capture = new CapturingTableOperations(operations, base);
+        new BaseTable(capture, table.name()).updateSchema().deleteColumn(resolvedPath.getFullPath()).commit();
+        TableOperations raw = operations;
+        while (raw instanceof IcebergAuthenticatedTableOperations) {
+            raw = ((IcebergAuthenticatedTableOperations) raw).delegate();
+        }
+        if (raw instanceof HadoopTableOperations && base.uuid() == null) {
+            throw concurrentDropTargetChange(table.name(), path);
+        }
+        // Doris checks the persisted generation under its publication lock. A stock Hadoop
+        // handle has no such lock, so check its full metadata here before calling the SDK.
+        if (!(raw instanceof DorisHadoopCatalog.DorisTableOperations)) {
+            TableMetadata persisted = TableMetadataParser.read(operations.io(), base.metadataFileLocation());
+            if (!Objects.equals(base.uuid(), persisted.uuid())
+                    || (raw instanceof HadoopTableOperations && !DorisHadoopCatalog.sameGeneration(base, persisted))) {
+                throw concurrentDropTargetChange(table.name(), path);
+            }
+            if (base.metadataFileLocation().matches(".*/metadata/v[0-9]+[.](gz[.])?metadata[.]json([.]gz)?")
+                    && operations.refresh() != base) {
+                throw new CommitFailedException("Hadoop metadata advanced for %s", table.name());
+            }
+        }
+        operations.commit(base, capture.committed());
     }
 
     private static void commitRestDropWithSpecFence(

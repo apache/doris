@@ -17,6 +17,10 @@ iceberg_hadoop_case_db1
 
 -- !sql7 --
 
+-- !desc_drop_column --
+id	int	Yes	true	\N	
+metric	int	Yes	true	\N	
+
 -- !sqlx --
 CASE_TBL11
 

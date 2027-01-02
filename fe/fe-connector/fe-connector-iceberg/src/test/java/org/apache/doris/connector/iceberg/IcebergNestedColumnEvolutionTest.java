@@ -23,10 +23,14 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.LockManager;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.MetadataUpdate;
@@ -34,27 +38,45 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.UpdateRequirements;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.LockManagers;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -589,7 +611,417 @@ public class IcebergNestedColumnEvolutionTest {
         }
     }
 
-    private static final class RefreshingTableOperations implements TableOperations {
+    @Test
+    public void dropPinsTheValidatedBaseAcrossSharedHandleUpdates() {
+        createTable("drop_race", flatNestedSchema());
+        Table table = ops.loadTable("db1", "drop_race");
+        TableOperations delegate = ((HasTableOperations) table).operations();
+        TableMetadata loaded = delegate.current();
+        TableOperations racing = new RefreshingTableOperations(loaded, loaded, delegate) {
+            @Override
+            public TableMetadata current() {
+                return delegate.current();
+            }
+
+            @Override
+            public TableMetadata refresh() {
+                TableMetadata checked = delegate.refresh();
+                // Publish a different field with the same path before the DROP starts staging its change.
+                Table writer = new BaseTable(delegate, "writer");
+                writer.updateSchema().deleteColumn("s.a").commit();
+                writer.updateSchema().addColumn("s", "a", Types.IntegerType.get()).commit();
+                return checked;
+            }
+
+            @Override
+            public void commit(TableMetadata base, TableMetadata metadata) {
+                delegate.commit(base, metadata);
+            }
+        };
+        Assertions.assertThrows(CommitFailedException.class, () -> IcebergNestedColumnEvolution.dropColumn(
+                new BaseTable(racing, table.name()), path("s", "a")));
+        Table current = ops.loadTable("db1", "drop_race");
+        Assertions.assertNotEquals(loaded.schema().findField("s.a").fieldId(),
+                current.schema().findField("s.a").fieldId());
+    }
+
+    @Test
+    public void hadoopRecreationReusesTheMetadataLocation(@TempDir Path warehouse) throws Exception {
+        try (HadoopCatalog hadoop = new HadoopCatalog(new Configuration(false), warehouse.toUri().toString())) {
+            hadoop.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "recreated");
+            Table stale = hadoop.createTable(id, flatNestedSchema());
+            TableMetadata loaded = ((HasTableOperations) stale).operations().current();
+            Assertions.assertTrue(hadoop.dropTable(id, true));
+            Table fresh = hadoop.createTable(id, flatNestedSchema());
+            TableMetadata replacement = ((HasTableOperations) fresh).operations().current();
+            Assertions.assertNotEquals(loaded.uuid(), replacement.uuid());
+            Assertions.assertEquals(loaded.metadataFileLocation(), replacement.metadataFileLocation());
+
+            assertFailsLoud(() -> IcebergNestedColumnEvolution.dropTopLevelColumn(stale, "arr"),
+                    "changed concurrently");
+            Assertions.assertNotNull(hadoop.loadTable(id).schema().findField("arr"));
+            IcebergNestedColumnEvolution.dropTopLevelColumn(fresh, "arr");
+            Table current = hadoop.loadTable(id);
+            Assertions.assertNull(current.schema().findField("arr"));
+            Assertions.assertEquals(replacement.uuid(), ((HasTableOperations) current).operations().current().uuid());
+        }
+    }
+
+    @Test
+    public void sameUuidRestoreInvalidatesStaleDrop(@TempDir Path warehouse) throws Exception {
+        try (DorisHadoopCatalog hadoop = new DorisHadoopCatalog()) {
+            hadoop.setConf(new Configuration(false));
+            hadoop.initialize("restore", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouse.toUri().toString()));
+            hadoop.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "restored");
+            Table stale = hadoop.createTable(id, flatNestedSchema());
+            TableOperations ops = ((HasTableOperations) stale).operations();
+            TableMetadata original = ops.current();
+            TableMetadata backup = TableMetadata.buildFrom(original).setProperties(Map.of("restored", "true")).build();
+            String location = warehouse.resolve("backup.metadata.json").toUri().toString();
+            TableMetadataParser.write(backup, ops.io().newOutputFile(location));
+            Assertions.assertTrue(hadoop.dropTable(id, true));
+            Table restored = hadoop.registerTable(id, location);
+            TableMetadata replacement = ((HasTableOperations) restored).operations().current();
+            Assertions.assertEquals(original.uuid(), replacement.uuid());
+            Assertions.assertEquals(original.metadataFileLocation(), replacement.metadataFileLocation());
+
+            Assertions.assertThrows(CommitFailedException.class,
+                    () -> IcebergNestedColumnEvolution.dropTopLevelColumn(stale, "arr"));
+            Table current = hadoop.loadTable(id);
+            Assertions.assertEquals("true", current.properties().get("restored"));
+            Assertions.assertNotNull(current.schema().findField("arr"));
+            IcebergNestedColumnEvolution.dropTopLevelColumn(current, "arr");
+            Assertions.assertNull(hadoop.loadTable(id).schema().findField("arr"));
+        }
+    }
+
+    @Test
+    public void uuidlessHadoopReplacementCannotBeDropped(@TempDir Path warehouse) throws Exception {
+        try (HadoopCatalog catalog = new HadoopCatalog(new Configuration(false), warehouse.toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "restored");
+            createUuidlessTable(catalog, id, "original");
+            Table stale = catalog.loadTable(id);
+            TableOperations delegate = ((HasTableOperations) stale).operations();
+            Table wrapped = new BaseTable(new IcebergAuthenticatedTableOperations(delegate, stale.io()), stale.name());
+            assertFailsLoud(() -> IcebergNestedColumnEvolution.dropTopLevelColumn(wrapped, "original"),
+                    "changed concurrently");
+            Assertions.assertTrue(catalog.dropTable(id, true));
+            createUuidlessTable(catalog, id, "replacement");
+
+            assertFailsLoud(() -> IcebergNestedColumnEvolution.dropTopLevelColumn(stale, "original"),
+                    "changed concurrently");
+            Assertions.assertNotNull(catalog.loadTable(id).schema().findField("replacement"));
+        }
+    }
+
+    private void createUuidlessTable(HadoopCatalog catalog, TableIdentifier id, String column) throws Exception {
+        Table table = catalog.createTable(id, new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, column, Types.StringType.get())), PartitionSpec.unpartitioned(),
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "1"));
+        TableOperations ops = ((HasTableOperations) table).operations();
+        // The current SDK always creates a UUID. Restore a legal v1 file without that optional field.
+        String json = TableMetadataParser.toJson(ops.current()).replaceFirst(
+                "\"table-uuid\"\\s*:\\s*\"[^\"]+\",", "");
+        try (OutputStream out = ops.io().newOutputFile(ops.current().metadataFileLocation())
+                .createOrOverwrite()) {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+        }
+        Assertions.assertNull(((HasTableOperations) catalog.loadTable(id)).operations().current().uuid());
+    }
+
+    @Test
+    public void hadoopDropCannotHideAnAppendUsingAnotherCodec(@TempDir Path warehouse) throws Exception {
+        try (HadoopCatalog catalog = new HadoopCatalog(new Configuration(false), warehouse.toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "codec");
+            Table table = catalog.createTable(id, flatNestedSchema());
+            Table writer = catalog.loadTable(id);
+            TableOperations delegate = ((HasTableOperations) table).operations();
+            TableMetadata loaded = delegate.current();
+            TableOperations racing = new RefreshingTableOperations(loaded, loaded, delegate) {
+                @Override
+                public TableMetadata refresh() {
+                    TableMetadata checked = delegate.refresh();
+                    if (writer.currentSnapshot() == null) {
+                        // The append publishes v2.gz.metadata.json while DROP still has uncompressed v1.
+                        Transaction tx = writer.newTransaction();
+                        tx.updateProperties().set(TableProperties.METADATA_COMPRESSION, "gzip").commit();
+                        tx.newAppend().appendFile(DataFiles.builder(writer.spec())
+                                .withPath(writer.location() + "/data/append.parquet")
+                                .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+                        tx.commitTransaction();
+                    }
+                    return checked;
+                }
+
+                @Override
+                public void commit(TableMetadata base, TableMetadata metadata) {
+                    delegate.commit(base, metadata);
+                }
+            };
+            Assertions.assertThrows(CommitFailedException.class, () -> IcebergNestedColumnEvolution
+                    .dropTopLevelColumn(new BaseTable(racing, table.name()), "arr"));
+            Table current = catalog.loadTable(id);
+            Assertions.assertNotNull(current.schema().findField("arr"));
+            Assertions.assertEquals(writer.currentSnapshot().snapshotId(), current.currentSnapshot().snapshotId());
+            Assertions.assertFalse(delegate.io().newInputFile(delegate.metadataFileLocation("v2.metadata.json"))
+                    .exists());
+        }
+    }
+
+    @Test
+    public void registeredV1MetadataCanUseHadoopFileNames() throws Exception {
+        TableIdentifier seed = TableIdentifier.of("db1", "seed");
+        Table table = catalog.createTable(seed, flatNestedSchema(), PartitionSpec.unpartitioned(),
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "1"));
+        String location = table.location() + "/metadata/v1.metadata.json";
+        String json = TableMetadataParser.toJson(((HasTableOperations) table).operations().current())
+                .replaceFirst("\"table-uuid\"\\s*:\\s*\"[^\"]+\",", "");
+        try (OutputStream out = table.io().newOutputFile(location).create()) {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+        }
+        TableIdentifier id = TableIdentifier.of("db1", "registered");
+        Table registered = catalog.registerTable(id, location);
+        TableMetadata current = ((HasTableOperations) registered).operations().current();
+        Assertions.assertNull(current.uuid());
+        Assertions.assertEquals(location, current.metadataFileLocation());
+        IcebergNestedColumnEvolution.dropTopLevelColumn(registered, "arr");
+        Assertions.assertNull(catalog.loadTable(id).schema().findField("arr"));
+    }
+
+    @Test
+    public void closingAnotherCatalogPreservesDefaultLocks(@TempDir Path warehouse) throws Exception {
+        LockManager manager = LockManagers.defaultLockManager();
+        String key = warehouse.toUri() + "version-hint.text";
+        Assertions.assertTrue(manager.acquire(key, "writer"));
+        try (DorisHadoopCatalog other = new DorisHadoopCatalog()) {
+            other.setConf(new Configuration(false));
+            other.initialize("other", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouse.toUri().toString(),
+                    CatalogProperties.LOCK_IMPL, CheckingLockManager.class.getName()));
+        } finally {
+            Assertions.assertTrue(manager.release(key, "writer"));
+        }
+    }
+
+    // Both authorities address the same temporary directory without requiring a live NameNode.
+    public static final class LocalHdfs extends RawLocalFileSystem {
+        private static final Set<LocalHdfs> KEY_CLIENTS = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public String getCanonicalServiceName() {
+            KEY_CLIENTS.add(this);
+            return super.getCanonicalServiceName();
+        }
+
+        @Override
+        public void close() throws IOException {
+            KEY_CLIENTS.remove(this);
+            super.close();
+        }
+
+        @Override
+        public URI getUri() {
+            return URI.create("hdfs://localhost");
+        }
+
+        @Override
+        public String getScheme() {
+            return "hdfs";
+        }
+
+        @Override
+        public int getDefaultPort() {
+            return 8020;
+        }
+    }
+
+    public static final class PublicationLock implements LockManager {
+        private static final Map<String, String> OWNERS = new ConcurrentHashMap<>();
+        private static final Map<String, Runnable> ON_CONTENTION = new ConcurrentHashMap<>();
+        private static final Map<String, Runnable> BEFORE_RENAME = new ConcurrentHashMap<>();
+
+        @Override
+        public void initialize(Map<String, String> properties) {
+        }
+
+        @Override
+        public boolean acquire(String key, String owner) {
+            if (OWNERS.putIfAbsent(key, owner) != null) {
+                Runnable waitForOwner = ON_CONTENTION.remove(key);
+                if (waitForOwner == null) {
+                    return false;
+                }
+                waitForOwner.run();
+                return OWNERS.putIfAbsent(key, owner) == null;
+            }
+            Runnable hook = BEFORE_RENAME.remove(key);
+            if (hook != null) {
+                hook.run();
+            }
+            return true;
+        }
+
+        @Override
+        public boolean release(String key, String owner) {
+            return OWNERS.remove(key, owner);
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    private void initializeWriter(DorisHadoopCatalog writer, String warehouse) {
+        Configuration conf = new Configuration(false);
+        conf.set("fs.hdfs.impl", LocalHdfs.class.getName());
+        conf.setBoolean("fs.hdfs.impl.disable.cache", true);
+        writer.setConf(conf);
+        writer.initialize("test", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouse,
+                CatalogProperties.LOCK_IMPL, PublicationLock.class.getName()));
+    }
+
+    @Test
+    public void oppositeCodecsShareOneHdfsPublicationLock(@TempDir Path warehouse) throws Exception {
+        try (DorisHadoopCatalog first = new DorisHadoopCatalog(); DorisHadoopCatalog second = new DorisHadoopCatalog()) {
+            initializeWriter(first, "hdfs://localhost" + warehouse);
+            initializeWriter(second, "hdfs://localhost:8020" + warehouse);
+            first.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "overlap");
+            Table writer = first.createTable(id, flatNestedSchema());
+            TableOperations contender = ((HasTableOperations) second.loadTable(id)).operations();
+            TableMetadata base = contender.current();
+            TableMetadata plain = TableMetadata.buildFrom(base).setProperties(Map.of("plain", "true")).build();
+            Transaction tx = writer.newTransaction();
+            tx.updateProperties().set(TableProperties.METADATA_COMPRESSION, "gzip").commit();
+            tx.newAppend().appendFile(DataFiles.builder(writer.spec()).withPath(writer.location() + "/data/a.parquet")
+                    .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+            CountDownLatch publishing = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            String target = writer.location() + "/metadata/v2.gz.metadata.json";
+            PublicationLock.BEFORE_RENAME.put(target, () -> {
+                publishing.countDown();
+                try {
+                    Assertions.assertTrue(resume.await(20, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            });
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> append = executor.submit(tx::commitTransaction);
+                try {
+                    Assertions.assertTrue(publishing.await(10, TimeUnit.SECONDS));
+                    Assertions.assertThrows(CommitFailedException.class, () -> second.dropTable(id, true));
+                    Assertions.assertThrows(CommitFailedException.class, () -> contender.commit(base, plain));
+                    // Let a waiting writer acquire the lock after gzip v2 is visible. A refresh
+                    // before acquisition still sees v1 and would publish a second, plain v2.
+                    String key = PublicationLock.OWNERS.keySet().stream()
+                            .filter(k -> k.endsWith(warehouse + "/db/overlap/metadata/version-hint.text"))
+                            .findFirst().orElseThrow();
+                    PublicationLock.ON_CONTENTION.put(key, () -> {
+                        resume.countDown();
+                        try {
+                            append.get(20, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                    });
+                    try {
+                        Assertions.assertThrows(CommitFailedException.class, () -> contender.commit(base, plain));
+                        Assertions.assertFalse(PublicationLock.ON_CONTENTION.containsKey(key));
+                    } finally {
+                        PublicationLock.ON_CONTENTION.remove(key);
+                    }
+                } finally {
+                    resume.countDown();
+                }
+                append.get(20, TimeUnit.SECONDS);
+            } finally {
+                PublicationLock.BEFORE_RENAME.remove(target);
+                executor.shutdownNow();
+                Assertions.assertTrue(executor.awaitTermination(20, TimeUnit.SECONDS));
+            }
+            Table result = second.loadTable(id);
+            Assertions.assertEquals(1L, result.currentSnapshot().addedDataFiles(result.io()).iterator().next()
+                    .recordCount());
+            Assertions.assertEquals(2, LocalHdfs.KEY_CLIENTS.size());
+            Assertions.assertTrue(contender.io().newInputFile(target).exists());
+            Assertions.assertFalse(contender.io().newInputFile(contender.metadataFileLocation("v2.metadata.json"))
+                    .exists());
+        }
+        Assertions.assertTrue(LocalHdfs.KEY_CLIENTS.isEmpty());
+    }
+
+    @Test
+    public void hadoopCommitRechecksBothCodecDirectionsInsideTheLock(@TempDir Path warehouse) throws Exception {
+        try (DorisHadoopCatalog catalog = new DorisHadoopCatalog()) {
+            catalog.setConf(new Configuration(false));
+            catalog.initialize("test", Map.of(
+                    CatalogProperties.WAREHOUSE_LOCATION, warehouse.toUri().toString(),
+                    CatalogProperties.LOCK_IMPL, CheckingLockManager.class.getName()));
+            catalog.createNamespace(Namespace.of("db"));
+            for (String codec : Arrays.asList("none", "gzip")) {
+                TableIdentifier id = TableIdentifier.of("db", "codec_" + codec);
+                Table table = catalog.createTable(id, flatNestedSchema());
+                TableOperations stale = ((HasTableOperations) table).operations();
+                TableMetadata base = stale.current();
+                String other = "none".equals(codec) ? "gzip" : "none";
+                TableMetadata competing = TableMetadata.buildFrom(base).setProperties(
+                        Collections.singletonMap(TableProperties.METADATA_COMPRESSION, other)).build();
+                // Publish after the last caller-side refresh. Only the catalog commit can catch this race.
+                Table winner = catalog.loadTable(id);
+                winner.updateProperties().set(TableProperties.METADATA_COMPRESSION, codec)
+                        .set("winner", codec).commit();
+                Assertions.assertThrows(CommitFailedException.class, () -> stale.commit(base, competing));
+                Table current = catalog.loadTable(id);
+                Assertions.assertEquals(codec, current.properties().get("winner"));
+                Assertions.assertFalse(stale.io().newInputFile(stale.metadataFileLocation(
+                        "v2" + TableMetadataParser.getFileExtension(other))).exists());
+                IcebergNestedColumnEvolution.dropTopLevelColumn(current, "arr");
+                Assertions.assertNull(catalog.loadTable(id).schema().findField("arr"));
+            }
+        }
+    }
+
+    // The SDK takes a filename lock immediately before renaming its temporary file.
+    // Both codec-specific renames must still be covered by the same outer lock.
+    public static final class CheckingLockManager implements LockManager {
+        private String held;
+
+        @Override
+        public void initialize(Map<String, String> properties) {
+        }
+
+        @Override
+        public boolean acquire(String key, String owner) {
+            if (key.endsWith("/version-hint.text")) {
+                Assertions.assertNull(held);
+                held = key;
+            } else {
+                Assertions.assertEquals(key.substring(0, key.lastIndexOf('/') + 1) + "version-hint.text", held);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean release(String key, String owner) {
+            if (key.equals(held)) {
+                held = null;
+            }
+            return true;
+        }
+
+        @Override
+        public void close() {
+            Assertions.assertNull(held);
+        }
+    }
+
+    private static class RefreshingTableOperations implements TableOperations {
         private final TableMetadata loaded;
         private final TableMetadata refreshed;
         private final TableOperations delegate;
