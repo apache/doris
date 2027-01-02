@@ -69,6 +69,7 @@ import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.Utils;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
@@ -337,6 +338,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         if (!context.accessPathBuilder.isEmpty()
                 && cast.getDataType() instanceof NestedColumnPrunable
                 && cast.child().getDataType() instanceof NestedColumnPrunable
+                && !(isStrictCast(cast, context) && cast.mayFailOnNonNullInput())
                 && !mapTypeIsChanged(cast.child().getDataType(), cast.getDataType(), false)) {
 
             DataTypeAccessTree castTree = DataTypeAccessTree.of(
@@ -355,6 +357,16 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         return cast.child(0).accept(this,
                 new CollectorContext(context.statementContext, context.bottomFilter)
         );
+    }
+
+    private static boolean isStrictCast(Cast cast, CollectorContext context) {
+        if (cast.isStrict()) {
+            return true;
+        }
+        if (context.statementContext != null && context.statementContext.getConnectContext() != null) {
+            return context.statementContext.getConnectContext().getSessionVariable().enableStrictCast;
+        }
+        return SessionVariable.enableStrictCast();
     }
 
     @Override
@@ -506,31 +518,27 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     public Void visitMapContainsKey(MapContainsKey mapContainsKey, CollectorContext context) {
         // MAP_CONTAINS_KEY(<map>, <key>)
         //
-        // isUnderIsNull checks whether the parent of this expression is IS NULL,
-        // splitting queries into two shapes:
-        //
         // Shape A (parent is IS NULL):
-        //   SQL: SELECT ... WHERE map_contains_key(m, k) IS NULL
-        //   map_contains_key(m, k) returns NULL only when m itself is NULL — so the path
-        //   should be m.NULL, not m.KEYS.NULL
+        //   map_contains_key(m, k) returns NULL only when m itself is NULL, so route NULL
+        //   directly to m (m.NULL) unless the key type is prunable and must stay layout-compatible
+        //   with the surviving search key.
         //
         // Shape B (regular predicate):
-        //   SQL: SELECT ... WHERE map_contains_key(m, element_at(s, 'city'))
-        //                     AND element_at(s, 'city') IS NULL
-        //   We add the KEYS prefix for the map column and visit key arg: `element_at(s, 'city')` with a
-        //   fresh context.
-        //   s collects two paths:
-        //     [s, city]        ← from key arg (fresh context → DATA path)
-        //     [s, city, NULL]  ← from IS NULL
-        //   NestedColumnPruning sees [s, city] and strips [s, city, NULL] in prune phase.
-        if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
-            // Shape A: skip KEYS prefix, route NULL directly to the map column.
-            return continueCollectAccessPath(mapContainsKey.getArgument(0), context);
+        //   Add the KEYS prefix for the map column.
+        //
+        // In both shapes the key argument remains in the surviving expression, so visit it with
+        // a fresh DATA context so its referenced nested fields are not pruned away.
+        Expression mapArg = mapContainsKey.getArgument(0);
+        boolean canUseMapNullOnly = isUnderIsNull(context.accessPathBuilder.accessPath)
+                && !(mapArg.getDataType() instanceof MapType
+                        && ((MapType) mapArg.getDataType()).getKeyType() instanceof NestedColumnPrunable);
+        if (canUseMapNullOnly) {
+            continueCollectAccessPath(mapArg, context);
+        } else {
+            CollectorContext mapCtx = new CollectorContext(context.statementContext, context.bottomFilter);
+            mapCtx.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_KEYS);
+            continueCollectAccessPath(mapArg, mapCtx);
         }
-        // Shape B: map argument — only the key sub-column is needed.
-        context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_KEYS);
-        continueCollectAccessPath(mapContainsKey.getArgument(0), context);
-        // Shape B: key argument — visit with a fresh context to register full-data paths.
         Expression keyArg = mapContainsKey.getArgument(1);
         CollectorContext keyCtx = new CollectorContext(context.statementContext, context.bottomFilter);
         continueCollectAccessPath(keyArg, keyCtx);
@@ -540,15 +548,19 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     @Override
     public Void visitMapContainsValue(MapContainsValue mapContainsValue, CollectorContext context) {
         // MAP_CONTAINS_VALUE(<map>, <value>)
-        // Same two-shape logic as visitMapContainsKey; see that method for the full rationale.
-        //
-        // Shape A (parent is IS NULL): skip VALUES prefix, route NULL to m → m.NULL.
-        // Shape B (regular predicate): add VALUES prefix for m, visit value arg with fresh context.
-        if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
-            return continueCollectAccessPath(mapContainsValue.getArgument(0), context);
+        // Same two-shape logic as visitMapContainsKey; keep full map values when the value type
+        // is prunable so another access cannot narrow m's value layout away from valueArg.
+        Expression mapArg = mapContainsValue.getArgument(0);
+        boolean canUseMapNullOnly = isUnderIsNull(context.accessPathBuilder.accessPath)
+                && !(mapArg.getDataType() instanceof MapType
+                        && ((MapType) mapArg.getDataType()).getValueType() instanceof NestedColumnPrunable);
+        if (canUseMapNullOnly) {
+            continueCollectAccessPath(mapArg, context);
+        } else {
+            CollectorContext mapCtx = new CollectorContext(context.statementContext, context.bottomFilter);
+            mapCtx.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_VALUES);
+            continueCollectAccessPath(mapArg, mapCtx);
         }
-        context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_VALUES);
-        continueCollectAccessPath(mapContainsValue.getArgument(0), context);
         Expression valueArg = mapContainsValue.getArgument(1);
         CollectorContext valueCtx = new CollectorContext(context.statementContext, context.bottomFilter);
         continueCollectAccessPath(valueArg, valueCtx);
@@ -558,16 +570,19 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     @Override
     public Void visitMapContainsEntry(MapContainsEntry mapContainsEntry, CollectorContext context) {
         // MAP_CONTAINS_ENTRY(<map>, <key>, <value>)
-        // Same two-shape logic as visitMapContainsKey; see that method for the full rationale.
-        //
-        // Shape A (parent is IS NULL): skip sub-column prefix, route NULL to m → m.NULL.
-        // Shape B (regular predicate): add ACCESS_ALL for m (needs both keys and values),
-        //     visit key/value args with fresh context.
-        if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
-            return continueCollectAccessPath(mapContainsEntry.getArgument(0), context);
+        // Same two-shape logic as visitMapContainsKey/Value; visit both surviving search args.
+        Expression mapArg = mapContainsEntry.getArgument(0);
+        boolean canUseMapNullOnly = isUnderIsNull(context.accessPathBuilder.accessPath)
+                && !(mapArg.getDataType() instanceof MapType
+                        && (((MapType) mapArg.getDataType()).getKeyType() instanceof NestedColumnPrunable
+                                || ((MapType) mapArg.getDataType()).getValueType() instanceof NestedColumnPrunable));
+        if (canUseMapNullOnly) {
+            continueCollectAccessPath(mapArg, context);
+        } else {
+            CollectorContext mapCtx = new CollectorContext(context.statementContext, context.bottomFilter);
+            mapCtx.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
+            continueCollectAccessPath(mapArg, mapCtx);
         }
-        context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
-        continueCollectAccessPath(mapContainsEntry.getArgument(0), context);
         for (int i = 1; i < mapContainsEntry.arity(); i++) {
             Expression entryArg = mapContainsEntry.getArgument(i);
             CollectorContext entryCtx = new CollectorContext(context.statementContext, context.bottomFilter);
@@ -638,12 +653,17 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         Expression argument = arraySort.getArgument(0);
         if ((argument instanceof Lambda)) {
             Lambda lambda = (Lambda) argument;
-            // A comparator may inspect only array lengths, while array_sort still returns every element.
-            // Propagate the result access path through the source expression to preserve its payload.
-            CollectorContext resultContext = copyContext(context);
-            collectArrayPathInLambda(lambda, context);
-            return continueCollectAccessPath(
-                    lambda.getLambdaArgument(0).getArrayExpression(), resultContext);
+            // Comparator outputs determine sort order and must read full referenced values
+            // rather than inheriting output field/metadata narrowing. Propagate the result
+            // access path separately to the source array so output reads and metadata survive.
+            CollectorContext comparatorContext = new CollectorContext(
+                    context.statementContext, context.bottomFilter);
+            collectArrayPathInLambda(lambda, comparatorContext);
+            Expression sourceArray = lambda.getLambdaArgument(0).getArrayExpression();
+            if (isRootContainerMetadata(context)) {
+                sourceArray = normalizeMapArrayProducer(sourceArray);
+            }
+            return continueCollectAccessPath(sourceArray, context);
         }
         return visit(arraySort, context);
     }
@@ -827,7 +847,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visitIf(If ifExpr, CollectorContext context) {
-        if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
+        if (isUnderIsNull(context.accessPathBuilder.accessPath)
+                && !(ifExpr.getDataType() instanceof NestedColumnPrunable)) {
             ifExpr.getCondition().accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
             ifExpr.getTrueValue().accept(this, copyContext(context));
             ifExpr.getFalseValue().accept(this, copyContext(context));

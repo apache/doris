@@ -124,14 +124,10 @@ suite("map_contains_arg_pruning") {
     """
 
     // ================================================================
-    // Case 4: map_contains_key(...) IS NULL — the key argument must NOT
-    // be collected as a full-data path because map_contains_key returns
-    // NULL only when the map itself is NULL. The search key does not
-    // affect nullability.
-    //
-    // When map_contains_key(...) IS NULL is the only expression, the
-    // NULL-only context causes the key argument to be skipped entirely,
-    // so s.a is never registered and no nested column pruning is emitted.
+    // Case 4: map_contains_key(...) IS NULL — map_contains_key returns
+    // NULL only when the map itself is NULL (m.NULL), while the surviving
+    // key argument keeps its referenced nested field (s.a) so sibling
+    // field pruning cannot drop it.
     // ================================================================
     explain {
         sql """
@@ -139,9 +135,9 @@ suite("map_contains_arg_pruning") {
                    map_contains_key(m, element_at(s, 'a')) IS NULL
             FROM map_contains_arg_pruning_tbl ORDER BY id
         """
-        // s.a must NOT appear in access paths: the key argument inside
-        // map_contains_key(...) IS NULL is skipped in NULL-only context.
-        notContains "[s.a]"
+        contains "m.NULL"
+        contains "s.a"
+        notContains "s.b"
     }
 
     order_qt_case4 """
@@ -151,8 +147,8 @@ suite("map_contains_arg_pruning") {
     """
 
     // ================================================================
-    // Case 5: map_contains_value(...) IS NULL — same behaviour as
-    // map_contains_key: the value argument does not affect nullability.
+    // Case 5: map_contains_value(...) IS NULL — map takes m.NULL while
+    // the surviving value argument keeps s.b.
     // ================================================================
     explain {
         sql """
@@ -160,7 +156,9 @@ suite("map_contains_arg_pruning") {
                    map_contains_value(m, element_at(s, 'b')) IS NULL
             FROM map_contains_arg_pruning_tbl ORDER BY id
         """
-        notContains "[s.b]"
+        contains "m.NULL"
+        contains "s.b"
+        notContains "s.a"
     }
 
     order_qt_case5 """
@@ -170,9 +168,8 @@ suite("map_contains_arg_pruning") {
     """
 
     // ================================================================
-    // Case 6: map_contains_entry(...) IS NULL — both key and value
-    // arguments must be skipped. No nested column pruning is expected
-    // because only the map argument is visited with NULL-only path.
+    // Case 6: map_contains_entry(...) IS NULL — map takes m.NULL while
+    // both surviving search arguments keep their referenced fields.
     // ================================================================
     explain {
         sql """
@@ -180,8 +177,9 @@ suite("map_contains_arg_pruning") {
                    map_contains_entry(m, element_at(s, 'a'), element_at(s, 'b')) IS NULL
             FROM map_contains_arg_pruning_tbl ORDER BY id
         """
-        notContains "s.a"
-        notContains "s.b"
+        contains "m.NULL"
+        contains "s.a"
+        contains "s.b"
     }
 
     order_qt_case6 """
