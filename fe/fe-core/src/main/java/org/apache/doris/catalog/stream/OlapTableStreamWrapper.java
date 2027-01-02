@@ -26,6 +26,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
@@ -84,18 +85,25 @@ public class OlapTableStreamWrapper extends OlapTable {
         this.stream = stream;
         this.baseTable = baseTable;
         this.keysType = baseTable.getKeysType();
-        // Planning already holds the source lock. Snapshot only the selected stream state without
-        // taking the stream metadata lock, which status readers can hold while waiting for the source.
-        Map<Long, PartitionStreamState> consumption = stream.snapshotPartitionStates(selectedPartitionIds);
-        ImmutableMap.Builder<Long, PartitionReadState> states = ImmutableMap.builder();
-        for (long id : selectedPartitionIds) {
-            PartitionStreamState state = consumption.get(id);
-            Partition partition = baseTable.getPartition(id);
-            Pair<Long, Long> range = partition.hasData()
-                    ? Pair.of(state == null ? null : state.getBaselineOffset(), partition.getTso()) : null;
-            states.put(id, new PartitionReadState(range, state, null));
+        if (Config.isCloudMode()) {
+            // In cloud mode, authoritative read states are installed from MetaService via
+            // installCloudReadStates; skip local partition.hasData() calls under table read locks
+            // because CloudPartition.hasData() issues serial GetVersion RPCs only to be discarded.
+            this.partitionReadStates = ImmutableMap.of();
+        } else {
+            // Planning already holds the source lock. Snapshot only the selected stream state without
+            // taking the stream metadata lock, which status readers can hold while waiting for the source.
+            Map<Long, PartitionStreamState> consumption = stream.snapshotPartitionStates(selectedPartitionIds);
+            ImmutableMap.Builder<Long, PartitionReadState> states = ImmutableMap.builder();
+            for (long id : selectedPartitionIds) {
+                PartitionStreamState state = consumption.get(id);
+                Partition partition = baseTable.getPartition(id);
+                Pair<Long, Long> range = partition.hasData()
+                        ? Pair.of(state == null ? null : state.getBaselineOffset(), partition.getTso()) : null;
+                states.put(id, new PartitionReadState(range, state, null));
+            }
+            this.partitionReadStates = states.build();
         }
-        this.partitionReadStates = states.build();
         this.getOrCreatTableProperty().setEnableUniqueKeyMergeOnWrite(baseTable.getEnableUniqueKeyMergeOnWrite());
     }
 
@@ -148,12 +156,7 @@ public class OlapTableStreamWrapper extends OlapTable {
     public Map<Long, Long> getCloudVisibleVersions(Collection<Long> partitionIds) {
         Preconditions.checkState(hasCloudReadStates(), "Cloud Table Stream read state is not installed");
         return partitionIds.stream().collect(Collectors.toMap(id -> id,
-                id -> {
-                    Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(id);
-                    Preconditions.checkNotNull(state,
-                            "Cloud Table Stream read state is missing for partition %s", id);
-                    return state.getVisibleVersion();
-                }));
+                id -> requireCloudReadState(id).getVisibleVersion()));
     }
 
     @Override
@@ -263,13 +266,43 @@ public class OlapTableStreamWrapper extends OlapTable {
         return stream.getBaseTableInfo().getTableId();
     }
 
-    public Cloud.TableStreamIdentityPB getCloudIdentity() {
+    private Cloud.TableStreamPartitionReadStatePB requireCloudReadState(long partitionId) {
+        Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(partitionId);
+        return Preconditions.checkNotNull(state,
+                "Cloud Table Stream read state is missing for partition %s", partitionId);
+    }
+
+    public static Cloud.TableStreamIdentityPB buildCloudIdentity(OlapTableStream stream) {
         return Cloud.TableStreamIdentityPB.newBuilder()
-                .setBaseDbId(getBaseDbId())
-                .setBaseTableId(getBaseTableId())
-                .setStreamDbId(getStreamDbId())
-                .setStreamId(getStreamId())
+                .setBaseDbId(stream.getBaseTableInfo().getDbId())
+                .setBaseTableId(stream.getBaseTableInfo().getTableId())
+                .setStreamDbId(stream.getDatabase().getId())
+                .setStreamId(stream.getId())
                 .build();
+    }
+
+    public static boolean hasCloudPendingData(Cloud.TableStreamPartitionReadStatePB state) {
+        if (state.getVisibleVersion() <= Partition.PARTITION_INIT_VERSION) {
+            return false;
+        }
+        return state.getOffsetState()
+                == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING
+                || !state.hasOffsetTso()
+                || state.getOffsetTso() < state.getEndTso();
+    }
+
+    public static boolean isCloudConsumed(Cloud.TableStreamPartitionReadStatePB state) {
+        // A partition empty at stream creation is recorded as CONSUMED with the
+        // sentinel offset -1 (CloudInternalCatalog: emptyPartition -> commit_tso=-1).
+        // Such a partition has no real consumption baseline; exclude it so snapshot
+        // rebuild does not fall back to the live TSO and leak post-snapshot rows.
+        // Mirrors the non-cloud hasConsumedData() offset > 0 guard.
+        return state.getOffsetState() == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED
+                && state.hasOffsetTso() && state.getOffsetTso() > 0;
+    }
+
+    public Cloud.TableStreamIdentityPB getCloudIdentity() {
+        return buildCloudIdentity(stream);
     }
 
     @Override
@@ -326,10 +359,10 @@ public class OlapTableStreamWrapper extends OlapTable {
         if (hasCloudReadStates()) {
             return partitionIds.stream()
                     .filter(id -> {
-                        Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(id);
+                        Cloud.TableStreamPartitionReadStatePB state = requireCloudReadState(id);
                         return state.getOffsetState()
                                 != Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING
-                                && (!state.hasOffsetTso() || state.getOffsetTso() < state.getEndTso());
+                                && hasCloudPendingData(state);
                     })
                     .collect(ImmutableList.toImmutableList());
         }
@@ -343,16 +376,7 @@ public class OlapTableStreamWrapper extends OlapTable {
             return partitionIds.stream()
                     .filter(id -> {
                         Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(id);
-                        if (state == null) {
-                            return true;
-                        }
-                        if (state.getVisibleVersion() <= Partition.PARTITION_INIT_VERSION) {
-                            return false;
-                        }
-                        return state.getOffsetState()
-                                == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING
-                                || !state.hasOffsetTso()
-                                || state.getOffsetTso() < state.getEndTso();
+                        return state == null || hasCloudPendingData(state);
                     })
                     .collect(ImmutableList.toImmutableList());
         }
@@ -364,17 +388,7 @@ public class OlapTableStreamWrapper extends OlapTable {
     public List<Long> filterConsumedPartitionIds(List<Long> partitionIds) {
         if (hasCloudReadStates()) {
             return partitionIds.stream()
-                    .filter(id -> {
-                        Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(id);
-                        // A partition empty at stream creation is recorded as CONSUMED with the
-                        // sentinel offset -1 (CloudInternalCatalog: emptyPartition -> commit_tso=-1).
-                        // Such a partition has no real consumption baseline; exclude it so snapshot
-                        // rebuild does not fall back to the live TSO and leak post-snapshot rows.
-                        // Mirrors the non-cloud hasConsumedData() offset > 0 guard.
-                        return state.getOffsetState()
-                                == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED
-                                && state.hasOffsetTso() && state.getOffsetTso() > 0;
-                    })
+                    .filter(id -> isCloudConsumed(requireCloudReadState(id)))
                     .collect(ImmutableList.toImmutableList());
         }
         return partitionIds.stream()
@@ -528,7 +542,7 @@ public class OlapTableStreamWrapper extends OlapTable {
         for (Long partitionId : partitionIds) {
             if (!consumedIds.contains(partitionId)) {
                 // Not read at all: rows it holds are missing from the answer.
-                if (getBaseTable().getPartition(partitionId).hasData()) {
+                if (partitionHasData(partitionId)) {
                     return false;
                 }
                 continue;
@@ -540,11 +554,18 @@ public class OlapTableStreamWrapper extends OlapTable {
         return true;
     }
 
+    private boolean partitionHasData(long partitionId) {
+        if (hasCloudReadStates()) {
+            return requireCloudReadState(partitionId).getVisibleVersion() > Partition.PARTITION_INIT_VERSION;
+        }
+        return getBaseTable().getPartition(partitionId).hasData();
+    }
+
     public List<Long> filterNormalSnapshotPartitionIds(List<Long> partitionIds) {
         if (hasCloudReadStates()) {
             return partitionIds.stream()
                     .filter(id -> {
-                        Cloud.TableStreamPartitionReadStatePB state = getCloudReadState(id);
+                        Cloud.TableStreamPartitionReadStatePB state = requireCloudReadState(id);
                         return state.hasOffsetTso() && state.getOffsetTso() == state.getEndTso();
                     })
                     .collect(Collectors.toList());
@@ -556,7 +577,7 @@ public class OlapTableStreamWrapper extends OlapTable {
 
     public boolean isHistoryPartition(long partitionId) {
         if (hasCloudReadStates()) {
-            return getCloudReadState(partitionId).getOffsetState()
+            return requireCloudReadState(partitionId).getOffsetState()
                     == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING;
         }
         PartitionStreamState state = getConsumptionState(partitionId);
