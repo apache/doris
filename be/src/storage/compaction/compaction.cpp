@@ -803,6 +803,15 @@ Status CompactionMixin::build_basic_info(bool is_ordered_compaction) {
     return Status::OK();
 }
 
+// Whether the index files written with both schemas have the same indexes on the same columns.
+static bool has_same_index_file_layout(const TabletSchema& lhs, const TabletSchema& rhs) {
+    return std::ranges::is_permutation(
+            lhs.inverted_and_ann_indexes(), rhs.inverted_and_ann_indexes(),
+            [](const TabletIndex* a, const TabletIndex* b) {
+                return a->index_id() == b->index_id() && a->is_same_except_id(b);
+            });
+}
+
 bool CompactionMixin::handle_ordered_data_compaction() {
     if (config::is_cloud_mode()) {
         return false;
@@ -845,6 +854,15 @@ bool CompactionMixin::handle_ordered_data_compaction() {
                         [&](int32_t v) { return v == schema_versions_of_rowsets.front(); });
 
     if (!all_same_schema_version) {
+        return false;
+    }
+
+    // Rowsets with one schema version can have an index on different columns, for example after an
+    // FE upgrade. Their index files do not fit one output schema.
+    const auto& first_schema = *_input_rowsets.front()->tablet_schema();
+    if (!std::ranges::all_of(_input_rowsets, [&](const RowsetSharedPtr& rowset) {
+            return has_same_index_file_layout(*rowset->tablet_schema(), first_schema);
+        })) {
         return false;
     }
 
@@ -1894,6 +1912,9 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
         }
         return;
     }
+    // CLucene merges all indexes of a column together, so one index that cannot be merged excludes
+    // its column.
+    std::set<int32_t> columns_to_rebuild;
     for (const auto& index : _cur_tablet_schema->inverted_indexes()) {
         auto col_unique_ids = index->col_unique_ids();
         // check if column unique ids is empty to avoid crash
@@ -1963,6 +1984,7 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
             }
         }
         if (is_continue) {
+            columns_to_rebuild.insert(col_unique_id);
             continue;
         }
         bool all_have_inverted_index =
@@ -1975,6 +1997,9 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
         if (all_have_inverted_index) {
             ctx.columns_to_do_index_compaction.insert(col_unique_id);
         }
+    }
+    for (int32_t col_unique_id : columns_to_rebuild) {
+        ctx.columns_to_do_index_compaction.erase(col_unique_id);
     }
 }
 

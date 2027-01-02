@@ -20,6 +20,8 @@ package org.apache.doris.catalog;
 import org.apache.doris.thrift.TIndexType;
 import org.apache.doris.thrift.TOlapTableIndex;
 
+import com.google.common.collect.Lists;
+
 import java.util.List;
 
 public class IndexToThriftConvertor {
@@ -27,7 +29,8 @@ public class IndexToThriftConvertor {
         TOlapTableIndex tIndex = new TOlapTableIndex();
         tIndex.setIndexId(index.getIndexId());
         tIndex.setIndexName(index.getIndexName());
-        tIndex.setColumns(index.getColumns());
+        // Copy the names, because RENAME COLUMN may change them before the plan is sent.
+        tIndex.setColumns(Lists.newArrayList(index.getColumns()));
         tIndex.setIndexType(TIndexType.valueOf(index.getIndexType().toString()));
         if (index.getProperties() != null) {
             tIndex.setProperties(index.getProperties());

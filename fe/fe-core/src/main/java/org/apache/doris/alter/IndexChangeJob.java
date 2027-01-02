@@ -58,6 +58,8 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.List;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 
 
 public class IndexChangeJob implements Writable {
@@ -316,6 +318,10 @@ public class IndexChangeJob implements Writable {
                 watershedTxnId, dbId, Lists.newArrayList(tableId));
     }
 
+    private static <T> List<T> copyEach(List<T> items, UnaryOperator<T> copy) {
+        return items == null ? null : items.stream().map(copy).collect(Collectors.toList());
+    }
+
     protected void runWaitingTxnJob() throws AlterCancelException {
         Preconditions.checkState(jobState == JobState.WAITING_TXN, jobState);
         // NOTE: Cloud mode using compaction to alter index, so it won't conflict with load job.
@@ -358,6 +364,10 @@ public class IndexChangeJob implements Writable {
             if (isPartitionIndexDrop(olapTable)) {
                 SchemaChangeHandler.checkPartitionHoldsOnlyLocalData(olapTable, partition);
             }
+            // The tasks are sent without the table lock, and RENAME COLUMN may run then. Give them their own copies.
+            List<Column> taskColumns = copyEach(colList, Column::new);
+            List<Index> taskIndexes = copyEach(idxList, Index::clone);
+            List<Index> taskAlterIndexes = copyEach(alterInvertedIndexes, Index::clone);
             MaterializedIndex origIdx = partition.getIndex(originIndexId);
             for (Tablet originTablet : origIdx.getTablets()) {
                 long taskSignature = Env.getCurrentEnv().getNextId();
@@ -374,8 +384,8 @@ public class IndexChangeJob implements Writable {
                     AlterInvertedIndexTask alterInvertedIndexTask = new AlterInvertedIndexTask(
                             originReplica.getBackendIdWithoutException(), db.getId(), olapTable.getId(),
                             partitionId, originIndexId, originTabletId,
-                            originSchemaHash, idxList,
-                            alterInvertedIndexes, colList,
+                            originSchemaHash, taskIndexes,
+                            taskAlterIndexes, taskColumns,
                             isDropOp, taskSignature, jobId, schemaVersion);
                     invertedIndexBatchTask.addTask(alterInvertedIndexTask);
                 }

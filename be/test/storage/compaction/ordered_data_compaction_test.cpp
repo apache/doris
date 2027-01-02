@@ -921,4 +921,44 @@ TEST_F(OrderedDataCompactionTest, test_index_disk_size) {
               << std::endl;
     EXPECT_EQ(out_rowset->rowset_meta()->total_disk_size(), expected_total_size);
 }
+
+// Rowsets with one schema version can have an index on different columns, for example after an FE
+// upgrade. One output schema does not fit their index files, so they must not be linked.
+TEST_F(OrderedDataCompactionTest, test_rowsets_with_different_indexes_not_linked) {
+    // The ID and the column unique ID of each index.
+    using IndexColumns = std::vector<std::pair<int64_t, int32_t>>;
+    auto schema_with = [&](const IndexColumns& indexes) {
+        TabletSchemaPB schema_pb;
+        create_inverted_index_v1_schema()->to_schema_pb(&schema_pb);
+        schema_pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V2);
+        TabletIndexPB index_pb = schema_pb.index(0);
+        schema_pb.clear_index();
+        for (const auto& [index_id, column_unique_id] : indexes) {
+            index_pb.set_index_id(index_id);
+            index_pb.set_index_name("index_" + std::to_string(index_id));
+            index_pb.set_col_unique_id(0, column_unique_id);
+            *schema_pb.add_index() = index_pb;
+        }
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        return schema;
+    };
+    std::vector<std::vector<std::vector<std::tuple<int64_t, int64_t>>>> input_data;
+    generate_input_data(2, 1, 2, input_data);
+    auto can_link = [&](const IndexColumns& first_indexes, const IndexColumns& second_indexes) {
+        auto tablet = create_tablet(*schema_with(second_indexes), false, 10000, false);
+        EXPECT_TRUE(io::global_local_filesystem()->create_directory(tablet->tablet_path()).ok());
+        CumulativeCompaction compaction(*engine_ref, tablet);
+        compaction._input_rowsets = {
+                create_rowset(schema_with(first_indexes), tablet, NONOVERLAPPING, input_data[0]),
+                create_rowset(schema_with(second_indexes), tablet, NONOVERLAPPING, input_data[1])};
+        return compaction.handle_ordered_data_compaction();
+    };
+
+    EXPECT_TRUE(can_link({{1, 2}}, {{1, 2}}));
+    EXPECT_FALSE(can_link({{1, 1}}, {{1, 2}}));
+    EXPECT_FALSE(can_link({{1, 1}, {2, 2}}, {{2, 2}}));
+    // DROP INDEX and BUILD INDEX on a partition can change the order of the indexes in old rowsets.
+    EXPECT_TRUE(can_link({{2, 2}, {1, 1}}, {{1, 1}, {2, 2}}));
+}
 } // namespace doris

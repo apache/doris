@@ -1079,6 +1079,45 @@ TEST_F(IndexCompactionTest, test_tablet_index_id_not_equal) {
     EXPECT_TRUE(dir_idx_compaction.has_value()) << dir_idx_compaction.error();
 }
 
+// Index 10001 is on v1 in the first rowset and on v2 in the second one, while index 10002 is on v1
+// in both. Both rowsets have the same schema version.
+TEST_F(IndexCompactionTest, test_index_on_different_columns_rebuilds_from_column) {
+    _build_tablet();
+    TabletSchemaPB schema_pb;
+    _tablet_schema->to_schema_pb(&schema_pb);
+    schema_pb.mutable_index(2)->set_col_unique_id(0, 1);
+    schema_pb.mutable_index(2)->clear_properties();
+    _tablet_schema->init_from_pb(schema_pb);
+    schema_pb.mutable_index(1)->set_col_unique_id(0, 2);
+    auto second_schema = std::make_shared<TabletSchema>();
+    second_schema->init_from_pb(schema_pb);
+
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+    const std::string data_dir = _current_dir + "/be/test/storage/index/inverted/data/";
+    std::vector<RowsetSharedPtr> first(1);
+    std::vector<RowsetSharedPtr> second(1);
+    IndexCompactionUtils::build_rowsets<IndexCompactionUtils::DataRow>(
+            _data_dir, _tablet_schema, _tablet, _engine_ref, first, {data_dir + "data1.csv"},
+            _inc_id);
+    IndexCompactionUtils::build_rowsets<IndexCompactionUtils::DataRow>(
+            _data_dir, second_schema, _tablet, _engine_ref, second, {data_dir + "data2.csv"},
+            _inc_id);
+
+    auto check_rebuild = [](const BaseCompaction&, const RowsetWriterContext& ctx) {
+        EXPECT_TRUE(ctx.columns_to_do_index_compaction.empty());
+    };
+    RowsetSharedPtr output_rowset;
+    auto st = IndexCompactionUtils::do_compaction({first[0], second[0]}, _engine_ref, _tablet, true,
+                                                  output_rowset, check_rebuild);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    // The output has the first rowset's schema, so index 10001 has the v1 values of all rows.
+    const std::map<int, QueryData> query_map = {
+            {1, {{"good", "maybe", "great", "null"}, {197, 191, 194, 0}}}};
+    IndexCompactionUtils::check_meta_and_file(output_rowset, _tablet_schema, query_map);
+}
+
 TEST_F(IndexCompactionTest, test_tablet_schema_tablet_index_is_null) {
     _build_tablet();
     // set index suffix in tablet index 10001 and rebuild tablet_schema

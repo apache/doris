@@ -87,7 +87,8 @@ static RowsetSharedPtr create_rowset(Version version, int num_segments, bool ove
     rs_meta->set_total_disk_size(data_size);
     rs_meta->set_num_rows(50);
     RowsetSharedPtr rowset;
-    Status st = RowsetFactory::create_rowset(nullptr, "", rs_meta, &rowset);
+    Status st =
+            RowsetFactory::create_rowset(std::make_shared<TabletSchema>(), "", rs_meta, &rowset);
     if (!st.ok()) {
         return nullptr;
     }
