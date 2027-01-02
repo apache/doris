@@ -56,6 +56,8 @@ suite("test_timestamp_ns_binary_output") {
         """)
         assertEquals(ServerPreparedStatement, stmt.class)
         assertEquals(Types.CHAR, stmt.metaData.getColumnType(2))
+        // "yyyy-MM-dd HH:mm:ss.nnnnnnnnn" has 29 characters
+        assertEquals(29, stmt.metaData.getColumnDisplaySize(2))
         stmt.setInt(1, 1)
         qe_binary_protocol stmt
         stmt.close()

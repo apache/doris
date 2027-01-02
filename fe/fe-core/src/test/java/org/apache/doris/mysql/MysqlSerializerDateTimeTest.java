@@ -23,6 +23,9 @@ import org.apache.doris.catalog.ScalarType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
 public class MysqlSerializerDateTimeTest {
     private static int skipLenEncodedString(byte[] buffer, int offset) {
         return offset + 1 + (buffer[offset] & 0xFF);
@@ -41,12 +44,15 @@ public class MysqlSerializerDateTimeTest {
         MysqlSerializer serializer = MysqlSerializer.newInstance();
         ScalarType type = ScalarType.createTimeStampNsType();
         Assertions.assertTrue(type.isTimeStampNs());
-        Assertions.assertEquals(29, serializer.getMysqlTypeLength(type));
         Assertions.assertEquals(0, serializer.getMysqlDecimals(type));
 
         serializer.writeField("dt", type);
         byte[] field = serializer.toArray();
         int metadataOffset = fieldMetadataOffset(field);
+        ByteBuffer metadata = ByteBuffer.wrap(field, metadataOffset, 2 + 4).order(ByteOrder.LITTLE_ENDIAN);
+        Assertions.assertEquals(33, metadata.getShort());
+        // MySQL 8.0 also sends 87 for a CHAR(29) column with collation 33: the length is in bytes.
+        Assertions.assertEquals(87, metadata.getInt());
         int mysqlTypeOffset = metadataOffset + 2 + 4;
         Assertions.assertEquals(MysqlColType.MYSQL_TYPE_STRING.getCode(),
                 field[mysqlTypeOffset] & 0xFF);

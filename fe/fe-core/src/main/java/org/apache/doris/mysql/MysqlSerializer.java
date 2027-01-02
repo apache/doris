@@ -311,7 +311,8 @@ public class MysqlSerializer {
                 return 32;
             case TIMESTAMP_NS:
                 // yyyy-MM-dd HH:mm:ss.nnnnnnnnn
-                return 29;
+                // Sent as a utf8 string, whose length is in bytes: clients divide it by 3 bytes per character.
+                return 29 * 3;
             case DATETIME:
             case DATETIMEV2: {
                 if (type.getPrimitiveType().isTimeType()) {
