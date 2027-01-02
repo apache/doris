@@ -54,6 +54,7 @@ public class ShowRolesCommand extends ShowCommand {
         builder.addColumn(new Column("StorageVaultPrivs", ScalarType.createVarchar(300)));
         builder.addColumn(new Column("WorkloadGroupPrivs", ScalarType.createVarchar(300)));
         builder.addColumn(new Column("ComputeGroupPrivs", ScalarType.createVarchar(300)));
+        builder.addColumn(new Column("ColPrivs", ScalarType.createVarchar(300)));
 
         META_DATA = builder.build();
     }
