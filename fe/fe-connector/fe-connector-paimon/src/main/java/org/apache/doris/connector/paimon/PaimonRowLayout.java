@@ -27,6 +27,8 @@ import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.PrimaryKeyTableUtils;
 import org.apache.paimon.types.ArrayType;
@@ -57,7 +59,7 @@ final class PaimonRowLayout {
     private final ByteBuffer compressed = ByteBuffer.allocateDirect(chunk.length);
     private ByteBuffer block = ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.LITTLE_ENDIAN);
 
-    void validate(FileIO io, Path path, TableSchema schema, CoreOptions options) {
+    void validate(FileIO io, Path path, TableSchema schema, CoreOptions options, DataFileMeta file) {
         try (InputStream in = io.newInputStream(path); ZstdDecompressCtx decoder = new ZstdDecompressCtx()) {
             readFirstBlock(in, decoder);
             // Row v1 ends a block with one little-endian offset per row and a row count.
@@ -90,6 +92,9 @@ final class PaimonRowLayout {
                 if (!matches(thin, start, end, 1, requiredOnDelete)) {
                     return;
                 }
+                if (row == 0 && firstKeyRulesOutThin(file, schema, full, thin)) {
+                    return;
+                }
                 start = end;
             }
             throw new DorisConnectorException("Cannot safely read a thin or ambiguous primary-key Paimon Row "
@@ -110,6 +115,37 @@ final class PaimonRowLayout {
             }
             throw new DorisConnectorException("Cannot verify primary-key Paimon Row layout", e);
         }
+    }
+
+    // APPEND writers record the first physical key in minKey. Compaction may store clustering
+    // columns instead. Only accept a tie when the full prefix agrees and the thin value key cannot.
+    private boolean firstKeyRulesOutThin(DataFileMeta file, TableSchema schema, RowType full, RowType thin) {
+        var keys = schema.trimmedPrimaryKeys();
+        var first = file.minKey();
+        if (file.fileSource().orElse(null) != FileSource.APPEND || keys.isEmpty() || first == null
+                || first.getFieldCount() != keys.size() || first.isNullAt(0) || isNull(0, 0)) {
+            return false;
+        }
+        int index = thin.getFieldIndex(keys.get(0));
+        if (index < 0 || isNull(0, index)) {
+            return false;
+        }
+        // Both complete walks already fit the first record. Locate the value key without
+        // decoding a possibly misaligned record or allocating its variable-length fields.
+        int prefix = (full.getFieldCount() + 7) / 8;
+        block.position((thin.getFieldCount() + 7) / 8);
+        for (int i = 0; i < index; i++) {
+            if (!isNull(0, i)) {
+                skipField(thin.getTypeAt(i));
+            }
+        }
+        return switch (full.getTypeAt(0).getTypeRoot()) {
+            case TINYINT -> block.get(prefix) == first.getByte(0) && block.get() != first.getByte(0);
+            case SMALLINT -> block.getShort(prefix) == first.getShort(0) && block.getShort() != first.getShort(0);
+            case INTEGER -> block.getInt(prefix) == first.getInt(0) && block.getInt() != first.getInt(0);
+            case BIGINT -> block.getLong(prefix) == first.getLong(0) && block.getLong() != first.getLong(0);
+            default -> false;
+        };
     }
 
     private void readFirstBlock(InputStream in, ZstdDecompressCtx decoder) throws IOException {

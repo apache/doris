@@ -2358,6 +2358,41 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"1,false", "-7,false", "0,false", "1,true"})
+    public void ambiguousPrimaryKeyRowChecksManifestKey(int key, boolean thin,
+            @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "row_projection");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("id", DataTypes.INT()).column("v", DataTypes.INT()).column("n", DataTypes.INT())
+                    .column("pt", DataTypes.INT())
+                    .column("payload", DataTypes.ROW(DataTypes.FIELD(5, "keep", DataTypes.INT())))
+                    .partitionKeys("pt").primaryKey("pt", "id").option("bucket", "1").option("file.format", "row")
+                    .option("data-file.thin-mode", "false").option("write-only", "true").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder builder = table.copy(Map.of("data-file.thin-mode", Boolean.toString(thin)))
+                    .newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                // Both records occupy 31 bytes. The high byte of the thin value looks like
+                // the null bitmap of a nested struct when decoded with the full layout.
+                write.write(thin ? GenericRow.of(key, 2, 3, 0, GenericRow.of(1 << 24))
+                        : GenericRow.of(key, 2, 3, 0, GenericRow.of((Object) null)));
+                commit.commit(write.prepareCommit());
+            }
+            // In the full file the thin interpretation reads id=0 from the sequence and kind.
+            if (thin || key == 0) {
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> assertRowProjection(table, List.of(2)));
+                Assertions.assertTrue(error.getMessage().contains("thin or ambiguous"), error::getMessage);
+            } else {
+                assertRowProjection(table, List.of(2));
+            }
+        }
+    }
+
     @Test
     public void primaryKeyRowWithNullFirstValueIsNotThin(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
