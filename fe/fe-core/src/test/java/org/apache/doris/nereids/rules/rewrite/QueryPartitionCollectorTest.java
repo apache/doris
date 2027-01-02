@@ -312,7 +312,10 @@ public class QueryPartitionCollectorTest {
         LogicalFileScan first = scan(1, "p1", "p2");
         collector.visitLogicalCatalogRelation(first, context);
         Set<String> recorded = statement.getTableUsedPartitionNameMap().get(QUALIFIERS).iterator().next().value();
-        Assertions.assertSame(first.getSelectedPartitions().selectedPartitions.keySet(), recorded);
+        Set<String> keyView = first.getSelectedPartitions().selectedPartitions.keySet();
+        Assertions.assertEquals(keyView, recorded);
+        // keySet() may return a new view object on each call. A copy of the names is an object of another class.
+        Assertions.assertSame(keyView.getClass(), recorded.getClass());
         Assertions.assertThrows(UnsupportedOperationException.class, () -> recorded.remove("p1"));
         collector.visitLogicalCatalogRelation(scan(2, "p3"), context);
         Assertions.assertEquals(Set.of("p1", "p2"), recorded);

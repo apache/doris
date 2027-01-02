@@ -71,6 +71,12 @@ class GcsClosureTest(unittest.TestCase):
             (layout._GCS + "io.grpc.testing.GrpcServerRule", "org.junit.rules.ExternalResource"),
             ("com.google.cloud.hadoop.fs.gcs.auth.GcsDtFetcher",
              "com.google.cloud.hadoop.gcsio.GoogleCloudStorageFileSystem"),
+            (layout._GCS_NETTY + "handler.ssl.util.CertificateBuilderCertGenerator",
+             layout._GCS_NETTY + "pkitesting.CertificateBuilder$Algorithm"),
+            (layout._GCS_CEL + "common.internal.DefaultInstanceMessageFactory",
+             layout._GCS + "com.google.protobuf.GeneratorNames"),
+            (layout._GCS_CEL + "runtime.RuntimeHelpers",
+             layout._GCS + "org.threeten.extra.AmountFormats"),
         ]
         for plugin in ("hudi", "iceberg", "paimon"):
             with self.subTest(plugin=plugin):
@@ -99,6 +105,12 @@ class GcsClosureTest(unittest.TestCase):
             (layout._GCS + "com.google.auth.oauth2.ServiceAccountCredentials",
              "org.bouncycastle.openssl.PEMParser"),
             (layout._GCS_NETTY + "handler.ssl.JdkSslContext", "missing.RequiredTlsClass"),
+            # CEL's exceptions name two classes: the protobuf runtime as a whole is required,
+            # and so are those two when the connector itself refers to them.
+            (layout._GCS_CEL + "common.internal.DefaultInstanceMessageFactory",
+             layout._GCS + "com.google.protobuf.Message"),
+            (layout._GCS + "com.google.cloud.hadoop.gcsio.GoogleCloudStorageImpl",
+             layout._GCS + "com.google.protobuf.GeneratorNames"),
         ]
         for plugin in ("hudi", "iceberg", "paimon"):
             self.assertEqual(len(edges), len(self.check_edges(plugin, edges)))
