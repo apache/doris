@@ -350,10 +350,10 @@ public class TimeUtils {
                 ? temporal.get(ChronoField.MINUTE_OF_HOUR) : 0;
         int second = temporal.isSupported(ChronoField.SECOND_OF_MINUTE)
                 ? temporal.get(ChronoField.SECOND_OF_MINUTE) : 0;
-        int milliSecond = temporal.isSupported(ChronoField.MILLI_OF_SECOND)
-                ? temporal.get(ChronoField.MILLI_OF_SECOND) : 0;
+        int nanoSecond = temporal.isSupported(ChronoField.NANO_OF_SECOND)
+                ? temporal.get(ChronoField.NANO_OF_SECOND) : 0;
         return LocalDateTime.of(LocalDate.of(year, month, day),
-                LocalTime.of(hour, minute, second, milliSecond * 1000000));
+                LocalTime.of(hour, minute, second, nanoSecond));
     }
 
     private static String formatDateStr(String dateStr) {
