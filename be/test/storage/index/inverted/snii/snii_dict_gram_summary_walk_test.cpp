@@ -485,12 +485,10 @@ TEST(SniiDictGramSummaryWalk, GramCollectionDoesNotConsumePostingsWorkspace) {
                 writer::StreamedTermPostings {.term = std::move(terms[i].term),
                                               .retain_positions = terms[i].retain_positions,
                                               .source = &source}));
-        if (i == 0) {
-            // DictGramSet holds >= 64 KiB after the first term; postings_current_bytes() must
-            // reflect only block metadata and inline postings, not gram collection.
-            EXPECT_LT(reporter.postings_current_bytes(), 16ULL * 1024);
-        }
+        // Only block metadata and inline postings, not the grams.
+        ASSERT_LT(reporter.postings_current_bytes(), 16ULL * 1024) << i;
     }
+    EXPECT_GT(reporter.current_bytes(), 48LL * 1024);
     assert_ok(session->finish());
     assert_ok(compound.finish());
 
@@ -499,6 +497,43 @@ TEST(SniiDictGramSummaryWalk, GramCollectionDoesNotConsumePostingsWorkspace) {
     assert_ok(SniiSegmentReader::open(&file, &segment_reader));
     assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
     EXPECT_GT(index_reader.section_refs().dict_gram_summary.length, 0U);
+}
+
+// What a streamed build has reserved after each term.
+Status reserved_after_each_term(bool with_summary, std::vector<int64_t>* reserved) {
+    writer::MemoryReporter reporter;
+    writer::SniiIndexInput input = index_input(corpus(), with_summary);
+    const std::vector<writer::TermPostings> terms = std::move(input.terms);
+    input.terms.clear();
+    input.mem_reporter = &reporter;
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    writer::SniiStreamedIndexSession* session = nullptr;
+    RETURN_IF_ERROR(compound.begin_streamed_index(std::move(input), &session));
+    for (const writer::TermPostings& term : terms) {
+        writer::SpanTermPostingSource source(term.docids, term.freqs, term.positions_flat);
+        RETURN_IF_ERROR(session->push_term(writer::StreamedTermPostings {
+                .term = term.term, .retain_positions = term.retain_positions, .source = &source}));
+        reserved->push_back(reporter.current_bytes());
+    }
+    RETURN_IF_ERROR(session->finish());
+    return compound.finish();
+}
+
+// A term cannot be written without memory, so the summary keeps none to spare between blocks.
+TEST(SniiDictGramSummaryWalk, BetweenBlocksTheSummaryReservesOnlyWhatItHolds) {
+    std::vector<int64_t> without;
+    std::vector<int64_t> with;
+    assert_ok(reserved_after_each_term(/*with_summary=*/false, &without));
+    assert_ok(reserved_after_each_term(/*with_summary=*/true, &with));
+    ASSERT_EQ(with.size(), without.size());
+    int64_t most = 0;
+    for (size_t i = 0; i < with.size(); ++i) {
+        most = std::max(most, with[i] - without[i]);
+    }
+    // Room for 1,024 grams with their table takes 56 KiB, and the runs of these few grams little.
+    EXPECT_GT(most, 56LL * 1024);
+    EXPECT_LT(most, 64LL * 1024);
 }
 
 // A long repetitive term (e.g. "aaaa...") has tens of thousands of 3-byte windows but only one

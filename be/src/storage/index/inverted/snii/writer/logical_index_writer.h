@@ -339,22 +339,15 @@ private:
     Status flush_block(format::DictBlockBuilder* block, std::string first_term);
     Status flush_streamed_block(BlockState* state);
     Status flush_streamed_block_bytes(BlockState* state);
-    // Collects the grams of a key of the block being built (dict_gram_summary.h).
-    Status collect_term_grams(std::string_view term, BlockState* state);
-    // Heap bytes held by the block's gram set and codes.
-    static size_t block_gram_bytes(const BlockState& state);
-    // Reserves gram memory before it grows, or gives the summary up (see the definition).
-    Status reserve_gram_bytes(MemoryReporter::Reservation* reservation, uint64_t peak,
-                              uint64_t summary_bytes, BlockState* state, bool* reserved);
-    // Folds the grams of the block just flushed into the gram summary.
-    Status fold_block_grams(BlockState* state);
+    // Adds the grams of the block just flushed to the summary (dict_gram_summary.h), or gives the
+    // summary up when it holds too many grams or cannot get memory.
+    Status add_block_grams(const format::DictBlockBuilder& block);
     // Drops the summary for this index (the gram limit, or memory it cannot get).
-    void abandon_gram_summary(BlockState* state);
-    bool try_reclaim_gram_summary(BlockState* state);
+    void abandon_gram_summary();
+    bool try_reclaim_gram_summary();
     // Reserves mandatory build/finalize memory, reclaiming optional gram_summary_ on
     // MEM_LIMIT_EXCEEDED.
-    Status reserve_required_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes,
-                                  BlockState* state = nullptr);
+    Status reserve_required_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes);
     // Serializes the summary at finalize, or leaves it out (see the definition).
     Status build_dict_gram_summary_section();
     Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain);
@@ -429,13 +422,12 @@ private:
     format::StatsBlock stats_;
     std::vector<uint8_t> bsbf_bytes_; // serialized block-split bloom XFilter section
     bool bsbf_built_ = false;
-    // DICT gram summary: the builder lives through the build pass, the serialized section
-    // from finalize_build until the compound writer has placed it.
-    bool dict_gram_summary_enabled_ = true;
     // The most the summary may hold: unlimited under a spill-threshold reporter, a share of the
     // cap under a hard limit (dict_gram_summary_budget_bytes).
     uint64_t gram_summary_budget_bytes_ = std::numeric_limits<uint64_t>::max();
-    format::DictGramSummaryBuilder gram_summary_;
+    // DICT gram summary: the builder lives through the build pass unless the summary is given up,
+    // the serialized section from finalize_build until the compound writer has placed it.
+    std::optional<format::DictGramSummaryBuilder> gram_summary_;
     MemoryReporter::Reservation gram_summary_reservation_;
     MemoryReporter::Reservation gram_summary_bytes_reservation_;
     std::vector<uint8_t> gram_summary_bytes_;
