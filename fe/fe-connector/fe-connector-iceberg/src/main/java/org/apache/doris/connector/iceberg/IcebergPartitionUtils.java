@@ -29,6 +29,7 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Suppliers;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFile;
@@ -46,6 +47,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types.NestedField;
@@ -78,6 +80,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Self-contained port of the legacy fe-core {@code IcebergUtils} partition helpers used by the scan path
@@ -777,17 +780,20 @@ final class IcebergPartitionUtils {
 
         long tableSnapshotId = snapshot.snapshotId();
         Snapshot floor = checkLiveSpecs ? refreshFloor(table, snapshot) : null;
-        // Cache only physical names. After creator expiry a NULL tuple no longer identifies
-        // its original transform, but SHOW PARTITIONS can still use the original name.
-        List<IcebergRawPartition> rows = loadRawPartitions(id, table, tableSnapshotId, cache);
+        // Keep the physical names for SHOW. A true NULL tuple no longer identifies
+        // its original transform after creator expiry.
+        Table scanTable = checkLiveSpecs ? partitionScanTable(table, snapshot) : table;
+        List<IcebergRawPartition> rows = loadRawPartitions(id, scanTable, tableSnapshotId, cache);
 
         // Deduplicate by partition name (last-wins) BEFORE the merge, exactly like master, which keys both
         // nameToIcebergPartition and nameToPartitionItem by name (IcebergUtils.loadPartitionInfo).
         // Merging identical ranges under one name would make the name enclose itself and disappear.
         boolean evolved = table.specs().size() > 1 || table.spec().specId() != 0;
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
+        boolean estimateRows = pinnedSnapshotId >= 0 && snapshot.sequenceNumber() > 0;
+        List<IcebergRawPartition> hidden = new ArrayList<>();
         for (IcebergRawPartition raw : rows) {
-            RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
+            RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.firstTransform, sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId);
             // The DATE pruner can expand the NULL sentinel into a non-null day and
             // discard it for IS NULL. Ordinary ranges must avoid the sentinel year.
@@ -799,6 +805,11 @@ final class IcebergPartitionUtils {
             // A renamed field can free its old name for another transform. After expiry the
             // same rendered name can then refer to different dates, so last-wins would lose rows.
             RangeBuild previous = allByName.put(rb.name, rb);
+            if (estimateRows && raw.hiddenFieldId >= 0) {
+                hidden.add(raw);
+            } else if (estimateRows && previous == null && raw.values.get(0) != null) {
+                rb.rowCount = raw.rowCount;
+            }
             if (evolved && previous != null
                     && (!previous.lower.equals(rb.lower) || !previous.upper.equals(rb.upper))) {
                 return ConnectorMvccPartitionView.unpartitioned();
@@ -808,6 +819,9 @@ final class IcebergPartitionUtils {
         Set<String> survivors = new LinkedHashSet<>(allByName.keySet());
         Map<String, Set<String>> mergeMap =
                 mergeOverlapPartitions(new ArrayList<>(allByName.values()), survivors);
+        if (!hidden.isEmpty()) {
+            addHiddenRows(table, sourceId, sourceType, hidden, survivors, allByName, checkLiveSpecs);
+        }
 
         List<ConnectorMvccPartition> partitions = new ArrayList<>(survivors.size());
         for (RangeBuild rb : allByName.values()) {
@@ -830,14 +844,19 @@ final class IcebergPartitionUtils {
                             ? floor.snapshotId() : tableSnapshotId;
                 }
             }
+            Set<String> merged = mergeMap.get(rb.name);
+            // The @time path exposes a shared interval once per physical name. Never charge it repeatedly.
+            long rowCount = estimateRows && (!checkLiveSpecs || merged == null)
+                    ? estimateRangeRows(rb, merged, allByName) : ConnectorPartitionInfo.UNKNOWN;
             if (checkLiveSpecs) {
                 // Scans count physical names, while MTMV groups identical ranges. Keep each
                 // name and distinguish these removal-aware versions across cleanup or rollback.
-                for (String name : mergeMap.getOrDefault(rb.name, Collections.singleton(rb.name))) {
-                    partitions.add(new ConnectorMvccPartition(name + "@time", rb.lowerBound, rb.upperBound, freshness));
+                for (String name : merged != null ? merged : Collections.singleton(rb.name)) {
+                    partitions.add(new ConnectorMvccPartition(name + "@time",
+                            rb.lowerBound, rb.upperBound, freshness, rowCount));
                 }
             } else {
-                partitions.add(new ConnectorMvccPartition(rb.name, rb.lowerBound, rb.upperBound, freshness));
+                partitions.add(new ConnectorMvccPartition(rb.name, rb.lowerBound, rb.upperBound, freshness, rowCount));
             }
         }
         // Deterministic order (the generic model re-keys by name; sorting only stabilizes tests/diagnostics).
@@ -1047,6 +1066,27 @@ final class IcebergPartitionUtils {
         return matchesTimeSpec(initial, sourceId) ? initial : table.spec();
     }
 
+    // REST REFS can replace the snapshot objects while refreshFloor loads parent snapshots.
+    // Keep the manifest list already opened by hasOnlyTimeFiles. Other lookups, including
+    // those for the file origins, still use the original table.
+    private static Table partitionScanTable(Table table, Snapshot selected) {
+        if (!(table instanceof BaseTable)) {
+            return table;
+        }
+        BaseTable base = (BaseTable) table;
+        return new BaseTable(base.operations(), base.name(), base.reporter(), base.labels()) {
+            @Override
+            public Snapshot snapshot(long id) {
+                return id == selected.snapshotId() ? selected : base.snapshot(id);
+            }
+
+            @Override
+            public FileIO io() {
+                return base.io();
+            }
+        };
+    }
+
     /**
      * Port of master {@code IcebergUtils.loadIcebergPartition} + {@code generateIcebergPartition}: scan the
      * PARTITIONS metadata table at {@code snapshotId} and reduce each row to an {@link IcebergRawPartition}.
@@ -1105,7 +1145,8 @@ final class IcebergPartitionUtils {
                                 + "reporting an empty partition display.", table.name());
                         return Collections.emptyList();
                     }
-                    partitions.add(generateRawPartition(table, row, liveSpec, partitionFieldOrdinals));
+                    partitions.add(generateRawPartition(
+                            table, row, liveSpec, partitionFieldOrdinals, unifiedPartitionType));
                 }
             }
         } catch (IOException e) {
@@ -1118,17 +1159,17 @@ final class IcebergPartitionUtils {
         return partitions;
     }
 
-    private static IcebergRawPartition generateRawPartition(
-            Table table, StructLike row, PartitionSpec partitionSpec, Map<Integer, Integer> partitionFieldOrdinals) {
+    static IcebergRawPartition generateRawPartition(Table table, StructLike row, PartitionSpec partitionSpec,
+            Map<Integer, Integer> partitionFieldOrdinals, StructType unifiedPartitionType) {
         // PARTITIONS row layout: 0 partitionData, 1 spec_id, 2 record_count, 3 file_count,
         // 4 total_data_file_size_in_bytes, 5..8 position/equality delete stats, 9 last_updated_at,
-        // 10 last_updated_snapshot_id. Only 0/1/9/10 are needed by the MTMV partition view.
+        // 10 last_updated_snapshot_id.
         Preconditions.checkState(!table.spec().fields().isEmpty(), table.name() + " is not a partition table.");
         StructProjection partitionData = row.get(0, StructProjection.class);
         StringBuilder sb = new StringBuilder();
         List<String> partitionColumnNames = new ArrayList<>();
         List<String> partitionValues = new ArrayList<>();
-        List<String> transforms = new ArrayList<>();
+        String firstTransform = null;
         List<ConnectorType> valueTypes = new ArrayList<>();
         for (int i = 0; i < partitionSpec.fields().size(); ++i) {
             PartitionField partitionField = partitionSpec.fields().get(i);
@@ -1158,7 +1199,10 @@ final class IcebergPartitionUtils {
             NestedField source = table.schema().findField(partitionField.sourceId());
             partitionColumnNames.add(source != null ? source.name() : partitionField.name());
             partitionValues.add(fieldValue);
-            transforms.add(partitionField.transform().toString());
+            // RANGE uses only the first transform. SHOW and LIST still need all values and types.
+            if (i == 0) {
+                firstTransform = partitionField.transform().toString();
+            }
         }
         if (sb.length() > 0) {
             sb.delete(sb.length() - 1, sb.length());
@@ -1175,8 +1219,33 @@ final class IcebergPartitionUtils {
         } catch (NullPointerException e) {
             lastSnapshotId = UNKNOWN_SNAPSHOT_ID;
         }
-        return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, transforms,
-                valueTypes, lastUpdateTime, lastSnapshotId);
+        // SHOW and LIST can warm this cache before a pinned RANGE read. PARTITIONS sums records
+        // before deletes, with unchecked addition. Reject visible overflow but never infer emptiness.
+        long records = row.get(2, Long.class);
+        int files = row.get(3, Integer.class);
+        long rowCount = records < 0 || (records == 0 && files > 0) ? ConnectorPartitionInfo.UNKNOWN : records;
+        // An expired creator leaves spec 0. SHOW under a non-time default can render a real
+        // month as day=null. Keep the populated field by ID, since ordinal positions can change
+        // after spec cleanup. A time-eligible snapshot has at most one populated field per tuple.
+        int hiddenFieldId = -1;
+        int hiddenValue = 0;
+        if (lastSnapshotId == UNKNOWN_SNAPSHOT_ID && !partitionValues.isEmpty() && partitionValues.get(0) == null) {
+            for (Map.Entry<Integer, Integer> field : partitionFieldOrdinals.entrySet()) {
+                int ordinal = field.getValue();
+                // DAY uses DATE, also backed by Integer. Reading BINARY would copy the entire value.
+                if (unifiedPartitionType.fields().get(ordinal).type().typeId().javaClass() != Integer.class) {
+                    continue;
+                }
+                Integer value = partitionData.get(ordinal, Integer.class);
+                if (value != null) {
+                    hiddenFieldId = field.getKey();
+                    hiddenValue = value;
+                    break;
+                }
+            }
+        }
+        return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, firstTransform,
+                valueTypes, lastUpdateTime, lastSnapshotId, rowCount, hiddenFieldId, hiddenValue);
     }
 
     /**
@@ -1281,6 +1350,54 @@ final class IcebergPartitionUtils {
         return !a.lower.isAfter(b.lower) && !b.upper.isAfter(a.upper);
     }
 
+    // Reconcile only time values hidden by a cached display projection. Never change the display
+    // merge or its freshness. Surviving intervals are disjoint, so only the floor can contain a row.
+    private static void addHiddenRows(Table table, int sourceId, Type sourceType, List<IcebergRawPartition> hidden,
+            Set<String> survivors, Map<String, RangeBuild> allByName, boolean sharedNames) {
+        Map<Integer, String> transforms = new HashMap<>();
+        for (PartitionSpec spec : table.specs().values()) {
+            if (matchesTimeSpec(spec, sourceId)) {
+                PartitionField field = spec.fields().get(0);
+                transforms.put(field.fieldId(), field.transform().toString());
+            }
+        }
+        TreeMap<LocalDateTime, RangeBuild> ranges = new TreeMap<>();
+        for (String name : survivors) {
+            RangeBuild range = allByName.get(name);
+            ranges.put(range.lower, range);
+        }
+        for (IcebergRawPartition raw : hidden) {
+            RangeBuild physical = buildRange(raw.name, Integer.toString(raw.hiddenValue),
+                    transforms.get(raw.hiddenFieldId), sourceType, raw.lastUpdateTime, raw.lastSnapshotId);
+            Map.Entry<LocalDateTime, RangeBuild> entry = ranges.floorEntry(physical.lower);
+            if (entry != null && encloses(entry.getValue(), physical)) {
+                RangeBuild owner = entry.getValue();
+                owner.rowCount = sharedNames ? ConnectorPartitionInfo.UNKNOWN : addRows(owner.rowCount, raw.rowCount);
+            }
+        }
+    }
+
+    private static long addRows(long left, long right) {
+        if (left == ConnectorPartitionInfo.UNKNOWN || right == ConnectorPartitionInfo.UNKNOWN
+                || right > Long.MAX_VALUE - left) {
+            return ConnectorPartitionInfo.UNKNOWN;
+        }
+        return left + right;
+    }
+
+    private static long estimateRangeRows(RangeBuild range, Set<String> mergedNames,
+            Map<String, RangeBuild> allByName) {
+        if (mergedNames == null) {
+            return range.rowCount;
+        }
+        // The existing merge set includes the enclosing partition itself exactly once.
+        long total = 0;
+        for (String name : mergedNames) {
+            total = addRows(total, allByName.get(name).rowCount);
+        }
+        return total;
+    }
+
     /**
      * Port of master {@code IcebergPartitionInfo.getLatestSnapshotId}: for a merged (enclosing) partition, the
      * snapshot id of the most-recently-updated iceberg partition in its merge set (skipping {@code <= 0} update
@@ -1319,25 +1436,33 @@ final class IcebergPartitionUtils {
         // buildTableSchema's "partition_columns" derivation).
         private final List<String> columnNames;
         private final List<String> values;
-        private final List<String> transforms;
+        private final String firstTransform;
         private final List<ConnectorType> types;
         private final long lastUpdateTime;
         private final long lastSnapshotId;
+        private final long rowCount;
+        private final int hiddenFieldId;
+        private final int hiddenValue;
 
-        IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
+        IcebergRawPartition(String name, List<String> columnNames, List<String> values, String firstTransform,
                 long lastUpdateTime, long lastSnapshotId) {
-            this(name, columnNames, values, transforms, Collections.emptyList(), lastUpdateTime, lastSnapshotId);
+            this(name, columnNames, values, firstTransform, Collections.emptyList(), lastUpdateTime, lastSnapshotId,
+                    ConnectorPartitionInfo.UNKNOWN, -1, 0);
         }
 
-        IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
-                List<ConnectorType> types, long lastUpdateTime, long lastSnapshotId) {
+        IcebergRawPartition(String name, List<String> columnNames, List<String> values, String firstTransform,
+                List<ConnectorType> types, long lastUpdateTime, long lastSnapshotId, long rowCount,
+                int hiddenFieldId, int hiddenValue) {
             this.types = types;
             this.name = name;
             this.columnNames = columnNames;
             this.values = values;
-            this.transforms = transforms;
+            this.firstTransform = firstTransform;
             this.lastUpdateTime = lastUpdateTime;
             this.lastSnapshotId = lastSnapshotId;
+            this.rowCount = rowCount;
+            this.hiddenFieldId = hiddenFieldId;
+            this.hiddenValue = hiddenValue;
         }
 
         String nameForWeight() {
@@ -1352,8 +1477,8 @@ final class IcebergPartitionUtils {
             return values;
         }
 
-        List<String> transformsForWeight() {
-            return transforms;
+        String firstTransformForWeight() {
+            return firstTransform;
         }
     }
 
@@ -1366,6 +1491,8 @@ final class IcebergPartitionUtils {
         private final List<String> upperBound;   // empty => NULL-min partition; fe-core derives lower.successor()
         private final long lastUpdateTime;
         private final long lastSnapshotId;
+        // Local to this build. The cached physical rows are immutable.
+        private long rowCount = ConnectorPartitionInfo.UNKNOWN;
 
         RangeBuild(String name, LocalDateTime lower, LocalDateTime upper, List<String> lowerBound,
                 List<String> upperBound, long lastUpdateTime, long lastSnapshotId) {

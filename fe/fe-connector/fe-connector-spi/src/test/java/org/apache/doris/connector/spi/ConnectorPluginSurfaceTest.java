@@ -19,6 +19,7 @@ package org.apache.doris.connector.spi;
 
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
@@ -99,8 +100,15 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 56 adds per-range partition predicate proofs.
-        Assertions.assertEquals("56.0", version.getProperty("api.version"));
+        // Major 57 adds snapshot-scoped range partition row estimates.
+        Assertions.assertEquals("57.0", version.getProperty("api.version"));
+    }
+
+    @Test
+    public void mvccPartitionKeepsPublicConstructors() throws NoSuchMethodException {
+        Class<ConnectorMvccPartition> type = ConnectorMvccPartition.class;
+        type.getConstructor(String.class, List.class, List.class, long.class);
+        type.getConstructor(String.class, List.class, List.class, long.class, long.class);
     }
 
     @Test
@@ -164,6 +172,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorTableSchema.class,
             ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup.class,
+            ConnectorMvccPartition.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             ConnectorSnapshotStatistics.class,
             ColumnNdv.class,

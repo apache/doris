@@ -17,8 +17,12 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.ReflectiveObjectSizeEstimator;
+import org.apache.doris.connector.spi.ConnectorType;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -26,6 +30,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DeleteFileIndex;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
@@ -33,7 +38,11 @@ import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -865,6 +874,166 @@ public class IcebergManifestCacheTest {
         public void deleteFile(String path) {
             delegate.deleteFile(path);
         }
+    }
+
+    private static Table restHistoryTable(int days) {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        Schema schema = new Schema(Types.NestedField.required(1, "ts", Types.TimestampType.withoutZone()));
+        Table table = catalog.createTable(TableIdentifier.of("db1", "history"), schema);
+        // The retained unpartitioned spec makes the range builder check the live manifest list first.
+        table.updateSpec().addField(Expressions.day("ts")).commit();
+        for (int day = 1; day <= days; day++) {
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath(day + ".parquet")
+                    .withFileSizeInBytes(100).withRecordCount(day)
+                    .withPartitionPath("ts_day=2024-01-0" + day).build()).commit();
+        }
+        return table;
+    }
+
+    private static TableMetadata restRefs(Table table, AtomicInteger loads) {
+        TableMetadata published = ((HasTableOperations) table).operations().current();
+        String json = TableMetadataParser.toJson(published);
+        var history = TableMetadataParser.fromJson(json).snapshots();
+        TableMetadata cold = TableMetadataParser.fromJson(published.metadataFileLocation(), json);
+        return TableMetadata.buildFrom(TableMetadata.buildFrom(cold).suppressHistoricalSnapshots().build())
+                .withMetadataLocation(published.metadataFileLocation())
+                .setSnapshotsSupplier(() -> {
+                    loads.incrementAndGet();
+                    return history;
+                }).discardChanges().build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void showReusesTheManifestListWhenRestLoadsHistoryBeforePlanning(boolean warm) {
+        Table table = restHistoryTable(3);
+        table.expireSnapshots().expireSnapshotId(table.history().get(0).snapshotId())
+                .cleanExpiredFiles(false).cleanExpiredMetadata(true).commit();
+        Assertions.assertEquals(Set.of(1), table.specs().keySet());
+        if (warm) {
+            table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        }
+        CountingFileIO io = new CountingFileIO(table.io());
+        TableMetadata refs = restRefs(table, new AtomicInteger());
+        Snapshot pin = refs.currentSnapshot();
+        Table read = new BaseTable(new StaticTableOperations(refs, io), table.name()) {
+            @Override
+            public Snapshot currentSnapshot() {
+                Snapshot selected = super.currentSnapshot();
+                // Another statement resolves the parent after SHOW selected its snapshot.
+                refs.snapshot(selected.parentId());
+                if (warm) {
+                    refs.currentSnapshot().allManifests(io);
+                }
+                return selected;
+            }
+        };
+        Assertions.assertEquals(3, IcebergPartitionUtils.listPartitions(read).size());
+        Assertions.assertNotSame(pin, refs.currentSnapshot());
+        Assertions.assertEquals(4, io.opens.get(), "one manifest list and three data manifests including warmup");
+    }
+
+    @Test
+    public void pinnedRangeReusesTheManifestListWhenRestLoadsHistory() {
+        Table table = restHistoryTable(2);
+        CountingFileIO io = new CountingFileIO(table.io());
+        AtomicInteger loads = new AtomicInteger();
+        TableMetadata refs = restRefs(table, loads);
+        var pin = refs.currentSnapshot();
+        Table read = new BaseTable(new StaticTableOperations(refs, io), table.name());
+        var parts = IcebergPartitionUtils.buildMvccPartitionView(read, pin.snapshotId()).getPartitions();
+        Assertions.assertEquals(List.of(1L, 2L), parts.stream().map(p -> p.getEstimatedRowCount()).toList());
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertNotSame(pin, refs.currentSnapshot(), "REST history replaced the selected snapshot object");
+        Assertions.assertEquals(3, io.opens.get(), "one manifest list and two data manifests");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 4})
+    public void pinnedRangeEstimatesUseOnlyThePartitionsScan(int version) {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of(CatalogProperties.WAREHOUSE_LOCATION, "file:///warehouse"));
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "counts");
+        Schema schema = new Schema(Types.NestedField.required(1, "ts", Types.TimestampType.withoutZone()));
+        Table table = catalog.createTable(id, schema, PartitionSpec.builderFor(schema).day("ts").build(),
+                Map.of(TableProperties.FORMAT_VERSION, Integer.toString(version)));
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("day.parquet")
+                .withFileSizeInBytes(100).withRecordCount(100).withPartitionPath("ts_day=2024-01-02").build()).commit();
+        long day = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("month.parquet")
+                .withFileSizeInBytes(100).withRecordCount(10).withPartitionPath("ts_month=648").build()).commit();
+        long pin = table.currentSnapshot().snapshotId();
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                table.expireSnapshots().expireSnapshotId(day).cleanExpiredFiles(false).commit();
+                raw.invalidate(id);
+            }
+            TableMetadata metadata = ((HasTableOperations) table).operations().current();
+            // Separate cold readers. Parquet and Avro may open different numbers of streams.
+            CountingFileIO listing = new CountingFileIO(table.io());
+            Assertions.assertEquals(2, IcebergPartitionUtils.listPartitionNames(coldTable(metadata, listing)).size());
+            if (version == 2) {
+                Assertions.assertEquals(3, listing.opens.get(), "one manifest list and two data manifests");
+            }
+            CountingFileIO io = new CountingFileIO(table.io());
+            Table read = coldTable(metadata, io);
+            var parts = IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions();
+            Assertions.assertEquals(1, parts.size());
+            Assertions.assertEquals("ts_month=648", parts.get(0).getName());
+            Assertions.assertEquals(110, parts.get(0).getEstimatedRowCount());
+            Assertions.assertEquals(listing.opens.get(), io.opens.get(), "match a single PARTITIONS scan");
+            Assertions.assertEquals(parts,
+                    IcebergPartitionUtils.buildMvccPartitionView(read, pin, id, raw).getPartitions());
+            Assertions.assertEquals(listing.opens.get(), io.opens.get(), "the warm read must not open manifests");
+        }
+    }
+
+    // The pre-estimate raw row. Derive the previous admission boundary for the running JVM.
+    private record LegacyPartition(String name, List<String> columns, List<String> values, List<String> transforms,
+            List<ConnectorType> types, long updateTime, long snapshotId) {
+    }
+
+    @Test
+    public void repeatedShowFitsOriginalIdentityPartitionBudget() {
+        Schema schema = new Schema(Types.NestedField.required(1, "p", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = tableWithPartitionValue(schema, spec, 7);
+        for (int i = 1; i < 64; i++) {
+            table.newFastAppend().appendFile(DataFiles.builder(spec).withPath("/data/" + i + ".parquet")
+                    .withFileSizeInBytes(100).withRecordCount(1).withPartitionPath("p=7").build()).commit();
+        }
+        TableIdentifier id = TableIdentifier.of("d", "t");
+        long snapshot = table.currentSnapshot().snapshotId();
+        var key = new IcebergPartitionCache.Key(id, snapshot, table.schema().schemaId(), spec.specId());
+        var legacy = new LegacyPartition("p=7", List.of("p"), List.of("7"), List.of("identity"),
+                List.of(ConnectorType.of("INT")), 0, snapshot);
+        // The reflective estimate dominates for this single row. ScopedMetaCache adds 512 bytes per entry.
+        var rows = Collections.unmodifiableList(new ArrayList<>(List.of(legacy)));
+        long budget = 512L + IcebergCacheSizeEstimator.estimatePartitionKey(key)
+                + ReflectiveObjectSizeEstimator.estimate(rows);
+        CountingFileIO io = new CountingFileIO(table.io());
+        Table read = coldTable(((HasTableOperations) table).operations().current(), io);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            IcebergPartitionCache cache = new IcebergPartitionCache(owner, CacheSpec.ofWeight(true, 100, 10, budget));
+            Assertions.assertEquals(List.of("p=7"), IcebergPartitionUtils.listPartitionNames(read, id, cache));
+            Assertions.assertEquals(65, io.opens.get(), "one manifest list and 64 data manifests");
+            Assertions.assertEquals(List.of("p=7"), IcebergPartitionUtils.listPartitionNames(read, id, cache));
+            Assertions.assertEquals(65, io.opens.get(), "warm SHOW must fit the original budget of " + budget);
+            Assertions.assertEquals(1, cache.loadCountForTest());
+            Assertions.assertEquals(1, cache.size());
+        }
+    }
+
+    private static Table coldTable(TableMetadata metadata, FileIO io) {
+        TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(),
+                TableMetadataParser.toJson(metadata));
+        Table table = new BaseTable(new StaticTableOperations(copy, io), "counts");
+        return IcebergSnapshotTableOperations.v4ReadTable(table);
     }
 
     @Test

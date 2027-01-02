@@ -168,7 +168,7 @@ final class IcebergCacheSizeEstimator {
             bytes = add(bytes, JvmSizeUtils.stringSize(partition.nameForWeight()));
             bytes = add(bytes, estimateStringList(partition.columnNamesForWeight()));
             bytes = add(bytes, estimateStringList(partition.valuesForWeight()));
-            bytes = add(bytes, estimateStringList(partition.transformsForWeight()));
+            bytes = add(bytes, JvmSizeUtils.stringSize(partition.firstTransformForWeight()));
         }
         return Math.max(bytes, ReflectiveObjectSizeEstimator.estimate(partitions));
     }

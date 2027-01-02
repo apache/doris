@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.spi.mvcc;
 
+import org.apache.doris.connector.spi.ConnectorPartitionInfo;
+
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -47,9 +49,22 @@ public final class ConnectorMvccPartition {
     private final List<String> lowerBound;
     private final List<String> upperBound;
     private final long freshnessValue;
+    private final long estimatedRowCount;
 
     public ConnectorMvccPartition(String name, List<String> lowerBound, List<String> upperBound,
             long freshnessValue) {
+        this(name, lowerBound, upperBound, freshnessValue, ConnectorPartitionInfo.UNKNOWN);
+    }
+
+    /**
+     * @param estimatedRowCount estimated rows for the entire merged range at the pinned snapshot,
+     *                          or {@link ConnectorPartitionInfo#UNKNOWN} if unavailable
+     */
+    public ConnectorMvccPartition(String name, List<String> lowerBound, List<String> upperBound,
+            long freshnessValue, long estimatedRowCount) {
+        if (estimatedRowCount < ConnectorPartitionInfo.UNKNOWN) {
+            throw new IllegalArgumentException("estimatedRowCount must be non-negative or UNKNOWN");
+        }
         this.name = Objects.requireNonNull(name, "name");
         this.lowerBound = lowerBound == null
                 ? Collections.emptyList()
@@ -58,6 +73,7 @@ public final class ConnectorMvccPartition {
                 ? Collections.emptyList()
                 : Collections.unmodifiableList(upperBound);
         this.freshnessValue = freshnessValue;
+        this.estimatedRowCount = estimatedRowCount;
     }
 
     /** The final Doris partition name (the enclosing partition's name after any overlap merge). */
@@ -84,6 +100,14 @@ public final class ConnectorMvccPartition {
         return freshnessValue;
     }
 
+    /**
+     * Row estimate for costing only, or {@link ConnectorPartitionInfo#UNKNOWN}. It may include deleted
+     * rows and can overestimate or underestimate. Never use it for pruning, emptiness checks or COUNT(*).
+     */
+    public long getEstimatedRowCount() {
+        return estimatedRowCount;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -93,7 +117,7 @@ public final class ConnectorMvccPartition {
             return false;
         }
         ConnectorMvccPartition that = (ConnectorMvccPartition) o;
-        return freshnessValue == that.freshnessValue
+        return freshnessValue == that.freshnessValue && estimatedRowCount == that.estimatedRowCount
                 && name.equals(that.name)
                 && lowerBound.equals(that.lowerBound)
                 && upperBound.equals(that.upperBound);
@@ -101,7 +125,7 @@ public final class ConnectorMvccPartition {
 
     @Override
     public int hashCode() {
-        return Objects.hash(name, lowerBound, upperBound, freshnessValue);
+        return Objects.hash(name, lowerBound, upperBound, freshnessValue, estimatedRowCount);
     }
 
     @Override
@@ -109,6 +133,6 @@ public final class ConnectorMvccPartition {
         return "ConnectorMvccPartition{name='" + name
                 + "', lower=" + lowerBound
                 + ", upper=" + upperBound
-                + ", freshness=" + freshnessValue + "}";
+                + ", freshness=" + freshnessValue + ", estimatedRowCount=" + estimatedRowCount + "}";
     }
 }
