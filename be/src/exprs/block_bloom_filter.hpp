@@ -22,6 +22,8 @@
 
 #include <crc32c/crc32c.h>
 
+#include <memory>
+
 #include "core/string_ref.h"
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -35,7 +37,10 @@ class IOBufAsZeroCopyInputStream;
 }
 
 namespace doris {
+
 #include "common/compile_check_begin.h"
+
+class MemTrackerLimiter;
 
 // https://github.com/apache/kudu/blob/master/src/kudu/util/block_bloom_filter.h
 // BlockBloomFilter is modified based on Impala's BlockBloomFilter.
@@ -104,7 +109,7 @@ public:
         const uint32_t bucket_idx = rehash32to32(hash) & _directory_mask;
 #ifdef __AVX2__
         const __m256i mask = make_mark(hash);
-        const __m256i bucket = reinterpret_cast<__m256i*>(_directory)[bucket_idx];
+        const __m256i bucket = reinterpret_cast<__m256i*>(_directory.get())[bucket_idx];
         // We should return true if 'bucket' has a one wherever 'mask' does. _mm256_testc_si256
         // takes the negation of its first argument and ands that with its second argument. In
         // our case, the result is zero everywhere iff there is a one in 'bucket' wherever
@@ -182,7 +187,7 @@ public:
     // Returns the directory structure. Useful for serializing the BlockBloomFilter to
     // a custom protobuf message.
     Slice directory() const {
-        return Slice(reinterpret_cast<const uint8_t*>(_directory), directory_size());
+        return {reinterpret_cast<const uint8_t*>(_directory.get()), directory_size()};
     }
 
     // Representation of a filter which allows all elements to pass.
@@ -220,7 +225,14 @@ private:
     // efficiency reasons.
     uint32_t _directory_mask;
 
-    Bucket* _directory;
+    struct DirectoryDeleter {
+        size_t bytes = 0;
+        std::shared_ptr<MemTrackerLimiter> tracker;
+
+        void operator()(Bucket* directory) const noexcept;
+    };
+    using Directory = std::unique_ptr<Bucket[], DirectoryDeleter>;
+    Directory _directory;
 
     // Seed used with hash algorithm.
     uint32_t _hash_seed;

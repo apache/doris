@@ -17,6 +17,7 @@
 
 #include "exprs/bloom_filter_func.h"
 
+#include <butil/iobuf.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
@@ -31,9 +32,12 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/value/vdatetime_value.h"
+#include "exprs/block_bloom_filter.hpp"
 #include "exprs/create_predicate_function.h"
 #include "exprs/function/cast/cast_to_datev2_impl.hpp"
 #include "gtest/gtest.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
 #include "util/url_coding.h"
 
@@ -79,6 +83,82 @@ TEST_F(BloomFilterFuncTest, Init) {
 
     bloom_filter_func.light_copy(&bloom_filter_func2);
     bloom_filter_func2.light_copy(&bloom_filter_func);
+}
+
+TEST_F(BloomFilterFuncTest, TrackBlockBloomFilterMemory) {
+    constexpr int initial_log_space_bytes = 22;
+    constexpr int resized_log_space_bytes = 23;
+    auto mem_tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
+                                                        "BlockBloomFilterMemoryTest");
+    auto switch_mem_tracker = SwitchThreadMemTrackerLimiter(mem_tracker);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    const int64_t initial_consumption = mem_tracker->consumption();
+
+    BlockBloomFilter bloom_filter;
+    ASSERT_TRUE(bloom_filter.init(initial_log_space_bytes, 0).ok());
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(mem_tracker->consumption(), initial_consumption + (1ULL << initial_log_space_bytes));
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(bloom_filter.directory().data) % 32, 0);
+
+    ASSERT_TRUE(bloom_filter.init(resized_log_space_bytes, 0).ok());
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(mem_tracker->consumption(), initial_consumption + (1ULL << resized_log_space_bytes));
+
+    bloom_filter.close();
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(mem_tracker->consumption(), initial_consumption);
+}
+
+TEST_F(BloomFilterFuncTest, DestroyReceivedDirectoryUnderDifferentLimiter) {
+    constexpr int log_bytes = 12;
+    BlockBloomFilter source;
+    ASSERT_TRUE(source.init(log_bytes, 0).ok());
+    source.insert(42);
+    butil::IOBuf data;
+    ASSERT_EQ(data.append(source.directory().data, source.directory().size), 0);
+    butil::IOBufAsZeroCopyInputStream stream(data);
+
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomOwner");
+    auto other = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomOther");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+    {
+        BlockBloomFilter received;
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+            ASSERT_TRUE(
+                    received.init_from_directory(log_bytes, &stream, data.size(), false, 0).ok());
+        }
+        EXPECT_TRUE(received.find(42));
+        EXPECT_EQ(owner->consumption(), 1 << log_bytes);
+    }
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    memory.flush_untracked_mem();
+    EXPECT_EQ(memory.limiter_mem_tracker(), other.get());
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_EQ(other->consumption(), 0);
+}
+
+TEST_F(BloomFilterFuncTest, ReinitializeDirectoryUnderDifferentLimiter) {
+    auto first = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomFirst");
+    auto second = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomSecond");
+    BlockBloomFilter filter;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(first);
+        ASSERT_TRUE(filter.init(12, 0).ok());
+    }
+    EXPECT_EQ(first->consumption(), 4096);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(second);
+        ASSERT_TRUE(filter.init(13, 0).ok());
+    }
+    EXPECT_EQ(first->consumption(), 0);
+    EXPECT_EQ(second->consumption(), 8192);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(first);
+        filter.close();
+    }
+    EXPECT_EQ(first->consumption(), 0);
+    EXPECT_EQ(second->consumption(), 0);
 }
 
 TEST_F(BloomFilterFuncTest, FixedLenToUInt32) {
