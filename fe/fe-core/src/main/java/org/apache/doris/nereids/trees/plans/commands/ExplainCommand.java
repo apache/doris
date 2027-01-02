@@ -108,6 +108,7 @@ public class ExplainCommand extends Command implements NoForward {
             if (explainable instanceof DeleteFromCommand) {
                 explainCtx.getStatementContext().setIsDelete(true);
             }
+            explainCtx.getStatementContext().setExplainLevel(level);
             LogicalPlan explainPlan = ((LogicalPlan) explainable.getExplainPlan(explainCtx));
             Optional<NereidsPlanner> explainPlanner =
                     explainable.getExplainPlanner(explainPlan, explainCtx.getStatementContext());

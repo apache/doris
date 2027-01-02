@@ -102,7 +102,18 @@ public class IvmDeltaRewriter {
         }
         Pair<Plan, List<LogicalProject<?>>> prefixChain = helper.detachAdaptProjectChain(sinkChild);
         Plan rootPlan = prefixChain.first;
-        long sequencePrefix = refreshContext.getMtmv().getNextSequencePrefix();
+        long sequencePrefix;
+        if (rewriteContext.getSequencePrefix().isPresent()) {
+            sequencePrefix = rewriteContext.getSequencePrefix().getAsLong();
+        } else if (Config.isCloudMode()) {
+            // In cloud mode, sequence prefix allocation requires an authoritative MetaService RPC
+            // and must happen before NereidsPlanner#planWithLock acquires table read locks.
+            throw new IllegalStateException(
+                    "Cloud-mode incremental refresh requires a pre-allocated sequence prefix "
+                            + "before planning for MTMV " + refreshContext.getMtmv().getName());
+        } else {
+            sequencePrefix = refreshContext.getMtmv().getNextSequencePrefix();
+        }
         IvmDeltaRewriteState rewriteState = IvmDeltaRewriteState.forUniqueKeys(sinkChild, refreshContext,
                 sequencePrefix, rewriteContext.getIncrementalScopePartitionIds());
         Optional<IvmDeltaRewriteResult> deltaResult = rewriteDelta(rootPlan, refreshContext, rewriteState);

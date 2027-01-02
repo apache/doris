@@ -92,6 +92,7 @@ import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.TableId;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -177,6 +178,7 @@ public class StatementContext implements Closeable {
     // Initialized on first cost calculation so per-query SET_VAR hints have already taken effect.
     private CostWeight costWeight;
     private Optional<IvmRewriteContext> ivmRewriteContext = Optional.empty();
+    private ExplainLevel explainLevel;
 
     private final Stopwatch stopwatch = Stopwatch.createUnstarted();
     private final Stopwatch materializedViewStopwatch = Stopwatch.createUnstarted();
@@ -1262,6 +1264,14 @@ public class StatementContext implements Closeable {
 
     public boolean isIvmMTMVRewrite() {
         return getIvmRewriteContext().isPresent();
+    }
+
+    public ExplainLevel getExplainLevel() {
+        return explainLevel;
+    }
+
+    public void setExplainLevel(ExplainLevel explainLevel) {
+        this.explainLevel = explainLevel;
     }
 
     public Set<String> getUsedAIResourceNames() {

@@ -42,6 +42,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -269,6 +270,65 @@ public class RefreshMTMVCommandTest {
         command.createRefreshCommand(mtmv, stmtCtx);
 
         Assertions.assertEquals(excluded, stmtCtx.getExcludedTriggerTables());
+    }
+
+    @Test
+    public void testDryRunAndExplainPreAllocateSequencePrefixOnlyWhenNeeded() throws Exception {
+        RefreshMTMVInfo info = extractRefreshInfo("REFRESH MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        IvmIncrRefreshManager manager = new IvmIncrRefreshManager() {
+            @Override
+            public InsertIntoTableCommand buildInsertCommand(MTMV mtmv) {
+                return Mockito.mock(InsertIntoTableCommand.class);
+            }
+        };
+
+        // 1. Dry-run allocates once for unique-key IVM and skips append-only DUP IVM.
+        TestRefreshMTMVCommand dryRunCmd = new TestRefreshMTMVCommand(info, true);
+        MTMV uniqDryRunMv = Mockito.mock(MTMV.class);
+        Mockito.when(uniqDryRunMv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+        Mockito.when(uniqDryRunMv.isIvmUniqueKeysTable()).thenReturn(true);
+        Mockito.when(uniqDryRunMv.getNextSequencePrefix()).thenReturn(31L);
+        StatementContext dryRunUniqCtx = dryRunCmd.createDryRunStatementContext(uniqDryRunMv, new ConnectContext());
+        Mockito.verify(uniqDryRunMv, Mockito.times(1)).getNextSequencePrefix();
+        Assertions.assertEquals(31L,
+                dryRunUniqCtx.getIvmRewriteContext().orElseThrow().getSequencePrefix().getAsLong());
+
+        MTMV dupDryRunMv = Mockito.mock(MTMV.class);
+        Mockito.when(dupDryRunMv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+        Mockito.when(dupDryRunMv.isIvmUniqueKeysTable()).thenReturn(false);
+        StatementContext dryRunDupCtx = dryRunCmd.createDryRunStatementContext(dupDryRunMv, new ConnectContext());
+        Mockito.verify(dupDryRunMv, Mockito.never()).getNextSequencePrefix();
+        Assertions.assertTrue(dryRunDupCtx.getIvmRewriteContext().orElseThrow().getSequencePrefix().isEmpty());
+
+        // 2. EXPLAIN REFRESH INCREMENTAL allocates once for analyzed levels on unique-key IVM,
+        // skips PARSED_PLAN, and skips append-only DUP IVM.
+        TestRefreshMTMVCommand explainCmd = new TestRefreshMTMVCommand(info, manager);
+        MTMV uniqExplainMv = Mockito.mock(MTMV.class);
+        Mockito.when(uniqExplainMv.isIvm()).thenReturn(true);
+        Mockito.when(uniqExplainMv.isIvmUniqueKeysTable()).thenReturn(true);
+        Mockito.when(uniqExplainMv.getNextSequencePrefix()).thenReturn(47L);
+
+        StatementContext normalExplainCtx = new StatementContext(new ConnectContext(), null);
+        normalExplainCtx.setExplainLevel(ExplainLevel.NORMAL);
+        explainCmd.createRefreshCommand(uniqExplainMv, normalExplainCtx);
+        Mockito.verify(uniqExplainMv, Mockito.times(1)).getNextSequencePrefix();
+        Assertions.assertEquals(47L,
+                normalExplainCtx.getIvmRewriteContext().orElseThrow().getSequencePrefix().getAsLong());
+
+        StatementContext parsedExplainCtx = new StatementContext(new ConnectContext(), null);
+        parsedExplainCtx.setExplainLevel(ExplainLevel.PARSED_PLAN);
+        explainCmd.createRefreshCommand(uniqExplainMv, parsedExplainCtx);
+        Mockito.verify(uniqExplainMv, Mockito.times(1)).getNextSequencePrefix();
+        Assertions.assertTrue(parsedExplainCtx.getIvmRewriteContext().orElseThrow().getSequencePrefix().isEmpty());
+
+        MTMV dupExplainMv = Mockito.mock(MTMV.class);
+        Mockito.when(dupExplainMv.isIvm()).thenReturn(true);
+        Mockito.when(dupExplainMv.isIvmUniqueKeysTable()).thenReturn(false);
+        StatementContext dupExplainCtx = new StatementContext(new ConnectContext(), null);
+        dupExplainCtx.setExplainLevel(ExplainLevel.NORMAL);
+        explainCmd.createRefreshCommand(dupExplainMv, dupExplainCtx);
+        Mockito.verify(dupExplainMv, Mockito.never()).getNextSequencePrefix();
+        Assertions.assertTrue(dupExplainCtx.getIvmRewriteContext().orElseThrow().getSequencePrefix().isEmpty());
     }
 
     // ---- the compute group the dry run and EXPLAIN REFRESH contexts run in ----

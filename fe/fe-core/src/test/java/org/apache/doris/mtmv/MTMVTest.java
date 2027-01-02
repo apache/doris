@@ -20,6 +20,7 @@ package org.apache.doris.mtmv;
 import org.apache.doris.analysis.PartitionKeyDesc;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
@@ -33,6 +34,8 @@ import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SinglePartitionInfo;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.cloud.rpc.VersionHelper;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -78,6 +81,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class MTMVTest {
@@ -1646,6 +1651,72 @@ public class MTMVTest {
         Assertions.assertEquals(1, partitionedMtmv.getPartitionStates().size());
         Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("part_mv_old"));
         Assertions.assertFalse(partitionedMtmv.getPartitionStates().containsKey("part_mv_new"));
+    }
+
+    @Test
+    public void testGetNextSequencePrefixBypassesStaleCloudTableVersionCache() {
+        Database db = new Database(100L, "test_db");
+        MTMV mtmv = new MTMV() {
+            @Override
+            public Database getDatabase() {
+                return db;
+            }
+        };
+        mtmv.setId(200L);
+        mtmv.getIvmInfo().setEnableIvm(true);
+        mtmv.getIvmInfo().advanceSequencePrefix();
+
+        // Non-cloud mode continues to use persisted ivmInfo.sequencePrefix + 1.
+        Assertions.assertEquals(2L, mtmv.getNextSequencePrefix());
+
+        // Cloud mode with default infinite table version cache TTL and stale local cache (version=2)
+        // must still fetch the authoritative version from MetaService (version=3, then version=4).
+        AtomicLong msVersion = new AtomicLong(3L);
+        AtomicInteger msRpcCalls = new AtomicInteger(0);
+        mtmv.setCachedTableVersion(2L);
+
+        ConnectContext ctx = new ConnectContext();
+        SessionVariable sv = new SessionVariable();
+        sv.cloudTableVersionCacheTtlMs = Long.MAX_VALUE;
+        ctx.setSessionVariable(sv);
+        ctx.setThreadLocalInfo();
+        try (MockedStatic<Config> mockedConfig = Mockito.mockStatic(Config.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<VersionHelper> mockedVH = Mockito.mockStatic(VersionHelper.class,
+                        Mockito.CALLS_REAL_METHODS)) {
+            mockedConfig.when(Config::isCloudMode).thenReturn(true);
+            mockedConfig.when(Config::isNotCloudMode).thenReturn(false);
+            mockedVH.when(() -> VersionHelper.getVersionFromMeta(Mockito.any())).thenAnswer(invocation -> {
+                msRpcCalls.incrementAndGet();
+                return Cloud.GetVersionResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder()
+                                .setCode(Cloud.MetaServiceCode.OK).build())
+                        .setVersion(msVersion.get())
+                        .build();
+            });
+
+            // Failover FE2 has stale cached version 2 while MS is at version 3 -> must return prefix 4
+            // (so DELETE seq (4 << 11) | 0 > prior INSERT seq (3 << 11) | 1).
+            long prefixAfterOneMissedPush = mtmv.getNextSequencePrefix();
+            Assertions.assertEquals(4L, prefixAfterOneMissedPush);
+            Assertions.assertEquals(1, msRpcCalls.get());
+            Assertions.assertEquals(3L, mtmv.getCachedTableVersion());
+
+            // Simulate another missed push (MS advances to 4 while local cache stays at 3).
+            msVersion.set(4L);
+            long prefixAfterSecondMissedPush = mtmv.getNextSequencePrefix();
+            Assertions.assertEquals(5L, prefixAfterSecondMissedPush);
+            Assertions.assertEquals(2, msRpcCalls.get());
+            Assertions.assertEquals(4L, mtmv.getCachedTableVersion());
+
+            // Background refresh threads with no ConnectContext must also bypass the local cache.
+            ConnectContext.remove();
+            msVersion.set(5L);
+            Assertions.assertEquals(6L, mtmv.getNextSequencePrefix());
+            Assertions.assertEquals(3, msRpcCalls.get());
+            Assertions.assertEquals(5L, mtmv.getCachedTableVersion());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */

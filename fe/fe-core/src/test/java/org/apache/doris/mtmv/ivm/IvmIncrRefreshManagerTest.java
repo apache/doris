@@ -93,6 +93,49 @@ public class IvmIncrRefreshManagerTest {
     }
 
     @Test
+    public void testExecuteInternalRefreshPreAllocatesSequencePrefixOnlyForUniqueKeyIvm() throws Exception {
+        MTMV uniqMv = mockMtmv();
+        Mockito.when(uniqMv.isIvmUniqueKeysTable()).thenReturn(true);
+        Mockito.when(uniqMv.getNextSequencePrefix()).thenReturn(42L);
+        Mockito.when(uniqMv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+        Mockito.when(uniqMv.getInsertedColumnNames()).thenReturn(List.of("k1"));
+
+        AtomicReference<StatementContext> capturedUniq = new AtomicReference<>();
+        try (MockedStatic<MTMVPlanUtil> mockedUtil = Mockito.mockStatic(MTMVPlanUtil.class)) {
+            mockedUtil.when(() -> MTMVPlanUtil.executeCommand(
+                    Mockito.<ConnectContext>any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+                    .thenAnswer(inv -> {
+                        capturedUniq.set(inv.getArgument(2));
+                        return null;
+                    });
+            new IvmIncrRefreshManager().executeInternalRefresh(
+                    new IvmIncrRefreshContext(uniqMv, new ConnectContext(), "audit", queryId -> { }, null));
+        }
+        Mockito.verify(uniqMv, Mockito.times(1)).getNextSequencePrefix();
+        Assertions.assertEquals(42L,
+                capturedUniq.get().getIvmRewriteContext().orElseThrow().getSequencePrefix().getAsLong());
+
+        MTMV dupMv = mockMtmv();
+        Mockito.when(dupMv.isIvmUniqueKeysTable()).thenReturn(false);
+        Mockito.when(dupMv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+        Mockito.when(dupMv.getInsertedColumnNames()).thenReturn(List.of("k1"));
+
+        AtomicReference<StatementContext> capturedDup = new AtomicReference<>();
+        try (MockedStatic<MTMVPlanUtil> mockedUtil = Mockito.mockStatic(MTMVPlanUtil.class)) {
+            mockedUtil.when(() -> MTMVPlanUtil.executeCommand(
+                    Mockito.<ConnectContext>any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()))
+                    .thenAnswer(inv -> {
+                        capturedDup.set(inv.getArgument(2));
+                        return null;
+                    });
+            new IvmIncrRefreshManager().executeInternalRefresh(
+                    new IvmIncrRefreshContext(dupMv, new ConnectContext(), "audit", queryId -> { }, null));
+        }
+        Mockito.verify(dupMv, Mockito.never()).getNextSequencePrefix();
+        Assertions.assertTrue(capturedDup.get().getIvmRewriteContext().orElseThrow().getSequencePrefix().isEmpty());
+    }
+
+    @Test
     public void testIncrementalRefreshParsesSetVarWithItsStatementContext() throws Exception {
         MTMV mtmv = mockMtmv();
         Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT /*+ SET_VAR(query_timeout=10) */ 1 AS k1");

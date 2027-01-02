@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -108,8 +109,13 @@ public class IvmIncrRefreshManager {
         // recovers it by syncing.
         Map<BaseTableInfo, Set<Long>> scopePartitionIds =
                 MTMVPartitionUtil.generateRelatedBasePartitionIds(mtmv).orElse(Collections.emptyMap());
+        // Allocate the sequence prefix per refresh attempt before NereidsPlanner#planWithLock acquires
+        // table read locks so cloud MetaService RPCs never block DDL/metadata operations under lock.
+        OptionalLong sequencePrefix = mtmv.isIvmUniqueKeysTable()
+                ? OptionalLong.of(mtmv.getNextSequencePrefix())
+                : OptionalLong.empty();
         statementContext.setIvmRewriteContext(
-                Optional.of(IvmRewriteContext.incremental(mtmv, scopePartitionIds)));
+                Optional.of(IvmRewriteContext.incremental(mtmv, scopePartitionIds, sequencePrefix)));
         // Excluded trigger tables do not produce delta and must not be validated for
         // changelog / key-type support during the incremental analyze.
         statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
