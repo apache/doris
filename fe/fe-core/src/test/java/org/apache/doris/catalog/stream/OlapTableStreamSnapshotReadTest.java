@@ -22,11 +22,13 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.HashMap;
@@ -129,6 +131,116 @@ public class OlapTableStreamSnapshotReadTest {
         noRead.wrapper.installCloudReadStates(Map.of());
         Assertions.assertTrue(noRead.wrapper.getOutputUpdateMap().isEmpty());
         Assertions.assertTrue(noRead.wrapper.getCloudReadStates().isEmpty());
+    }
+
+    @Test
+    public void testAnswersWithTheCurrentTableUsesInstalledCloudReadStateOverStaleLocalPartition() {
+        // Local partition 1 cache is stale at v=1 (hasData() == false), while MetaService already
+        // reports visibleVersion=2 with no consumption baseline (UNKNOWN).
+        Fixture unknownWithData = fixture(KeysType.UNIQUE_KEYS, Map.of(),
+                partition(1L, 0L, false), partition(2L, 200L, true));
+        Cloud.TableStreamPartitionReadStatePB p1UnknownV2 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(1L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                .setEndTso(2000L)
+                .setVisibleVersion(2L)
+                .build();
+        Cloud.TableStreamPartitionReadStatePB p2CaughtUp = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(2L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(2000L)
+                .setEndTso(2000L)
+                .setVisibleVersion(2L)
+                .build();
+        unknownWithData.wrapper.installCloudReadStates(Map.of(1L, p1UnknownV2, 2L, p2CaughtUp));
+        Assertions.assertFalse(unknownWithData.wrapper.answersWithTheCurrentTable(Lists.newArrayList(1L, 2L)));
+        Assertions.assertTrue(unknownWithData.wrapper.answersWithTheCurrentTable(Lists.newArrayList(2L)));
+
+        // Sentinel consumed offset (-1) when partition was empty at stream creation, now at v=2 in MetaService.
+        Fixture sentinelWithData = fixture(KeysType.DUP_KEYS, Map.of(), partition(1L, 0L, false));
+        Cloud.TableStreamPartitionReadStatePB p1SentinelV2 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(1L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(-1L)
+                .setEndTso(2000L)
+                .setVisibleVersion(2L)
+                .build();
+        sentinelWithData.wrapper.installCloudReadStates(Map.of(1L, p1SentinelV2));
+        Assertions.assertFalse(sentinelWithData.wrapper.answersWithTheCurrentTable(Lists.newArrayList(1L)));
+
+        // INITIAL_SNAPSHOT_PENDING with visibleVersion=2 in MetaService is not consumed yet.
+        Fixture initialPendingWithData = fixture(KeysType.UNIQUE_KEYS, Map.of(), partition(1L, 0L, false));
+        Cloud.TableStreamPartitionReadStatePB p1InitialPendingV2 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(1L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING)
+                .setOffsetTso(1000L)
+                .setEndTso(2000L)
+                .setVisibleVersion(2L)
+                .build();
+        initialPendingWithData.wrapper.installCloudReadStates(Map.of(1L, p1InitialPendingV2));
+        Assertions.assertFalse(initialPendingWithData.wrapper.answersWithTheCurrentTable(Lists.newArrayList(1L)));
+
+        // Control: partition genuinely empty in MetaService (visibleVersion == PARTITION_INIT_VERSION,
+        // MetaService sentinel endTso == -1L for both UNKNOWN and CONSUMED(-1)).
+        Fixture emptyInMs = fixture(KeysType.UNIQUE_KEYS, Map.of(),
+                partition(1L, 0L, false), partition(2L, 200L, true));
+        Cloud.TableStreamPartitionReadStatePB p1EmptyV1 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(1L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                .setEndTso(-1L)
+                .setVisibleVersion(Partition.PARTITION_INIT_VERSION)
+                .build();
+        emptyInMs.wrapper.installCloudReadStates(Map.of(1L, p1EmptyV1, 2L, p2CaughtUp));
+        Assertions.assertTrue(emptyInMs.wrapper.answersWithTheCurrentTable(Lists.newArrayList(1L, 2L)));
+
+        Fixture sentinelEmptyV1 = fixture(KeysType.DUP_KEYS, Map.of(), partition(1L, 0L, false));
+        Cloud.TableStreamPartitionReadStatePB p1SentinelEmptyV1 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(1L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_CONSUMED)
+                .setOffsetTso(-1L)
+                .setEndTso(-1L)
+                .setVisibleVersion(Partition.PARTITION_INIT_VERSION)
+                .build();
+        sentinelEmptyV1.wrapper.installCloudReadStates(Map.of(1L, p1SentinelEmptyV1));
+        Assertions.assertTrue(sentinelEmptyV1.wrapper.answersWithTheCurrentTable(Lists.newArrayList(1L)));
+
+        // Missing cloud read state reports partition id explicitly via requireCloudReadState.
+        NullPointerException missingStateEx = Assertions.assertThrows(NullPointerException.class,
+                () -> sentinelEmptyV1.wrapper.answersWithTheCurrentTable(Lists.newArrayList(99L)));
+        Assertions.assertTrue(missingStateEx.getMessage().contains("partition 99"));
+    }
+
+    @Test
+    public void testCloudConstructorSkipsLocalPartitionHasData() {
+        Partition stalePartition = partition(1L, 0L, false);
+        try (MockedStatic<Config> mockedConfig = Mockito.mockStatic(Config.class)) {
+            mockedConfig.when(Config::isCloudMode).thenReturn(true);
+            Fixture cloudFixture = fixture(KeysType.UNIQUE_KEYS, Map.of(), stalePartition);
+            Mockito.verify(stalePartition, Mockito.never()).hasData();
+            Assertions.assertTrue(cloudFixture.wrapper.getOutputUpdateMap().isEmpty());
+        }
+    }
+
+    @Test
+    public void testCloudFilterIncrementalPartitionIdsSkipsInitVersionWithoutPrune() {
+        Fixture fixture = fixture(KeysType.UNIQUE_KEYS, Map.of(),
+                partition(1L, 0L, false), partition(2L, 0L, false));
+        Cloud.TableStreamPartitionReadStatePB emptyUnknownV1 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(1L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                .setEndTso(-1L)
+                .setVisibleVersion(Partition.PARTITION_INIT_VERSION)
+                .build();
+        Cloud.TableStreamPartitionReadStatePB pendingUnknownV2 = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                .setPartitionId(2L)
+                .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                .setEndTso(2000L)
+                .setVisibleVersion(2L)
+                .build();
+        fixture.wrapper.installCloudReadStates(Map.of(1L, emptyUnknownV1, 2L, pendingUnknownV2));
+        // Even when called directly without PruneEmptyPartition / selectNonEmptyPartitionIds first,
+        // v=1 UNKNOWN partitions must not be classified as incremental.
+        Assertions.assertEquals(List.of(2L), fixture.wrapper.filterIncrementalPartitionIds(List.of(1L, 2L)));
     }
 
     private static Partition partition(long id, long tso, boolean hasData) {

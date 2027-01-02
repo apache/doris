@@ -25,10 +25,15 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.cloud.rpc.CloudTableStreamReadStateHelper;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -41,9 +46,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.math.LongMath;
 
 import java.math.BigInteger;
@@ -51,6 +58,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -85,6 +94,11 @@ class IvmDeltaRewriteState {
     private final boolean hasVerifiedMvPartitionKey;
     /** Normalized query root above any aggregate; used to trace MV visible keys to group keys. */
     private final Plan normalizedRootPlan;
+    /**
+     * Authoritative MetaService read states pre-fetched once per cloud-mode IVM delta rewrite.
+     * Null in non-cloud mode (or when a unit test constructs local-only state).
+     */
+    private final Map<OlapTable, Map<Long, Cloud.TableStreamPartitionReadStatePB>> cloudReadStatesByTable;
     /** CTE producers registered during rewrite, ordered inner-first for root anchoring. */
     private final List<LogicalCTEProducer<Plan>> cteProducers = new ArrayList<>();
     private int nextDeltaScanIndex;
@@ -143,16 +157,74 @@ class IvmDeltaRewriteState {
             }
         }
         applyScopePartitionIds(windowPartitionIdsByTable, planTables, scopePartitionIds);
+        Map<OlapTable, Map<Long, Cloud.TableStreamPartitionReadStatePB>> cloudReadStatesByTable =
+                Config.isCloudMode()
+                        ? fetchCloudReadStates(plan, streams, windowPartitionIdsByTable)
+                        : null;
         boolean hasVerifiedMvPartitionKey = IvmAggDeltaHandler.hasVerifiedMvPartitionKey(plan, ctx.getMtmv());
         return new IvmDeltaRewriteState(streams, ctx.isIncludeExhaustedStreams(),
                 ctx.getConnectContext().getStatementContext().hasSuccessfulJoinOrderHint(), sequenceCalculator,
-                windowPartitionIdsByTable, hasDuplicateBaseTable[0], hasVerifiedMvPartitionKey, plan);
+                windowPartitionIdsByTable, hasDuplicateBaseTable[0], hasVerifiedMvPartitionKey, plan,
+                cloudReadStatesByTable);
+    }
+
+    private static Map<OlapTable, Map<Long, Cloud.TableStreamPartitionReadStatePB>> fetchCloudReadStates(
+            Plan plan, Map<OlapTable, OlapTableStream> streams,
+            Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
+        if (streams.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Cloud.TableStreamIdentityPB, Set<Long>> requestedPartitions = new LinkedHashMap<>();
+        Map<OlapTable, Cloud.TableStreamIdentityPB> tableToIdentity = new LinkedHashMap<>();
+        plan.foreach(node -> {
+            if (!(node instanceof LogicalOlapScan) || node instanceof LogicalOlapTableStreamScan) {
+                return;
+            }
+            LogicalOlapScan scan = (LogicalOlapScan) node;
+            OlapTable table = (OlapTable) scan.getTable();
+            OlapTableStream stream = streams.get(table);
+            if (stream == null) {
+                return;
+            }
+            List<Long> windowIds = windowPartitionIdsByTable.get(table);
+            List<Long> partitionIds = windowIds != null
+                    ? windowPartitionIds(scan, windowIds)
+                    : scan.getSelectedPartitionIds();
+            if (partitionIds.isEmpty() && windowIds == null && scan.getSelectedPartitionIds().isEmpty()) {
+                partitionIds = new ArrayList<>(table.getPartitionIds());
+            }
+            if (partitionIds.isEmpty()) {
+                return;
+            }
+            Cloud.TableStreamIdentityPB identity = tableToIdentity.computeIfAbsent(
+                    table, ignored -> OlapTableStreamWrapper.buildCloudIdentity(stream));
+            requestedPartitions.computeIfAbsent(identity, ignored -> new LinkedHashSet<>()).addAll(partitionIds);
+        });
+        Map<OlapTable, Map<Long, Cloud.TableStreamPartitionReadStatePB>> byTable = new HashMap<>();
+        if (requestedPartitions.isEmpty()) {
+            streams.keySet().forEach(table -> byTable.put(table, Collections.emptyMap()));
+            return byTable;
+        }
+        Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> fetched;
+        try {
+            fetched = CloudTableStreamReadStateHelper.getReadStates(requestedPartitions);
+        } catch (UserException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        for (OlapTable table : streams.keySet()) {
+            Cloud.TableStreamIdentityPB identity = tableToIdentity.get(table);
+            Map<Long, Cloud.TableStreamPartitionReadStatePB> tableStates =
+                    identity == null ? Collections.emptyMap() : fetched.get(identity);
+            byTable.put(table, tableStates == null ? Collections.emptyMap() : tableStates);
+        }
+        return byTable;
     }
 
     private IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams,
             boolean includeExhaustedStreams, boolean keepJoinOrder, IvmSequenceCalculator sequenceCalculator,
             Map<OlapTable, List<Long>> windowPartitionIdsByTable, boolean hasDuplicateBaseTable,
-            boolean hasVerifiedMvPartitionKey, Plan normalizedRootPlan) {
+            boolean hasVerifiedMvPartitionKey, Plan normalizedRootPlan,
+            Map<OlapTable, Map<Long, Cloud.TableStreamPartitionReadStatePB>> cloudReadStatesByTable) {
         this.streams = new HashMap<>(streams);
         this.includeExhaustedStreams = includeExhaustedStreams;
         this.keepJoinOrder = keepJoinOrder;
@@ -161,6 +233,7 @@ class IvmDeltaRewriteState {
         this.hasDuplicateBaseTable = hasDuplicateBaseTable;
         this.hasVerifiedMvPartitionKey = hasVerifiedMvPartitionKey;
         this.normalizedRootPlan = normalizedRootPlan;
+        this.cloudReadStatesByTable = cloudReadStatesByTable;
     }
 
     /**
@@ -169,7 +242,14 @@ class IvmDeltaRewriteState {
     IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams, boolean includeExhaustedStreams,
             long sequencePrefix, DataType sequenceType, Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
         this(streams, includeExhaustedStreams, false, IvmSequenceCalculator.create(sequencePrefix, sequenceType),
-                windowPartitionIdsByTable, false, false, null);
+                windowPartitionIdsByTable, false, false, null, null);
+    }
+
+    IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams, boolean includeExhaustedStreams,
+            long sequencePrefix, DataType sequenceType, Map<OlapTable, List<Long>> windowPartitionIdsByTable,
+            Map<OlapTable, Map<Long, Cloud.TableStreamPartitionReadStatePB>> cloudReadStatesByTable) {
+        this(streams, includeExhaustedStreams, false, IvmSequenceCalculator.create(sequencePrefix, sequenceType),
+                windowPartitionIdsByTable, false, false, null, cloudReadStatesByTable);
     }
 
     boolean hasDuplicateBaseTable() {
@@ -259,7 +339,7 @@ class IvmDeltaRewriteState {
         return scan.withSelectedPartitionIds(restricted);
     }
 
-    private List<Long> windowPartitionIds(LogicalOlapScan scan, List<Long> windowPartitionIds) {
+    private static List<Long> windowPartitionIds(LogicalOlapScan scan, List<Long> windowPartitionIds) {
         List<Long> selectedPartitionIds = scan.getSelectedPartitionIds();
         if (selectedPartitionIds.isEmpty()) {
             // Empty selection means all partitions; the window is the restriction.
@@ -302,6 +382,7 @@ class IvmDeltaRewriteState {
         }
         OlapTableStreamWrapper streamWrapper = new OlapTableStreamWrapper(
                 stream, originTable, partitionIds);
+        installCloudReadStatesIfPresent(streamWrapper, originTable, partitionIds);
         return Optional.of(new LogicalOlapTableStreamScan(
                 StatementScopeIdGenerator.newRelationId(),
                 streamWrapper,
@@ -311,6 +392,53 @@ class IvmDeltaRewriteState {
                 scan.getHints(),
                 scan.getTableSample(),
                 scan.getOperativeSlots()));
+    }
+
+    LogicalPlan createSnapshotScan(LogicalOlapScan scan, boolean preSnapshot) {
+        if (!preSnapshot) {
+            return scan.withSnapshot(false, getStream(scan));
+        }
+        OlapTable originTable = (OlapTable) scan.getTable();
+        LogicalOlapTableStreamScan snapshotScan =
+                (LogicalOlapTableStreamScan) scan.withSnapshot(true, getStream(scan));
+        installCloudReadStatesIfPresent(
+                snapshotScan.getTable(), originTable, snapshotScan.getSelectedPartitionIds());
+        return snapshotScan;
+    }
+
+    private void installCloudReadStatesIfPresent(OlapTableStreamWrapper wrapper, OlapTable table,
+            List<Long> partitionIds) {
+        if (cloudReadStatesByTable == null) {
+            return;
+        }
+        List<Long> distinctPartitionIds = deduplicatePartitionIds(partitionIds);
+        if (distinctPartitionIds.isEmpty()) {
+            wrapper.installCloudReadStates(ImmutableMap.of());
+            return;
+        }
+        ImmutableMap.Builder<Long, Cloud.TableStreamPartitionReadStatePB> selectedStates =
+                ImmutableMap.builderWithExpectedSize(distinctPartitionIds.size());
+        for (Long partitionId : distinctPartitionIds) {
+            selectedStates.put(partitionId, requireCloudReadState(table, partitionId));
+        }
+        wrapper.installCloudReadStates(selectedStates.build());
+    }
+
+    private Cloud.TableStreamPartitionReadStatePB requireCloudReadState(OlapTable table, long partitionId) {
+        Map<Long, Cloud.TableStreamPartitionReadStatePB> tableStates = Preconditions.checkNotNull(
+                cloudReadStatesByTable.get(table),
+                "Cloud Table Stream read state is missing for table %s", table.getName());
+        return Preconditions.checkNotNull(
+                tableStates.get(partitionId),
+                "Cloud Table Stream read state is missing for partition %s", partitionId);
+    }
+
+    private static List<Long> deduplicatePartitionIds(List<Long> partitionIds) {
+        if (partitionIds.size() <= 1) {
+            return partitionIds;
+        }
+        Set<Long> seen = new LinkedHashSet<>(partitionIds);
+        return seen.size() == partitionIds.size() ? partitionIds : new ArrayList<>(seen);
     }
 
     boolean isExcluded(LogicalOlapScan scan) {
@@ -361,12 +489,29 @@ class IvmDeltaRewriteState {
                     "IVM: stream base table is null for stream " + stream.getName());
         }
         for (Long partitionId : partitionIds) {
-            if (baseTable.getPartition(partitionId) != null
-                    && stream.hasData(baseTable.getPartition(partitionId))) {
+            Partition partition = baseTable.getPartition(partitionId);
+            if (partition == null) {
+                continue;
+            }
+            if (hasPendingPartitionData(baseTable, stream, partition)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private boolean hasPendingPartitionData(OlapTable table, OlapTableStream stream, Partition partition) {
+        if (cloudReadStatesByTable != null) {
+            return OlapTableStreamWrapper.hasCloudPendingData(requireCloudReadState(table, partition.getId()));
+        }
+        return stream.hasData(partition);
+    }
+
+    private boolean hasConsumedPartitionData(OlapTable table, OlapTableStream stream, long partitionId) {
+        if (cloudReadStatesByTable != null) {
+            return OlapTableStreamWrapper.isCloudConsumed(requireCloudReadState(table, partitionId));
+        }
+        return stream.hasConsumedData(partitionId);
     }
 
     /**
@@ -388,12 +533,15 @@ class IvmDeltaRewriteState {
         }
         List<Long> partitionIds = scan.getSelectedPartitionIds();
         if (partitionIds.isEmpty()) {
+            if (windowPartitionIdsByTable.get(baseTable) != null) {
+                return false;
+            }
             partitionIds = new ArrayList<>(baseTable.getPartitionIds());
         }
         for (Long partitionId : partitionIds) {
             Partition partition = baseTable.getPartition(partitionId);
-            if (partition != null && stream.hasConsumedData(partitionId)
-                    && (includeExhaustedStreams || stream.hasData(partition))) {
+            if (partition != null && hasConsumedPartitionData(baseTable, stream, partitionId)
+                    && (includeExhaustedStreams || hasPendingPartitionData(baseTable, stream, partition))) {
                 return true;
             }
         }
@@ -448,10 +596,10 @@ class IvmDeltaRewriteState {
                 }
                 // NormalizeOlapTableStreamScan.makeSnapshotScan skips partitions with no consumed
                 // baseline (filterConsumedPartitionIds), so they incur zero pre-snapshot read cost.
-                if (!stream.hasConsumedData(partitionId)) {
+                if (!hasConsumedPartitionData(table, stream, partitionId)) {
                     continue;
                 }
-                if (!includeExhaustedStreams && !stream.hasData(partition)) {
+                if (!includeExhaustedStreams && !hasPendingPartitionData(table, stream, partition)) {
                     continue;
                 }
                 hasPendingPartition = true;

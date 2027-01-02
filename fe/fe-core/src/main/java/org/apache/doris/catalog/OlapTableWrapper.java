@@ -22,7 +22,9 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -192,7 +194,34 @@ public class OlapTableWrapper extends OlapTable {
     @Override
     public List<Long> selectNonEmptyPartitionIds(Collection<Long> partitionIds,
             Optional<StreamReadMode> streamReadMode) {
-        return originTable.selectNonEmptyPartitionIds(partitionIds, streamReadMode);
+        if (!hasFixedVisibleVersions()) {
+            return originTable.selectNonEmptyPartitionIds(partitionIds, streamReadMode);
+        }
+        List<Long> unpinnedIds = null;
+        for (Long partitionId : partitionIds) {
+            PartitionScanState state = partitionScanStates.get(partitionId);
+            if (state == null || state.visibleVersion == null) {
+                if (unpinnedIds == null) {
+                    unpinnedIds = Lists.newArrayList();
+                }
+                unpinnedIds.add(partitionId);
+            }
+        }
+        Set<Long> nonEmptyUnpinned = unpinnedIds == null
+                ? Collections.emptySet()
+                : Sets.newHashSet(originTable.selectNonEmptyPartitionIds(unpinnedIds, streamReadMode));
+        List<Long> nonEmptyIds = Lists.newArrayListWithCapacity(partitionIds.size());
+        for (Long partitionId : partitionIds) {
+            PartitionScanState state = partitionScanStates.get(partitionId);
+            if (state != null && state.visibleVersion != null) {
+                if (state.visibleVersion > Partition.PARTITION_INIT_VERSION) {
+                    nonEmptyIds.add(partitionId);
+                }
+            } else if (nonEmptyUnpinned.contains(partitionId)) {
+                nonEmptyIds.add(partitionId);
+            }
+        }
+        return nonEmptyIds;
     }
 
     @Override

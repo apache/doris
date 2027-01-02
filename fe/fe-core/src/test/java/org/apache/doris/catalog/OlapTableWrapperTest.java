@@ -197,25 +197,30 @@ public class OlapTableWrapperTest {
     }
 
     @Test
-    public void testCloudChangelogWrapperWithFixedVisibleVersionsUsesOriginTable() {
+    public void testCloudWrappersWithFixedVisibleVersionsUsePinnedVersionsOverStaleLocalCache() {
         long emptyPartitionId = 100L;
-        long nonEmptyPartitionId = 101L;
-        List<Long> partitionIds = ImmutableList.of(emptyPartitionId, nonEmptyPartitionId);
+        long staleNonEmptyPartitionId = 101L;
+        List<Long> partitionIds = ImmutableList.of(emptyPartitionId, staleNonEmptyPartitionId);
 
         OlapTable table = Mockito.spy(newTestTable(BinlogTestUtils.newTestChangelogConfig(true, true)));
-        Mockito.doReturn(ImmutableList.of(nonEmptyPartitionId)).when(table)
-                .selectNonEmptyPartitionIds(partitionIds, Optional.empty());
-        OlapChangelogTableWrapper wrapper = new OlapChangelogTableWrapper(table, Map.of(
+        // Simulate stale local CloudPartition cache where originTable considers both partitions empty.
+        Mockito.doReturn(ImmutableList.of()).when(table)
+                .selectNonEmptyPartitionIds(Mockito.any(), Mockito.any());
+        Map<Long, PartitionScanState> pinnedStates = Map.of(
                 emptyPartitionId, new PartitionScanState(null, Partition.PARTITION_INIT_VERSION, null),
-                nonEmptyPartitionId, new PartitionScanState(null, 2L, null)));
+                staleNonEmptyPartitionId, new PartitionScanState(null, 2L, null));
+        OlapTableWrapper baseWrapper = new OlapTableWrapper(table, pinnedStates);
+        OlapChangelogTableWrapper changelogWrapper = new OlapChangelogTableWrapper(table, pinnedStates);
 
         try (MockedStatic<Config> mockedConfig = Mockito.mockStatic(Config.class);
                 MockedStatic<CloudPartition> mockedPartition = Mockito.mockStatic(CloudPartition.class)) {
             mockedConfig.when(Config::isCloudMode).thenReturn(true);
 
-            Assertions.assertEquals(ImmutableList.of(nonEmptyPartitionId),
-                    wrapper.selectNonEmptyPartitionIds(partitionIds, Optional.empty()));
-            Mockito.verify(table).selectNonEmptyPartitionIds(partitionIds, Optional.empty());
+            Assertions.assertEquals(ImmutableList.of(staleNonEmptyPartitionId),
+                    baseWrapper.selectNonEmptyPartitionIds(partitionIds, Optional.empty()));
+            Assertions.assertEquals(ImmutableList.of(staleNonEmptyPartitionId),
+                    changelogWrapper.selectNonEmptyPartitionIds(partitionIds, Optional.empty()));
+            Mockito.verify(table, Mockito.never()).selectNonEmptyPartitionIds(Mockito.any(), Mockito.any());
             mockedPartition.verifyNoInteractions();
         }
     }
@@ -355,6 +360,28 @@ public class OlapTableWrapperTest {
         Assertions.assertNotEquals(wrapper, new OlapTableWrapper(table, Map.of(
                 1L, new PartitionScanState(Pair.of(100L, 201L), null, null),
                 2L, states.get(2L), 3L, states.get(3L))));
+    }
+
+    @Test
+    public void testSelectNonEmptyPartitionIdsHandlesMixedPinnedAndUnpinnedPartitions() {
+        long pinnedEmpty = 100L;
+        long pinnedNonEmpty = 101L;
+        long unpinnedNonEmpty = 102L;
+        long unpinnedEmpty = 103L;
+        List<Long> partitionIds = ImmutableList.of(pinnedEmpty, pinnedNonEmpty, unpinnedNonEmpty, unpinnedEmpty);
+
+        OlapTable table = Mockito.spy(newTestTable(BinlogTestUtils.newTestChangelogConfig(false, false)));
+        Mockito.doReturn(ImmutableList.of(unpinnedNonEmpty)).when(table)
+                .selectNonEmptyPartitionIds(ImmutableList.of(unpinnedNonEmpty, unpinnedEmpty), Optional.empty());
+
+        OlapTableWrapper wrapper = new OlapTableWrapper(table, Map.of(
+                pinnedEmpty, new PartitionScanState(null, Partition.PARTITION_INIT_VERSION, null),
+                pinnedNonEmpty, new PartitionScanState(null, 3L, null)));
+
+        Assertions.assertEquals(ImmutableList.of(pinnedNonEmpty, unpinnedNonEmpty),
+                wrapper.selectNonEmptyPartitionIds(partitionIds, Optional.empty()));
+        Mockito.verify(table).selectNonEmptyPartitionIds(
+                ImmutableList.of(unpinnedNonEmpty, unpinnedEmpty), Optional.empty());
     }
 
 }

@@ -687,7 +687,7 @@ public class IvmDeltaRewriteHelper {
                 return rewriteState.restrictWindow(scan);
             }
             scan = rewriteState.restrictWindow(scan);
-            return remapOlapScanToPlan(scan, scan.withSnapshot(preSnapshot, rewriteState.getStream(scan)));
+            return remapOlapScanToPlan(scan, rewriteState.createSnapshotScan(scan, preSnapshot));
         });
         return freshPlan(rewritten);
     }
