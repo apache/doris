@@ -37,12 +37,22 @@ public class CaseInsensitiveStream implements CharStream {
      * Strings containing surrogates keep ANTLR's code-point stream and indexing semantics.
      */
     public static CharStream fromString(String input) {
+        boolean ascii = true;
         for (int index = 0; index < input.length(); index++) {
-            if (Character.isSurrogate(input.charAt(index))) {
-                return new CaseInsensitiveStream(CharStreams.fromString(input));
+            char ch = input.charAt(index);
+            if (ch > 0x7f) {
+                ascii = false;
+                if (Character.isSurrogate(ch)) {
+                    return new CaseInsensitiveStream(CharStreams.fromString(input));
+                }
             }
         }
-        return new CaseInsensitiveStringStream(input);
+        return new CaseInsensitiveStringStream(input, ascii);
+    }
+
+    /** Whether the scan in {@link #fromString} established that the input is all ASCII. */
+    public static boolean isKnownAscii(CharStream stream) {
+        return stream instanceof CaseInsensitiveStringStream && ((CaseInsensitiveStringStream) stream).ascii;
     }
 
     @Override
@@ -105,10 +115,12 @@ public class CaseInsensitiveStream implements CharStream {
 
     private static final class CaseInsensitiveStringStream implements CharStream {
         private final String input;
+        private final boolean ascii;
         private int position;
 
-        CaseInsensitiveStringStream(String input) {
+        CaseInsensitiveStringStream(String input, boolean ascii) {
             this.input = input;
+            this.ascii = ascii;
         }
 
         @Override

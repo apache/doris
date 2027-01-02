@@ -28,6 +28,8 @@ import org.antlr.v4.runtime.IntStream;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.atn.ATNConfigSet;
+import org.antlr.v4.runtime.atn.LexerATNSimulator;
 import org.antlr.v4.runtime.misc.Interval;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -58,6 +60,8 @@ class CaseInsensitiveStreamTest {
             assertEquivalentStream(input, actual, reference);
 
             CharStream stringBacked = CaseInsensitiveStream.fromString(input);
+            Assertions.assertEquals(input.chars().allMatch(ch -> ch < 128),
+                    CaseInsensitiveStream.isKnownAscii(stringBacked));
             CharStream defaultReference = new ReferenceCaseInsensitiveStream(CharStreams.fromString(input));
             assertEquivalentStream(input, stringBacked, defaultReference);
         }
@@ -110,6 +114,10 @@ class CaseInsensitiveStreamTest {
                 "select 1.2e3x, 1.2z, .5d, 2.3W",
                 "select 'lowerCase 中文😀', \"MiXeD\", `QuotedName` -- lower comment\n"
                         + "from tbl /* Mixed 中文😀 */ where c = 'a\\'b'",
+                "insert into 表 values ('汉''字', \"中\"\"文\"), ('前\\汉后', \"前\\😀后\")",
+                "select '中\\'文', \"中\\\"文\", '尾\\', '未闭合中文",
+                "select '中文'别名, \"🍵\"茶, '行一\r\n行二' from 中文表",
+                "select '甲" + UNPAIRED_HIGH_SURROGATE + "乙', x'中文', $$中文$$",
                 "/*+ SET_VAR(query_timeout=1) */ select value from table_name",
                 "'unterminated\\",
                 "-- comment without newline"));
@@ -121,6 +129,28 @@ class CaseInsensitiveStreamTest {
                         actualSnapshot(input, noBackslashEscapes),
                         () -> "input=" + input + ", noBackslashEscapes=" + noBackslashEscapes);
             }
+        }
+    }
+
+    @Test
+    void reusesStringTransitionsAcrossDifferentCodePoints() {
+        for (boolean noBackslashEscapes : new boolean[] {false, true}) {
+            DorisSqlParser parser = new DorisSqlParser(noBackslashEscapes, false);
+            parser.newLexer("'甲乙', \"丙丁\"").getAllTokens();
+            DorisLexer lexer = parser.newLexer("'中文😀', \"你好世界\"");
+            Assertions.assertInstanceOf(DorisLexerATNSimulator.class, lexer.getInterpreter());
+            lexer.setInterpreter(new DorisLexerATNSimulator(lexer) {
+                @Override
+                protected void getReachableConfigSet(CharStream input, ATNConfigSet closure,
+                        ATNConfigSet reach, int symbol) {
+                    Assertions.assertTrue(input.LA(1) <= LexerATNSimulator.MAX_DFA_EDGE,
+                            "A warmed string should not need ATN simulation for another Unicode character");
+                    super.getReachableConfigSet(input, closure, reach, symbol);
+                }
+            });
+            List<? extends Token> tokens = lexer.getAllTokens();
+            Assertions.assertEquals("'中文😀'", tokens.get(0).getText());
+            Assertions.assertEquals("\"你好世界\"", tokens.get(tokens.size() - 1).getText());
         }
     }
 

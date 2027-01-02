@@ -47,7 +47,7 @@ public class StringLiteralBenchmark {
     @Param({"false", "true"})
     public boolean noBackslashEscapes;
 
-    @Param({"plain", "backslash", "doubledQuote", "mixed"})
+    @Param({"plain", "chinese", "backslash", "doubledQuote", "mixed"})
     public String pattern;
 
     @Param({"single", "double"})
@@ -67,6 +67,9 @@ public class StringLiteralBenchmark {
         switch (pattern) {
             case "plain":
                 unit = "a";
+                break;
+            case "chinese":
+                unit = "中文";
                 break;
             case "backslash":
                 unit = "\\n";
