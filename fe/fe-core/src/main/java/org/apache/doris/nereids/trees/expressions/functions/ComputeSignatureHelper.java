@@ -40,7 +40,7 @@ import org.apache.doris.nereids.types.coercion.FollowToAnyDataType;
 import org.apache.doris.nereids.types.coercion.FollowToArgumentType;
 import org.apache.doris.nereids.util.ResponsibilityChain;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
-import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -349,7 +349,7 @@ public class ComputeSignatureHelper {
 
         // get all common type for any data type
         for (Map.Entry<Integer, List<DataType>> dataTypes : indexToArgumentTypes.entrySet()) {
-            Optional<DataType> dataType = GlobalVariable.enableNewTypeCoercionBehavior
+            Optional<DataType> dataType = VariableMgr.isNewTypeCoercionEnabled()
                     ? TypeCoercionUtils.findWiderCommonType(dataTypes.getValue(), false, true)
                     : TypeCoercionUtils.findWiderCommonTypeForComparison(dataTypes.getValue());
             if (upgradeLegacyDate && !dataType.isPresent()) {

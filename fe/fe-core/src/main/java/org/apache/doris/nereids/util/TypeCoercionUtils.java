@@ -122,8 +122,8 @@ import org.apache.doris.nereids.types.coercion.FractionalType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
 import org.apache.doris.nereids.types.coercion.NumericType;
 import org.apache.doris.nereids.types.coercion.PrimitiveType;
-import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -1591,7 +1591,7 @@ public class TypeCoercionUtils {
             // Storage predicates require the constant and column to share a representation.
             // Always promote the temporal peer, preserving nanoseconds and failing on overflow.
             commonType = Optional.of(TimeStampNsType.INSTANCE);
-        } else if (GlobalVariable.enableNewTypeCoercionBehavior) {
+        } else if (VariableMgr.isNewTypeCoercionEnabled()) {
             commonType = findWiderTypeForTwo(left.getDataType(), right.getDataType(), false, false);
         } else {
             commonType = findWiderTypeForTwoForComparison(left.getDataType(), right.getDataType(), false);
@@ -1866,7 +1866,7 @@ public class TypeCoercionUtils {
 
     public static Optional<DataType> findWiderCommonTypeByVariable(List<DataType> dataTypes,
                    boolean overflowToDouble, boolean stringIsHighPriority) {
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
+        if (VariableMgr.isNewTypeCoercionEnabled()) {
             return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
         } else {
             return findWiderCommonTypeForCaseWhen(dataTypes);
@@ -1875,7 +1875,7 @@ public class TypeCoercionUtils {
 
     public static Optional<DataType> findWiderTypeForTwoByVariable(DataType left, DataType right,
                    boolean overflowToDouble, boolean stringIsHighPriority) {
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
+        if (VariableMgr.isNewTypeCoercionEnabled()) {
             return findWiderTypeForTwo(left, right, overflowToDouble, stringIsHighPriority);
         } else {
             return findWiderTypeForTwoForCaseWhen(left, right);
@@ -1895,7 +1895,7 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+        Optional<DataType> result = VariableMgr.isNewTypeCoercionEnabled()
                 ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
                 : (comparison
                         ? findWiderCommonTypeForComparison(dataTypes, true)

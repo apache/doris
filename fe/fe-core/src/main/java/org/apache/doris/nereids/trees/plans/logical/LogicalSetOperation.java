@@ -43,8 +43,8 @@ import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
-import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.VariableMgr;
 
 import com.google.common.collect.ImmutableList;
 
@@ -276,7 +276,7 @@ public abstract class LogicalSetOperation extends AbstractLogicalPlan
 
     /** getAssignmentCompatibleType */
     public static DataType getAssignmentCompatibleType(DataType left, DataType right) {
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
+        if (VariableMgr.isNewTypeCoercionEnabled()) {
             Optional<DataType> commonType = TypeCoercionUtils.findWiderTypeForTwo(left, right, false, true);
             if (commonType.isPresent()) {
                 return commonType.get();

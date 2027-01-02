@@ -267,6 +267,7 @@ public final class GlobalVariable {
                     + " applies to the last operand of the set operation.")
     public static boolean enable_ansi_query_organization_behavior = true;
 
+    // Read this with VariableMgr.isNewTypeCoercionEnabled(), because a checkpoint needs a value of its own.
     @VarAttrDef.VarAttr(name = ENABLE_NEW_TYPE_COERCION_BEHAVIOR, flag = VarAttrDef.GLOBAL,
             description = "Controls the behavior of implicit type conversion. When set to true, "
                     + "the new behavior is used,"

@@ -45,6 +45,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.text.similarity.JaroWinklerDistance;
@@ -64,6 +65,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -121,12 +123,16 @@ public class VariableMgr {
     // Whenever a new session is established, the value in this object is copied to the session-level variable.
     private static SessionVariable defaultSessionVariable;
 
-    // The following 2 static fields is for checkpoint.
-    // Because ctxByVarName and defaultSessionVariable are static variables, and during the checkpoint process,
-    // we cannot modify any values in Serving Catalog, including these static variables.
-    // So we use two additional fields provided to the checkpoint thread.
+    // The following 4 static fields are for checkpoint.
+    // Because ctxByVarName, defaultSessionVariable and the variables in GlobalVariable are static variables,
+    // and during the checkpoint process, we cannot modify any values in Serving Catalog, including these static
+    // variables. So we use four additional fields provided to the checkpoint thread.
     private static SessionVariable defaultSessionVariableForCkpt;
     private static ImmutableMap<String, VarContext> ctxByVarNameForCkpt;
+    // Variable name -> value, for the variables in GlobalVariable that are saved in the image.
+    private static Map<String, Object> globalVariablesForCkpt;
+    // The names of those that this checkpoint has read, from the last image or from the edit log.
+    private static final Set<String> globalVariablesReadForCkpt = Sets.newHashSet();
 
     // Global read/write lock to protect access of globalSessionVariable.
     private static final ReadWriteLock rwlock = new ReentrantReadWriteLock();
@@ -292,7 +298,15 @@ public class VariableMgr {
 
     public static void setValue(Object obj, String value, Field field, String name)
             throws IllegalAccessException, DdlException {
-        field.set(obj, parseValue(value, field, name));
+        Object parsedValue = parseValue(value, field, name);
+        if (obj == null && Env.isCheckpointThread()) {
+            // This is a variable in `GlobalVariable`, whose static field belongs to the serving catalog.
+            // There is no entry to replace for `version`, which can be set but is not saved in the image.
+            globalVariablesForCkpt.replace(name, parsedValue);
+            globalVariablesReadForCkpt.add(name);
+            return;
+        }
+        field.set(obj, parsedValue);
     }
 
     // Parse without publishing the value. Historical callers retain their existing normalization.
@@ -736,16 +750,17 @@ public class VariableMgr {
 
     // global variable persistence
     public static void write(DataOutputStream out) throws IOException {
-        SessionVariable variablesToWrite = defaultSessionVariable;
         if (Env.isCheckpointThread()) {
-            // If this is checkpoint thread, we should write value in `defaultSessionVariableForCkpt` to the image
-            // instead of `defaultSessionVariable`.
-            variablesToWrite = defaultSessionVariableForCkpt;
+            // If this is checkpoint thread, we should write values in `defaultSessionVariableForCkpt` and
+            // `globalVariablesForCkpt` to the image instead of `defaultSessionVariable` and `GlobalVariable`.
+            defaultSessionVariableForCkpt.write(out);
+            new GlobalVarPersistInfo(globalVariablesForCkpt).write(out);
+            return;
         }
-        variablesToWrite.write(out);
+        defaultSessionVariable.write(out);
         // get all global variables
         List<String> varNames = GlobalVariable.getPersistentGlobalVarNames();
-        GlobalVarPersistInfo info = new GlobalVarPersistInfo(variablesToWrite, varNames);
+        GlobalVarPersistInfo info = new GlobalVarPersistInfo(defaultSessionVariable, varNames);
         info.write(out);
     }
 
@@ -776,7 +791,7 @@ public class VariableMgr {
             // if not variable version, we set it to 0 to ensure we could force set global variable.
             boolean hasVariableVersion = root.containsKey(GlobalVariable.VARIABLE_VERSION);
             if (fromImage && !hasVariableVersion) {
-                GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_0;
+                root.put(GlobalVariable.VARIABLE_VERSION, GlobalVariable.VARIABLE_VERSION_0);
             }
             for (Object varName : root.keySet()) {
                 VarContext varContext = ctxByVarName.get((String) varName);
@@ -1243,11 +1258,36 @@ public class VariableMgr {
         ImmutableSortedMap.Builder<String, VarContext> builder
                 = getStringVarContextBuilder(defaultSessionVariableForCkpt);
         ctxByVarNameForCkpt = builder.build();
+        // Like a new SessionVariable, start with the default values. The static fields may have been set since.
+        globalVariablesForCkpt = Maps.newHashMap();
+        for (String name : GlobalVariable.getPersistentGlobalVarNames()) {
+            VarContext varContext = ctxByVarName.get(name);
+            try {
+                globalVariablesForCkpt.put(name,
+                        parseValue(varContext.getDefaultValue(), varContext.getField(), name));
+            } catch (IllegalAccessException | DdlException e) {
+                throw new IllegalStateException("invalid default value of global variable " + name, e);
+            }
+        }
     }
 
     public static void destroyDefaultSessionVariableForCkpt() {
         defaultSessionVariableForCkpt = null;
         ctxByVarNameForCkpt = null;
+        globalVariablesForCkpt = null;
+        globalVariablesReadForCkpt.clear();
+    }
+
+    public static boolean isNewTypeCoercionEnabled() {
+        return valueForThisThread(GlobalVariable.ENABLE_NEW_TYPE_COERCION_BEHAVIOR,
+                GlobalVariable.enableNewTypeCoercionBehavior);
+    }
+
+    // A checkpoint analyzes stored statements again. They need the value at that place of the image or the log.
+    // As long as the checkpoint has read none, take the live one.
+    private static boolean valueForThisThread(String name, boolean liveValue) {
+        return Env.isCheckpointThread() && globalVariablesReadForCkpt.contains(name)
+                ? (boolean) globalVariablesForCkpt.get(name) : liveValue;
     }
 
     @NotNull
