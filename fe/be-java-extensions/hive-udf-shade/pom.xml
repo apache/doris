@@ -38,14 +38,26 @@ under the License.
     </description>
 
     <dependencies>
-        <!--
-          Source of the UDF contract classes. Marked optional so java-udf, which
-          depends on this shaded module, does NOT transitively re-pull the full
-          hive-exec:core jar: the ~handful of classes it needs are already baked
-          into hive-udf-shade.jar by the unpack <includes> below. The wildcard
-          exclusion prunes hive-exec's heavy transitive tree (calcite/orc/...)
-          from resolution entirely, since we bundle nothing but hive-exec itself.
-        -->
+        <!-- Hive 4 split the UDF contract across three artifacts. Expose the same small set
+             of API classes to FE validation and BE execution without loading a Hive runtime. -->
+        <dependency>
+            <groupId>org.apache.hive</groupId>
+            <artifactId>hive-udf</artifactId>
+            <version>${hive.version}</version>
+            <optional>true</optional>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hive</groupId>
+            <artifactId>hive-common</artifactId>
+            <version>${hive.version}</version>
+            <optional>true</optional>
+            <exclusions>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
+            </exclusions>
+        </dependency>
         <dependency>
             <groupId>org.apache.hive</groupId>
             <artifactId>hive-exec</artifactId>
@@ -53,10 +65,7 @@ under the License.
             <version>${hive.version}</version>
             <optional>true</optional>
             <exclusions>
-                <exclusion>
-                    <groupId>*</groupId>
-                    <artifactId>*</artifactId>
-                </exclusion>
+                <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
             </exclusions>
         </dependency>
     </dependencies>
@@ -114,25 +123,28 @@ under the License.
                             <artifactItems>
                                 <artifactItem>
                                     <groupId>org.apache.hive</groupId>
+                                    <artifactId>hive-udf</artifactId>
+                                    <version>${hive.version}</version>
+                                    <overWrite>true</overWrite>
+                                    <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+                                    <includes>org/apache/hadoop/hive/ql/exec/*.class</includes>
+                                </artifactItem>
+                                <artifactItem>
+                                    <groupId>org.apache.hive</groupId>
+                                    <artifactId>hive-common</artifactId>
+                                    <version>${hive.version}</version>
+                                    <overWrite>true</overWrite>
+                                    <outputDirectory>${project.build.outputDirectory}</outputDirectory>
+                                    <includes>org/apache/hadoop/hive/ql/metadata/HiveException*.class</includes>
+                                </artifactItem>
+                                <artifactItem>
+                                    <groupId>org.apache.hive</groupId>
                                     <artifactId>hive-exec</artifactId>
                                     <classifier>core</classifier>
                                     <version>${hive.version}</version>
                                     <overWrite>true</overWrite>
                                     <outputDirectory>${project.build.outputDirectory}</outputDirectory>
-                                    <!--
-                                      Keep ONLY the Hive UDF contract + its load-time closure:
-                                        - ql/exec/UDF*                  UDF base class, UDFMethodResolver,
-                                                                        UDFArgument*Exception, UDFClassLoader
-                                        - ql/exec/DefaultUDFMethodResolver  instantiated by the UDF ctor
-                                        - ql/exec/Description           the @Description annotation
-                                        - ql/metadata/HiveException*    declared by some user UDFs
-                                      FunctionRegistry is referenced only inside the never-called
-                                      DefaultUDFMethodResolver.getEvalMethod(), so it is intentionally
-                                      excluded. Everything else in hive-exec is dropped.
-                                    -->
-                                    <includes>
-                                        org/apache/hadoop/hive/ql/exec/UDF*.class,org/apache/hadoop/hive/ql/exec/DefaultUDFMethodResolver*.class,org/apache/hadoop/hive/ql/exec/Description*.class,org/apache/hadoop/hive/ql/metadata/HiveException*.class
-                                    </includes>
+                                    <includes>org/apache/hadoop/hive/ql/exec/UDF*.class</includes>
                                 </artifactItem>
                             </artifactItems>
                         </configuration>
