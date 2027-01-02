@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "common/config.h"
@@ -217,7 +218,11 @@ public:
         auto dict_page_decoder =
                 create_dict_page_decoder(dict_page_slice, dict_encoding_type, decoded_dict_page);
         ASSERT_NE(nullptr, dict_page_decoder) << "Failed to create dict page decoder";
-        EXPECT_EQ(slices.size(), dict_page_decoder->count());
+        std::set<std::string> words;
+        for (const auto& slice : slices) {
+            words.insert(slice.to_string());
+        }
+        EXPECT_EQ(words.size(), dict_page_decoder->count());
 
         // Get dict word info using vector instead of VLA
         std::vector<StringRef> dict_word_info(dict_page_decoder->count());
@@ -237,6 +242,17 @@ public:
         EXPECT_TRUE(status.ok());
         page_decoder.set_dict_decoder(dict_page_decoder->count(), dict_word_info.data());
         EXPECT_EQ(slices.size(), page_decoder.count());
+
+        EXPECT_EQ(nullptr, page_decoder.uniform_word(0));
+        EXPECT_EQ(nullptr, page_decoder.uniform_word(slices.size() + 1));
+        const auto* word = page_decoder.uniform_word(slices.size());
+        if (words.size() == 1) {
+            ASSERT_NE(nullptr, word);
+            EXPECT_EQ(slices.front().to_string(), word->to_string());
+        } else {
+            EXPECT_EQ(nullptr, word);
+        }
+        EXPECT_EQ(0, page_decoder.current_index());
 
         // Check values using MutableColumnPtr
         MutableColumnPtr column = ColumnString::create();
@@ -803,6 +819,16 @@ TEST_F(BinaryDictPageTest, TestConfigAffectsFallbackEncoding) {
 }
 
 // End-to-end tests - test full encode/decode flow
+TEST_F(BinaryDictPageTest, RepeatedDictionaryCodes) {
+    // Seek into a run, including empty words and embedded zero bytes.
+    std::vector<Slice> slices(129, Slice("a\0b", 3));
+    test_by_small_data_size(slices);
+    slices[31] = Slice("abc");
+    test_by_small_data_size(slices);
+    slices.assign(129, Slice(""));
+    test_by_small_data_size(slices);
+}
+
 TEST_F(BinaryDictPageTest, TestBySmallDataSize) {
     std::vector<Slice> slices;
     slices.emplace_back("Individual");

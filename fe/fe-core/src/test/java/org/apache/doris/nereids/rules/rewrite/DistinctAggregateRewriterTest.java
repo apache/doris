@@ -70,6 +70,8 @@ public class DistinctAggregateRewriterTest extends TestWithFeService implements 
         createTable("create table test.distinct_agg_split_t(a int null, b int not null,"
                 + "c varchar(10) null, d date, dt datetime)\n"
                 + "distributed by hash(a) properties('replication_num' = '1');");
+        createTable("create table test.distinct_strings(id int, g varchar(64), k varchar(128)) "
+                + "distributed by hash(id) buckets 4 properties('replication_num'='1')");
         createTable("CREATE TABLE IF NOT EXISTS test.sales_records\n"
                 + "(\n"
                 + "    record_id BIGINT,\n"
@@ -310,6 +312,23 @@ public class DistinctAggregateRewriterTest extends TestWithFeService implements 
         aggregate.setStatistics(new Statistics(240, ImmutableMap.of()));
 
         Assertions.assertEquals(Strategy.SPLIT_IN_REWRITE, rewriter.chooseStrategy(aggregate));
+    }
+
+    @Test
+    void testWideStringCountsWithFewGroups() {
+        LogicalAggregate<? extends Plan> aggregate = getLogicalAggregate(
+                "select g, count(*), count(distinct k) from distinct_strings group by g");
+        Map<org.apache.doris.nereids.trees.expressions.Expression, ColumnStatistic> stats = new HashMap<>();
+        aggregate.getGroupByExpressions().forEach(expr -> stats.put(expr, buildColumnStats(1, false)));
+        aggregate.setStatistics(new Statistics(1, ImmutableMap.of()));
+        DistinctAggregateRewriter rewriter = DistinctAggregateRewriter.INSTANCE;
+        for (int width : new int[] {8, 32}) {
+            aggregate.getDistinctArguments().forEach(expr ->
+                    stats.put(expr, buildColumnStats(2000, false).withAvgSizeByte(width)));
+            ((AbstractPlan) aggregate.child()).setStatistics(new Statistics(100000, stats));
+            Assertions.assertEquals(width == 32 ? Strategy.MULTI_STRATEGY : Strategy.SPLIT_IN_REWRITE,
+                    rewriter.chooseStrategy(aggregate));
+        }
     }
 
     @Test

@@ -160,6 +160,22 @@ public class DistinctAggregateRewriter implements RewriteRuleFactory {
         }
         double dstNdv = dstKeyStats.ndv;
         double inputRows = aggChildStats.getRowCount();
+        // The string distinct state stores 128-bit keys. When even the product
+        // of the NDVs fits below the input row count, reduce wide keys locally
+        // before exchanging partial sets instead of shuffling every string pair.
+        if (!aggregate.getGroupByExpressions().isEmpty() && gbyNdv > 0
+                && gbyNdv < inputRows * AggregateUtils.LOW_CARDINALITY_THRESHOLD
+                && dstNdv > 0 && gbyNdv * dstNdv < inputRows
+                && dstArgs.size() == 1 && dstKey instanceof SlotReference
+                && dstKey.getDataType().isStringLikeType() && dstKeyStats.avgSizeByte > 16
+                && aggregate.getAggregateFunctions().stream().allMatch(f -> f instanceof Count)
+                && !ctx.getSessionVariable().enableLocalExchangeBeforeStreamingAgg
+                && ctx.getSessionVariable().isEnableLocalShufflePlanner()
+                && gbyNdv <= ctx.getSessionVariable().getParallelExecInstanceNum(
+                        ctx.getSessionVariable().resolveCloudClusterName(ctx))
+                && resolveDistinctDistributionInfo(aggregate) != null) {
+            return Strategy.MULTI_STRATEGY;
+        }
         // group by key ndv is low, distinct key ndv is high, multi_distinct is better
         // otherwise split to bottom and top agg
         if (gbyNdv < inputRows * AggregateUtils.LOW_CARDINALITY_THRESHOLD

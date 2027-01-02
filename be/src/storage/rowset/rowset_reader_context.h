@@ -62,6 +62,8 @@ struct RowsetReaderContext {
     size_t read_orderby_key_limit = 0;
     ReadSchemaSPtr read_schema = nullptr;
     TPushAggOp::type push_down_agg_type_opt = TPushAggOp::NONE;
+    // A single-slot grouped count can consume a repeated string as ColumnConst.
+    bool allow_constant_string_blocks = false;
     // column name -> column predicate
     // adding column_name for predicate to make use of column selectivity
     const std::vector<std::shared_ptr<ColumnPredicate>>* predicates = nullptr;

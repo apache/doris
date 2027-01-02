@@ -1215,6 +1215,10 @@ Status OlapScanLocalState::open(RuntimeState* state) {
     return Status::OK();
 }
 
+bool OlapScanLocalState::coalesce_string_runs() const {
+    return _parent->cast<OlapScanOperatorX>()._coalesce_string_runs;
+}
+
 TOlapScanNode& OlapScanLocalState::olap_scan_node() const {
     return _parent->cast<OlapScanOperatorX>()._olap_scan_node;
 }

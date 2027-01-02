@@ -143,6 +143,8 @@ public:
     size_t current_index() const override { return _data_page_decoder->current_index(); }
 
     bool is_dict_encoding() const;
+    // Return a dictionary word only if every code in the requested span matches.
+    const StringRef* uniform_word(size_t count) const;
 
     void set_dict_decoder(uint32_t num_dict_items, StringRef* dict_word_info);
 

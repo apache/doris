@@ -18,11 +18,15 @@
 #include "exec/operator/bucketed_aggregation_sink_operator.h"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 
 #include "common/status.h"
+#include "core/column/column_const.h"
+#include "core/column/column_vector.h"
 #include "exec/common/hash_table/hash.h"
+#include "exec/common/uniform_string_key.h"
 #include "exec/operator/operator.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "runtime/runtime_profile.h"
@@ -57,6 +61,7 @@ Status BucketedAggSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& 
     _partition_timer = ADD_TIMER(Base::custom_profile(), "PartitionTime");
     _hash_table_input_counter =
             ADD_COUNTER(Base::custom_profile(), "HashTableInputCount", TUnit::UNIT);
+    _uniform_key_rows = ADD_COUNTER(custom_profile(), "UniformStringKeyRows", TUnit::UNIT);
     _memory_usage_arena = ADD_COUNTER(custom_profile(), "MemoryUsageArena", TUnit::BYTES);
 
     return Status::OK();
@@ -183,6 +188,15 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
         for (size_t i = 0; i < key_size; ++i) {
             int result_column_id = -1;
             RETURN_IF_ERROR(_probe_expr_ctxs[i]->execute(block, &result_column_id));
+            if (shared_state.use_simple_count && key_size == 1 && block->rows() > 1) {
+                const auto* constant = check_and_get_column<ColumnConst>(
+                        block->get_by_position(result_column_id).column.get());
+                StringRef key;
+                if (constant && uniform_string_key(&constant->get_data_column(), key)) {
+                    key_columns[i] = &constant->get_data_column();
+                    continue;
+                }
+            }
             block->get_by_position(result_column_id).column =
                     block->get_by_position(result_column_id)
                             .column->convert_to_full_column_if_const();
@@ -212,6 +226,39 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     return Status::OK();
 }
 
+// With a uniform string and a byte key, at most 256 serialized keys are
+// needed. Keep a representative input row to preserve the normal key encoding.
+static bool count_string_byte_pairs(MethodSerialized<AggregatedDataWithStringKey>& method,
+                                    const ColumnRawPtrs& columns, uint32_t rows, auto&& add_count) {
+    // Require at least four rows per possible key to amortize the histogram.
+    if (columns.size() != 2 || rows < 1024) {
+        return false;
+    }
+    const auto* bytes = check_and_get_column<ColumnInt8>(columns[1]);
+    StringRef key;
+    if (!bytes || !uniform_string_key(columns[0], key)) {
+        return false;
+    }
+    std::array<uint32_t, 256> counts {};
+    std::array<uint32_t, 256> representative;
+    const auto& values = bytes->get_data();
+    for (uint32_t row = 0; row < rows; ++row) {
+        auto value = static_cast<uint8_t>(values[row]);
+        ++counts[value];
+        representative[value] = row;
+    }
+    for (size_t i = 0; i < counts.size(); ++i) {
+        if (counts[i]) {
+            method.arena.clear();
+            const auto row = representative[i];
+            auto serialized = method.serialize_keys_to_pool_contiguous(row, columns.size(), columns,
+                                                                       method.arena);
+            add_count(row, serialized, counts[i]);
+        }
+    }
+    return true;
+}
+
 void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                                                          ColumnRawPtrs& key_columns,
                                                          uint32_t num_rows) {
@@ -227,11 +274,6 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                           using HashMethodType = std::decay_t<decltype(agg_method)>;
                           using AggState = typename HashMethodType::State;
                           AggState state(key_columns);
-
-                          {
-                              SCOPED_TIMER(_hash_table_compute_timer);
-                              agg_method.init_serialized_keys(key_columns, num_rows);
-                          }
 
                           const bool use_simple_count = Base::_shared_state->use_simple_count;
 
@@ -265,6 +307,45 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                   }
                               }
                           };
+
+                          if constexpr (std::is_same_v<typename HashMethodType::Key, StringRef>) {
+                              auto add_count = [&](uint32_t row, StringRef key, uint32_t count) {
+                                  const auto hash = agg_method.hash_table->hash(key);
+                                  const auto bucket =
+                                          BucketedAggSharedState::bucket_index(hash, _num_buckets);
+                                  auto& method = std::get<HashMethodType>(
+                                          _bucket_agg_data[bucket]->method_variant);
+                                  auto* mapped =
+                                          state.lazy_emplace_key(*method.hash_table, row, key, hash,
+                                                                 creator, creator_for_null_key);
+                                  reinterpret_cast<UInt64&>(*mapped) += count;
+                              };
+                              bool counted = false;
+                              if (use_simple_count && num_rows > 1) {
+                                  StringRef key;
+                                  if (key_columns.size() == 1 &&
+                                      uniform_string_key(key_columns[0], key)) {
+                                      add_count(0, key, num_rows);
+                                      counted = true;
+                                  } else if constexpr (
+                                          std::is_same_v<
+                                                  HashMethodType,
+                                                  MethodSerialized<AggregatedDataWithStringKey>>) {
+                                      counted = count_string_byte_pairs(agg_method, key_columns,
+                                                                        num_rows, add_count);
+                                  }
+                              }
+                              if (counted) {
+                                  COUNTER_UPDATE(_uniform_key_rows, num_rows);
+                                  COUNTER_UPDATE(_hash_table_input_counter, num_rows);
+                                  return;
+                              }
+                          }
+
+                          {
+                              SCOPED_TIMER(_hash_table_compute_timer);
+                              agg_method.init_serialized_keys(key_columns, num_rows);
+                          }
 
                           {
                               SCOPED_TIMER(_hash_table_emplace_timer);
