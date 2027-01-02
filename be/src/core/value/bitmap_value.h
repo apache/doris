@@ -26,6 +26,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -33,9 +34,11 @@
 #include <memory>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <roaring/roaring.hh>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -101,7 +104,139 @@ struct BitmapTypeCode {
     }
 };
 
+class MemTrackerLimiter;
+
 namespace detail {
+
+// A bitmap may be moved to an output column and destroyed by a different task.
+// Keep the allocation owner through STL rebind, including the shared control block.
+std::shared_ptr<MemTrackerLimiter> bitmap_tracker();
+void flush_bitmap_sizing_memory();
+void* allocate_bitmap_bytes(size_t bytes, const std::shared_ptr<MemTrackerLimiter>& owner);
+void free_bitmap_bytes(void* p, size_t bytes, const std::shared_ptr<MemTrackerLimiter>& owner);
+
+template <typename T>
+struct BitmapAllocator {
+    using value_type = T;
+    using propagate_on_container_swap = std::true_type;
+
+    BitmapAllocator() = default;
+    template <typename U>
+    BitmapAllocator(const BitmapAllocator<U>& other) noexcept : owner(other.owner) {}
+
+    T* allocate(size_t n) {
+        if (n > SIZE_MAX / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        return static_cast<T*>(allocate_bitmap_bytes(n * sizeof(T), owner));
+    }
+    void deallocate(T* p, size_t n) noexcept { free_bitmap_bytes(p, n * sizeof(T), owner); }
+    bool operator==(const BitmapAllocator& rhs) const noexcept { return owner == rhs.owner; }
+    std::shared_ptr<MemTrackerLimiter> owner = bitmap_tracker();
+};
+
+template <typename T>
+using BitmapVector = std::vector<T, BitmapAllocator<T>>;
+
+// A group of singletons uses only one of fastunion's three buffers. Even an
+// empty BitmapVector takes a shared tracker reference, so defer constructing
+// the vector itself until the first 16 pointers or IDs no longer suffice.
+template <typename T>
+class BitmapBatchBuffer {
+public:
+    static constexpr size_t INLINE_CAPACITY = 16;
+
+    void push_back(T value) {
+        if (_inline_size < INLINE_CAPACITY) {
+            _inline[_inline_size++] = value;
+            return;
+        }
+        if (!_heap) {
+            BitmapVector<T> expanded;
+            expanded.reserve(2 * INLINE_CAPACITY);
+            expanded.insert(expanded.end(), _inline.begin(), _inline.end());
+            _heap.emplace(std::move(expanded));
+        }
+        _heap->push_back(value);
+    }
+
+    std::span<T> view() {
+        if (_heap) {
+            return *_heap;
+        }
+        return {_inline.data(), _inline_size};
+    }
+
+private:
+    std::array<T, INLINE_CAPACITY> _inline;
+    size_t _inline_size = 0;
+    std::optional<BitmapVector<T>> _heap;
+};
+
+// CRoaring callbacks must never throw. Collect the net and high-water deltas
+// while the library owns the stack, then apply them at the C++ boundary.
+class RoaringMemory {
+public:
+    RoaringMemory() = default;
+    explicit RoaringMemory(std::shared_ptr<MemTrackerLimiter> owner) : _owner(std::move(owner)) {}
+    RoaringMemory(const RoaringMemory&) = delete;
+    ~RoaringMemory();
+
+    void swap(RoaringMemory& other) noexcept {
+        _owner.swap(other._owner);
+        std::swap(_bytes, other._bytes);
+    }
+
+    class Scope {
+    public:
+        struct Pause;
+
+        explicit Scope(RoaringMemory& memory)
+                : _memory(memory),
+                  _previous(std::exchange(_active, memory._owner ? this : nullptr)) {}
+        Scope(const Scope&) = delete;
+        ~Scope() {
+            _active = _previous;
+            if (_delta != 0) {
+                _memory.consume(_delta);
+            }
+        }
+
+        static void record(int64_t bytes) noexcept {
+            _active->_delta += bytes;
+            _active->_peak = std::max(_active->_peak, _active->_delta);
+        }
+        static bool active() noexcept { return _active != nullptr; }
+
+        // Settle before erasing a map node. Its release cannot offset an earlier peak.
+        void flush() {
+            if (_peak > 0 || _delta != 0) {
+                settle();
+            }
+        }
+
+        // A later map node never coexisted with a peak that has already passed.
+        // Keep batching while all bytes at the peak are still live.
+        void flush_before_insert() {
+            if (_peak > _delta) {
+                settle();
+            }
+        }
+
+    private:
+        void settle();
+        inline static thread_local Scope* _active = nullptr;
+        RoaringMemory& _memory;
+        Scope* _previous;
+        int64_t _delta = 0;
+        int64_t _peak = 0;
+    };
+
+private:
+    void consume(int64_t bytes);
+    std::shared_ptr<MemTrackerLimiter> _owner = bitmap_tracker();
+    int64_t _bytes = 0;
+};
 
 class Roaring64MapSetBitForwardIterator;
 
@@ -111,7 +246,8 @@ class Roaring64MapSetBitForwardIterator;
 // - added clear() and is32BitsEnough()
 class Roaring64Map {
 public:
-    using RoaringMap = std::map<uint32_t, roaring::Roaring>;
+    using RoaringMap = std::map<uint32_t, roaring::Roaring, std::less<>,
+                                BitmapAllocator<std::pair<const uint32_t, roaring::Roaring>>>;
 
     /**
      * Create an empty bitmap
@@ -133,15 +269,25 @@ public:
      */
     explicit Roaring64Map(const roaring::Roaring& r) { emplaceOrInsert(0, r); }
 
-    Roaring64Map(const Roaring64Map& r) = default;
+    Roaring64Map(const Roaring64Map& r) : Roaring64Map(r, RoaringMap::allocator_type {}) {}
 
-    Roaring64Map(Roaring64Map&& r) = default;
+    Roaring64Map(Roaring64Map&& r) noexcept { swap(r); }
+
+    Roaring64Map& operator=(Roaring64Map&& r) noexcept {
+        Roaring64Map tmp(std::move(r));
+        swap(tmp);
+        return *this;
+    }
 
     /**
      * Assignment operator.
      */
     Roaring64Map& operator=(const Roaring64Map& r) {
-        roarings = r.roarings;
+        // Keep the destination's owner and leave its contents intact if a key exceeds the limit.
+        if (this != &r) {
+            Roaring64Map copy(r, roarings.get_allocator());
+            swap(copy);
+        }
         return *this;
     }
 
@@ -149,22 +295,30 @@ public:
      * Add value x
      *
      */
-    void add(uint32_t x) { lookupOrCreateInner(0).add(x); }
+    void add(uint32_t x) {
+        RoaringMemory::Scope scope(_memory);
+        lookupOrCreateInner(0).add(x);
+        scope.flush();
+    }
 
-    void add(uint64_t x) { lookupOrCreateInner(highBytes(x)).add(lowBytes(x)); }
+    void add(uint64_t x) {
+        RoaringMemory::Scope scope(_memory);
+        lookupOrCreateInner(highBytes(x)).add(lowBytes(x));
+        scope.flush();
+    }
 
     template <typename T,
               typename = std::enable_if_t<std::is_integral_v<T> &&
                                           !std::is_same_v<std::remove_cv_t<T>, uint64_t>>>
     void addMany(size_t n_args, const T* vals) {
         if constexpr (sizeof(T) == sizeof(uint32_t)) {
-            lookupOrCreateInner(0).addMany(n_args, reinterpret_cast<const uint32_t*>(vals));
+            addMany32(n_args, reinterpret_cast<const uint32_t*>(vals));
         } else if constexpr (sizeof(T) < sizeof(uint32_t)) {
-            std::vector<uint32_t> values(n_args);
+            detail::BitmapVector<uint32_t> values(n_args);
             for (size_t i = 0; i != n_args; ++i) {
                 values[i] = static_cast<uint32_t>(vals[i]);
             }
-            lookupOrCreateInner(0).addMany(n_args, values.data());
+            addMany32(n_args, values.data());
         } else {
             addMany64(n_args, vals);
         }
@@ -176,6 +330,7 @@ public:
     void addMany64(size_t n_args, const T* vals) {
         // Potentially reduce outer map lookups by optimistically
         // assuming that adjacent values will belong to the same inner bitmap.
+        RoaringMemory::Scope scope(_memory);
         roaring::Roaring* last_inner_bitmap = nullptr;
         uint32_t last_value_high = 0;
         roaring::BulkContext last_bulk_context;
@@ -184,23 +339,34 @@ public:
             auto value_high = highBytes(value);
             auto value_low = lowBytes(value);
             if (last_inner_bitmap == nullptr || value_high != last_value_high) {
+                scope.flush_before_insert();
                 last_inner_bitmap = &lookupOrCreateInner(value_high);
                 last_value_high = value_high;
                 last_bulk_context = roaring::BulkContext {};
             }
             last_inner_bitmap->addBulk(last_bulk_context, value_low);
+            if ((lcv + 1) % MEMORY_CHECK_INTERVAL == 0) {
+                scope.flush();
+            }
         }
+        scope.flush();
     }
 
     /**
      * Remove value x
      *
      */
-    void remove(uint32_t x) { roarings[0].remove(x); }
+    void remove(uint32_t x) {
+        RoaringMemory::Scope scope(_memory);
+        roarings[0].remove(x);
+        scope.flush();
+    }
     void remove(uint64_t x) {
         auto roaring_iter = roarings.find(highBytes(x));
         if (roaring_iter != roarings.cend()) {
+            RoaringMemory::Scope scope(_memory);
             roaring_iter->second.remove(lowBytes(x));
+            scope.flush();
         }
     }
     /**
@@ -265,6 +431,7 @@ public:
             return *this;
         }
 
+        RoaringMemory::Scope scope(_memory);
         // Logic table summarizing what to do when a given outer key is
         // present vs. absent from self and other.
         //
@@ -282,6 +449,7 @@ public:
         decltype(roarings.begin()) self_next;
         for (auto self_iter = roarings.begin(); self_iter != roarings.end();
              self_iter = self_next) {
+            scope.flush();
             // Do the 'next' operation now, so we don't have to worry about
             // invalidation of self_iter down below with the 'erase' operation.
             self_next = std::next(self_iter);
@@ -304,10 +472,11 @@ public:
             const auto& other_bitmap = other_iter->second;
             self_bitmap &= other_bitmap;
             if (self_bitmap.isEmpty()) {
-                // ...but if intersection is empty, remove it altogether.
+                scope.flush();
                 roarings.erase(self_iter);
             }
         }
+        scope.flush();
         return *this;
     }
 
@@ -319,10 +488,11 @@ public:
     Roaring64Map& operator-=(const Roaring64Map& other) {
         if (this == &other) {
             // Subtracting *this from itself results in the empty map.
-            roarings.clear();
+            clear();
             return *this;
         }
 
+        RoaringMemory::Scope scope(_memory);
         // Logic table summarizing what to do when a given outer key is
         // present vs. absent from self and other.
         //
@@ -342,6 +512,7 @@ public:
         auto other_iter = other.roarings.cbegin();
 
         while (self_iter != roarings.end() && other_iter != other.roarings.cend()) {
+            scope.flush();
             auto self_key = self_iter->first;
             auto other_key = other_iter->first;
             if (self_key < other_key) {
@@ -366,13 +537,14 @@ public:
             self_bitmap -= other_bitmap;
 
             if (self_bitmap.isEmpty()) {
-                // ...but if subtraction is empty, remove it altogether.
+                scope.flush();
                 self_iter = roarings.erase(self_iter);
             } else {
                 ++self_iter;
             }
             ++other_iter;
         }
+        scope.flush();
         return *this;
     }
 
@@ -389,6 +561,7 @@ public:
             return *this;
         }
 
+        RoaringMemory::Scope scope(_memory);
         // Logic table summarizing what to do when a given outer key is
         // present vs. absent from self and other.
         //
@@ -403,6 +576,8 @@ public:
         // the main for loop iterates over entries in 'other'.
 
         for (const auto& other_entry : other.roarings) {
+            // Settle the previous key even when insert took the continue path.
+            scope.flush();
             const auto& other_bitmap = other_entry.second;
 
             // Try to insert other_bitmap into self at other_key. We take
@@ -428,6 +603,7 @@ public:
             // (self.present & other.present). So OR other into self.
             self_bitmap |= other_bitmap;
         }
+        scope.flush();
         return *this;
     }
 
@@ -438,10 +614,11 @@ public:
     Roaring64Map& operator^=(const Roaring64Map& other) {
         if (this == &other) {
             // XORing *this with itself results in the empty map.
-            roarings.clear();
+            clear();
             return *this;
         }
 
+        RoaringMemory::Scope scope(_memory);
         // Logic table summarizing what to do when a given outer key is
         // present vs. absent from self and other.
         //
@@ -457,6 +634,8 @@ public:
         // the main for loop iterates over entries in 'other'.
 
         for (const auto& other_entry : other.roarings) {
+            // Settle the previous key even when insert took the continue path.
+            scope.flush();
             const auto& other_bitmap = other_entry.second;
 
             // Try to insert other_bitmap into self at other_key. We take
@@ -483,17 +662,21 @@ public:
             self_bitmap ^= other_bitmap;
 
             if (self_bitmap.isEmpty()) {
-                // ...but if intersection is empty, remove it altogether.
+                scope.flush();
                 roarings.erase(self_iter);
             }
         }
+        scope.flush();
         return *this;
     }
 
     /**
      * Exchange the content of this bitmap with another.
      */
-    void swap(Roaring64Map& r) { roarings.swap(r.roarings); }
+    void swap(Roaring64Map& r) {
+        _memory.swap(r._memory);
+        roarings.swap(r.roarings);
+    }
 
     /**
      * Get the cardinality of the bitmap (number of elements).
@@ -707,11 +890,14 @@ public:
      * Additional savings might be possible by calling shrinkToFit().
      */
     bool runOptimize() {
-        return std::accumulate(
+        RoaringMemory::Scope scope(_memory);
+        bool optimized = std::accumulate(
                 roarings.begin(), roarings.end(), true,
                 [](bool previous, std::pair<const uint32_t, roaring::Roaring>& map_entry) {
                     return map_entry.second.runOptimize() && previous;
                 });
+        scope.flush();
+        return optimized;
     }
 
     /**
@@ -719,18 +905,21 @@ public:
      * Returns the number of bytes saved.
      */
     size_t shrinkToFit() {
+        RoaringMemory::Scope scope(_memory);
         size_t savedBytes = 0;
         auto iter = roarings.begin();
         while (iter != roarings.cend()) {
             if (iter->second.isEmpty()) {
                 // empty Roarings are 84 bytes
                 savedBytes += 88;
+                scope.flush();
                 roarings.erase(iter++);
             } else {
                 savedBytes += iter->second.shrinkToFit();
                 iter++;
             }
         }
+        scope.flush();
         return savedBytes;
     }
 
@@ -807,11 +996,10 @@ public:
         bool is_bitmap64 = BitmapTypeCode::BITMAP64 == *buf || BitmapTypeCode::BITMAP64_V2 == *buf;
         if (is_bitmap32) {
             size_t roaring_bytes = 0;
-            roaring::Roaring read = read_roaring(buf + 1, is_v1, &roaring_bytes);
+            result.read_inner(0, buf + 1, is_v1, &roaring_bytes);
             if (bytes_read != nullptr) {
                 *bytes_read = 1 + roaring_bytes;
             }
-            result.emplaceOrInsert(0, std::move(read));
             return result;
         }
 
@@ -830,10 +1018,9 @@ public:
             buf += sizeof(uint32_t);
             // read map value Roaring
             size_t roaring_bytes = 0;
-            roaring::Roaring read_var = read_roaring(buf, is_v1, &roaring_bytes);
+            result.read_inner(key, buf, is_v1, &roaring_bytes);
             // forward buffer past the last Roaring Bitmap
             buf += roaring_bytes;
-            result.emplaceOrInsert(key, std::move(read_var));
         }
         if (bytes_read != nullptr) {
             *bytes_read = static_cast<size_t>(buf - start);
@@ -867,7 +1054,11 @@ public:
     /**
      * remove all elements
      */
-    void clear() { roarings.clear(); }
+    void clear() {
+        RoaringMemory::Scope scope(_memory);
+        roarings.clear();
+        scope.flush();
+    }
 
     /**
      * Return whether all elements can be represented in 32 bits
@@ -919,7 +1110,7 @@ public:
             }
         };
 
-        std::priority_queue<pq_entry, std::vector<pq_entry>, pq_comp> pq;
+        std::priority_queue<pq_entry, detail::BitmapVector<pq_entry>, pq_comp> pq;
 
         for (auto i = 0; i < n; ++i) {
             const auto& roaring = inputs[i]->roarings;
@@ -928,7 +1119,7 @@ public:
             }
         }
 
-        std::vector<const roaring::api::roaring_bitmap_t*> group_bitmaps;
+        detail::BitmapVector<const roaring::api::roaring_bitmap_t*> group_bitmaps;
         Roaring64Map result;
         while (!pq.empty()) {
             auto group_key = pq.top().iterator->first;
@@ -952,10 +1143,12 @@ public:
                     pq.push({candidate_current_iter, candidate_end_iter});
                 }
             }
+            RoaringMemory::Scope scope(result._memory);
             auto* inner_result = roaring::api::roaring_bitmap_or_many(group_bitmaps.size(),
                                                                       group_bitmaps.data());
-            result.roarings.insert(result.roarings.end(),
-                                   std::make_pair(group_key, roaring::Roaring(inner_result)));
+            roaring::Roaring inner(inner_result);
+            scope.flush();
+            result.roarings.emplace_hint(result.roarings.end(), group_key, std::move(inner));
         }
 
         return result;
@@ -985,6 +1178,32 @@ public:
     const_iterator end() const;
 
 private:
+    Roaring64Map(const Roaring64Map& source, const RoaringMap::allocator_type& allocator)
+            : _memory(allocator.owner), roarings(allocator) {
+        RoaringMemory::Scope scope(_memory);
+        // Each high key can own a large bitmap. Check between CRoaring copies
+        // and use the sorted input to keep the map copy linear.
+        for (const auto& entry : source.roarings) {
+            roarings.insert(roarings.end(), entry);
+            scope.flush();
+        }
+    }
+
+    // Bound the number of inputs processed between safe limit checks.
+    static constexpr size_t MEMORY_CHECK_INTERVAL = 4096;
+
+    void addMany32(size_t n, const uint32_t* values) {
+        auto& inner = lookupOrCreateInner(0);
+        for (size_t i = 0; i < n; i += MEMORY_CHECK_INTERVAL) {
+            RoaringMemory::Scope scope(_memory);
+            inner.addMany(std::min(n - i, MEMORY_CHECK_INTERVAL), values + i);
+            scope.flush();
+        }
+    }
+
+    // The counter outlives the map. Destruction releases the remaining balance
+    // once, even if a constructor failed or the last reference moved threads.
+    RoaringMemory _memory;
     RoaringMap roarings {};
     bool copyOnWrite {false};
     static uint32_t highBytes(const uint64_t in) { return uint32_t(in >> 32); }
@@ -992,14 +1211,17 @@ private:
     static uint64_t uniteBytes(const uint32_t highBytes, const uint32_t lowBytes) {
         return (uint64_t(highBytes) << 32) | uint64_t(lowBytes);
     }
-    void emplaceOrInsert(const uint32_t key, const roaring::Roaring& value) {
-        roarings.emplace(std::make_pair(key, value));
+    void emplaceOrInsert(uint32_t key, const roaring::Roaring& value) {
+        RoaringMemory::Scope scope(_memory);
+        roarings.emplace(key, value);
+        scope.flush();
     }
 
-    void emplaceOrInsert(const uint32_t key, roaring::Roaring&& value) {
-        // CRoaring's C++ move constructor bit-copies the underlying C struct and
-        // is unsafe with phmap::btree_map value relocation after operations such as shrinkToFit().
-        roarings.emplace(key, value);
+    void read_inner(uint32_t key, const char* buf, bool is_v1, size_t* bytes_read) {
+        RoaringMemory::Scope scope(_memory);
+        auto inner = read_roaring(buf, is_v1, bytes_read);
+        scope.flush();
+        roarings.emplace(key, std::move(inner));
     }
 
     roaring::Roaring& lookupOrCreateInner(uint32_t key) {
@@ -1018,7 +1240,14 @@ private:
                 uint32_t card = 0;
                 memcpy(&card, buf + 1, sizeof(uint32_t));
                 *bytes_read = 1 + sizeof(uint32_t) + static_cast<size_t>(card) * sizeof(uint32_t);
-                return roaring::Roaring::read(buf, false);
+                auto inner = roaring::Roaring::read(buf, false);
+                // Native flat input grows the directory incrementally. Moving it
+                // into the map would retain spare slots until the next resize.
+                auto& directory = inner.roaring.high_low_container;
+                if (directory.allocation_size > directory.size) {
+                    roaring::internal::ra_shrink_to_fit(&directory);
+                }
+                return inner;
             }
             if (tag != 2) [[unlikely]] {
                 throw std::runtime_error("invalid native roaring serialization tag");
@@ -1762,26 +1991,31 @@ public:
         return *this;
     }
 
-    BitmapValue& fastunion(const std::vector<const BitmapValue*>& values) {
-        std::vector<const detail::Roaring64Map*> bitmaps;
-        std::vector<uint64_t> single_values;
-        std::vector<const BitmapSmallSet*> sets;
+    BitmapValue& fastunion(std::initializer_list<const BitmapValue*> values) {
+        return fastunion(std::span<const BitmapValue* const>(values));
+    }
+
+    BitmapValue& fastunion(std::span<const BitmapValue* const> values) {
+        detail::BitmapBatchBuffer<const detail::Roaring64Map*> bitmaps_buffer;
+        detail::BitmapBatchBuffer<uint64_t> single_values_buffer;
+        detail::BitmapBatchBuffer<const BitmapSmallSet*> sets_buffer;
         for (const auto* value : values) {
             switch (value->_type) {
             case EMPTY:
                 break;
             case SINGLE:
-                single_values.push_back(value->_sv);
+                single_values_buffer.push_back(value->_sv);
                 break;
             case BITMAP:
-                bitmaps.push_back(value->_bitmap.get());
+                bitmaps_buffer.push_back(value->_bitmap.get());
                 break;
             case SET:
-                sets.push_back(&value->_set);
+                sets_buffer.push_back(&value->_set);
                 break;
             }
         }
 
+        const auto bitmaps = bitmaps_buffer.view();
         if (!bitmaps.empty()) {
             _prepare_bitmap_for_write();
             switch (_type) {
@@ -1807,12 +2041,14 @@ public:
             _type = BITMAP;
         }
 
+        const auto sets = sets_buffer.view();
         if (!sets.empty()) {
-            for (auto& set : sets) {
+            for (const auto* set : sets) {
                 this->add_many(set->data(), set->size());
             }
         }
 
+        const auto single_values = single_values_buffer.view();
         if (!single_values.empty()) {
             this->add_many(single_values.data(), single_values.size());
         }
@@ -2556,8 +2792,7 @@ private:
             _type = BITMAP;
             _is_shared = false;
             try {
-                _bitmap = std::make_shared<detail::Roaring64Map>(
-                        detail::Roaring64Map::read(src, bytes_read));
+                _bitmap = make_bitmap(detail::Roaring64Map::read(src, bytes_read));
             } catch (const std::runtime_error& e) {
                 LOG(ERROR) << "Decode roaring bitmap failed, " << e.what();
                 return false;
@@ -2595,7 +2830,7 @@ private:
                 _prepare_bitmap_for_write();
 
                 if (size > 0) {
-                    std::vector<uint64_t> values(size);
+                    detail::BitmapVector<uint64_t> values(size);
                     decode_fixed64_le_array(values.data(), src, size);
                     _bitmap->addMany(size, values.data());
                     src += sizeof(uint64_t) * size;
@@ -3004,9 +3239,15 @@ private:
         return result;
     }
 
+    template <typename... Args>
+    static std::shared_ptr<detail::Roaring64Map> make_bitmap(Args&&... args) {
+        return std::allocate_shared<detail::Roaring64Map>(
+                detail::BitmapAllocator<detail::Roaring64Map>(), std::forward<Args>(args)...);
+    }
+
     void _prepare_bitmap_for_write() const {
         if (!_bitmap) {
-            _bitmap = std::make_shared<detail::Roaring64Map>();
+            _bitmap = make_bitmap();
             _is_shared = false;
             return;
         }
@@ -3017,9 +3258,7 @@ private:
         }
 
         if (_bitmap.use_count() > 1) {
-            auto new_one = std::make_shared<detail::Roaring64Map>();
-            *new_one = *_bitmap;
-            _bitmap = new_one;
+            _bitmap = make_bitmap(*_bitmap);
         }
         _is_shared = false;
     }

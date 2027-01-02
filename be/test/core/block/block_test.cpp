@@ -47,6 +47,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_date.h"
@@ -65,7 +66,9 @@
 #include "exec/common/sip_hash.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
 #include "testutil/datetime_ut_util.h"
 #include "testutil/test_config.h"
@@ -800,6 +803,132 @@ void serialize_and_deserialize_test_array() {
         EXPECT_EQ(s1, s2);
         EXPECT_GT(block.dump_data_json().size(), 1);
     }
+}
+
+static void expect_snappy_query_limit(const Status& status) {
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_NE(status.to_string().find("Allocator mem tracker check failed"), std::string::npos)
+            << status;
+    EXPECT_NE(status.to_string().find("tracker label:snappy"), std::string::npos) << status;
+}
+
+static void check_snappy_bitmap_budget(PrimitiveType type) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const auto version = BeExecVersionManager::get_newest_version();
+    for (bool already_optimized : {false, true}) {
+        SCOPED_TRACE(already_optimized);
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "snappy");
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool saved_wait_gc = memory.wait_gc();
+        Defer restore_wait([&] {
+            if (saved_wait_gc) {
+                memory.enable_wait_gc();
+            } else {
+                memory.disable_wait_gc();
+            }
+        });
+        {
+            auto bitmaps = ColumnBitmap::create();
+            BitmapValue bitmap;
+            for (uint64_t id = 0; id < 8192; ++id) {
+                bitmap.add(id);
+            }
+            if (already_optimized) {
+                bitmap.getSizeInBytes();
+            }
+            bitmaps->insert_value(std::move(bitmap));
+            auto strings = ColumnString::create();
+            // Keep the string below the column compression threshold, but make
+            // Snappy's output buffer larger than the initial headroom.
+            const std::string payload(240, 'x');
+            strings->insert_data(payload.data(), payload.size());
+            Block block;
+            auto bitmap_type = std::make_shared<DataTypeBitMap>();
+            if (type == PrimitiveType::TYPE_ARRAY) {
+                auto offsets = ColumnOffset64::create();
+                offsets->insert_value(1);
+                block.insert(
+                        {ColumnArray::create(make_nullable(std::move(bitmaps)), std::move(offsets)),
+                         std::make_shared<DataTypeArray>(bitmap_type), "b"});
+            } else if (type == PrimitiveType::TYPE_AGG_STATE) {
+                auto state = std::make_shared<DataTypeAggState>(
+                        DataTypes {bitmap_type}, false, "bitmap_union", version, bitmap_type);
+                block.insert({std::move(bitmaps), state, "b"});
+            } else {
+                block.insert({std::move(bitmaps), bitmap_type, "b"});
+            }
+            block.insert({std::move(strings), std::make_shared<DataTypeString>(), "s"});
+
+            memory.flush_untracked_mem();
+            const auto before = tracker->consumption();
+            tracker->set_limit(before + 256);
+            tracker->set_enable_check_limit(true);
+            PBlock output;
+            size_t uncompressed = 0;
+            size_t compressed = 0;
+            int64_t elapsed = 0;
+            auto status = block.serialize(version, &output, &uncompressed, &compressed, &elapsed,
+                                          segment_v2::SNAPPY);
+            memory.flush_untracked_mem();
+            if (already_optimized) {
+                expect_snappy_query_limit(status);
+            } else {
+                EXPECT_LT(tracker->consumption() + 4096, before);
+                EXPECT_TRUE(status.ok()) << status;
+                EXPECT_TRUE(output.compressed());
+            }
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+    }
+}
+
+TEST(BlockTest, SnappyUsesMemoryReleasedByBitmap) {
+    check_snappy_bitmap_budget(PrimitiveType::TYPE_BITMAP);
+    check_snappy_bitmap_budget(PrimitiveType::TYPE_ARRAY);
+    check_snappy_bitmap_budget(PrimitiveType::TYPE_AGG_STATE);
+}
+
+TEST(BlockTest, BitmapSizingChargesSharedCopyOnlyOnce) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-sizing");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    {
+        BitmapValue source;
+        for (uint64_t id = 0; id < 8192; ++id) {
+            source.add(2 * id);
+        }
+        memory.flush_untracked_mem();
+        for (bool reserve : {false, true}) {
+            SCOPED_TRACE(reserve);
+            auto input = ColumnBitmap::create();
+            input->insert_value(source);
+            if (reserve) {
+                ASSERT_TRUE(memory.try_reserve(32768,
+                                               ThreadMemTrackerMgr::TryReserveChecker::CHECK_TASK)
+                                    .ok());
+            }
+            const auto before = tracker->consumption();
+            const auto reserved = memory.reserved_mem();
+            // Sizing detaches the shared bitset. Output buffers should see the copy's charge
+            // unless the thread already paid for it through its reservation.
+            DataTypeBitMap type;
+            type.get_uncompressed_serialized_bytes(*input,
+                                                   BeExecVersionManager::get_newest_version());
+            if (reserve) {
+                EXPECT_EQ(tracker->consumption(), before);
+                EXPECT_LT(memory.reserved_mem() + 4096, reserved);
+                memory.shrink_reserved();
+            } else {
+                EXPECT_GT(tracker->consumption(), before + 4096);
+            }
+        }
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
 }
 
 TEST(BlockTest, SerializeAndDeserializeBlock) {

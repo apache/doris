@@ -117,6 +117,18 @@ public:
     void consume(int64_t size);
     void flush_untracked_mem();
 
+    // Match consume() without flushing between allocations. A reservation is
+    // already charged to the limiter, and _untracked_mem then tracks changes
+    // to that reservation rather than a pending change to consumption.
+    Status check_thread_limit(int64_t bytes) {
+        auto* limiter = limiter_mem_tracker();
+        if (_reserved_mem != 0) {
+            // Another task can re-enable hard checks before this task finishes.
+            return limiter->check_limit(std::max<int64_t>(0, bytes - _reserved_mem));
+        }
+        return limiter->check_limit(bytes, _untracked_mem);
+    }
+
     enum class TryReserveChecker {
         NONE = 0,
         CHECK_TASK = 1,
