@@ -110,3 +110,15 @@ true	true
 -- !pipeline_auto --
 0
 
+-- !max_instance_num_lower_bound --
+1
+
+-- !max_instance_num_unchanged --
+true	true
+
+-- !parallel_sync_analyze_task_num_lower_bound --
+1
+
+-- !parallel_sync_analyze_task_num_unchanged --
+true	true
+

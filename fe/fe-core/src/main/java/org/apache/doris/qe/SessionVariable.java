@@ -1567,7 +1567,7 @@ public class SessionVariable implements Serializable, Writable {
                     + " 3 means open some Counters that may cause performance degradation")
     public int profileLevel = 2;
 
-    @VarAttrDef.VarAttr(name = MAX_INSTANCE_NUM)
+    @VarAttrDef.VarAttr(name = MAX_INSTANCE_NUM, minValue = "1")
     public int maxInstanceNum = 64;
 
     @VarAttrDef.VarAttr(name = DML_PLAN_RETRY_TIMES, needForward = true, description = "Maximum retry attempts for "
@@ -2943,7 +2943,7 @@ public class SessionVariable implements Serializable, Writable {
             + "real time. If you want strong consistent reads between sessions, set this variable to true. ")
     public boolean enableStrongConsistencyRead = false;
 
-    @VarAttrDef.VarAttr(name = PARALLEL_SYNC_ANALYZE_TASK_NUM)
+    @VarAttrDef.VarAttr(name = PARALLEL_SYNC_ANALYZE_TASK_NUM, minValue = "1")
     public int parallelSyncAnalyzeTaskNum = 2;
 
     @VarAttrDef.VarAttr(name = TRUNCATE_CHAR_OR_VARCHAR_COLUMNS,
