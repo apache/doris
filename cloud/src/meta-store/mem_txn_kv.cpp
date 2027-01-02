@@ -797,6 +797,71 @@ TxnErrorCode Transaction::get_versionstamp(Versionstamp* versionstamp) {
     return TxnErrorCode::TXN_OK;
 }
 
+template <typename Versions>
+static std::optional<int64_t> visible_kv_bytes(const std::string& key, const Versions& versions,
+                                               int64_t read_version) {
+    for (const auto& entry : versions) {
+        if (entry.commit_version > read_version) {
+            continue;
+        }
+        if (!entry.value.has_value()) {
+            return std::nullopt;
+        }
+        return static_cast<int64_t>(key.size() + entry.value->size());
+    }
+    return std::nullopt;
+}
+
+TxnErrorCode Transaction::get_estimated_range_size_bytes(std::string_view begin,
+                                                         std::string_view end, int64_t* size) {
+    DCHECK(size != nullptr);
+    if (begin >= end) {
+        return TxnErrorCode::TXN_INVALID_ARGUMENT;
+    }
+
+    int64_t total_bytes = 0;
+    std::lock_guard<std::mutex> l(kv_->lock_);
+    auto begin_it = kv_->mem_kv_.lower_bound(std::string(begin));
+    auto end_it = kv_->mem_kv_.lower_bound(std::string(end));
+    for (auto it = begin_it; it != end_it; ++it) {
+        if (auto bytes = visible_kv_bytes(it->first, it->second, read_version_);
+            bytes.has_value()) {
+            total_bytes += *bytes;
+        }
+    }
+    *size = total_bytes;
+    return TxnErrorCode::TXN_OK;
+}
+
+TxnErrorCode Transaction::get_range_split_points(std::string_view begin, std::string_view end,
+                                                 int64_t chunk_size,
+                                                 std::vector<std::string>* split_points) {
+    DCHECK(split_points != nullptr);
+    if (begin >= end || chunk_size <= 0) {
+        return TxnErrorCode::TXN_INVALID_ARGUMENT;
+    }
+    split_points->clear();
+    split_points->emplace_back(begin);
+
+    int64_t acc_bytes = 0;
+    std::lock_guard<std::mutex> l(kv_->lock_);
+    auto begin_it = kv_->mem_kv_.lower_bound(std::string(begin));
+    auto end_it = kv_->mem_kv_.lower_bound(std::string(end));
+    for (auto it = begin_it; it != end_it; ++it) {
+        auto bytes = visible_kv_bytes(it->first, it->second, read_version_);
+        if (!bytes.has_value()) {
+            continue;
+        }
+        if (acc_bytes >= chunk_size) {
+            split_points->push_back(it->first);
+            acc_bytes = 0;
+        }
+        acc_bytes += *bytes;
+    }
+    split_points->emplace_back(end);
+    return TxnErrorCode::TXN_OK;
+}
+
 TxnErrorCode Transaction::batch_get(std::vector<std::optional<std::string>>* res,
                                     const std::vector<std::string>& keys,
                                     const BatchGetOptions& opts) {

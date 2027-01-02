@@ -263,6 +263,13 @@ public:
 
     TxnErrorCode get_versionstamp(Versionstamp* versionstamp) override;
 
+    TxnErrorCode get_estimated_range_size_bytes(std::string_view begin, std::string_view end,
+                                                int64_t* size) override;
+
+    TxnErrorCode get_range_split_points(std::string_view begin, std::string_view end,
+                                        int64_t chunk_size,
+                                        std::vector<std::string>* split_points) override;
+
 private:
     TxnErrorCode inner_get(const std::string& key, std::string* val, bool snapshot);
 
