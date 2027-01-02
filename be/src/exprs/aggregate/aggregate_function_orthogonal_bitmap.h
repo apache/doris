@@ -121,7 +121,12 @@ public:
 
     void write(BufferWritable& buf) {
         buf.write_binary(AggOrthBitmapBaseData<T>::first_init);
-        result = AggOrthBitmapBaseData<T>::bitmap.intersect();
+        // After read() or merge() the local map is empty and result already holds
+        // the restored bitmap. Recomputing intersect() on that empty map would
+        // serialize an empty bitmap.
+        if (!AggOrthBitmapBaseData<T>::bitmap.empty()) {
+            result = AggOrthBitmapBaseData<T>::bitmap.intersect();
+        }
         DataTypeBitMap::serialize_as_stream(result, buf);
     }
 
@@ -132,8 +137,12 @@ public:
 
     void get(IColumn& to) const {
         auto& column = assert_cast<ColumnBitmap&, TypeCheckOnRelease::DISABLE>(to);
-        column.get_data().emplace_back(result.empty() ? AggOrthBitmapBaseData<T>::bitmap.intersect()
-                                                      : result);
+        // A finished two-phase state keeps the merged bitmap and has no local keys.
+        // result.empty() cannot tell that empty bitmap from a one-phase state that
+        // has not computed the intersection yet.
+        column.get_data().emplace_back(AggOrthBitmapBaseData<T>::bitmap.empty()
+                                               ? result
+                                               : AggOrthBitmapBaseData<T>::bitmap.intersect());
     }
 
 private:
@@ -204,7 +213,12 @@ public:
 
     void write(BufferWritable& buf) {
         buf.write_binary(AggOrthBitmapBaseData<T>::first_init);
-        result = AggOrthBitmapBaseData<T>::bitmap.intersect_count();
+        // After read() or merge() the local map is empty and result already holds
+        // the restored count. Recomputing intersect_count() on that empty map
+        // would serialize 0.
+        if (!AggOrthBitmapBaseData<T>::bitmap.empty()) {
+            result = AggOrthBitmapBaseData<T>::bitmap.intersect_count();
+        }
         buf.write_binary(result);
     }
 
@@ -279,7 +293,11 @@ public:
 
     void write(BufferWritable& buf) {
         buf.write_binary(AggOrthBitmapExprCalBaseData<T>::first_init);
-        result = AggOrthBitmapExprCalBaseData<T>::bitmap_expr_cal.bitmap_calculate();
+        // After read() or merge() the formula and key map are gone. result already
+        // holds the restored bitmap. bitmap_calculate() would read a missing key.
+        if (!this->bitmap_expr_cal.empty()) {
+            result = AggOrthBitmapExprCalBaseData<T>::bitmap_expr_cal.bitmap_calculate();
+        }
         DataTypeBitMap::serialize_as_stream(result, buf);
     }
 
@@ -290,8 +308,10 @@ public:
 
     void get(IColumn& to) const {
         auto& column = assert_cast<ColumnBitmap&, TypeCheckOnRelease::DISABLE>(to);
-        column.get_data().emplace_back(!result.empty() ? result
-                                                       : this->bitmap_expr_cal.bitmap_calculate());
+        // After read(), the formula and key map are gone. result.empty() is not a
+        // reliable "not computed yet" flag for an empty merged bitmap.
+        column.get_data().emplace_back(
+                this->bitmap_expr_cal.empty() ? result : this->bitmap_expr_cal.bitmap_calculate());
     }
 
     void reset() {
@@ -319,7 +339,11 @@ public:
 
     void write(BufferWritable& buf) {
         buf.write_binary(AggOrthBitmapExprCalBaseData<T>::first_init);
-        result = AggOrthBitmapExprCalBaseData<T>::bitmap_expr_cal.bitmap_calculate_count();
+        // After read() or merge() the formula and key map are gone. result already
+        // holds the restored count. Recomputing on that empty map would serialize 0.
+        if (!this->bitmap_expr_cal.empty()) {
+            result = AggOrthBitmapExprCalBaseData<T>::bitmap_expr_cal.bitmap_calculate_count();
+        }
         buf.write_binary(result);
     }
 
