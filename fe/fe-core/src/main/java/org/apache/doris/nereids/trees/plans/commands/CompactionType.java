@@ -19,13 +19,35 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.common.AnalysisException;
 
+import org.apache.commons.lang3.math.NumberUtils;
+
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /** Compaction modes accepted by ADMIN COMPACT TABLE and TABLET. */
-enum CompactionType {
+public enum CompactionType {
     BASE,
     CUMULATIVE,
     FULL;
+
+    private static final String MAX_SEGMENTS = "max_segments_per_rowset";
+    public static final Set<String> PROPERTY_NAMES = Set.of("type", MAX_SEGMENTS);
+
+    static Integer maxSegmentsPerRowset(String type, Map<String, String> properties) throws AnalysisException {
+        String value = properties.get(MAX_SEGMENTS);
+        if (value == null) {
+            return null;
+        }
+        if (!"full".equals(type)) {
+            throw new AnalysisException(MAX_SEGMENTS + " requires compaction type FULL");
+        }
+        int limit = NumberUtils.toInt(value);
+        if (limit <= 0) {
+            throw new AnalysisException(MAX_SEGMENTS + " must be a positive 32-bit integer");
+        }
+        return limit;
+    }
 
     static String normalize(String type) throws AnalysisException {
         try {

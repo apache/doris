@@ -19,6 +19,7 @@ package org.apache.doris.nereids.parser;
 
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.nereids.exceptions.ParseException;
+import org.apache.doris.nereids.trees.plans.commands.AdminCompactTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AdminCompactTabletCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 
@@ -38,12 +39,23 @@ public class AdminCompactTabletParserTest {
         Assertions.assertEquals(12345L, ((AdminCompactTabletCommand) plan).getTabletId());
     }
 
+    @Test
+    public void testSegmentLimitForTableAndTablet() {
+        String properties = " PROPERTIES ('MAX_SEGMENTS_PER_ROWSET' = '2', 'Type' = 'Full')";
+        Assertions.assertInstanceOf(AdminCompactTableCommand.class,
+                parser.parseSingle("ADMIN COMPACT TABLE t PARTITION (p)" + properties));
+        Assertions.assertInstanceOf(AdminCompactTabletCommand.class,
+                parser.parseSingle("ADMIN COMPACT TABLET 12345" + properties));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "",
             "WHERE TYPE = 'full'",
             "PROPERTIES ()",
             "PROPERTIES ('mode' = 'full')",
+            "PROPERTIES ('max_segments_per_rowset' = '1')",
+            "PROPERTIES ('type' = 'full', 'max_segments_per_rowset' = '1', 'MAX_SEGMENTS_PER_ROWSET' = '2')",
             "PROPERTIES ('type' = 'base', 'type' = 'full')",
             "PROPERTIES ('type' = 'full', 'mode' = 'base')",
             "PROPERTIES ('type' = 'base') WHERE TYPE = 'full'"

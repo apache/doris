@@ -89,6 +89,7 @@ public:
     int64_t input_rowsets_index_size() const { return _input_rowsets_index_size; }
     int64_t input_rowsets_total_size() const { return _input_rowsets_total_size; }
     int64_t input_row_num_value() const { return _input_row_num; }
+    void set_max_segments_per_rowset(int32_t limit) { _max_segments_per_rowset = limit; }
     int64_t input_rowsets_count() const { return static_cast<int64_t>(_input_rowsets.size()); }
     virtual int64_t input_segments_num_value() const { return _input_num_segments; }
     bool is_vertical() const { return _is_vertical; }
@@ -175,6 +176,8 @@ protected:
 
     Status check_correctness();
 
+    bool needs_full_compaction() const;
+
     int64_t get_avg_segment_rows();
 
     void init_profile(const std::string& label);
@@ -205,6 +208,7 @@ protected:
     int64_t _input_rowsets_index_size {0};
     int64_t _input_rowsets_total_size {0};
     int64_t _input_row_num {0};
+    int32_t _max_segments_per_rowset {0};
     int64_t _input_num_segments {0};
 
     int64_t _local_read_bytes_total {};

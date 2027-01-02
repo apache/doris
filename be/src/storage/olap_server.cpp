@@ -1029,7 +1029,8 @@ void StorageEngine::_pop_tablet_from_submitted_compaction(TabletSharedPtr tablet
 
 Status StorageEngine::_submit_compaction_task(TabletSharedPtr tablet,
                                               CompactionType compaction_type, bool force,
-                                              TriggerMethod trigger_method) {
+                                              TriggerMethod trigger_method,
+                                              int32_t max_segments_per_rowset) {
     bool already_exist = _compaction_submit_registry.insert(tablet, compaction_type);
     if (already_exist) {
         return Status::AlreadyExist<false>(
@@ -1039,8 +1040,8 @@ Status StorageEngine::_submit_compaction_task(TabletSharedPtr tablet,
     tablet->compaction_stage = CompactionStage::PENDING;
     std::shared_ptr<CompactionMixin> compaction;
     int64_t permits = 0;
-    Status st = Tablet::prepare_compaction_and_calculate_permits(compaction_type, tablet,
-                                                                 compaction, permits);
+    Status st = Tablet::prepare_compaction_and_calculate_permits(
+            compaction_type, tablet, compaction, permits, max_segments_per_rowset);
     if (st.ok() && permits > 0) {
         if (!force) {
             if (compaction_type == CompactionType::CHANGELOG_COMPACTION) {
@@ -1276,7 +1277,8 @@ void StorageEngine::_handle_compaction(TabletSharedPtr tablet,
 }
 
 Status StorageEngine::submit_compaction_task(TabletSharedPtr tablet, CompactionType compaction_type,
-                                             bool force, bool eager, TriggerMethod trigger_method) {
+                                             bool force, bool eager, TriggerMethod trigger_method,
+                                             int32_t max_segments_per_rowset) {
     if (!eager) {
         DCHECK(compaction_type == CompactionType::BASE_COMPACTION ||
                compaction_type == CompactionType::CUMULATIVE_COMPACTION);
@@ -1306,7 +1308,8 @@ Status StorageEngine::submit_compaction_task(TabletSharedPtr tablet, CompactionT
                 tablet->tablet_meta()->compaction_policy(), tablet->tablet_id()));
     }
     tablet->set_skip_compaction(false);
-    return _submit_compaction_task(tablet, compaction_type, force, trigger_method);
+    return _submit_compaction_task(tablet, compaction_type, force, trigger_method,
+                                   max_segments_per_rowset);
 }
 
 Status StorageEngine::_handle_seg_compaction(std::shared_ptr<SegcompactionWorker> worker,

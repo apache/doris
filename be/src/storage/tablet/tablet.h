@@ -332,7 +332,8 @@ public:
 
     static Status prepare_compaction_and_calculate_permits(
             CompactionType compaction_type, const TabletSharedPtr& tablet,
-            std::shared_ptr<CompactionMixin>& compaction, int64_t& permits);
+            std::shared_ptr<CompactionMixin>& compaction, int64_t& permits,
+            int32_t max_segments_per_rowset = 0);
 
     void execute_compaction(CompactionMixin& compaction);
 

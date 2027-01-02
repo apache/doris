@@ -362,7 +362,8 @@ public:
 
     Status submit_compaction_task(TabletSharedPtr tablet, CompactionType compaction_type,
                                   bool force, bool eager = true,
-                                  TriggerMethod trigger_method = TriggerMethod::AUTO);
+                                  TriggerMethod trigger_method = TriggerMethod::AUTO,
+                                  int32_t max_segments_per_rowset = 0);
     Status submit_seg_compaction_task(std::shared_ptr<SegcompactionWorker> worker,
                                       SegCompactionCandidatesSharedPtr segments);
 
@@ -478,7 +479,8 @@ private:
                                                CompactionType compaction_type);
 
     Status _submit_compaction_task(TabletSharedPtr tablet, CompactionType compaction_type,
-                                   bool force, TriggerMethod trigger_method = TriggerMethod::AUTO);
+                                   bool force, TriggerMethod trigger_method = TriggerMethod::AUTO,
+                                   int32_t max_segments_per_rowset = 0);
 
     void _handle_compaction(TabletSharedPtr tablet, std::shared_ptr<CompactionMixin> compaction,
                             CompactionType compaction_type, int64_t permits, bool force,
