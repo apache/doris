@@ -17,6 +17,7 @@
 
 package org.apache.doris.filesystem.hdfs.properties;
 
+import org.apache.doris.filesystem.properties.HadoopClientOptions;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
 import com.google.common.base.Strings;
@@ -85,7 +86,7 @@ public class HdfsPropertiesUtils {
             return null;
         }
         URI uri = URI.create(filePath);
-        return uri.getScheme() + "://" + uri.getAuthority();
+        return HadoopClientOptions.defaultFsFromUri(uri);
     }
 
     public static String extractDefaultFsFromUri(Map<String, String> props, Set<String> supportSchemas) {
@@ -97,7 +98,7 @@ public class HdfsPropertiesUtils {
         if (!isSupportedSchema(uri.getScheme(), supportSchemas)) {
             return null;
         }
-        return uri.getScheme() + "://" + uri.getAuthority();
+        return HadoopClientOptions.defaultFsFromUri(uri);
     }
 
     public static String convertUrlToFilePath(String uriStr, String host,

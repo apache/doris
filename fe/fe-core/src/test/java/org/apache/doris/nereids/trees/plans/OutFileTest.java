@@ -74,6 +74,17 @@ public class OutFileTest extends TestWithFeService implements PlanPatternMatchSu
     }
 
     @Test
+    public void testViewFsMountUsesOutfileDestination() throws Exception {
+        String mount = "fs.viewfs.mounttable.team.linkNfly.prod.link./warehouse";
+        String target = "hdfs://nn:8020/reports,2026";
+        TResultFileSinkOptions options = getFileSinkOptions("select * from T1 into outfile "
+                + "'viewfs://team.linkNfly.prod/warehouse/child/out_' format as csv properties ("
+                + "'fs.defaultFS'='viewfs://team', '" + mount + "'='" + target + "')");
+        Assertions.assertEquals("viewfs://team.linkNfly.prod", options.getBrokerProperties().get("fs.defaultFS"));
+        Assertions.assertEquals(target, options.getBrokerProperties().get(mount));
+    }
+
+    @Test
     public void testWriteOutFile() throws Exception {
         String sql = "select * from T1 join T2 on T1.id = T2.id into outfile 'hdfs://nn/results/output_'\n"
                 + " format as csv\n"

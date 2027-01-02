@@ -21,6 +21,7 @@ import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.hdfs.properties.HdfsProperties;
 import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.FsCacheKeys;
+import org.apache.doris.filesystem.properties.HadoopClientOptions;
 import org.apache.doris.filesystem.properties.StorageKind;
 
 import org.junit.jupiter.api.Assertions;
@@ -32,9 +33,8 @@ import java.util.Set;
 import java.util.TreeMap;
 
 /**
- * Phase A1 acceptance: the SPI-side HdfsProperties bound via {@link HdfsFileSystemProvider#bind}
- * must reproduce the fe-core golden outputs frozen by fe-core's HdfsPropertiesParityTest (A5).
- * Expected maps below are copied verbatim from that oracle.
+ * Verifies HDFS provider binding and compares the backend configuration with the fe-core
+ * golden outputs, excluding Doris-only provider selection flags.
  */
 class HdfsPropertiesSpiParityTest {
 
@@ -69,14 +69,13 @@ class HdfsPropertiesSpiParityTest {
         HdfsProperties p = PROVIDER.bind(props);
         // fe-core oracle: HdfsPropertiesParityTest.testSimpleAuthBackendMapExact
         Map<String, String> golden = new HashMap<>();
-        golden.put("fs.hdfs.support", "true");
         golden.put("fs.defaultFS", "hdfs://nameservice1");
         golden.put("ipc.client.fallback-to-simple-auth-allowed", "true");
         golden.put("hdfs.security.authentication", "simple");
         golden.put("hadoop.username", "hadoop");
         assertExactMap(golden, p.getBackendConfigProperties());
         // The derived (consumable) maps additionally carry the per-scheme credential fingerprint keying
-        // the Doris-patched FileSystem cache; the raw backend map above stays the fe-core golden.
+        // the Doris-patched FileSystem cache; the raw backend map above excludes those cache keys.
         Map<String, String> goldenWithCacheKey = new HashMap<>(golden);
         FsCacheKeys.putFsCacheKeys(goldenWithCacheKey, p);
         // Pin the scheme names literally: building the expectation with the production helper says
@@ -104,7 +103,6 @@ class HdfsPropertiesSpiParityTest {
         HdfsProperties p = PROVIDER.bind(props);
         // fe-core oracle: HdfsPropertiesParityTest.testKerberosBackendMapExact
         Map<String, String> golden = new HashMap<>();
-        golden.put("fs.hdfs.support", "true");
         golden.put("fs.defaultFS", "hdfs://nameservice1");
         golden.put("ipc.client.fallback-to-simple-auth-allowed", "true");
         golden.put("hdfs.security.authentication", "kerberos");
@@ -115,6 +113,23 @@ class HdfsPropertiesSpiParityTest {
         Assertions.assertTrue(p.isKerberos());
         // Deliberately NOT calling getExecutionAuthenticator(): Kerberos construction
         // performs the JAAS login, which must stay lazy (no KDC in unit tests).
+    }
+
+    @Test
+    void testMixedCaseStatementAuthenticationAliasesReachBackend() {
+        HdfsProperties simple = PROVIDER.bind(HadoopClientOptions.forStatement(Map.of(
+                "uri", "hdfs://nn/data", "HADOOP.USERNAME", "alice")));
+        Assertions.assertEquals("alice", simple.getBackendConfigProperties().get("hadoop.username"));
+
+        HdfsProperties kerberos = PROVIDER.bind(HadoopClientOptions.forStatement(Map.of(
+                "uri", "hdfs://nn/data", "Hadoop.Security.Authentication", "kerberos",
+                "HADOOP.KERBEROS.PRINCIPAL", "doris/_HOST@EXAMPLE.COM",
+                "hadoop.Kerberos.Keytab", "/etc/doris/doris.keytab")));
+        Assertions.assertTrue(kerberos.isKerberos());
+        Assertions.assertEquals("doris/_HOST@EXAMPLE.COM", kerberos.getBackendConfigProperties()
+                .get("hadoop.kerberos.principal"));
+        Assertions.assertEquals("/etc/doris/doris.keytab", kerberos.getBackendConfigProperties()
+                .get("hadoop.kerberos.keytab"));
     }
 
     @Test

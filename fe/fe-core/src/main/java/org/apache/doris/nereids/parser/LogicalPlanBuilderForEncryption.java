@@ -110,11 +110,11 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
 
     // export into outfile clause
     @Override
-    public BrokerDesc visitWithRemoteStorageSystem(DorisParser.WithRemoteStorageSystemContext ctx) {
+    protected BrokerDesc buildBrokerDesc(DorisParser.WithRemoteStorageSystemContext ctx, List<String> paths) {
         Map<String, String> properties = visitPropertyItemList(ctx.brokerProperties);
         encryptProperty(properties, ctx.brokerProperties.start.getStartIndex(),
                 ctx.brokerProperties.stop.getStopIndex());
-        return super.visitWithRemoteStorageSystem(ctx);
+        return super.buildBrokerDesc(ctx, paths);
     }
 
     // load into outfile clause
