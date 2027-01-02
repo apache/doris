@@ -85,6 +85,23 @@ class Hash128Test {
                         DoubleType.INSTANCE, NullType.INSTANCE),
                 sig.argumentsTypes);
         Assertions.assertDoesNotThrow(fn::checkLegalityBeforeTypeCoercion);
+
+        // Mixed-scale DECIMALV3, DECIMALV2, and DATETIMEV2 must NOT undergo default precision promotion.
+        DecimalV3Type dec20s10 = DecimalV3Type.createDecimalV3Type(20, 10);
+        DecimalV3Type dec38s0 = DecimalV3Type.createDecimalV3Type(38, 0);
+        DateTimeV2Type dt0 = DateTimeV2Type.of(0);
+        DateTimeV2Type dt6 = DateTimeV2Type.of(6);
+        Hash128 mixedPrecisionFn = new Hash128(
+                new SlotReference("d1", dec20s10, true),
+                new SlotReference("d2", dec38s0, true),
+                new SlotReference("dv2", DecimalV2Type.createDecimalV2Type(10, 2), true),
+                new SlotReference("t0", dt0, true),
+                new SlotReference("t6", dt6, true));
+        FunctionSignature computed = mixedPrecisionFn.computeSignature(mixedPrecisionFn.customSignature());
+        Assertions.assertEquals(LargeIntType.INSTANCE, computed.returnType);
+        Assertions.assertEquals(
+                ImmutableList.of(dec20s10, dec38s0, DecimalV2Type.createDecimalV2Type(10, 2), dt0, dt6),
+                computed.argumentsTypes);
     }
 
     @Test

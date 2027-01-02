@@ -95,6 +95,14 @@ public class Hash128 extends ScalarFunction
     }
 
     @Override
+    public FunctionSignature computeSignature(FunctionSignature signature) {
+        // Preserve each argument's exact analyzed type instead of running default precision
+        // promotion (which would widen/round mixed-scale DECIMALV3 or temporal columns and
+        // cause distinct values to collide before BE hashing).
+        return signature;
+    }
+
+    @Override
     public void checkLegalityBeforeTypeCoercion() {
         if (arity() == 0) {
             throw new AnalysisException("hash_128 requires at least one argument");

@@ -106,16 +106,87 @@ suite("test_hash_128") {
         FROM test_hash_128_tbl;
     """
 
-    // Verify runtime -0.0 vs +0.0 raw IEEE-754 bit distinction (matching Doris GROUP BY).
+    // Verify runtime -0.0 vs +0.0 normalization (matching Doris GROUP BY semantics).
     qt_table_float_neg_zero """
         SELECT
-            hash_128(c_dbl) != hash_128(-1.0 * c_dbl) AS dbl_neg_zero_diff,
-            hash_128(c_flt) != hash_128(CAST(-1.0 AS FLOAT) * c_flt) AS flt_neg_zero_diff
+            hash_128(c_dbl) = hash_128(-1.0 * c_dbl) AS dbl_neg_zero_eq,
+            hash_128(c_flt) = hash_128(CAST(CAST(-1.0 AS FLOAT) * c_flt AS FLOAT)) AS flt_neg_zero_eq
         FROM test_hash_128_tbl
         WHERE id = 4;
     """
 
-    // 4. Error cases: 0 arguments and unsupported complex types.
+    // 4. Regression: mixed-scale DECIMALV3 must not undergo precision promotion/rounding,
+    //    and crafted LARGEINT payload matching (TAG_BOOLEAN ^ TAG_SIGNED_INT) << 64 must not
+    //    cancel domain separation against FALSE.
+    qt_mixed_decimal_and_tag_regression """
+        SELECT
+            hash_128(CAST(0.1234567000 AS DECIMALV3(20, 10)), CAST(1 AS DECIMALV3(38, 0)))
+                != hash_128(CAST(0.1234568000 AS DECIMALV3(20, 10)), CAST(1 AS DECIMALV3(38, 0)))
+                AS mixed_decimalv3_no_truncation,
+            hash_128(CAST(73309403502147550102183225950000381952 AS LARGEINT)) != hash_128(FALSE)
+                AS no_tag_cancel_single,
+            hash_128(CAST(73309403502147550102183225950000381952 AS LARGEINT), FALSE)
+                != hash_128(FALSE, CAST(73309403502147550102183225950000381952 AS LARGEINT))
+                AS no_tag_cancel_swap;
+    """
+
+    // 5. End-to-end coverage for remaining native families:
+    //    DECIMALV2, DECIMAL256, TIMEV2, TIMESTAMPTZ, TIMESTAMP_NS, UUID, and VARBINARY.
+    sql "SET enable_decimal256 = true;"
+    sql "DROP TABLE IF EXISTS test_hash_128_extra_types;"
+    sql """
+        CREATE TABLE test_hash_128_extra_types (
+            id INT NOT NULL,
+            c_dec_str VARCHAR(32) NULL,
+            c_dec256 DECIMAL(76, 4) NULL,
+            c_tz TIMESTAMPTZ(6) NULL,
+            c_ts_ns TIMESTAMP_NS NULL,
+            c_uuid UUID NULL,
+            c_hex STRING NULL
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_hash_128_extra_types VALUES
+        (1, '12.34', 1234567890123456789012345678901234567890.1234,
+            CAST('2026-05-28 12:30:45.123456 +08:00' AS TIMESTAMPTZ(6)),
+            '2026-05-28 12:30:45.123456789',
+            '00112233-4455-6677-8899-aabbccddeeff',
+            '68656c6c6f'),
+        (2, '-99.99', -9876543210987654321098765432109876543210.5678,
+            CAST('2026-05-28 04:30:45.123456 +00:00' AS TIMESTAMPTZ(6)),
+            '1970-01-01 00:00:00.000000001',
+            'ffeeddcc-bbaa-9988-7766-554433221100',
+            '776f726c64'),
+        (3, NULL, NULL, NULL, NULL, NULL, NULL);
+    """
+    order_qt_extra_native_types """
+        SELECT
+            id,
+            hash_128(
+                CAST(c_dec_str AS DECIMALV2(18, 2)),
+                c_dec256,
+                CAST('12:30:45.123456' AS TIME(6)),
+                c_tz,
+                c_ts_ns,
+                c_uuid,
+                to_binary(c_hex)
+            ) AS h_extra,
+            hash_128(to_binary(c_hex)) = hash_128(CASE WHEN id = 1 THEN 'hello' WHEN id = 2 THEN 'world' ELSE NULL END)
+                AS varbinary_eq_string
+        FROM test_hash_128_extra_types;
+    """
+    qt_extra_type_distinctions """
+        SELECT
+            hash_128(CAST('12:30:45.123456' AS TIME(6))) != hash_128(CAST('12:30:45.123457' AS TIME(6))) AS timev2_diff,
+            hash_128(CAST('2026-05-28 12:30:45.123456 +08:00' AS TIMESTAMPTZ(6)))
+                = hash_128(CAST('2026-05-28 04:30:45.123456 +00:00' AS TIMESTAMPTZ(6))) AS tz_same_instant,
+            hash_128(X'68656c6c6f') = hash_128('hello') AS varbinary_lit_eq_string;
+    """
+    sql "SET enable_decimal256 = false;"
+
+    // 6. Error cases: 0 arguments and unsupported complex types.
     test {
         sql "SELECT hash_128();"
         exception "hash_128"

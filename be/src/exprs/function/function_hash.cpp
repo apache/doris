@@ -24,8 +24,8 @@
 
 #include <bit>
 #include <cstdint>
-#include <vector>
 
+#include "common/compare.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
@@ -35,6 +35,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -123,7 +124,6 @@ Status execute_murmur_hash3_128_column(const IColumn* column, size_t input_rows_
 constexpr uint64_t HASH_128_INIT_H1 = 0x9e3779b97f4a7c15ULL;
 constexpr uint64_t HASH_128_INIT_H2 = 0xbf58476d1ce4e5b9ULL;
 constexpr uint64_t HASH_128_FINAL_TAG = 0x6a09e667f3bcc908ULL;
-constexpr uint64_t HASH_128_COL_STRIDE = 0x9e3779b97f4a7c15ULL;
 
 // Distinct domain tags per logical type family (hex digits of pi) so cross-type zero/default
 // values never collide, while same-family width widening (TINYINT..LARGEINT, Decimal32..128/V2,
@@ -203,8 +203,8 @@ inline std::pair<uint64_t, uint64_t> split_uint128(unsigned __int128 value) {
 }
 
 struct Hash128ColumnContext {
-    std::vector<Hash128State>& states;
-    std::vector<uint64_t>& null_words;
+    DorisVector<Hash128State>& states;
+    DorisVector<uint64_t>& null_words;
     size_t num_null_words;
     size_t col_idx;
     size_t input_rows_count;
@@ -215,13 +215,12 @@ struct Hash128ColumnContext {
 template <typename ExtractBlockFn>
 void apply_hash_128_single_block(const Hash128ColumnContext& ctx, uint64_t domain_tag,
                                  ExtractBlockFn&& extract_block) {
-    const uint64_t col_tag =
-            domain_tag ^ (static_cast<uint64_t>(ctx.col_idx) * HASH_128_COL_STRIDE);
+    const auto col_idx = static_cast<uint64_t>(ctx.col_idx);
     if (ctx.is_const) {
         const auto [k1, k2] = extract_block(0);
-        const uint64_t tagged_k2 = k2 ^ col_tag;
         for (size_t i = 0; i < ctx.input_rows_count; ++i) {
-            hash_128_absorb(ctx.states[i], k1, tagged_k2);
+            hash_128_absorb(ctx.states[i], domain_tag, col_idx);
+            hash_128_absorb(ctx.states[i], k1, k2);
         }
         return;
     }
@@ -229,7 +228,8 @@ void apply_hash_128_single_block(const Hash128ColumnContext& ctx, uint64_t domai
     if (ctx.null_map == nullptr) {
         for (size_t i = 0; i < ctx.input_rows_count; ++i) {
             const auto [k1, k2] = extract_block(i);
-            hash_128_absorb(ctx.states[i], k1, k2 ^ col_tag);
+            hash_128_absorb(ctx.states[i], domain_tag, col_idx);
+            hash_128_absorb(ctx.states[i], k1, k2);
         }
         return;
     }
@@ -241,7 +241,8 @@ void apply_hash_128_single_block(const Hash128ColumnContext& ctx, uint64_t domai
             ctx.null_words[i * ctx.num_null_words + word_idx] |= bit;
         } else {
             const auto [k1, k2] = extract_block(i);
-            hash_128_absorb(ctx.states[i], k1, k2 ^ col_tag);
+            hash_128_absorb(ctx.states[i], domain_tag, col_idx);
+            hash_128_absorb(ctx.states[i], k1, k2);
         }
     }
 }
@@ -289,20 +290,20 @@ Status apply_hash_128_decimal256(const IColumn* column, const Hash128ColumnConte
                   sizeof(wide::Int256::base_type) == sizeof(uint64_t) &&
                   wide::Int256::item_count == 4);
     const auto& data = assert_cast<const ColumnDecimal256&>(*column).get_data();
-    const uint64_t col_tag =
-            HASH_128_TAG_DECIMAL256 ^ (static_cast<uint64_t>(ctx.col_idx) * HASH_128_COL_STRIDE);
+    const auto col_idx = static_cast<uint64_t>(ctx.col_idx);
     if (ctx.is_const) {
         const auto& v = data[0].value;
-        const uint64_t tagged_hi = v.items[3] ^ col_tag;
         for (size_t i = 0; i < ctx.input_rows_count; ++i) {
+            hash_128_absorb(ctx.states[i], HASH_128_TAG_DECIMAL256, col_idx);
             hash_128_absorb(ctx.states[i], v.items[0], v.items[1]);
-            hash_128_absorb(ctx.states[i], v.items[2], tagged_hi);
+            hash_128_absorb(ctx.states[i], v.items[2], v.items[3]);
         }
     } else if (ctx.null_map == nullptr) {
         for (size_t i = 0; i < ctx.input_rows_count; ++i) {
             const auto& v = data[i].value;
+            hash_128_absorb(ctx.states[i], HASH_128_TAG_DECIMAL256, col_idx);
             hash_128_absorb(ctx.states[i], v.items[0], v.items[1]);
-            hash_128_absorb(ctx.states[i], v.items[2], v.items[3] ^ col_tag);
+            hash_128_absorb(ctx.states[i], v.items[2], v.items[3]);
         }
     } else {
         const size_t word_idx = ctx.col_idx >> 6;
@@ -312,8 +313,9 @@ Status apply_hash_128_decimal256(const IColumn* column, const Hash128ColumnConte
                 ctx.null_words[i * ctx.num_null_words + word_idx] |= bit;
             } else {
                 const auto& v = data[i].value;
+                hash_128_absorb(ctx.states[i], HASH_128_TAG_DECIMAL256, col_idx);
                 hash_128_absorb(ctx.states[i], v.items[0], v.items[1]);
-                hash_128_absorb(ctx.states[i], v.items[2], v.items[3] ^ col_tag);
+                hash_128_absorb(ctx.states[i], v.items[2], v.items[3]);
             }
         }
     }
@@ -374,14 +376,17 @@ Status execute_hash_128_column(const IColumn* column, PrimitiveType primitive_ty
         return apply_hash_128_signed_int<TYPE_LARGEINT>(column, ctx);
     case PrimitiveType::TYPE_FLOAT:
         return apply_hash_128_u64<TYPE_FLOAT>(column, ctx, HASH_128_TAG_FLOAT, [](Float32 v) {
+            NormalizeFloat(v);
             return static_cast<uint64_t>(std::bit_cast<uint32_t>(v));
         });
     case PrimitiveType::TYPE_DOUBLE:
         return apply_hash_128_u64<TYPE_DOUBLE>(column, ctx, HASH_128_TAG_DOUBLE, [](Float64 v) {
+            NormalizeFloat(v);
             return std::bit_cast<uint64_t>(v);
         });
     case PrimitiveType::TYPE_TIMEV2:
         return apply_hash_128_u64<TYPE_TIMEV2>(column, ctx, HASH_128_TAG_TIMEV2, [](Float64 v) {
+            NormalizeFloat(v);
             return std::bit_cast<uint64_t>(v);
         });
     case PrimitiveType::TYPE_DATEV2:
@@ -434,9 +439,9 @@ Status execute_hash_128_column(const IColumn* column, PrimitiveType primitive_ty
     }
 }
 
-void finalize_hash_128_column(std::vector<Hash128State>& states,
-                              const std::vector<uint64_t>& const_null_words,
-                              const std::vector<uint64_t>& null_words, bool has_row_nulls,
+void finalize_hash_128_column(DorisVector<Hash128State>& states,
+                              const DorisVector<uint64_t>& const_null_words,
+                              const DorisVector<uint64_t>& null_words, bool has_row_nulls,
                               size_t num_null_words, size_t arity, ColumnInt128& result_column) {
     const size_t rows = states.size();
     result_column.resize(rows);
@@ -756,9 +761,9 @@ public:
         }
 
         const size_t num_null_words = (arity + 63) >> 6;
-        std::vector<Hash128State> states(input_rows_count);
-        std::vector<uint64_t> const_null_words(num_null_words, 0);
-        std::vector<uint64_t> null_words;
+        DorisVector<Hash128State> states(input_rows_count);
+        DorisVector<uint64_t> const_null_words(num_null_words, 0);
+        DorisVector<uint64_t> null_words;
         bool has_row_nulls = false;
 
         for (size_t col_idx = 0; col_idx < arity; ++col_idx) {

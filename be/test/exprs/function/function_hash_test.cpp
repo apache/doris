@@ -672,35 +672,41 @@ TEST(HashFunctionTest, hash_128_integer_and_decimal_width_equivalence_test) {
     EXPECT_EQ(h_d256_const[1], h_d256[1]);
 }
 
-TEST(HashFunctionTest, hash_128_float_raw_bits_and_all_supported_types_test) {
-    // FLOAT / DOUBLE / TIMEV2 hash raw IEEE-754 bits (matching Doris GROUP BY UInt32/UInt64 keys):
-    // -0.0 != +0.0, and distinct NaN bit patterns produce distinct hashes.
+TEST(HashFunctionTest, hash_128_float_normalized_and_all_supported_types_test) {
+    // FLOAT / DOUBLE / TIMEV2 normalize -0.0 -> +0.0 and NaNs -> canonical quiet NaN via
+    // NormalizeFloat (matching Doris GROUP BY semantics).
     const float f_pos_zero = 0.0f;
     const float f_neg_zero = -0.0f;
     const float f_pos_nan = std::bit_cast<float>(uint32_t(0x7fc00000U));
     const float f_neg_nan = std::bit_cast<float>(uint32_t(0xffc00000U));
+    const float f_sig_nan = std::bit_cast<float>(uint32_t(0x7fc00001U));
     auto h_f = eval_hash_128({make_vec_col<TYPE_FLOAT, DataTypeFloat32, Float32>(
-                                     {f_pos_zero, f_neg_zero, f_pos_nan, f_neg_nan},
+                                     {f_pos_zero, f_neg_zero, f_pos_nan, f_neg_nan, f_sig_nan},
                                      std::make_shared<DataTypeFloat32>())},
-                             4);
-    EXPECT_NE(h_f[0], h_f[1]);
-    EXPECT_NE(h_f[2], h_f[3]);
+                             5);
+    EXPECT_EQ(h_f[0], h_f[1]);
+    EXPECT_EQ(h_f[2], h_f[3]);
+    EXPECT_EQ(h_f[2], h_f[4]);
+    EXPECT_NE(h_f[0], h_f[2]);
 
     const double d_pos_zero = 0.0;
     const double d_neg_zero = -0.0;
     const double d_pos_nan = std::bit_cast<double>(uint64_t(0x7ff8000000000000ULL));
     const double d_neg_nan = std::bit_cast<double>(uint64_t(0xfff8000000000000ULL));
+    const double d_payload_nan = std::bit_cast<double>(uint64_t(0x7ff8000000000001ULL));
     auto h_d = eval_hash_128({make_vec_col<TYPE_DOUBLE, DataTypeFloat64, Float64>(
-                                     {d_pos_zero, d_neg_zero, d_pos_nan, d_neg_nan},
+                                     {d_pos_zero, d_neg_zero, d_pos_nan, d_neg_nan, d_payload_nan},
                                      std::make_shared<DataTypeFloat64>())},
-                             4);
-    EXPECT_NE(h_d[0], h_d[1]);
-    EXPECT_NE(h_d[2], h_d[3]);
+                             5);
+    EXPECT_EQ(h_d[0], h_d[1]);
+    EXPECT_EQ(h_d[2], h_d[3]);
+    EXPECT_EQ(h_d[2], h_d[4]);
+    EXPECT_NE(h_d[0], h_d[2]);
 
     auto h_t = eval_hash_128({make_vec_col<TYPE_TIMEV2, DataTypeTimeV2, Float64>(
                                      {d_pos_zero, d_neg_zero}, std::make_shared<DataTypeTimeV2>())},
                              2);
-    EXPECT_NE(h_t[0], h_t[1]);
+    EXPECT_EQ(h_t[0], h_t[1]);
     EXPECT_NE(h_t[0], h_d[0]);
 
     // BOOLEAN normalizes any non-zero byte to 1.
@@ -826,6 +832,33 @@ TEST(HashFunctionTest, hash_128_wide_arity_over_64_and_edge_cases_test) {
         }
     }
 
+    // High-arity mixed-null regression (256 columns spanning 4 null-bitmap words across 64 rows)
+    // exercising tracked DorisVector scratch buffers for both states and null_words.
+    constexpr size_t kHighArity = 256;
+    constexpr size_t kHighRows = 64;
+    ColumnsWithTypeAndName wide_args;
+    wide_args.reserve(kHighArity);
+    for (size_t c = 0; c < kHighArity; ++c) {
+        auto nested = ColumnInt32::create();
+        auto null_map = ColumnUInt8::create();
+        nested->reserve(kHighRows);
+        null_map->reserve(kHighRows);
+        for (size_t r = 0; r < kHighRows; ++r) {
+            nested->insert_value(static_cast<Int32>(c));
+            null_map->insert_value(((r * 4 == c) || ((r + c) % 97 == 0)) ? 1 : 0);
+        }
+        wide_args.push_back({ColumnNullable::create(std::move(nested), std::move(null_map)),
+                             make_nullable(std::make_shared<DataTypeInt32>()),
+                             "w" + std::to_string(c)});
+    }
+    auto wide_hashes = eval_hash_128(wide_args, kHighRows);
+    ASSERT_EQ(wide_hashes.size(), kHighRows);
+    std::unordered_set<uint64_t> wide_low_set;
+    for (const auto h : wide_hashes) {
+        wide_low_set.insert(static_cast<uint64_t>(static_cast<unsigned __int128>(h)));
+    }
+    EXPECT_EQ(wide_low_set.size(), kHighRows);
+
     // Empty block (0 rows) returns empty non-null ColumnInt128.
     auto empty_res = eval_hash_128({make_str_col({})}, 0);
     EXPECT_TRUE(empty_res.empty());
@@ -900,26 +933,28 @@ TEST(HashFunctionTest, hash_128_golden_vectors_test) {
     {
         uint64_t h1 = 0x9e3779b97f4a7c15ULL;
         uint64_t h2 = 0xbf58476d1ce4e5b9ULL;
-        absorb(h1, h2, 42ULL, 0x13198a2e03707344ULL);
+        absorb(h1, h2, 0x13198a2e03707344ULL, 0ULL);
+        absorb(h1, h2, 42ULL, 0ULL);
         EXPECT_EQ(h_int[0], finish(h1, h2, 0ULL, 1ULL));
-        EXPECT_EQ(to_str(h_int[0]), "143360043008633546532768827703150327576");
+        EXPECT_EQ(to_str(h_int[0]), "3362878347734217178766369220194571075");
     }
     {
         uint64_t h1 = 0x9e3779b97f4a7c15ULL;
         uint64_t h2 = 0xbf58476d1ce4e5b9ULL;
         const auto u = static_cast<unsigned __int128>(static_cast<__int128_t>(-5));
-        absorb(h1, h2, static_cast<uint64_t>(u),
-               static_cast<uint64_t>(u >> 64) ^ 0x13198a2e03707344ULL);
+        absorb(h1, h2, 0x13198a2e03707344ULL, 0ULL);
+        absorb(h1, h2, static_cast<uint64_t>(u), static_cast<uint64_t>(u >> 64));
         EXPECT_EQ(h_int[1], finish(h1, h2, 0ULL, 1ULL));
-        EXPECT_EQ(to_str(h_int[1]), "-85212934243909024055957979885075263165");
+        EXPECT_EQ(to_str(h_int[1]), "30828891634828829763345576843826351634");
     }
     {
         uint64_t h1 = 0x9e3779b97f4a7c15ULL;
         uint64_t h2 = 0xbf58476d1ce4e5b9ULL;
         const XXH128_hash_t c = XXH3_128bits("hello", 5);
-        absorb(h1, h2, c.low64, c.high64 ^ 0x0801f2e2858efc16ULL);
+        absorb(h1, h2, 0x0801f2e2858efc16ULL, 0ULL);
+        absorb(h1, h2, c.low64, c.high64);
         EXPECT_EQ(h_str[1], finish(h1, h2, 0ULL, 1ULL));
-        EXPECT_EQ(to_str(h_str[1]), "-126036123092419854250118819728267113259");
+        EXPECT_EQ(to_str(h_str[1]), "-135964796072678240030157463854493890983");
     }
     {
         uint64_t h1 = 0x9e3779b97f4a7c15ULL;
@@ -930,13 +965,47 @@ TEST(HashFunctionTest, hash_128_golden_vectors_test) {
     {
         uint64_t h1 = 0x9e3779b97f4a7c15ULL;
         uint64_t h2 = 0xbf58476d1ce4e5b9ULL;
-        absorb(h1, h2, 42ULL, 0x13198a2e03707344ULL);
+        absorb(h1, h2, 0x13198a2e03707344ULL, 0ULL);
+        absorb(h1, h2, 42ULL, 0ULL);
         const XXH128_hash_t c = XXH3_128bits("world", 5);
-        absorb(h1, h2, c.low64, c.high64 ^ (0x0801f2e2858efc16ULL ^ 0x9e3779b97f4a7c15ULL));
+        absorb(h1, h2, 0x0801f2e2858efc16ULL, 1ULL);
+        absorb(h1, h2, c.low64, c.high64);
         EXPECT_EQ(h_tuple[0], finish(h1, h2, 4ULL, 3ULL));
-        EXPECT_EQ(to_str(h_tuple[0]), "33902320687821389253704115668606503576");
+        EXPECT_EQ(to_str(h_tuple[0]), "113083016958665691247550626265286214403");
     }
     EXPECT_NE(h_str[0], h_null[0]);
+}
+
+TEST(HashFunctionTest, hash_128_domain_tag_non_cancellation_test) {
+    // Regression: domain tags are absorbed as a dedicated block, not XORed into payload words,
+    // so crafted high-word payloads matching (TAG_A ^ TAG_B) cannot cancel domain separation.
+    constexpr uint64_t kTagBool = 0x243f6a8885a308d3ULL;
+    constexpr uint64_t kTagSignedInt = 0x13198a2e03707344ULL;
+    constexpr uint64_t kTagDecimal256 = 0x2ffd72dbd01adfb7ULL;
+    const auto crafted_int128 =
+            static_cast<Int128>(static_cast<unsigned __int128>(kTagBool ^ kTagSignedInt) << 64);
+
+    auto col_v = make_vec_col<TYPE_LARGEINT, DataTypeInt128, Int128>(
+            {crafted_int128}, std::make_shared<DataTypeInt128>());
+    auto col_false =
+            make_vec_col<TYPE_BOOLEAN, DataTypeBool, UInt8>({0}, std::make_shared<DataTypeBool>());
+    EXPECT_NE(eval_hash_128({col_v}, 1)[0], eval_hash_128({col_false}, 1)[0]);
+    EXPECT_NE(eval_hash_128({col_v, col_false}, 1)[0], eval_hash_128({col_false, col_v}, 1)[0]);
+
+    // Same regression on Decimal256's highest 64-bit limb.
+    auto col_d256_crafted = ColumnDecimal256::create(0, 4);
+    wide::Int256 crafted_d256 = 0;
+    crafted_d256.items[3] = kTagDecimal256 ^ kTagBool;
+    col_d256_crafted->insert_value(Decimal256(crafted_d256));
+    auto col_d256_zero = ColumnDecimal256::create(0, 4);
+    col_d256_zero->insert_value(Decimal256(wide::Int256(0)));
+    ColumnWithTypeAndName arg_d256_crafted {std::move(col_d256_crafted),
+                                            std::make_shared<DataTypeDecimal256>(76, 4), "d256_c"};
+    ColumnWithTypeAndName arg_d256_zero {std::move(col_d256_zero),
+                                         std::make_shared<DataTypeDecimal256>(76, 4), "d256_0"};
+    EXPECT_NE(eval_hash_128({arg_d256_crafted}, 1)[0], eval_hash_128({col_false}, 1)[0]);
+    EXPECT_NE(eval_hash_128({arg_d256_crafted, arg_d256_zero}, 1)[0],
+              eval_hash_128({arg_d256_zero, arg_d256_crafted}, 1)[0]);
 }
 
 TEST(HashFunctionTest, hash_128_domain_separation_dispersion_and_avalanche_test) {
