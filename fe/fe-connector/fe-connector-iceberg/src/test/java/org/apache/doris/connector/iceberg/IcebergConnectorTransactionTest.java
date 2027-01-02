@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorBetween;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
@@ -34,6 +35,7 @@ import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TIcebergColumnStats;
 import org.apache.doris.thrift.TIcebergCommitData;
 
+import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -43,24 +45,38 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.InternalData;
 import org.apache.iceberg.IsolationLevel;
+import org.apache.iceberg.MetadataUpdate;
+import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.DeleteSchemaUtil;
+import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
+import org.apache.iceberg.transforms.Transforms;
+import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.thrift.TException;
 import org.apache.thrift.TSerializer;
@@ -69,6 +85,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -76,12 +93,15 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -1955,7 +1975,7 @@ public class IcebergConnectorTransactionTest {
     }
 
     @Test
-    public void mergeCommitReplayRejectsRequiredSchemaChangeStagedBeforeTheMetadataSwap() {
+    public void mergeCommitReplayRejectsRequiredSchemaChangeStagedBeforeTheMetadataSwap() throws Exception {
         // The same metadata-swap fence covers the RowDelta a MERGE stages for its data and position-delete files.
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -1966,12 +1986,18 @@ public class IcebergConnectorTransactionTest {
         IcebergConnectorTransaction txn = txnFor(opsReturning(writeTable), new RecordingConnectorContext());
 
         txn.beginWrite(SESSION, "db1", "t1", pinnedCtx(WriteOperation.MERGE, table));
-        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/new.parquet", 2L, 1024L)));
-        txn.addCommitData(commitBytes(
-                positionDeleteItem("s3://b/db1/t1/del.parquet", 2L, "s3://b/db1/t1/old.parquet")));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String replacement = location + "new.parquet";
+        String delete = location + "del.parquet";
+        createReportedFile(table, replacement);
+        createReportedFile(table, delete);
+        txn.addCommitData(commitBytes(dataFileItem(replacement, 2L, 1024L)));
+        txn.addCommitData(commitBytes(positionDeleteItem(delete, 2L, location + "old.parquet")));
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
 
         assertRejectedAfterStagedSchemaChange(catalog, id, ex);
+        assertReportedFileDeleted(table, replacement);
+        assertReportedFileDeleted(table, delete);
     }
 
     private static void addRequiredColumn(InMemoryCatalog catalog, TableIdentifier id, String column) {
@@ -2103,6 +2129,872 @@ public class IcebergConnectorTransactionTest {
                 committedFiles.get(0).path().toString());
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "MERGE,default,eu,id,true,false,true",
+            "MERGE,serializable,eu,id,true,false,true",
+            "MERGE,serializable,eu,all,true,false,true",
+            "MERGE,serializable,us,id,true,false,true",
+            "MERGE,snapshot,eu,id,true,false,false",
+            "MERGE,snapshot,us,id,true,false,false",
+            "MERGE,serializable,eu,region,true,false,false",
+            "MERGE,serializable,us,region,true,false,true",
+            "MERGE,serializable,none,id,true,false,false",
+            "MERGE,serializable,eu,id,false,false,true",
+            "MERGE,serializable,eu,region,false,false,false",
+            "MERGE,serializable,us,region,false,false,true",
+            "MERGE,snapshot,us,region,false,false,false",
+            "UPDATE,default,eu,id,true,false,true",
+            "UPDATE,serializable,eu,id,true,false,true",
+            "UPDATE,serializable,eu,all,true,false,true",
+            "UPDATE,serializable,us,id,true,false,true",
+            "UPDATE,snapshot,eu,id,true,false,false",
+            "UPDATE,snapshot,us,id,true,false,false",
+            "UPDATE,serializable,eu,region,true,false,false",
+            "UPDATE,serializable,us,region,true,false,true",
+            "UPDATE,serializable,none,id,true,false,false",
+            "DELETE,default,eu,id,true,false,true",
+            "DELETE,serializable,eu,id,true,false,true",
+            "DELETE,serializable,eu,all,true,false,true",
+            "DELETE,serializable,us,id,true,false,true",
+            "DELETE,snapshot,eu,id,true,false,false",
+            "DELETE,snapshot,us,id,true,false,false",
+            "DELETE,serializable,eu,region,true,false,false",
+            "DELETE,serializable,us,region,true,false,true",
+            "DELETE,serializable,none,id,true,false,false",
+            "MERGE,serializable,eu,id,true,true,true",
+            "MERGE,serializable,eu,region,true,true,false",
+            "MERGE,snapshot,eu,id,true,true,true",
+            "MERGE,snapshot,eu,region,true,true,false",
+            "MERGE,snapshot,eu,id,false,true,true",
+            "MERGE,serializable,eu,deleteOnly,true,false,true",
+            "MERGE,snapshot,eu,deleteOnly,true,false,false",
+            "MERGE,snapshot,eu,deleteOnly,true,true,true",
+            "UPDATE,serializable,eu,id,true,true,true",
+            "UPDATE,serializable,eu,region,true,true,false",
+            "UPDATE,snapshot,eu,id,true,true,true",
+            "UPDATE,snapshot,eu,region,true,true,false",
+            "DELETE,serializable,eu,all,true,true,true",
+            "DELETE,snapshot,eu,all,true,true,true",
+            "DELETE,serializable,eu,id,true,true,false",
+            "DELETE,serializable,eu,region,true,true,false",
+            "DELETE,snapshot,eu,id,true,true,false",
+            "DELETE,snapshot,eu,region,true,true,false"
+    })
+    public void rowLevelWritesValidateTargetScope(WriteOperation operation, String isolation,
+            String concurrentPartition, String predicate, boolean hasDeletes, boolean concurrentDelete,
+            boolean expectConflict) throws Exception {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Map<String, String> properties = props("format-version", "2", "write.format.default", "parquet");
+        if (!"default".equals(isolation)) {
+            properties.put("write." + operation.name().toLowerCase(Locale.ROOT) + ".isolation-level", isolation);
+        }
+        Table table = catalog.createTable(id, PART_SCHEMA, spec, properties);
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "region=us/seed.parquet";
+        String replacement = location + "region=us/replacement.parquet";
+        String concurrent = location + "concurrent.parquet";
+        String other = location + "region=eu/other.parquet";
+        String deletePath = location + "region=us/delete.parquet";
+        boolean hasData = operation != WriteOperation.DELETE && !"deleteOnly".equals(predicate);
+        createReportedFile(table, seed);
+        table.newAppend().appendFile(partitionedDataFile(spec, seed, 1L, "region=us")).commit();
+
+        if (concurrentDelete) {
+            table.newAppend().appendFile(partitionedDataFile(spec, other, 1L, "region=eu")).commit();
+        }
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(
+                    operation, false, Collections.emptyMap(), Optional.empty(),
+                    table.currentSnapshot().snapshotId()));
+            if ("region".equals(predicate)) {
+                txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                        ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                        new ConnectorLiteral(ConnectorType.of("STRING"), "us"))));
+            } else if ("id".equals(predicate)) {
+                ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.GT,
+                        new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                        new ConnectorLiteral(ConnectorType.of("INT"), 0));
+                txn.applyWriteConstraint(operation == WriteOperation.DELETE
+                        ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
+            }
+            // Interleave independent transactions deterministically: read, concurrent write, commit.
+            Set<String> expectedFiles = new HashSet<>(Collections.singleton(seed));
+            if (concurrentDelete) {
+                expectedFiles.add(other);
+                PartitionData partition = new PartitionData(spec.partitionType());
+                partition.set(0, "eu");
+                DeleteFile concurrentDeletes = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                        .withPath(concurrent).withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(128L).withRecordCount(1L).withPartition(partition)
+                        .withReferencedDataFile(other).build();
+                catalog.loadTable(id).newRowDelta().addDeletes(concurrentDeletes).commit();
+            } else if (!"none".equals(concurrentPartition)) {
+                catalog.loadTable(id).newAppend().appendFile(partitionedDataFile(
+                        spec, concurrent, 1L, "region=" + concurrentPartition)).commit();
+                expectedFiles.add(concurrent);
+            }
+            long beforeCommit = catalog.loadTable(id).currentSnapshot().snapshotId();
+            if (hasData) {
+                TIcebergCommitData data = dataFileItem(replacement, 1L, 1024L);
+                data.setPartitionValues(Collections.singletonList("us"));
+                // BE data fragments omit partition_spec_id; delete fragments carry it.
+                createReportedFile(table, replacement);
+                txn.addCommitData(commitBytes(data));
+            }
+            if (hasDeletes) {
+                TIcebergCommitData delete = positionDeleteItem(deletePath, 1L, seed);
+                delete.setPartitionValues(Collections.singletonList("us"));
+                delete.setPartitionSpecId(spec.specId());
+                createReportedFile(table, deletePath);
+                txn.addCommitData(commitBytes(delete));
+            }
+
+            if (expectConflict) {
+                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(failure.getMessage().contains(concurrentDelete
+                        ? "Found new conflicting delete files" : "Found conflicting files"), failure.getMessage());
+                Assertions.assertEquals(beforeCommit, reloadCurrentSnapshot(catalog, id).snapshotId(),
+                        "a rejected row-level write must not publish a snapshot");
+                if (hasData) {
+                    assertReportedFileDeleted(table, replacement);
+                }
+                if (hasDeletes) {
+                    assertReportedFileDeleted(table, deletePath);
+                }
+            } else {
+                txn.commit();
+                Snapshot snapshot = reloadCurrentSnapshot(catalog, id);
+                Assertions.assertNotEquals(beforeCommit, snapshot.snapshotId());
+                if (hasData) {
+                    expectedFiles.add(replacement);
+                    Assertions.assertEquals("1", snapshot.summary().get("added-data-files"));
+                    Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+                }
+                if (hasDeletes) {
+                    Assertions.assertEquals("1", snapshot.summary().get("added-delete-files"));
+                    Assertions.assertTrue(table.io().newInputFile(deletePath).exists());
+                }
+            }
+            Set<String> actualFiles = new HashSet<>();
+            for (DataFile file : currentDataFiles(catalog.loadTable(id))) {
+                actualFiles.add(file.path().toString());
+            }
+            Assertions.assertEquals(expectedFiles, actualFiles);
+            Assertions.assertTrue(table.io().newInputFile(seed).exists(), "cleanup must preserve existing data");
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"serializable,true,delete", "snapshot,true,delete", "serializable,false,delete",
+            "snapshot,false,delete", "snapshot,true,update", "snapshot,true,equality",
+            "serializable,true,equality", "serializable,true,same", "serializable,true,orc",
+            "serializable,true,lateOverlap"})
+    public void concurrentV2DeletesOnOneFileRequireIndependentSelection(String isolation, boolean rowLocal,
+            String concurrent) throws Exception {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "positions");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "write.delete.isolation-level", isolation));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String data = location + "data.parquet";
+        String ours = location + "ours.parquet";
+        String other = location + "other.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), data, 3L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "positions", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            // Even a target filter does not prove independence. A join can also supply one.
+            ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                    new ConnectorLiteral(ConnectorType.of("INT"), 2));
+            txn.applyWriteConstraint(rowLocal
+                    ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
+            TIcebergCommitData report = positionDeleteItem(ours, 1L, data);
+            report.setFileSize(writePositions(table, ours, data, 1L));
+            txn.addCommitData(commitBytes(report));
+            RowDelta delta = catalog.loadTable(id).newRowDelta();
+            FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(table.spec()).withPath(other)
+                    .withFormat(FileFormat.PARQUET).withFileSizeInBytes(128L).withRecordCount(1L);
+            if ("equality".equals(concurrent)) {
+                builder.ofEqualityDeletes(1);
+            } else if ("orc".equals(concurrent)) {
+                // No internal ORC reader. A potential overlap must fail validation without opening the file.
+                builder.ofPositionDeletes().withReferencedDataFile(data).withFormat(FileFormat.ORC);
+            } else if ("lateOverlap".equals(concurrent)) {
+                String avro = location + "other.avro";
+                builder.ofPositionDeletes().withPath(avro).withFormat(FileFormat.AVRO).withRecordCount(2L)
+                        .withFileSizeInBytes(writePositions(table, avro, data, 0L, 1L));
+                other = avro;
+            } else {
+                long pos = "delete".equals(concurrent) ? 2L : 1L;
+                builder.ofPositionDeletes().withReferencedDataFile(data)
+                        .withFileSizeInBytes(writePositions(table, other, data, pos));
+            }
+            if ("update".equals(concurrent)) {
+                delta.addRows(dataFile(table.spec(), location + "replacement.parquet", 1L));
+            }
+            delta.addDeletes(builder.build()).commit();
+            boolean independent = rowLocal && "delete".equals(concurrent);
+            if (independent) {
+                txn.commit();
+            } else {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            }
+            Set<String> deletes = new HashSet<>();
+            try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
+                for (FileScanTask task : tasks) {
+                    if (!data.equals(task.file().location())) {
+                        Assertions.assertEquals(location + "replacement.parquet", task.file().location());
+                        Assertions.assertEquals("update", concurrent);
+                    }
+                    task.deletes().forEach(file -> deletes.add(file.location()));
+                }
+            }
+            Assertions.assertEquals(independent ? Set.of(ours, other) : Set.of(other), deletes);
+        } finally {
+            txn.close();
+        }
+    }
+
+    private static long writePositions(Table table, String path, String data, long... positions) throws IOException {
+        FileFormat format = FileFormat.fromFileName(path);
+        try (FileAppender<StructLike> writer = InternalData.write(format, table.io().newOutputFile(path))
+                .schema(DeleteSchemaUtil.pathPosSchema()).named("delete").build()) {
+            for (long pos : positions) {
+                writer.add(PositionDelete.create().set(data, pos));
+            }
+        }
+        return table.io().newInputFile(path).getLength();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DELETE,true", "UPDATE,true", "MERGE,true", "DELETE,false", "UPDATE,false", "MERGE,false"})
+    public void equalityDeleteCanExcludeOnlyOnItsKeys(WriteOperation operation, boolean payload) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "equality");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "write.delete.isolation-level", "snapshot",
+                        "write.update.isolation-level", "snapshot", "write.merge.isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String data = location + "seed.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), data, 2L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "equality", new IcebergWriteContext(operation, false,
+                    Collections.emptyMap(), Optional.empty(), table.currentSnapshot().snapshotId()));
+            ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(2));
+            txn.applyWriteConstraint(operation == WriteOperation.DELETE
+                    ? ConnectorPredicate.forRowLocalDelete(filter) : new ConnectorPredicate(filter));
+            txn.addCommitData(commitBytes(positionDeleteItem(location + "ours.parquet", 1L, data)));
+            if (operation != WriteOperation.DELETE) {
+                txn.addCommitData(commitBytes(dataFileItem(location + "out.parquet", 1L, 128L)));
+            }
+            // The physical id=1 disqualifies id=2 only if id is actually an equality key.
+            Map<Integer, ByteBuffer> bounds = Map.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1));
+            DeleteFile equality = FileMetadata.deleteFileBuilder(table.spec()).ofEqualityDeletes(payload ? 2 : 1)
+                    .withPath(location + "eq.parquet").withFileSizeInBytes(128L)
+                    .withMetrics(new Metrics(1L, null, null, null, null, bounds, bounds)).build();
+            catalog.loadTable(id).newRowDelta().addDeletes(equality)
+                    .addRows(dataFile(table.spec(), location + "replacement.parquet", 1L)).commit();
+            if (payload) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            } else {
+                txn.commit();
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void promotedPartitionReadsOldDeleteManifest(boolean overlap) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "promoted_deletes");
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("id").build();
+        Table table = catalog.createTable(id, SCHEMA, spec,
+                props("format-version", "2", "write.delete.isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        Type type = Types.IntegerType.get();
+        DataFile seed = integralDataFile(spec, type, 10, location + "seed.parquet");
+        DataFile other = integralDataFile(spec, type, 20, location + "other.parquet");
+        table.newFastAppend().appendFile(seed).appendFile(other).commit();
+        long read = table.currentSnapshot().snapshotId();
+        table.manageSnapshots().createBranch("old_writer", read).commit();
+        table.newRowDelta().toBranch("old_writer")
+                .addDeletes(positionDelete(spec, overlap ? seed : other, location + "old.parquet"))
+                .addRows(integralDataFile(spec, type, overlap ? 10 : 20, location + "new.parquet")).commit();
+        table.updateSchema().updateColumn("id", Types.LongType.get()).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "promoted_deletes", deleteCtxPinned(read));
+            txn.applyWriteConstraint(ConnectorPredicate.forRowLocalDelete(new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ, new ConnectorColumnRef("id", ConnectorType.of("BIGINT")),
+                    ConnectorLiteral.ofLong(10L))));
+            TIcebergCommitData delete = positionDeleteItem(location + "ours.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("10"));
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).manageSnapshots().fastForwardBranch("main", "old_writer").commit();
+            if (overlap) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            } else {
+                txn.commit();
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void independentPositionAndConcurrentUpdateAreCheckedSeparately(boolean overlap) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "mixed");
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("id").build();
+        Table table = catalog.createTable(id, SCHEMA, spec,
+                props("format-version", "2", "write.delete.isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        Type type = Types.IntegerType.get();
+        DataFile seed = integralDataFile(spec, type, 1, location + "seed.parquet");
+        DataFile other = integralDataFile(spec, type, 2, location + "other.parquet");
+        table.newFastAppend().appendFile(seed).appendFile(other).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "mixed", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(ConnectorPredicate.forRowLocalDelete(new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ, new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                    ConnectorLiteral.ofInt(1))));
+            TIcebergCommitData delete = positionDeleteItem(location + "ours.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("1"));
+            txn.addCommitData(commitBytes(delete));
+            Table concurrent = catalog.loadTable(id);
+            concurrent.newRowDelta().addDeletes(positionDelete(spec, seed, location + "pure.parquet")).commit();
+            concurrent.newRowDelta().addDeletes(positionDelete(
+                    spec, overlap ? seed : other, location + "update.parquet"))
+                    .addRows(integralDataFile(spec, type, overlap ? 1 : 2, location + "new.parquet")).commit();
+            if (overlap) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            } else {
+                txn.commit();
+                Assertions.assertEquals("3", reloadCurrentSnapshot(catalog, id).summary().get("total-delete-files"));
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    private static DeleteFile positionDelete(PartitionSpec spec, DataFile data, String path) {
+        return FileMetadata.deleteFileBuilder(spec).ofPositionDeletes().withPath(path)
+                .withPartition(data.partition()).withFileSizeInBytes(128L).withRecordCount(1L)
+                .withReferencedDataFile(data.location()).build();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"serializable", "snapshot"})
+    public void deleteCannotReplaceConcurrentDeletionVector(String isolation) {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "dv");
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        Table table = catalog.createTable(id, SCHEMA, spec,
+                props("format-version", "3", "write.delete.isolation-level", isolation));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String data = location + "data.parquet";
+        table.newAppend().appendFile(dataFile(spec, data, 10L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "dv", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(ConnectorPredicate.forRowLocalDelete(null));
+            TIcebergCommitData delete = positionDeleteItem(location + "ours.puffin", 1L, data);
+            delete.setFileContent(TFileContent.DELETION_VECTOR);
+            delete.setContentOffset(0L);
+            delete.setContentSizeInBytes(64L);
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).newRowDelta()
+                    .addDeletes(deletionVector(spec, location + "theirs.puffin", data, 0L, 64L)).commit();
+            long competing = reloadCurrentSnapshot(catalog, id).snapshotId();
+            DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(ex.getMessage().contains("Found new conflicting delete files"), ex.getMessage());
+            Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void intTruncateRecognizesMatchingPartitionFromWideArithmetic(boolean useIn) {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).truncate("id", 1_800_000_000).build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "wide");
+        Table table = catalog.createTable(id, schema, spec, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        // floor(500000000 / 1800000000) * 1800000000 = 0. Do not use the SDK INT transform here.
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, 0);
+        DataFile seed = DataFiles.builder(spec).withPath(location + "seed.parquet").withPartition(partition)
+                .withFileSizeInBytes(1024L).withRecordCount(1L).build();
+        table.newFastAppend().appendFile(seed).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "wide", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            ConnectorColumnRef column = new ConnectorColumnRef("id", ConnectorType.of("INT"));
+            ConnectorLiteral match = ConnectorLiteral.ofInt(500_000_000);
+            txn.applyWriteConstraint(new ConnectorPredicate(useIn
+                    ? new ConnectorIn(column, Arrays.asList(match, ConnectorLiteral.ofInt(1_800_000_001)), false)
+                    : new ConnectorComparison(ConnectorComparison.Operator.EQ, column, match)));
+            TIcebergCommitData delete = positionDeleteItem(location + "del.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("0"));
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).newFastAppend().appendFile(DataFiles.builder(spec).copy(seed)
+                    .withPath(location + "concurrent.parquet").build()).commit();
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void failedPublicationRechecksNewAndReusedSpecIds(boolean reuse) throws Exception {
+        Type type = Types.IntegerType.get();
+        Schema schema = new Schema(Types.NestedField.required(1, "id", type));
+        PartitionSpec initial = PartitionSpec.builderFor(schema).identity("id").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "retry");
+        Table table = catalog.createTable(id, schema, initial, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        DataFile seed = integralDataFile(initial, type, -1, location + "seed.parquet");
+        table.newFastAppend().appendFile(seed).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        if (reuse) {
+            ops.commit(ops.current(), ops.current().addPartitionSpec(
+                    PartitionSpec.builderFor(schema).bucket("id", 8).build()));
+            table.refresh();
+            Assertions.assertEquals(Set.of(0, 1), table.specs().keySet());
+        }
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicReference<Snapshot> competing = new AtomicReference<>();
+        TableOperations racing = (TableOperations) Proxy.newProxyInstance(
+                TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName()) && attempts.incrementAndGet() == 1) {
+                        Table other = catalog.loadTable(id);
+                        TableOperations writer = ((HasTableOperations) other).operations();
+                        if (reuse) {
+                            TableMetadata.Builder builder = TableMetadata.buildFrom(writer.current());
+                            new MetadataUpdate.RemovePartitionSpecs(Set.of(1)).applyTo(builder);
+                            writer.commit(writer.current(), builder.build());
+                        }
+                        writer.commit(writer.current(), writer.current().addPartitionSpec(
+                                PartitionSpec.builderFor(schema).truncate("id", 10).build()));
+                        other.refresh();
+                        Assertions.assertEquals(0, other.spec().specId());
+                        PartitionSpec added = other.specs().get(1);
+                        Assertions.assertEquals("truncate[10]", added.fields().get(0).transform().toString());
+                        other.newFastAppend().appendFile(integralDataFile(
+                                added, type, Integer.MIN_VALUE, location + "matching.parquet")).commit();
+                        competing.set(other.currentSnapshot());
+                    }
+                    // The real catalog rejects the stale first CAS, then Iceberg replays the staged RowDelta.
+                    return invokeUnwrapped(ops, method, args);
+                });
+        IcebergConnectorTransaction txn = txnFor(opsReturning(new BaseTable(racing, table.name())),
+                new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "retry", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.LT,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(0))));
+            String path = location + "del.parquet";
+            createReportedFile(table, path);
+            TIcebergCommitData delete = positionDeleteItem(path, 1L, seed.location());
+            delete.setPartitionSpecId(initial.specId());
+            delete.setPartitionValues(Collections.singletonList("-1"));
+            txn.addCommitData(commitBytes(delete));
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+            Assertions.assertEquals(1, attempts.get(), "retry must fail validation before a second CAS");
+            Assertions.assertEquals(competing.get().snapshotId(), reloadCurrentSnapshot(catalog, id).snapshotId());
+            Assertions.assertTrue(table.io().newInputFile(path).exists(), "publication was attempted");
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void promotedTruncateRejectsOldWriterAfterRead(boolean useIn) {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        PartitionSpec original = PartitionSpec.builderFor(schema).truncate("id", 10).build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "promoted");
+        Table table = catalog.createTable(id, schema, original, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        // Stage an INT manifest before promotion. At MIN_VALUE truncate[10] wraps to 2147483646,
+        // while the same literal projected through the LONG spec maps to -2147483650.
+        AppendFiles pending = catalog.loadTable(id).newFastAppend().appendFile(
+                integralDataFile(original, Types.IntegerType.get(), Integer.MIN_VALUE, location + "old.parquet"));
+        pending.apply();
+        table.updateSchema().updateColumn("id", Types.LongType.get()).commit();
+        DataFile seed = integralDataFile(table.spec(), Types.LongType.get(),
+                useIn ? 1 : Integer.MIN_VALUE, location + "seed.parquet");
+        table.newFastAppend().appendFile(seed).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "promoted", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            ConnectorType type = ConnectorType.of("BIGINT");
+            ConnectorColumnRef column = new ConnectorColumnRef("id", type);
+            ConnectorLiteral min = new ConnectorLiteral(type, (long) Integer.MIN_VALUE);
+            txn.applyWriteConstraint(new ConnectorPredicate(useIn
+                    ? new ConnectorIn(column, Arrays.asList(min, new ConnectorLiteral(type, 1L)), false)
+                    : new ConnectorComparison(ConnectorComparison.Operator.EQ, column, min)));
+            TIcebergCommitData delete = positionDeleteItem(location + "del.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(table.spec().specId());
+            delete.setPartitionValues(Collections.singletonList(seed.partition().get(0, Object.class).toString()));
+            txn.addCommitData(commitBytes(delete));
+            pending.commit();
+            long competing = reloadCurrentSnapshot(catalog, id).snapshotId();
+            DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(ex.getMessage().contains("Found conflicting files"), ex.getMessage());
+            Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"INT,5,false", "BIGINT,5,false", "INT,-5,true", "BIGINT,-5,true"})
+    public void orderedPredicateKeepsDisjointIdentityPartitions(String typeName, long other, boolean conflict) {
+        Type type = "INT".equals(typeName) ? Types.IntegerType.get() : Types.LongType.get();
+        Schema schema = new Schema(Types.NestedField.required(1, "id", type));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("id").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "ranges");
+        Table table = catalog.createTable(id, schema, spec, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        DataFile seed = integralDataFile(spec, type, -1, location + "seed.parquet");
+        table.newFastAppend().appendFile(seed).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "ranges", deleteCtxPinned(table.currentSnapshot().snapshotId()));
+            txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.LT,
+                    new ConnectorColumnRef("id", ConnectorType.of(typeName)), ConnectorLiteral.ofInt(0))));
+            TIcebergCommitData delete = positionDeleteItem(location + "del.parquet", 1L, seed.location());
+            delete.setPartitionSpecId(spec.specId());
+            delete.setPartitionValues(Collections.singletonList("-1"));
+            txn.addCommitData(commitBytes(delete));
+            catalog.loadTable(id).newFastAppend().appendFile(
+                    integralDataFile(spec, type, other, location + "concurrent.parquet")).commit();
+            long competing = reloadCurrentSnapshot(catalog, id).snapshotId();
+            if (conflict) {
+                DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(ex.getMessage().contains("Found conflicting files"), ex.getMessage());
+                Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).snapshotId());
+            } else {
+                txn.commit();
+                Assertions.assertEquals(competing, reloadCurrentSnapshot(catalog, id).parentId());
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "INT,minimum,current,UPDATE", "BIGINT,minimum,current,UPDATE",
+            "INT,regular,current,UPDATE", "BIGINT,regular,current,UPDATE",
+            "INT,none,current,UPDATE", "BIGINT,none,current,UPDATE",
+            "INT,minimum,retired,UPDATE", "BIGINT,minimum,retired,UPDATE",
+            "INT,minimum,late,UPDATE", "BIGINT,minimum,late,UPDATE",
+            "INT,minimum,current,DELETE", "BIGINT,minimum,current,DELETE",
+            "INT,minimum,current,MERGE", "BIGINT,minimum,current,MERGE"
+    })
+    public void integralRangeConflictsIncludeAllPartitionSpecs(String typeName, String concurrentValue,
+            String specChange, WriteOperation operation) throws Exception {
+        Type type = "INT".equals(typeName) ? Types.IntegerType.get() : Types.LongType.get();
+        Schema schema = new Schema(Types.NestedField.required(1, "id", type));
+        PartitionSpec initialSpec = "late".equals(specChange)
+                ? PartitionSpec.builderFor(schema).identity("id").build()
+                : PartitionSpec.builderFor(schema).truncate("id", 10).build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "integral_range");
+        Table table = catalog.createTable(id, schema, initialSpec, props("format-version", "2"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        DataFile seed = integralDataFile(initialSpec, type, -1, location + "seed.parquet");
+        createReportedFile(table, seed.location());
+        table.newFastAppend().appendFile(seed).commit();
+        if ("retired".equals(specChange)) {
+            table.updateSpec().removeField(initialSpec.fields().get(0).name()).addField("id").commit();
+        }
+        PartitionSpec writeSpec = table.spec();
+        AtomicReference<Snapshot> competingSnapshot = new AtomicReference<>();
+        Runnable append = () -> {
+            Table concurrent = catalog.loadTable(id);
+            PartitionSpec appendSpec = initialSpec;
+            if ("late".equals(specChange)) {
+                concurrent.updateSpec().removeField("id").addField(Expressions.truncate("id", 10)).commit();
+                appendSpec = concurrent.spec();
+            }
+            long value = "regular".equals(concurrentValue) ? -21
+                    : ("INT".equals(typeName) ? Integer.MIN_VALUE : Long.MIN_VALUE);
+            concurrent.newFastAppend().appendFile(integralDataFile(
+                    appendSpec, type, value, location + "concurrent.parquet")).commit();
+            competingSnapshot.set(concurrent.currentSnapshot());
+        };
+        Table writeTable = "late".equals(specChange)
+                ? stagingTable(table.name(), new AtomicReference<>(((HasTableOperations) table).operations()), append)
+                : table;
+        IcebergConnectorTransaction txn = txnFor(opsReturning(writeTable), new RecordingConnectorContext());
+        txn.beginWrite(SESSION, "db1", "integral_range", new IcebergWriteContext(operation, false,
+                Collections.emptyMap(), Optional.empty(), table.currentSnapshot().snapshotId(), false,
+                IcebergWriteSchemaContext.create(table, table.name(), Optional.empty(), false, false)));
+        txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.LT,
+                new ConnectorColumnRef("id", ConnectorType.of(typeName)),
+                new ConnectorLiteral(ConnectorType.of(typeName), 0))));
+        String replacement = location + "replacement.parquet";
+        String deletePath = location + "delete.parquet";
+        if (operation != WriteOperation.DELETE) {
+            TIcebergCommitData data = dataFileItem(replacement, 1L, 1024L);
+            data.setPartitionValues(Collections.singletonList(
+                    integralDataFile(writeSpec, type, -1, replacement).partition().get(0, Object.class).toString()));
+            createReportedFile(table, replacement);
+            txn.addCommitData(commitBytes(data));
+        }
+        TIcebergCommitData delete = positionDeleteItem(deletePath, 1L, seed.location());
+        delete.setPartitionSpecId(initialSpec.specId());
+        delete.setPartitionValues(Collections.singletonList(seed.partition().get(0, Object.class).toString()));
+        createReportedFile(table, deletePath);
+        txn.addCommitData(commitBytes(delete));
+        if (!"none".equals(concurrentValue) && !"late".equals(specChange)) {
+            append.run();
+        }
+        try {
+            if ("none".equals(concurrentValue)) {
+                txn.commit();
+                Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+                Assertions.assertTrue(table.io().newInputFile(deletePath).exists());
+                Assertions.assertEquals("1", reloadCurrentSnapshot(catalog, id).summary().get("added-data-files"));
+            } else {
+                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+                Assertions.assertNotNull(competingSnapshot.get());
+                Assertions.assertEquals(competingSnapshot.get().snapshotId(),
+                        reloadCurrentSnapshot(catalog, id).snapshotId());
+                assertReportedFileDeleted(table, deletePath);
+                if (operation != WriteOperation.DELETE) {
+                    assertReportedFileDeleted(table, replacement);
+                }
+            }
+            Assertions.assertTrue(table.io().newInputFile(seed.location()).exists());
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    public void timestampRestrictionDistinguishesConcurrentPartitions(boolean zoned, boolean matching)
+            throws Exception {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "event_time", zoned
+                        ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("event_time").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "timestamp_scope");
+        Table table = catalog.createTable(id, schema, spec, props("format-version", "2"));
+        LocalDateTime time = LocalDateTime.of(2025, 1, 1, 0, 0);
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "seed.parquet";
+        String deletePath = location + "delete.parquet";
+        createReportedFile(table, seed);
+        table.newFastAppend().appendFile(timestampDataFile(spec, seed, time)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        txn.beginWrite(SESSION, "db1", "timestamp_scope", new IcebergWriteContext(WriteOperation.DELETE,
+                false, Collections.emptyMap(), Optional.empty(), table.currentSnapshot().snapshotId()));
+        ConnectorType timestampType = ConnectorType.of(zoned ? "TIMESTAMPTZ" : "DATETIMEV2");
+        ConnectorComparison timePredicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("event_time", timestampType), new ConnectorLiteral(timestampType, time));
+        ConnectorComparison idPredicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(1));
+        txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorAnd(Arrays.asList(timePredicate, idPredicate))));
+        Table concurrent = catalog.loadTable(id);
+        concurrent.newFastAppend().appendFile(timestampDataFile(spec, location + "concurrent.parquet",
+                matching ? time : time.plusDays(1))).commit();
+        long competingSnapshot = concurrent.currentSnapshot().snapshotId();
+        TIcebergCommitData delete = positionDeleteItem(deletePath, 1L, seed);
+        delete.setPartitionSpecId(spec.specId());
+        delete.setPartitionValues(Collections.singletonList("2025-01-01 00:00:00" + (zoned ? "+00:00" : "")));
+        createReportedFile(table, deletePath);
+        txn.addCommitData(commitBytes(delete));
+        try {
+            if (matching) {
+                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+                Assertions.assertEquals(competingSnapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
+                assertReportedFileDeleted(table, deletePath);
+            } else {
+                txn.commit();
+                Assertions.assertNotEquals(competingSnapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
+                Assertions.assertEquals("1", reloadCurrentSnapshot(catalog, id).summary().get("added-delete-files"));
+                Assertions.assertTrue(table.io().newInputFile(deletePath).exists());
+            }
+            Assertions.assertTrue(table.io().newInputFile(seed).exists());
+        } finally {
+            txn.close();
+        }
+    }
+
+    private static DataFile timestampDataFile(PartitionSpec spec, String path, LocalDateTime value) {
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, value.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + value.getNano() / 1000L);
+        return DataFiles.builder(spec).withPath(path).withPartition(partition)
+                .withFileSizeInBytes(1024L).withRecordCount(2L).build();
+    }
+
+    private static DataFile integralDataFile(PartitionSpec spec, Type type, long value, String path) {
+        Number rowValue;
+        if (type.typeId() == Type.TypeID.INTEGER) {
+            rowValue = (int) value;
+        } else {
+            rowValue = value;
+        }
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, spec.fields().get(0).transform().isIdentity() ? rowValue
+                : Transforms.<Number>truncate(10).bind(type).apply(rowValue));
+        return DataFiles.builder(spec).withPath(path).withPartition(partition)
+                .withFileSizeInBytes(1024L).withRecordCount(1L).build();
+    }
+
+    private static void createReportedFile(Table table, String path) throws IOException {
+        try (PositionOutputStream stream = table.io().newOutputFile(path).create()) {
+            stream.write(1);
+        }
+        Assertions.assertTrue(table.io().newInputFile(path).exists());
+    }
+
+    private static void assertReportedFileDeleted(Table table, String path) {
+        Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(path).exists(),
+                "a definite rejection must clean the reported file: " + path);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"DELETE", "UPDATE", "MERGE"})
+    public void rowLevelWritesRejectMissingReferencedFiles(WriteOperation operation) throws Exception {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "write." + operation.name().toLowerCase(Locale.ROOT)
+                        + ".isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "seed.parquet";
+        String delete = location + "delete.parquet";
+        String replacement = location + "replacement.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), seed, 1L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(
+                    operation, false, Collections.emptyMap(), Optional.empty(),
+                    table.currentSnapshot().snapshotId()));
+            createReportedFile(table, delete);
+            txn.addCommitData(commitBytes(positionDeleteItem(delete, 1L, seed)));
+            if (operation != WriteOperation.DELETE) {
+                createReportedFile(table, replacement);
+                txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
+            }
+            catalog.loadTable(id).newDelete().deleteFile(seed).commit();
+            long beforeCommit = catalog.loadTable(id).currentSnapshot().snapshotId();
+
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Cannot commit, missing data files:"), failure.getMessage());
+            Assertions.assertEquals(beforeCommit, reloadCurrentSnapshot(catalog, id).snapshotId());
+            Assertions.assertTrue(currentDataFiles(catalog.loadTable(id)).isEmpty());
+            assertReportedFileDeleted(table, delete);
+            if (operation != WriteOperation.DELETE) {
+                assertReportedFileDeleted(table, replacement);
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DELETE,true,0", "DELETE,false,0", "DELETE,false,1",
+            "UPDATE,true,0", "UPDATE,false,0", "UPDATE,false,1",
+            "MERGE,true,0", "MERGE,false,0", "MERGE,false,1"})
+    public void rowLevelWritesKeepFilesAfterPublicationAttempt(WriteOperation operation,
+            boolean unknown, int retries) throws Exception {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "commit.retry.num-retries", String.valueOf(retries)));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "seed.parquet";
+        String delete = location + "delete.parquet";
+        String replacement = location + "replacement.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), seed, 1L)).commit();
+        TableOperations realOps = ((HasTableOperations) table).operations();
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicReference<Snapshot> publishedSnapshot = new AtomicReference<>();
+        AtomicReference<List<DataFile>> publishedDataFiles = new AtomicReference<>();
+        TableOperations lostResponseOps = (TableOperations) Proxy.newProxyInstance(
+                TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())) {
+                        attempts.incrementAndGet();
+                        invokeUnwrapped(realOps, method, args);
+                        // Capture publication before a simulated definite failure lets SDK cleanup run.
+                        Table published = catalog.loadTable(id);
+                        publishedSnapshot.set(published.currentSnapshot());
+                        publishedDataFiles.set(currentDataFiles(published));
+                        if (unknown) {
+                            throw new CommitStateUnknownException(new IOException("lost commit response"));
+                        }
+                        throw new CommitFailedException("lost commit response");
+                    }
+                    return invokeUnwrapped(realOps, method, args);
+                });
+        IcebergConnectorTransaction txn = txnFor(opsReturning(new BaseTable(lostResponseOps, table.name())),
+                new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(
+                    operation, false, Collections.emptyMap(), Optional.empty(),
+                    table.currentSnapshot().snapshotId()));
+            createReportedFile(table, delete);
+            txn.addCommitData(commitBytes(positionDeleteItem(delete, 1L, seed)));
+            if (operation != WriteOperation.DELETE) {
+                createReportedFile(table, replacement);
+                txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
+            }
+            Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(attempts.get() > 0, "the metadata publication was actually attempted");
+            Assertions.assertTrue(table.io().newInputFile(delete).exists());
+            if (operation != WriteOperation.DELETE) {
+                Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+                Assertions.assertTrue(publishedDataFiles.get().stream()
+                        .anyMatch(file -> replacement.equals(file.path().toString())));
+            }
+            Assertions.assertEquals("1", publishedSnapshot.get().summary().get("added-delete-files"));
+        } finally {
+            txn.close();
+        }
+    }
+
     @Test
     public void deleteFromExplicitEmptySnapshotDetectsFirstConcurrentCommit() {
         InMemoryCatalog catalog = freshCatalog();
@@ -2139,22 +3031,12 @@ public class IcebergConnectorTransactionTest {
     }
 
     @Test
-    public void deletePartitionedIdentityNarrowsConflictDetectionToTouchedPartition() {
-        // T05/parity: for an identity-partitioned DELETE the commit-time conflict-detection filter is narrowed to
-        // the touched partition (buildConflictDetectionFilter -> buildIdentityPartitionExpression -> col = value),
-        // so a concurrent data-file append to a DIFFERENT partition is NOT a conflict, while one in the SAME
-        // partition is. Every existing DELETE/MERGE conflict test is UNPARTITIONED, so this whole partition-filter
-        // path (areAllIdentityPartitions / extractPartitionValues / spec-id match / combine) was never exercised.
+    public void deletePartitionPredicateExcludesOnlyNonMatchingConcurrentFiles() {
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
-
-        // (a) concurrent append in a DIFFERENT partition (eu) -> narrowed out -> the delete still commits.
         Assertions.assertDoesNotThrow(() -> runPartitionedDelete(spec, "us", "eu"),
-                "an identity-partition filter (region='us') must exclude a concurrent append to region='eu'");
-
-        // (b) concurrent append in the SAME partition (us) -> within the filter -> conflict detected. This also
-        // proves the validation actually runs, so (a) passing is narrowing — not validation being skipped.
+                "the query predicate region='us' excludes an append to region='eu'");
         Assertions.assertThrows(DorisConnectorException.class, () -> runPartitionedDelete(spec, "us", "us"),
-                "a concurrent append to the SAME partition the delete touches must be detected as a conflict");
+                "a concurrent append matching region='us' must conflict");
     }
 
     @Test
@@ -2167,7 +3049,7 @@ public class IcebergConnectorTransactionTest {
         }
     }
 
-    private static void runNullStringPartitionDelete(boolean json, String concurrentValue) {
+    private static void runNullStringPartitionDelete(boolean json, String concurrentValue) throws IOException {
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -2179,6 +3061,10 @@ public class IcebergConnectorTransactionTest {
                 .withRecordCount(5L).withFormat(FileFormat.PARQUET).withPartition(partition).build()).commit();
         IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), new RecordingConnectorContext());
         txn.beginWrite(SESSION, "db1", "t1", deleteCtx());
+        txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                new ConnectorLiteral(ConnectorType.of("STRING"), "null"))));
 
         partition.set(0, concurrentValue);
         catalog.loadTable(id).newAppend().appendFile(DataFiles.builder(spec)
@@ -2194,13 +3080,26 @@ public class IcebergConnectorTransactionTest {
         }
         txn.addCommitData(commitBytes(del));
         txn.commit();
+        int matchedDeletes = 0;
+        try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
+            for (FileScanTask task : tasks) {
+                if (seedPath.equals(task.file().path().toString())) {
+                    for (DeleteFile delete : task.deletes()) {
+                        if (del.getFilePath().equals(delete.path().toString())) {
+                            Assertions.assertEquals("null", delete.partition().get(0, String.class));
+                            matchedDeletes++;
+                        }
+                    }
+                }
+            }
+        }
+        Assertions.assertEquals(1, matchedDeletes, "the literal-null delete must apply to the seed file");
+        txn.close();
     }
 
     @Test
-    public void deleteNonIdentityPartitionSpecDisablesConflictNarrowing() {
-        // parity: when not every partition transform is identity (areAllIdentityPartitions == false), no partition
-        // narrowing is applied, so conflict detection falls back to the whole table — a concurrent append in ANY
-        // bucket is a conflict (contrast the identity case above, where a different partition is excluded).
+    public void deleteWithoutPredicateDetectsConcurrentAppendAcrossBuckets() {
+        // With no target predicate, every partition remains in the validation scope.
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).bucket("region", 4).build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -2219,7 +3118,7 @@ public class IcebergConnectorTransactionTest {
         txn.addCommitData(commitBytes(del));
 
         Assertions.assertThrows(DorisConnectorException.class, txn::commit,
-                "a non-identity (bucket) partition spec disables narrowing -> the concurrent append still conflicts");
+                "an unconstrained DELETE must detect the concurrent append in another bucket");
     }
 
     @Test
@@ -2250,10 +3149,7 @@ public class IcebergConnectorTransactionTest {
 
     @Test
     public void deleteOnNaNIdentityPartitionStillDetectsConcurrentConflict() {
-        // Not throwing is only half of it: isNaN has to work as a FILTER, so that narrowing to the NaN
-        // partition still catches a real conflict there. This also pins that the row-level write constraint
-        // survives the NaN partition predicate -- the whole filter is ANDed in applyConflictDetectionFilter,
-        // and a dropped NaN arm would silently stop guarding the NaN partition.
+        // The target predicate must include NaN according to Doris comparison semantics.
         PartitionSpec spec = PartitionSpec.builderFor(FLOAT_PART_SCHEMA).identity("d").build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -2281,7 +3177,7 @@ public class IcebergConnectorTransactionTest {
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit,
                 "a concurrent append into the deleted NaN partition must be detected as a conflict");
         Assertions.assertTrue(ex.getMessage().contains("is_nan"),
-                "the NaN partition predicate must reach conflict validation, not be dropped: "
+                "the target predicate must retain its NaN arm in conflict validation: "
                         + ex.getMessage());
     }
 
@@ -2791,11 +3687,11 @@ public class IcebergConnectorTransactionTest {
                 txn.buildWriteConstraintExpression(table).map(Expression::toString).orElse(null));
 
         txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorBetween(
-                new ConnectorColumnRef("id", ConnectorType.of("UNKNOWN")),
-                new ConnectorLiteral(ConnectorType.of("INT"), 1L),
-                new ConnectorLiteral(ConnectorType.of("INT"), 9L))));
+                new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                new ConnectorLiteral(ConnectorType.of("STRING"), "a"),
+                new ConnectorLiteral(ConnectorType.of("STRING"), "z"))));
         Assertions.assertEquals(
-                Expressions.and(Expressions.greaterThanOrEqual("id", 1), Expressions.lessThanOrEqual("id", 9))
+                Expressions.and(Expressions.greaterThanOrEqual("region", "a"), Expressions.lessThanOrEqual("region", "z"))
                         .toString(),
                 txn.buildWriteConstraintExpression(table).map(Expression::toString).orElse(null));
     }
@@ -3274,11 +4170,7 @@ public class IcebergConnectorTransactionTest {
                 "the neutral SPI reports the post-commit added-data-files count for the driver's result row");
     }
 
-    /**
-     * Seeds an identity-partitioned table, opens a DELETE that touches partition {@code deleteRegion}, races a
-     * concurrent data-file append into {@code concurrentRegion}, then commits — exercising the identity-partition
-     * conflict-detection narrowing end-to-end through {@code commit()}.
-     */
+    /** Commits DELETE WHERE region = deleteRegion after an independent append. */
     private static void runPartitionedDelete(PartitionSpec spec, String deleteRegion, String concurrentRegion) {
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -3288,6 +4180,11 @@ public class IcebergConnectorTransactionTest {
 
         IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), new RecordingConnectorContext());
         txn.beginWrite(SESSION, "db1", "t1", deleteCtx());
+
+        txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                new ConnectorLiteral(ConnectorType.of("STRING"), deleteRegion))));
 
         catalog.loadTable(id).newAppend().appendFile(partitionedDataFile(spec,
                 "s3://b/db1/t1/region=" + concurrentRegion + "/concurrent.parquet", 7L,

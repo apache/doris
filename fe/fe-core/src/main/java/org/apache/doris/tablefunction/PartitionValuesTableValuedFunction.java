@@ -99,6 +99,10 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
         }
     }
 
+    public TableIf getSourceTable() {
+        return table;
+    }
+
     public static PluginDrivenExternalTable analyzeAndGetTable(
             String catalogName, String dbName, String tableName, boolean checkAuth) {
         if (checkAuth) {

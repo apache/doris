@@ -136,4 +136,10 @@ public final class ManifestReaderAccess {
     public static <F extends ContentFile<F>> Iterable<F> liveFiles(ManifestReader<F> reader) {
         return CloseableIterable.transform(reader.liveEntries(), ManifestEntry::file);
     }
+
+    /** As with liveFiles, the reader owns the borrowed files. A merged manifest can also contain old entries. */
+    public static <F extends ContentFile<F>> Iterable<F> addedFiles(ManifestReader<F> reader) {
+        return CloseableIterable.transform(CloseableIterable.filter(reader.liveEntries(),
+                entry -> entry.status() == ManifestEntry.Status.ADDED), ManifestEntry::file);
+    }
 }

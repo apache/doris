@@ -28,6 +28,8 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
+import com.google.common.collect.HashMultimap;
+import com.google.common.collect.SetMultimap;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.And;
@@ -41,6 +43,7 @@ import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.TruncateUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -79,7 +82,9 @@ import java.util.Set;
  * legacy {@code IcebergConflictDetectionFilterUtils.convertPredicateToIcebergExpression}, a strictly different
  * matrix: it additionally pushes {@code ConnectorIsNull} / {@code ConnectorBetween}, restricts
  * {@code ConnectorNot} to {@code NOT(IS NULL)}, guards {@code ConnectorOr} to a single column, applies
- * structural/UUID guards, and drops NE / bare booleans. Scan mode (the default) is unchanged.</p>
+ * structural/UUID guards, and drops NE and bare booleans. Integral ranges require a known partition
+ * spec history with no truncate transform on the filtered field.
+ * Scan mode (the default) is unchanged.</p>
  *
  * <p>A third mode — {@code Mode.REWRITE} (P6.6-FIX-H9) — lowers the {@code WHERE} of {@code rewrite_data_files}
  * (compaction file scoping). It mirrors legacy {@code IcebergNereidsUtils.convertNereidsToIcebergExpression}:
@@ -108,6 +113,7 @@ public class IcebergPredicateConverter {
 
     private final Table table;
     private final Schema schema;
+    private final SetMultimap<Integer, Integer> truncateWidths = HashMultimap.create();
     private final Set<Integer> unsafeNanosFields = new LinkedHashSet<>();
     private final ZoneId sessionZone;
     // The conversion matrix. SCAN = scan-time pushdown (BE re-filters, so widening is safe). CONFLICT = O5-2
@@ -145,6 +151,16 @@ public class IcebergPredicateConverter {
     public static IcebergPredicateConverter forTable(Table table, Schema schema, ZoneId zone, Mode mode) {
         IcebergPredicateConverter converter = new IcebergPredicateConverter(table, schema, zone, mode, false);
         converter.unsafeNanosFields.addAll(unsafeNanosFields(table, schema));
+        if (mode == Mode.CONFLICT) {
+            // A concurrent writer can still publish files using any retained partition spec.
+            table.specs().values().forEach(spec -> spec.fields().forEach(field -> {
+                String transform = field.transform().toString();
+                if (transform.startsWith("truncate[")) {
+                    int width = Integer.parseInt(transform.substring(9, transform.length() - 1));
+                    converter.truncateWidths.put(field.sourceId(), width);
+                }
+            }));
+        }
         return converter;
     }
 
@@ -979,7 +995,7 @@ public class IcebergPredicateConverter {
                 continue;
             }
             Object value = extractIcebergLiteral(type, literal);
-            if (value == null) {
+            if (value == null || unsafeTruncateEquality(field, value)) {
                 // a single unconvertible element drops the whole IN (legacy parity)
                 return null;
             }
@@ -1002,7 +1018,7 @@ public class IcebergPredicateConverter {
             return null;
         }
         Type type = field.type();
-        if (isStructural(type) || isUuid(type)) {
+        if (isStructural(type) || isUuid(type) || unsafeOrderedConflict(field)) {
             return null;
         }
         if (!(between.getLower() instanceof ConnectorLiteral)
@@ -1059,15 +1075,39 @@ public class IcebergPredicateConverter {
         }
         switch (cmp.getOperator()) {
             case EQ:
+                return unsafeTruncateEquality(field, value) ? null
+                        : buildLeafComparison(type, colName, cmp.getOperator(), value);
             case GT:
             case GE:
             case LT:
             case LE:
+                if (unsafeOrderedConflict(field)) {
+                    return null;
+                }
                 return buildLeafComparison(type, colName, cmp.getOperator(), value);
             default:
                 // NE / EQ_FOR_NULL are not part of the legacy conflict matrix -> dropped.
                 return null;
         }
+    }
+
+    private boolean unsafeOrderedConflict(Types.NestedField field) {
+        // Integral truncate can wrap at the signed minimum, invalidating ordered projection.
+        TypeID type = field.type().typeId();
+        return (type == TypeID.INTEGER || type == TypeID.LONG)
+                && (table == null || truncateWidths.containsKey(field.fieldId()));
+    }
+
+    private boolean unsafeTruncateEquality(Types.NestedField field, Object value) {
+        TypeID type = field.type().typeId();
+        if ((type != TypeID.INTEGER && type != TypeID.LONG) || !truncateWidths.containsKey(field.fieldId())) {
+            return false;
+        }
+        // Iceberg's INT transform can overflow both when normalizing the remainder and at MIN_VALUE.
+        // An INT writer may still publish after promotion to LONG, even after schema history expires.
+        long id = ((Number) value).longValue();
+        return id == (int) id && truncateWidths.get(field.fieldId()).stream().anyMatch(width ->
+                TruncateUtil.truncateInt(width, (int) id) != id - Math.floorMod(id, width));
     }
 
     // Resolve the single iceberg field a sub-expression references (legacy resolveSingleField). Returns null

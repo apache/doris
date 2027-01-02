@@ -52,6 +52,7 @@ import org.apache.doris.thrift.TIcebergWriteType;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TSortField;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionField;
@@ -79,6 +80,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -642,7 +644,12 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         return table.properties().getOrDefault(property, defaultMode).toLowerCase(Locale.ROOT);
     }
 
-    private static Object tableUuid(Table table) {
+    static UUID tableUuid(Table table) {
+        if (table instanceof BaseTable) {
+            // V1 metadata may omit the UUID. BaseTable.uuid() would parse the missing value.
+            String uuid = ((BaseTable) table).operations().current().uuid();
+            return uuid == null ? null : UUID.fromString(uuid);
+        }
         try {
             return table.uuid();
         } catch (UnsupportedOperationException e) {

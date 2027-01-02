@@ -32,6 +32,7 @@ import org.apache.doris.thrift.TIcebergCommitData;
 import com.google.common.base.Preconditions;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -91,6 +92,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Iceberg connector transaction (ports the legacy
@@ -113,13 +115,13 @@ import java.util.Set;
  * (rows + deletes). The {@code IcebergWriterHelper} equivalents (DataFile / DeleteFile / Metrics /
  * PartitionData) live in {@link IcebergWriterHelper}.</p>
  *
- * <p><b>Conflict detection (P6.3-T05).</b> The DELETE/MERGE {@link RowDelta} commit is guarded by the
+ * <p><b>Conflict detection (P6.3-T05).</b> The DELETE, UPDATE and MERGE {@link RowDelta} commit is guarded by the
  * optimistic conflict-detection validation suite (validateFromSnapshot from the begin-time
  * {@link #baseSnapshotId} / conflictDetectionFilter / serializable validateNoConflictingDataFiles /
- * validateDeletedFiles / validateNoConflictingDeleteFiles / validateDataFilesExist) and, on a V3 table, the
- * deletion-vector "rewrite previous delete files" {@code removeDeletes}. The conflict-detection filter is the
+ * validateDeletedFiles / validateDataFilesExist / delete validation scoped to snapshot ancestry)
+ * and, on V3 tables, deletion-vector replacement via {@code removeDeletes}. The conflict filter is the
  * O5-2 write constraint ({@link #applyWriteConstraint}, a neutral {@link ConnectorPredicate} converted lazily
- * at commit) ANDed with a commit-time identity-partition filter derived from the commit fragments.</p>
+ * at commit). When no target predicate can be converted, conflict detection uses the full-table scope.</p>
  *
  * <p><b>Live since the iceberg SPI cutover.</b> An {@code iceberg} catalog is served by this connector
  * plugin, so plugin-driven iceberg writes route through this class ({@link #beginWrite} is wired by
@@ -448,6 +450,9 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Non-null for a whole-file metadata delete: requires the commit to apply to the exact snapshot the
         // affected-row preflight inspected, so a concurrent commit aborts instead of changing the removed set.
         private final Long requiredSnapshotId;
+        // Sticky across SDK retries: after forwarding any metadata commit, its publication may be unknown.
+        private boolean commitAttempted;
+        private Consumer<TableMetadata> refreshConflictFilter;
 
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
@@ -477,7 +482,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             IcebergEncryptionRead.checkWrite(refreshed);
             checkFormat(refreshed);
             checkRequiredSnapshot(refreshed);
+            if (refreshConflictFilter != null) {
+                refreshConflictFilter.accept(refreshed);
+            }
             return refreshed;
+        }
+
+        private Table tableAt(TableMetadata metadata) {
+            return new BaseTable(new StaticTableOperations(metadata, delegate.io(), delegate.locationProvider()),
+                    tableName);
         }
 
         @Override
@@ -501,10 +514,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         TableMetadataParser.read(delegate.io(), metadataFileLocation);
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 checkFormat(currentMetadata);
-                Table currentTable = new BaseTable(
-                        new StaticTableOperations(
-                                currentMetadata, delegate.io(), delegate.locationProvider()),
-                        tableName);
+                Table currentTable = tableAt(currentMetadata);
                 if (writeSchemaContext != null) {
                     writeSchemaContext.validateCurrentSchema(
                             currentTable, requireCurrentPartitionSpec);
@@ -517,6 +527,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 }
                 checkRequiredSnapshot(currentMetadata);
             }
+            commitAttempted = true;
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
         }
 
@@ -864,6 +875,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 return null;
             });
         } catch (Exception e) {
+            // BE has handed these output files to the transaction. A validation failure before the first
+            // catalog commit cannot have published them; after any attempt (including an SDK retry), keep
+            // them because the catalog may have committed even when its response was lost.
+            if ((writeOperation == WriteOperation.DELETE || writeOperation == WriteOperation.UPDATE
+                    || writeOperation == WriteOperation.MERGE)
+                    && transaction instanceof BaseTransaction txn
+                    && txn.underlyingOps() instanceof ValidatingTableOperations ops && !ops.commitAttempted) {
+                rollback();
+            }
             throw new DorisConnectorException(
                     "Failed to commit iceberg transaction: " + e.getMessage(), e);
         }
@@ -1132,7 +1152,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * {@link IcebergPartitionUtils#parsePartitionValueFromString} deliberately parses Doris's {@code nan}
      * spelling into {@link Double#NaN}, so a FLOAT/DOUBLE identity partition holding NaN used to abort the
      * whole commit ("Failed to commit iceberg transaction: Cannot create expression literal from NaN") on
-     * both paths that build this predicate: DELETE/UPDATE/MERGE conflict detection and
      * {@code INSERT OVERWRITE ... PARTITION(d='nan')}.
      */
     private static Expression identityPartitionPredicate(Types.NestedField sourceField, Object value) {
@@ -1172,8 +1191,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             return;
         }
         RowDelta rowDelta = transaction.newRowDelta();
-        applyRowDeltaValidations(rowDelta, transaction.table(), commitDataList,
-                collectReferencedDataFiles(commitDataList));
+        applyRowDeltaValidations(rowDelta, collectReferencedDataFiles(commitDataList), deleteFiles);
         for (DeleteFile deleteFile : deleteFiles) {
             rowDelta.addDeletes(deleteFile);
         }
@@ -1225,10 +1243,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
 
         RowDelta rowDelta = transaction.newRowDelta();
-        // Conflict filter spans the whole statement (commitDataList); referenced data files come from the
-        // delete fragments only (legacy IcebergTransaction.updateManifestAfterMerge:490-491).
-        applyRowDeltaValidations(rowDelta, transaction.table(), commitDataList,
-                collectReferencedDataFiles(deleteCommitData));
+        // Only delete fragments reference existing data files.
+        applyRowDeltaValidations(rowDelta, collectReferencedDataFiles(deleteCommitData), deleteFiles);
         for (DataFile dataFile : dataFiles) {
             rowDelta.addRows(dataFile);
         }
@@ -1295,36 +1311,46 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     /**
      * Applies the optimistic conflict-detection validation suite onto the {@link RowDelta} before it commits,
-     * ported verbatim from legacy {@code IcebergTransaction.applyRowDeltaValidations}: pin the base snapshot,
-     * set the conflict-detection filter (O5-2 write constraint AND identity-partition filter), and — at the
-     * serializable isolation level — validate against conflicting data/delete files and referenced data files.
+     * using the base snapshot and target write constraint. Serializable isolation additionally validates
+     * newly added data files. Both isolation levels protect the files referenced by the write.
      */
-    private void applyRowDeltaValidations(RowDelta rowDelta, Table icebergTable,
-            List<TIcebergCommitData> commitData, List<String> referencedDataFiles) {
+    private void applyRowDeltaValidations(RowDelta rowDelta, List<String> referencedDataFiles,
+            List<DeleteFile> deleteFiles) {
         applyBaseSnapshotValidation(rowDelta);
-        applyConflictDetectionFilter(rowDelta, icebergTable, commitData);
+        boolean rowLocal = writeOperation == WriteOperation.DELETE && !shouldRewritePreviousDeleteFiles()
+                && writeConstraint != null && writeConstraint.isRowLocalDelete();
+        if ((rowLocal || (writeConstraint != null && writeConstraint.getExpression() != null))
+                && transaction instanceof BaseTransaction txn
+                && txn.underlyingOps() instanceof ValidatingTableOperations ops) {
+            List<DeleteFile> independent = rowLocal ? deleteFiles : Collections.emptyList();
+            configureConflictScope(rowDelta, transaction.table(), independent);
+            // Rebuild both filters on replay. A new transform can reuse a retired spec ID.
+            ops.refreshConflictFilter = metadata ->
+                    configureConflictScope(rowDelta, ops.tableAt(metadata), independent);
+        } else {
+            rowDelta.validateNoConflictingDeleteFiles();
+        }
         if (rowLevelIsolationLevel == IsolationLevel.SERIALIZABLE) {
             rowDelta.validateNoConflictingDataFiles();
         }
         rowDelta.validateDeletedFiles();
-        rowDelta.validateNoConflictingDeleteFiles();
         if (!referencedDataFiles.isEmpty()) {
             rowDelta.validateDataFilesExist(referencedDataFiles);
         }
+    }
+
+    private void configureConflictScope(RowDelta rowDelta, Table current, List<DeleteFile> independent) {
+        Expression filter = buildWriteConstraintExpression(current).orElse(Expressions.alwaysTrue());
+        rowDelta.conflictDetectionFilter(filter);
+        // Data files can use every column. Equality deletes can only use their declared keys.
+        rowDelta.validateWith(new IcebergDeleteConflictValidator(current, baseSnapshotId, filter, independent,
+                rowLevelIsolationLevel == IsolationLevel.SERIALIZABLE));
     }
 
     private void applyBaseSnapshotValidation(RowDelta rowDelta) {
         if (baseSnapshotId != null) {
             rowDelta.validateFromSnapshot(baseSnapshotId);
         }
-    }
-
-    private void applyConflictDetectionFilter(RowDelta rowDelta, Table icebergTable,
-            List<TIcebergCommitData> commitData) {
-        Optional<Expression> queryFilter = buildWriteConstraintExpression(icebergTable);
-        Optional<Expression> partitionFilter = buildConflictDetectionFilter(icebergTable, commitData);
-        Optional<Expression> combined = combineConflictDetectionFilters(queryFilter, partitionFilter);
-        combined.ifPresent(rowDelta::conflictDetectionFilter);
     }
 
     /**
@@ -1353,93 +1379,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             combined = Expressions.and(combined, converted.get(i));
         }
         return Optional.of(combined);
-    }
-
-    private Optional<Expression> combineConflictDetectionFilters(Optional<Expression> queryFilter,
-            Optional<Expression> partitionFilter) {
-        if (queryFilter.isPresent() && partitionFilter.isPresent()) {
-            return Optional.of(Expressions.and(queryFilter.get(), partitionFilter.get()));
-        }
-        return queryFilter.isPresent() ? queryFilter : partitionFilter;
-    }
-
-    /**
-     * Builds the commit-time identity-partition filter from the partition values carried by the commit
-     * fragments: an OR over each fragment's per-partition AND of {@code col = value} (or {@code isNull}).
-     * Only when every partition transform is identity and every fragment matches the current spec; otherwise
-     * empty (no narrowing). Ported from legacy {@code IcebergTransaction.buildConflictDetectionFilter}.
-     */
-    private Optional<Expression> buildConflictDetectionFilter(Table icebergTable,
-            List<TIcebergCommitData> commitData) {
-        if (icebergTable == null || commitData == null || commitData.isEmpty()) {
-            return Optional.empty();
-        }
-
-        PartitionSpec spec = icebergTable.spec();
-        if (!spec.isPartitioned()) {
-            return Optional.empty();
-        }
-        if (!areAllIdentityPartitions(spec)) {
-            return Optional.empty();
-        }
-
-        Schema schema = icebergTable.schema();
-        Set<Integer> unsafeNanosFields = IcebergPredicateConverter.unsafeNanosFields(icebergTable, schema);
-        int currentSpecId = spec.specId();
-
-        Expression combined = null;
-        for (TIcebergCommitData data : commitData) {
-            if (data.isSetPartitionSpecId() && data.getPartitionSpecId() != currentSpecId) {
-                return Optional.empty();
-            }
-            if (!data.isSetPartitionSpecId() && spec.isPartitioned()) {
-                return Optional.empty();
-            }
-
-            List<String> partitionValues = IcebergWriterHelper.extractPartitionValues(data);
-            if (partitionValues.isEmpty() || partitionValues.size() != spec.fields().size()) {
-                return Optional.empty();
-            }
-
-            Expression partitionExpr = buildIdentityPartitionExpression(
-                    spec, schema, partitionValues, unsafeNanosFields);
-            if (partitionExpr == null) {
-                return Optional.empty();
-            }
-            combined = combined == null ? partitionExpr : Expressions.or(combined, partitionExpr);
-        }
-        return combined == null ? Optional.empty() : Optional.of(combined);
-    }
-
-    private boolean areAllIdentityPartitions(PartitionSpec spec) {
-        for (PartitionField field : spec.fields()) {
-            if (!field.transform().isIdentity()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private Expression buildIdentityPartitionExpression(PartitionSpec spec, Schema schema,
-            List<String> partitionValues, Set<Integer> unsafeNanosFields) {
-        Expression expression = null;
-        List<PartitionField> fields = spec.fields();
-        for (int i = 0; i < fields.size(); i++) {
-            PartitionField field = fields.get(i);
-            Types.NestedField sourceField = schema.findField(field.sourceId());
-            if (sourceField == null) {
-                return null;
-            }
-            String valueStr = partitionValues.get(i);
-            Object value = IcebergPartitionUtils.parsePartitionValueFromString(valueStr, sourceField.type(), zone);
-            // Conflict detection may widen, but must never miss files with retained DATE metrics.
-            if (value != null && unsafeNanosFields.contains(sourceField.fieldId())) {
-                continue;
-            }
-            Expression predicate = identityPartitionPredicate(sourceField, value);
-            expression = expression == null ? predicate : Expressions.and(expression, predicate);
-        }
-        return expression;
     }
 
     IsolationLevel resolveIsolationLevel(Table icebergTable, WriteOperation operation) {

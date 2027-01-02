@@ -18,6 +18,7 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorBetween;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
@@ -28,16 +29,25 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Conflict-mode (O5-2 write-time conflict detection) tests for {@link IcebergPredicateConverter}, the
@@ -91,17 +101,79 @@ public class IcebergPredicateConverterConflictModeTest {
     // ---- comparisons ----
 
     @Test
-    public void comparisonOperatorsPushed() {
+    public void equalityAndNonIntegralOrderingArePushed() {
         Assertions.assertEquals(Expressions.equal("c_int", 1).toString(),
                 pushed(conflict(), cmp(ConnectorComparison.Operator.EQ, "c_int", intLit(1))));
-        Assertions.assertEquals(Expressions.greaterThan("c_int", 1).toString(),
-                pushed(conflict(), cmp(ConnectorComparison.Operator.GT, "c_int", intLit(1))));
-        Assertions.assertEquals(Expressions.greaterThanOrEqual("c_int", 1).toString(),
-                pushed(conflict(), cmp(ConnectorComparison.Operator.GE, "c_int", intLit(1))));
-        Assertions.assertEquals(Expressions.lessThan("c_int", 1).toString(),
-                pushed(conflict(), cmp(ConnectorComparison.Operator.LT, "c_int", intLit(1))));
-        Assertions.assertEquals(Expressions.lessThanOrEqual("c_int", 1).toString(),
-                pushed(conflict(), cmp(ConnectorComparison.Operator.LE, "c_int", intLit(1))));
+        ConnectorLiteral literal = new ConnectorLiteral(ConnectorType.of("STRING"), "m");
+        Assertions.assertEquals(Expressions.greaterThan("c_str", "m").toString(),
+                pushed(conflict(), cmp(ConnectorComparison.Operator.GT, "c_str", literal)));
+        Assertions.assertEquals(Expressions.greaterThanOrEqual("c_str", "m").toString(),
+                pushed(conflict(), cmp(ConnectorComparison.Operator.GE, "c_str", literal)));
+        Assertions.assertEquals(Expressions.lessThan("c_str", "m").toString(),
+                pushed(conflict(), cmp(ConnectorComparison.Operator.LT, "c_str", literal)));
+        Assertions.assertEquals(Expressions.lessThanOrEqual("c_str", "m").toString(),
+                pushed(conflict(), cmp(ConnectorComparison.Operator.LE, "c_str", literal)));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"c_int,GT", "c_int,GE", "c_int,LT", "c_int,LE",
+            "c_long,GT", "c_long,GE", "c_long,LT", "c_long,LE"})
+    public void integralOrderingWithoutSpecHistoryIsConservativeOnlyForConflicts(String column, ConnectorComparison.Operator op) {
+        ConnectorComparison predicate = cmp(op, column, intLit(0));
+        dropped(conflict(), predicate);
+        Assertions.assertFalse(scan().convert(predicate).isEmpty());
+        Assertions.assertFalse(new IcebergPredicateConverter(SCHEMA, ZoneOffset.UTC,
+                IcebergPredicateConverter.Mode.REWRITE).convert(predicate).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"c_int", "c_long"})
+    public void integralBetweenWithoutSpecHistoryIsConservativeOnlyForConflicts(String column) {
+        ConnectorBetween predicate = new ConnectorBetween(col(column), intLit(-9), intLit(9));
+        dropped(conflict(), predicate);
+        Assertions.assertFalse(new IcebergPredicateConverter(SCHEMA, ZoneOffset.UTC,
+                IcebergPredicateConverter.Mode.REWRITE).convert(predicate).isEmpty());
+    }
+
+    @Test
+    public void largeIntTruncateDropsOnlyLiteralsWithOverflowingProjection() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of());
+        catalog.createNamespace(Namespace.of("db1"));
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).truncate("c_int", 1_800_000_000).build();
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t"), SCHEMA, spec);
+        IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
+                table, table.schema(), ZoneOffset.UTC, IcebergPredicateConverter.Mode.CONFLICT);
+        dropped(converter, cmp(ConnectorComparison.Operator.EQ, "c_int", intLit(500_000_000)));
+        dropped(converter, new ConnectorIn(col("c_int"), Arrays.asList(intLit(1), intLit(500_000_000)), false));
+        pushed(converter, cmp(ConnectorComparison.Operator.EQ, "c_int", intLit(1)));
+        pushed(converter, new ConnectorIn(col("c_int"), Arrays.asList(intLit(1), intLit(2)), false));
+    }
+
+    @Test
+    public void truncateOnlyWidensAffectedConflictPredicates() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Map.of());
+        catalog.createNamespace(Namespace.of("db1"));
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).truncate("c_long", 10).build();
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t"), SCHEMA, spec);
+        IcebergPredicateConverter converter = IcebergPredicateConverter.forTable(
+                table, table.schema(), ZoneOffset.UTC, IcebergPredicateConverter.Mode.CONFLICT);
+        dropped(converter, new ConnectorBetween(col("c_long"), intLit(-9), intLit(9)));
+        dropped(converter, cmp(ConnectorComparison.Operator.LT, "c_long", intLit(0)));
+        pushed(converter, cmp(ConnectorComparison.Operator.EQ, "c_long", intLit(-1)));
+        pushed(converter, new ConnectorIn(col("c_long"), Arrays.asList(intLit(-1), intLit(2)), false));
+        pushed(converter, new ConnectorBetween(col("c_int"), intLit(-9), intLit(9)));
+        pushed(converter, cmp(ConnectorComparison.Operator.LT, "c_int", intLit(0)));
+    }
+
+    @Test
+    public void omittedRangeWidensAndAndDropsWholeOr() {
+        ConnectorComparison range = cmp(ConnectorComparison.Operator.LT, "c_int", intLit(0));
+        ConnectorComparison equality = cmp(ConnectorComparison.Operator.EQ, "c_int", intLit(-1));
+        Assertions.assertEquals(Expressions.equal("c_int", -1).toString(),
+                pushed(conflict(), new ConnectorAnd(Arrays.asList(range, equality))));
+        dropped(conflict(), new ConnectorOr(Arrays.asList(range, equality)));
     }
 
     @Test
@@ -146,9 +218,11 @@ public class IcebergPredicateConverterConflictModeTest {
     @Test
     public void betweenDecomposesToGreaterEqualAndLessEqual() {
         Expression expected = Expressions.and(
-                Expressions.greaterThanOrEqual("c_int", 1), Expressions.lessThanOrEqual("c_int", 9));
+                Expressions.greaterThanOrEqual("c_str", "a"), Expressions.lessThanOrEqual("c_str", "z"));
         Assertions.assertEquals(expected.toString(),
-                pushed(conflict(), new ConnectorBetween(col("c_int"), intLit(1), intLit(9))));
+                pushed(conflict(), new ConnectorBetween(col("c_str"),
+                        new ConnectorLiteral(ConnectorType.of("STRING"), "a"),
+                        new ConnectorLiteral(ConnectorType.of("STRING"), "z"))));
     }
 
     // ---- OR same-column guard ----

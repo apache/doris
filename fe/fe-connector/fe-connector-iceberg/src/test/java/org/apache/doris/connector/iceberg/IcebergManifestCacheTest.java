@@ -33,10 +33,12 @@ import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -152,6 +154,32 @@ public class IcebergManifestCacheTest {
             workers.shutdownNow();
             Assertions.assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    void conflictValidationOpensOnlyMatchingDeleteManifests() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).identity("id").build();
+        Table table = tableWithPartitionValue(SCHEMA, spec, 20);
+        long base = table.currentSnapshot().snapshotId();
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, 20);
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
+                .withPartition(partition).withPath("/data/eq.parquet")
+                .withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        Snapshot snapshot = table.currentSnapshot();
+        // Read the list first. Count only manifest content streams, with the SDK byte cache disabled.
+        Assertions.assertEquals(1, snapshot.deleteManifests(table.io()).size());
+        CountingFileIO io = new CountingFileIO(table.io());
+        Table observed = tableWithIo(table, io);
+        List<Snapshot> history = Collections.singletonList(snapshot);
+        IcebergDeleteConflictValidator disjoint = new IcebergDeleteConflictValidator(
+                observed, base, Expressions.equal("id", 10), Collections.emptyList(), true);
+        Assertions.assertTrue(disjoint.validate(history));
+        Assertions.assertEquals(0, io.opens.get());
+        IcebergDeleteConflictValidator matching = new IcebergDeleteConflictValidator(
+                observed, base, Expressions.equal("id", 20), Collections.emptyList(), true);
+        Assertions.assertThrows(ValidationException.class, () -> matching.validate(history));
+        Assertions.assertEquals(1, io.opens.get());
     }
 
     @Test

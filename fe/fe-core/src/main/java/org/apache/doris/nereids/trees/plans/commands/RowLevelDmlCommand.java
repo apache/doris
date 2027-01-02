@@ -21,12 +21,14 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
@@ -92,10 +94,8 @@ public class RowLevelDmlCommand {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
                 boolean tryMetadataDelete =
                         op == RowLevelDmlOp.DELETE && args.getPartitions().isEmpty() && !args.isTempPart();
-                AtomicReference<Plan> metadataDeletePlan = new AtomicReference<>();
-                if (tryMetadataDelete) {
-                    captureAnalyzedPlan(ctx, metadataDeletePlan);
-                }
+                AtomicReference<Plan> analyzedPlan = new AtomicReference<>();
+                captureAnalyzedPlan(ctx, analyzedPlan);
                 planner.plan(logicalPlanAdapter, ctx.getSessionVariable().toThrift());
                 stmtExecutor.setPlanner(planner);
                 stmtExecutor.checkBlockRules();
@@ -110,7 +110,7 @@ public class RowLevelDmlCommand {
                     // remote table.
                     throwIfCancelled(stmtExecutor);
                     OptionalLong metadataDeletedRows =
-                            transform.deleteUsingMetadata(ctx, args, metadataDeletePlan.get(),
+                            transform.deleteUsingMetadata(ctx, args, analyzedPlan.get(),
                                     () -> stmtExecutor.getPendingCancelReason() != null);
                     if (metadataDeletedRows.isPresent()) {
                         reportMetadataDelete(ctx, table, metadataDeletedRows.getAsLong());
@@ -135,8 +135,22 @@ public class RowLevelDmlCommand {
                     return null;
                 }
 
+                String point = "RowLevelDmlCommand.delete_before_commit";
+                if (op == RowLevelDmlOp.DELETE && table.getName().equals(
+                        DebugPointUtil.getDebugParamOrDefault(point, ""))) {
+                    insertExecutor.registerListener(new AbstractInsertExecutor.InsertExecutorListener() {
+                        @Override
+                        public void beforeComplete(AbstractInsertExecutor executor, StmtExecutor stmt, long jobId)
+                                throws InterruptedException {
+                            // Keep the coordinator visible after snapshot binding and before publication.
+                            while (DebugPointUtil.isEnable(point)) {
+                                Thread.sleep(50);
+                            }
+                        }
+                    });
+                }
                 beginTransactionAndFinalizeSink(transform, op, insertExecutor, stmtExecutor,
-                        planner.getAnalyzedPlan(), table, fragment, dataSink, physicalSink);
+                        analyzedPlan.get(), table, fragment, dataSink, physicalSink);
                 insertExecutor.executeSingleInsert(stmtExecutor);
                 return null;
             };
@@ -239,13 +253,11 @@ public class RowLevelDmlCommand {
     }
 
     /**
-     * Registers the analyzed-plan capture the whole-file DELETE fast path consumes.
+     * Captures the pre-rewrite plan for write constraints and the whole-file DELETE fast path.
      *
-     * <p>{@link NereidsPlanner} only retains {@code analyzedPlan} for {@code EXPLAIN ANALYZED}/{@code ALL} or when
-     * a {@link PlannerHook} records it; a plain DELETE leaves {@code getAnalyzedPlan()} null, which would make
-     * {@code extractCompletePredicate} return empty and silently disable the optimization. Keep the capture local
-     * to the metadata-delete attempt: publishing it through {@link NereidsPlanner#setAnalyzedPlan} would also
-     * activate the ordinary row-level conflict-filter consumer when this fast path falls back.</p>
+     * <p>Ordinary statements do not retain {@code NereidsPlanner.analyzedPlan}. Keep this statement-local
+     * capture separate from the planner's EXPLAIN/lineage retention, and use it even when metadata DELETE
+     * falls back to a row-level write.</p>
      */
     @VisibleForTesting
     static void captureAnalyzedPlan(ConnectContext ctx, AtomicReference<Plan> analyzedPlan) {

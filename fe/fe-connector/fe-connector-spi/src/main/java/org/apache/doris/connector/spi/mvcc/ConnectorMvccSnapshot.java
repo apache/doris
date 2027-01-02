@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Immutable description of a point-in-time snapshot taken from an MVCC-capable
@@ -38,6 +39,7 @@ import java.util.Optional;
 public final class ConnectorMvccSnapshot {
 
     private final long snapshotId;
+    private final UUID tableUuid;
     private final ConnectorSnapshotStatistics statistics;
     private final long schemaId;
     private final Map<String, String> properties;
@@ -47,6 +49,7 @@ public final class ConnectorMvccSnapshot {
 
     private ConnectorMvccSnapshot(Builder b) {
         this.snapshotId = b.snapshotId;
+        this.tableUuid = b.tableUuid;
         this.statistics = b.statistics;
         this.schemaId = b.schemaId;
         this.properties = b.properties.isEmpty()
@@ -60,6 +63,11 @@ public final class ConnectorMvccSnapshot {
     /** Estimates accompany the pin but do not participate in its identity. */
     public ConnectorSnapshotStatistics getStatistics() {
         return statistics;
+    }
+
+    /** Stable physical table identity across catalog aliases and snapshots, when the connector supplies it. */
+    public Optional<UUID> getTableUuid() {
+        return Optional.ofNullable(tableUuid);
     }
 
     /** Connector-assigned snapshot identifier (e.g. Iceberg snapshot id). */
@@ -124,6 +132,7 @@ public final class ConnectorMvccSnapshot {
         }
         ConnectorMvccSnapshot that = (ConnectorMvccSnapshot) o;
         return snapshotId == that.snapshotId
+                && Objects.equals(tableUuid, that.tableUuid)
                 && schemaId == that.schemaId
                 && retainSchema == that.retainSchema
                 && lastModifiedFreshness == that.lastModifiedFreshness
@@ -134,12 +143,13 @@ public final class ConnectorMvccSnapshot {
     @Override
     public int hashCode() {
         return Objects.hash(snapshotId, schemaId, lastModifiedFreshness, retainSchema, partitionValuesFingerprint,
-                properties);
+                tableUuid, properties);
     }
 
     @Override
     public String toString() {
         return "ConnectorMvccSnapshot{snapshotId=" + snapshotId
+                + ", tableUuid=" + tableUuid
                 + ", schemaId=" + schemaId
                 + ", retainSchema=" + retainSchema
                 + ", lastModifiedFreshness=" + lastModifiedFreshness
@@ -153,6 +163,7 @@ public final class ConnectorMvccSnapshot {
     public static final class Builder {
 
         private long snapshotId;
+        private UUID tableUuid;
         private ConnectorSnapshotStatistics statistics = ConnectorSnapshotStatistics.EMPTY;
         private long schemaId = -1;
         private final Map<String, String> properties = new HashMap<>();
@@ -167,6 +178,11 @@ public final class ConnectorMvccSnapshot {
 
         public Builder statistics(ConnectorSnapshotStatistics statistics) {
             this.statistics = Objects.requireNonNull(statistics, "statistics");
+            return this;
+        }
+
+        public Builder tableUuid(UUID tableUuid) {
+            this.tableUuid = tableUuid;
             return this;
         }
 

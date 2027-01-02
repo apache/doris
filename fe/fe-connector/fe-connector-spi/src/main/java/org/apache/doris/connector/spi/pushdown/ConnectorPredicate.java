@@ -29,16 +29,31 @@ import java.io.Serializable;
  * table's own columns</i> (slot origin-table == target, excluding synthetic {@code $row_id} / metadata /
  * join columns) and passes it via
  * {@link org.apache.doris.connector.spi.handle.ConnectorTransaction#applyWriteConstraint(ConnectorPredicate)}.
- * It carries no plan view — only the neutral expression — so it does not breach the connector import gate.</p>
+ * It can also certify that each target row is selected independently of other rows.</p>
  */
 public final class ConnectorPredicate implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
     private final ConnectorExpression expression;
+    private final boolean rowLocalDelete;
 
     public ConnectorPredicate(ConnectorExpression expression) {
+        this(expression, false);
+    }
+
+    private ConnectorPredicate(ConnectorExpression expression, boolean rowLocalDelete) {
         this.expression = expression;
+        this.rowLocalDelete = rowLocalDelete;
+    }
+
+    /** Only for a DELETE whose decision for a row cannot change when another row disappears. */
+    public static ConnectorPredicate forRowLocalDelete(ConnectorExpression expression) {
+        return new ConnectorPredicate(expression, true);
+    }
+
+    public boolean isRowLocalDelete() {
+        return rowLocalDelete;
     }
 
     /** The engine-neutral boolean expression over the target table's own columns. May be {@code null}. */
