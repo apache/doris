@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
@@ -57,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
@@ -187,6 +189,26 @@ class ConstantPropagationTest {
         Expression expr3 = ExpressionUtils.and(new EqualTo(b, new StringLiteral("hello")), new MatchAny(b, new StringLiteral("%ll%")));
         Expression rewrittenExpr3 = rewriteExpression(expr3, true);
         Assertions.assertEquals(expr3, rewrittenExpr3);
+    }
+
+    @Test
+    void testMultiMatchModePropagation() {
+        SlotReference v = new SlotReference("v", VariantType.INSTANCE, true);
+        SlotReference s = new SlotReference("s", StringType.INSTANCE, true);
+        StringLiteral mode = new StringLiteral("any");
+        StringLiteral query = new StringLiteral("alpha");
+        EqualTo condition = new EqualTo(s, mode);
+        // The same slot is an indexed search column and the mode. Only the latter may be replaced.
+        Expression mixed = ExpressionUtils.and(condition, new MultiMatch(v, s, s, query));
+        Assertions.assertEquals(ExpressionUtils.and(condition, new MultiMatch(v, s, mode, query)),
+                rewriteExpression(mixed, true));
+
+        SlotReference other = new SlotReference("other", StringType.INSTANCE, true);
+        Expression unfixed = ExpressionUtils.and(condition, new Not(new MultiMatch(v, s, other, query)));
+        Assertions.assertEquals(unfixed, rewriteExpression(unfixed, true));
+        Expression nested = ExpressionUtils.and(condition, new Not(new MultiMatch(v, other, s, query)));
+        Assertions.assertEquals(ExpressionUtils.and(condition, new Not(new MultiMatch(v, other, mode, query))),
+                rewriteExpression(nested, true));
     }
 
     @Test

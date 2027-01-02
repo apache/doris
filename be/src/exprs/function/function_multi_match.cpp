@@ -117,6 +117,7 @@ Status FunctionMultiMatch::evaluate_inverted_index(
 
 void register_function_multi_match(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionMultiMatch>();
+    factory.register_alias(FunctionMultiMatch::name, "multi_match_variant");
 }
 
 } // namespace doris

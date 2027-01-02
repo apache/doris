@@ -104,6 +104,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGet;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGetMany;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdaf;
@@ -805,8 +806,11 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 ? NullableMode.ALWAYS_NULLABLE
                 : NullableMode.ALWAYS_NOT_NULLABLE;
 
+        // Older BEs skip missing iterators and can return a partial union. They must reject this plan.
+        String name = function instanceof MultiMatch && ((MultiMatch) function).hasVariantSearchColumn()
+                ? "multi_match_variant" : function.getName();
         org.apache.doris.catalog.ScalarFunction catalogFunction = new org.apache.doris.catalog.ScalarFunction(
-                new FunctionName(function.getName()), argTypes,
+                new FunctionName(name), argTypes,
                 function.getDataType().toCatalogDataType(), function.hasVarArguments(),
                 "", Function.BinaryType.BUILTIN, true, true, nullableMode);
 

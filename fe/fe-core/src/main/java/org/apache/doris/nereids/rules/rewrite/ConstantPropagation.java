@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -75,6 +76,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -471,8 +473,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             return replaceOrConstants((Or) expression, useInnerInfer, context, parentEqualSet, parentConstants);
         } else if (!parentConstants.isEmpty()
                 && expression.anyMatch(e -> e instanceof Slot && parentConstants.containsKey(e))) {
-            Expression newExpr = ExpressionUtils.replaceIf(
-                    expression, parentConstants, this::canReplaceExpression, true);
+            Expression newExpr = replaceConstantSlots(expression, parentConstants);
             if (!newExpr.equals(expression)) {
                 newExpr = FoldConstantRule.evaluate(newExpr, context);
             }
@@ -573,6 +574,22 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         }
 
         return true;
+    }
+
+    private Expression replaceConstantSlots(Expression expression, Map<Slot, Literal> constants) {
+        Predicate<Expression> canReplace = this::canReplaceExpression;
+        return expression.rewriteDownShortCircuitDown(node -> {
+            if (node instanceof MultiMatch && ((MultiMatch) node).hasVariantSearchColumn()) {
+                // A new node stops traversal into indexed search columns, even when the mode is unchanged.
+                List<Expression> args = Lists.newArrayList(node.children());
+                for (int i = args.size() - 2; i < args.size(); i++) {
+                    args.set(i, replaceConstantSlots(args.get(i), constants));
+                }
+                return node.withChildren(args);
+            }
+            Literal value = constants.get(node);
+            return value == null ? node : value;
+        }, canReplace, true);
     }
 
     private boolean canReplaceExpression(Expression expression) {
