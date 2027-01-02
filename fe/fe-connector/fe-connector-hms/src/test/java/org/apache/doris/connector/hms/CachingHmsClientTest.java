@@ -1550,6 +1550,9 @@ public class CachingHmsClientTest {
         cache.listDatabases();
         Assertions.assertEquals(1, delegate.listDatabasesCalls);
 
+        cache.dropTableMetadata("db", "t");
+        Assertions.assertEquals(1, delegate.metadataOnlyDrops);
+        Assertions.assertEquals(0, delegate.dropTableCalls);
         cache.dropTable("db", "t");
         Assertions.assertEquals(1, delegate.dropTableCalls);
 
@@ -1598,6 +1601,7 @@ public class CachingHmsClientTest {
         int getColumnStatsCalls;
         int listDatabasesCalls;
         int dropTableCalls;
+        int metadataOnlyDrops;
         int closeCalls;
         RuntimeException getTableError;
         HmsClientException getPartitionsError;
@@ -1700,6 +1704,11 @@ public class CachingHmsClientTest {
         public List<String> listDatabases() {
             listDatabasesCalls++;
             return Collections.emptyList();
+        }
+
+        @Override
+        public void dropTableMetadata(String dbName, String tableName) {
+            metadataOnlyDrops++;
         }
 
         @Override

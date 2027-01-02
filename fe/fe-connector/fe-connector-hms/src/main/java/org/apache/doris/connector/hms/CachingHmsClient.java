@@ -654,6 +654,11 @@ public class CachingHmsClient implements HmsClient {
     }
 
     @Override
+    public void dropTableMetadata(String dbName, String tableName) {
+        delegate.dropTableMetadata(dbName, tableName);
+    }
+
+    @Override
     public void truncateTable(String dbName, String tableName, List<String> partitions) {
         delegate.truncateTable(dbName, tableName, partitions);
     }

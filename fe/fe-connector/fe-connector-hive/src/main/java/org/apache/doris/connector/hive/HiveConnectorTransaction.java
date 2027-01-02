@@ -33,6 +33,7 @@ import org.apache.doris.connector.hms.event.HmsEventParser;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.event.MetastoreChangeDescriptor;
@@ -50,6 +51,7 @@ import org.apache.doris.thrift.TS3MPUPendingUpload;
 import org.apache.doris.thrift.TUpdateMode;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.common.base.Verify;
 import com.google.common.collect.Iterables;
 import org.apache.hadoop.fs.Path;
@@ -62,9 +64,11 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.net.URI;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -74,6 +78,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
@@ -120,6 +125,10 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     private static final long COMMIT_LOCK_HEARTBEAT_SECONDS = 10;
     private static final int NOTIFICATION_BATCH_SIZE = 1000;
     private static final Pattern STAGED_FILE_NAME = Pattern.compile("[a-zA-Z0-9_.-]+");
+    private static final Pattern STAGING_UUID = Pattern.compile("[0-9a-f]{32}");
+    // FILE_HDFS selects OSS-HDFS for oss://. Ordinary OSS writes use FILE_S3.
+    private static final Set<String> STAGED_HDFS_SCHEMES = Set.of("viewfs", "jfs", "oss");
+    static final String FAILED_ADD_PREFLIGHT = "hms.failed-add-preflight";
 
     private final long transactionId;
     private final HmsClient hmsClient;
@@ -142,6 +151,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     private long writeMetadataEventId = -1;
     private String queryId;
     private boolean isOverwrite;
+    private boolean partitionPreflightFailed;
     private TFileType fileType;
     private Optional<String> stagingDirectory = Optional.empty();
     private boolean isMockedPartitionUpdate = false;
@@ -327,6 +337,7 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         // Classify every partition before preparing any file moves, MPU completions or HMS mutations.
         finishInsertTable(nameMapping);
         validateWriteMetadataBeforePublication();
+        preflightPartitionAdds();
         hmsCommitter = new HmsCommitter();
         try {
             for (Map.Entry<NameMapping, Action<TableAndMore>> entry : tableActions.entrySet()) {
@@ -381,6 +392,57 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         } finally {
             hmsCommitter.runClearPathsForFinish();
             hmsCommitter.shutdownExecutorService();
+        }
+    }
+
+    // Check the whole batch before prepare can move a sibling partition or arm cleanup for an
+    // occupied target. This detects existing conflicts, not concurrent changes after the check.
+    private void preflightPartitionAdds() {
+        if (fileType != TFileType.FILE_HDFS) {
+            return;
+        }
+        for (Map<List<String>, Action<PartitionAndMore>> actions : partitionActions.values()) {
+            for (Action<PartitionAndMore> action : actions.values()) {
+                if (action.getType() == ActionType.ADD) {
+                    preflightPartitionAdd(action.getData());
+                }
+            }
+        }
+    }
+
+    private void preflightPartitionAdd(PartitionAndMore partition) {
+        String source = partition.getCurrentLocation();
+        String target = partition.getTargetPath();
+        if (target.equals(source)) {
+            return;
+        }
+        try {
+            context.executeAuthenticated(() -> {
+                FileSystem fs = getFileSystem();
+                if (!fs.exists(Location.of(source))) {
+                    throw new IOException("Staging directory does not exist");
+                }
+                if (fs.exists(Location.of(target))) {
+                    throw new IOException("Partition destination already exists");
+                }
+                return null;
+            });
+        } catch (Exception e) {
+            partitionPreflightFailed = true;
+            // A failed CTAS will drop this table in the same statement. HMS must not delete its data.
+            ConnectorStatementScopes.resolveInStatement(session, FAILED_ADD_PREFLIGHT,
+                    nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(), () -> Boolean.TRUE);
+            // The executor uses the deepest message both for SQL and for Cloud retry decisions.
+            // Keep user-controlled names and paths in the FE diagnostic, outside that message.
+            Throwable leaf = Throwables.getRootCause(e);
+            String message = leaf.getMessage();
+            String reason = message == null || message.isBlank() ? leaf.getClass().getName() : message;
+            DorisConnectorException failure = new DorisConnectorException(
+                    "Failed to preflight Hive partition " + partition.getPartitionName() + " of "
+                            + nameMapping.getFullRemoteName() + " from " + source + " to " + target,
+                    new IOException(reason + " | Hive partition preflight failed"));
+            failure.addSuppressed(e);
+            throw failure;
         }
     }
 
@@ -499,8 +561,9 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
             // FILE_HDFS also covers non-HDFS providers such as OneLake.
             Path path = new Path(root);
             String scheme = path.toUri().getScheme();
-            if (fileType == TFileType.FILE_HDFS && path.isAbsolute()
-                    && (scheme == null || "hdfs".equalsIgnoreCase(scheme))
+            boolean supported = scheme == null || "hdfs".equalsIgnoreCase(scheme)
+                    || (partitionPreflightFailed && STAGED_HDFS_SCHEMES.contains(scheme.toLowerCase(Locale.ROOT)));
+            if (fileType == TFileType.FILE_HDFS && path.isAbsolute() && supported
                     && queryId != null && !queryId.isEmpty() && !hivePartitionUpdates.isEmpty()) {
                 deleteReportedStagingFiles(root, failures);
             } else {
@@ -570,9 +633,14 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
     }
 
     private void deleteReportedStagingFiles(String root, CleanupFailures failures) {
+        Path stagingRoot = new Path(root);
+        boolean prune = partitionPreflightFailed && STAGING_UUID.matcher(stagingRoot.getName()).matches();
+        Set<Path> directories = new TreeSet<>(Comparator.comparingInt(Path::depth).reversed()
+                .thenComparing(Path::toString));
         List<String> keys = hmsTableInfo.getPartitionKeys().stream()
                 .map(ConnectorColumn::getName).collect(Collectors.toList());
         Set<Location> seen = new HashSet<>();
+        Map<Location, Set<Location>> viewFsFiles = new HashMap<>();
         for (THivePartitionUpdate update : hivePartitionUpdates) {
             String name = update.getName();
             if (name == null || update.getLocation() == null || update.getFileNamesSize() == 0) {
@@ -595,12 +663,35 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
                 Location location = Location.of(directory).resolve(file);
                 if (seen.add(location)) {
                     try {
-                        deleteStagedFile(root, location);
+                        if (deleteStagedFile(root, location, viewFsFiles) && prune
+                                && HiveWriteUtils.isSubDirectory(root, directory)) {
+                            Path parent = new Path(directory);
+                            while (directories.add(parent) && !parent.equals(stagingRoot)) {
+                                parent = parent.getParent();
+                            }
+                        }
                     } catch (Exception e) {
                         failures.record(new DorisConnectorException("Failed to delete staged Hive file "
                                 + location.uri(), e), location.uri());
                     }
                 }
+            }
+        }
+        // Only ancestors of files we actually removed, deepest first. Never delete recursively.
+        for (Path directory : directories) {
+            Location location = Location.of(directory.toString());
+            try {
+                FileSystem fs = getFileSystem().forLocation(Location.of(root));
+                try (FileIterator children = fs.list(location)) {
+                    if (children.hasNext()) {
+                        continue;
+                    }
+                }
+                fs.delete(location, false);
+            } catch (FileNotFoundException ignored) {
+                // Already clean.
+            } catch (Exception e) {
+                failures.record(e, directory.toString());
             }
         }
     }
@@ -617,23 +708,59 @@ public class HiveConnectorTransaction implements ConnectorTransaction {
         }
     }
 
-    private void deleteStagedFile(String root, Location file) throws IOException {
+    private boolean deleteStagedFile(String root, Location file, Map<Location, Set<Location>> viewFsFiles)
+            throws IOException {
         // A partition value can look like a storage endpoint. Only the staging root selects the filesystem.
         FileSystem fs = getFileSystem().forLocation(Location.of(root));
+        if (partitionPreflightFailed && fs instanceof ObjFileSystem) {
+            return false;
+        }
         // Hadoop lists a file as itself. Non-recursive delete alone would also remove an empty
         // directory that replaced it. Never derive additional deletion candidates from the listing.
         try (FileIterator entries = fs.list(file)) {
             if (!entries.hasNext()) {
-                return;
+                return false;
             }
             FileEntry entry = entries.next();
-            if (entry.isDirectory() || !HiveWriteUtils.pathsEqual(file.uri(), entry.location().uri())) {
-                return;
+            if (entry.isDirectory() || (!HiveWriteUtils.pathsEqual(file.uri(), entry.location().uri())
+                    && !isViewFsChild(fs, file, entry.location(), viewFsFiles))) {
+                return false;
             }
         } catch (FileNotFoundException ignored) {
-            return;
+            return false;
         }
         fs.delete(file, false);
+        return true;
+    }
+
+    // ViewFS linkMergeSlash can prefix status paths with the working directory. Verify the exact
+    // entry among direct children of the original parent. Only delete the original reported path.
+    private static boolean isViewFsChild(FileSystem fs, Location file, Location listed,
+            Map<Location, Set<Location>> viewFsFiles) throws IOException {
+        URI requested = new Path(file.uri()).toUri();
+        URI actual = new Path(listed.uri()).toUri();
+        if (!"viewfs".equalsIgnoreCase(requested.getScheme()) || !"viewfs".equalsIgnoreCase(actual.getScheme())
+                || !Objects.equals(requested.getAuthority(), actual.getAuthority())
+                || !actual.getPath().endsWith(requested.getPath())) {
+            return false;
+        }
+        // ViewFS materializes the entire directory on each list. Share a complete listing across
+        // writer reports for this parent, while still probing each reported file before deletion.
+        Location parent = file.parent();
+        Set<Location> files = viewFsFiles.get(parent);
+        if (files == null) {
+            files = new HashSet<>();
+            try (FileIterator children = fs.list(parent)) {
+                while (children.hasNext()) {
+                    FileEntry child = children.next();
+                    if (!child.isDirectory()) {
+                        files.add(child.location());
+                    }
+                }
+            }
+            viewFsFiles.put(parent, files);
+        }
+        return files.contains(listed);
     }
 
     private record PendingAbort(String writePath, String bucket, String key, String uploadId) {

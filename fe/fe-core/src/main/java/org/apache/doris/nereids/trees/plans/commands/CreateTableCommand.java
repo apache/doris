@@ -26,6 +26,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
@@ -45,7 +46,9 @@ import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.PluginDrivenInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.CharType;
@@ -133,6 +136,7 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             throw new AnalysisException(e.getMessage(), e.getCause());
         }
 
+        AtomicReference<Runnable> releaseScope = new AtomicReference<>();
         try {
             if (sinkQuery == null) {
                 // IF NOT EXISTS must honor the catalog's atomic existing-table result before sink
@@ -144,6 +148,18 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
             if (!FeConstants.runningUnitTest) {
                 insertCommand = new InsertIntoTableCommand(sinkQuery, Optional.empty(),
                         Optional.empty(), Optional.empty(), true, Optional.empty());
+                // A source scan can close the statement scope when the inner INSERT unregisters.
+                // Keep the final plan's connector rollback information alive through CTAS cleanup.
+                insertCommand.setInsertExecutorListener(new AbstractInsertExecutor.InsertExecutorListener() {
+                    @Override
+                    public void beforeComplete(AbstractInsertExecutor insert, StmtExecutor stmt, long jobId) {
+                        if (insert instanceof PluginDrivenInsertExecutor
+                                && ctx.getStatementContext().getOrCreateConnectorStatementScope()
+                                        instanceof ConnectorStatementScopeImpl scope) {
+                            releaseScope.set(scope.retain());
+                        }
+                    }
+                });
                 insertCommand.run(ctx, executor);
                 if (ctx.getState().getStateType() == MysqlStateType.OK) {
                     LineageUtils.submitLineageEventIfNeeded(executor, insertCommand.getLineagePlan(),
@@ -156,6 +172,10 @@ public class CreateTableCommand extends Command implements NeedAuditEncryption, 
         } catch (Exception e) {
             handleFallbackFailedCtas(ctx);
             throw new AnalysisException("Failed to execute CTAS Reason: " + e.getMessage(), e);
+        } finally {
+            if (releaseScope.get() != null) {
+                releaseScope.get().run();
+            }
         }
     }
 

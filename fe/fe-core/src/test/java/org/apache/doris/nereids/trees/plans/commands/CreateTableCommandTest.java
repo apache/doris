@@ -20,8 +20,10 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -30,9 +32,13 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor.InsertExecutorListener;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.insert.PluginDrivenInsertExecutor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 
@@ -100,6 +106,55 @@ class CreateTableCommandTest {
             DdlException error = Assertions.assertThrows(DdlException.class,
                     () -> catalog.validateCreateTableProperties(info));
             Assertions.assertTrue(error.getMessage().contains("variant_escape_dots_in_keys"), error.getMessage());
+        }
+    }
+
+    @Test
+    void failedCtasRetainsConnectorStateUntilDrop() throws Exception {
+        CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.isIfNotExists()).thenReturn(true);
+        Mockito.when(info.getTableNameParts()).thenReturn(List.of("catalog", "db", "t"));
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        StatementContext statement = Mockito.mock(StatementContext.class);
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        Mockito.when(statement.getOrCreateConnectorStatementScope()).thenReturn(scope);
+        Mockito.when(ctx.getStatementContext()).thenReturn(statement);
+        QueryState state = new QueryState();
+        Mockito.when(ctx.getState()).thenReturn(state);
+        LogicalPlan query = Mockito.mock(LogicalPlan.class);
+        CreateTableCommand command = Mockito.spy(new CreateTableCommand(Optional.of(query), info));
+        Mockito.doNothing().when(command).validateCreateTableAsSelect(ctx, query);
+        Mockito.doAnswer(call -> {
+            Assertions.assertEquals("rejected", scope.getIfPresent("commit"));
+            return null;
+        }).when(command).handleFallbackFailedCtas(ctx);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        PluginDrivenInsertExecutor insert = Mockito.mock(PluginDrivenInsertExecutor.class);
+        Env currentEnv = Mockito.mock(Env.class);
+        boolean unitTest = FeConstants.runningUnitTest;
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class);
+                MockedStatic<UnboundTableSinkCreator> sink = Mockito.mockStatic(UnboundTableSinkCreator.class);
+                MockedConstruction<InsertIntoTableCommand> inserts = Mockito.mockConstruction(
+                        InsertIntoTableCommand.class, (inner, ignored) -> {
+                            Mockito.doAnswer(call -> {
+                                InsertExecutorListener listener = call.getArgument(0);
+                                listener.beforeComplete(insert, executor, 0);
+                                return null;
+                            }).when(inner).setInsertExecutorListener(Mockito.any());
+                            Mockito.doAnswer(call -> {
+                                scope.computeIfAbsent("commit", () -> "rejected");
+                                state.setError("rejected");
+                                scope.closeAll(); // The source scan finishes before CTAS rollback.
+                                return null;
+                            }).when(inner).run(ctx, executor);
+                        })) {
+            FeConstants.runningUnitTest = false;
+            env.when(Env::getCurrentEnv).thenReturn(currentEnv);
+            command.run(ctx, executor);
+            Mockito.verify(command).handleFallbackFailedCtas(ctx);
+            Assertions.assertTrue(scope.isClosed());
+        } finally {
+            FeConstants.runningUnitTest = unitTest;
         }
     }
 

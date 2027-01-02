@@ -531,6 +531,14 @@ public class ThriftHmsClient implements HmsClient {
     }
 
     @Override
+    public void dropTableMetadata(String dbName, String tableName) {
+        execute(client -> {
+            client.dropTable(dbName, tableName, false, false);
+            return null;
+        });
+    }
+
+    @Override
     public void truncateTable(String dbName, String tableName, List<String> partitions) {
         execute(client -> {
             client.truncateTable(dbName, tableName, partitions);
