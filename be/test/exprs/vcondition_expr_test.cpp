@@ -357,6 +357,49 @@ TEST_F(VConditionExprCoalesceTest, Float64_NaN_PreservedWhenSelected) {
     EXPECT_DOUBLE_EQ(v1, 20.0);
 }
 
+// The selected value must keep the sign of zero when rows of one block come
+// from different arguments.
+//   col0 (nullable, double): [-0.0, NULL, 0.0]
+//   col1 (non-nullable, double): [2.0, -0.0, -3.0]
+// Expected coalesce result: [-0.0, -0.0, 0.0]
+TEST_F(VConditionExprCoalesceTest, Float64_NegativeZero_PreservedInMixedBlock) {
+    auto coalesce_node = make_coalesce_node(TPrimitiveType::DOUBLE, /*is_nullable=*/true);
+    auto coalesce_expr = VectorizedCoalesceExpr::create_shared(coalesce_node);
+    coalesce_expr->data_type() =
+            std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>());
+
+    auto col0 = make_nullable_float64_column({{-0.0, false}, {0.0, true}, {0.0, false}});
+    auto col1 = make_float64_column({2.0, -0.0, -3.0});
+
+    coalesce_expr->add_child(std::make_shared<MockChildVExpr>(
+            col0, std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>())));
+    coalesce_expr->add_child(
+            std::make_shared<MockChildVExpr>(col1, std::make_shared<DataTypeFloat64>()));
+
+    VExprContext context(coalesce_expr);
+    ColumnPtr result;
+    auto st = coalesce_expr->execute_column_impl(&context, /*block=*/nullptr,
+                                                 /*selector=*/nullptr, /*count=*/3, result);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(result->size(), 3);
+
+    bool is_null = false;
+    auto v0 = get_float64_value(result, 0, &is_null);
+    EXPECT_FALSE(is_null);
+    EXPECT_EQ(v0, 0.0);
+    EXPECT_TRUE(std::signbit(v0)) << "row0 should keep -0.0 from col0";
+
+    auto v1 = get_float64_value(result, 1, &is_null);
+    EXPECT_FALSE(is_null);
+    EXPECT_EQ(v1, 0.0);
+    EXPECT_TRUE(std::signbit(v1)) << "row1 should keep -0.0 from col1";
+
+    auto v2 = get_float64_value(result, 2, &is_null);
+    EXPECT_FALSE(is_null);
+    EXPECT_EQ(v2, 0.0);
+    EXPECT_FALSE(std::signbit(v2)) << "row2 should keep +0.0 from col0";
+}
+
 // Float32 variant: same shape as the Float64 NaN case.
 TEST_F(VConditionExprCoalesceTest, Float32_NaN_NotPolluteResult) {
     auto coalesce_node = make_coalesce_node(TPrimitiveType::FLOAT, /*is_nullable=*/true);
