@@ -972,7 +972,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
     }
 
     @Override
-    public void advanceSplits() throws JobException {
+    public boolean advanceSplits() throws JobException {
         // Phase 1 (locked, fast): pick next table & snapshot the resume cursor.
         String tbl;
         Object[] startVal;
@@ -981,7 +981,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
             if (cdcSplitProgress.getCurrentSplittingTable() == null) {
                 List<String> remaining = computeCdcRemainingTables();
                 if (remaining.isEmpty()) {
-                    return;
+                    return false;
                 }
                 cdcSplitProgress.setCurrentSplittingTable(getTableName(remaining.get(0)));
                 cdcSplitProgress.setNextSplitStart(null);
@@ -996,7 +996,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
         // so task dispatch can drain remainingSplits while we fetch the next batch.
         List<SnapshotSplit> batch = rpcFetchSplitsBatch(tbl, startVal, splitId);
         if (batch == null || batch.isEmpty()) {
-            return;
+            return false;
         }
 
         // Phase 3 (locked, fast): compute newSplits + splitsOfTbl WITHOUT mutating in-memory.
@@ -1013,7 +1013,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
                         getJobId(), tbl,
                         cdcSplitProgress.getCurrentSplittingTable(),
                         cdcSplitProgress.getNextSplitId());
-                return;
+                return false;
             }
             Set<String> existingIds = new HashSet<>();
             finishedSplits.forEach(s -> existingIds.add(s.getSplitId()));
@@ -1059,7 +1059,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
                         getJobId(), tbl,
                         cdcSplitProgress.getCurrentSplittingTable(),
                         cdcSplitProgress.getNextSplitId());
-                return;
+                return false;
             }
             remainingSplits.addAll(newSplits);
             applySplitToProgress(cdcSplitProgress, batch.get(batch.size() - 1), tbl);
@@ -1070,6 +1070,7 @@ public class JdbcSourceOffsetProvider implements SourceOffsetProvider {
                     Arrays.toString(cdcSplitProgress.getNextSplitStart()),
                     cdcSplitProgress.getNextSplitId());
         }
+        return true;
     }
 
     /** Parse the trailing integer id from flink-cdc splitId format "tableId:id". */

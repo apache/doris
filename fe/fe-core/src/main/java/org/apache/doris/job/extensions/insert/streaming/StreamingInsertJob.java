@@ -1008,9 +1008,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             while (!offsetProvider.noMoreSplits()
                     && offsetProvider.pendingSplitCount() < MAX_PENDING_SPLITS
                     && System.currentTimeMillis() < deadline) {
-                int before = offsetProvider.pendingSplitCount();
-                offsetProvider.advanceSplits();
-                if (offsetProvider.pendingSplitCount() <= before) {
+                if (!offsetProvider.advanceSplits()) {
                     break; // nothing produced this round; avoid spin
                 }
             }

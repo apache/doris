@@ -81,12 +81,21 @@ public class StreamingInsertJobAdvanceSplitsTest {
         Assertions.assertEquals(0, provider.rounds, "entry guard must skip the loop entirely");
     }
 
+    @Test
+    public void testContinuesWhenRunningTaskConsumesNewSplits() throws Exception {
+        FakeOffsetProvider provider = new FakeOffsetProvider(1, 5);
+        provider.consumedPerRound = 1;
+        newJob(provider, 3600).advanceSplitsIfNeed();
+        Assertions.assertEquals(5, provider.rounds, "a consumed split is progress too");
+    }
+
     /** Minimal provider whose admission behaviour is fully controllable. */
     private static class FakeOffsetProvider implements SourceOffsetProvider {
         private int pending;
         private int rounds;
         private final int stepPerRound;     // pending increment per advanceSplits call
         private final int roundsUntilDone;  // noMoreSplits() flips true after this many rounds (-1 = never)
+        private int consumedPerRound;       // splits taken by a running task during the round
 
         FakeOffsetProvider(int stepPerRound, int roundsUntilDone) {
             this.stepPerRound = stepPerRound;
@@ -94,9 +103,11 @@ public class StreamingInsertJobAdvanceSplitsTest {
         }
 
         @Override
-        public void advanceSplits() {
+        public boolean advanceSplits() {
             rounds++;
             pending += stepPerRound;
+            pending = Math.max(0, pending - consumedPerRound);
+            return stepPerRound > 0;
         }
 
         @Override

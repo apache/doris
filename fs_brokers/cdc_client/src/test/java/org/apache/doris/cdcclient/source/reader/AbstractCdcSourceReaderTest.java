@@ -35,11 +35,14 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
 
@@ -202,5 +205,25 @@ class AbstractCdcSourceReaderTest {
         assertEquals(Long.class, restoredStart[0].getClass());
         assertEquals(100L, restoredStart[0]);
         assertEquals(200L, restoredEnd[0]);
+    }
+
+    @Test
+    void splitKeyClassIsProbedOncePerColumnType() {
+        List<TableId> probed = new ArrayList<>();
+        PostgresSourceReader reader =
+                new PostgresSourceReader() {
+                    @Override
+                    protected Class<?> probeSplitKeyClass(
+                            TableId tableId, Column splitColumn, JobBaseConfig jobConfig) {
+                        probed.add(tableId);
+                        return Long.class;
+                    }
+                };
+        for (String table : List.of("t1", "t2", "t3")) {
+            String type = table.equals("t3") ? "text" : "int8";
+            Column column = Column.editor().name("id").type(type).create();
+            reader.resolveSplitKeyClass(new TableId(null, "public", table), column, null);
+        }
+        assertEquals(2, probed.size());
     }
 }
