@@ -494,6 +494,9 @@ AggFnEvaluator::AggFnEvaluator(AggFnEvaluator& evaluator, RuntimeState* state)
                 _real_argument_types.empty() ? tmp_argument_types : _real_argument_types;
         _function = AggregateJavaUdaf::create(evaluator._fn, argument_types, evaluator._data_type);
         THROW_IF_ERROR(static_cast<AggregateJavaUdaf*>(_function.get())->check_udaf(evaluator._fn));
+    } else if (evaluator._fn.binary_type == TFunctionBinaryType::PYTHON_UDF) {
+        THROW_IF_ERROR(assert_cast<const AggregatePythonUDAF*>(evaluator._function.get())
+                               ->clone(&_function));
     }
     DCHECK(_function != nullptr);
 
