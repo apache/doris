@@ -66,6 +66,7 @@
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
 #include "util/countdown_latch.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -459,6 +460,46 @@ protected:
     std::atomic<bool> _cleanup_started {false};
     std::future<void> _cleanup;
 };
+
+DORIS_TEST_CONFIG(DeltaWriterCancelIntegrationTest, QueuedFlushBlocksNextWrite) {
+    config::enable_adaptive_flush_threads = false;
+    config::flush_thread_num_per_store = 1;
+    config::memtable_flush_running_count_limit = 1;
+}
+
+TEST_P(DeltaWriterCancelIntegrationTest, QueuedFlushBlocksNextWrite) {
+    ASSERT_TRUE(open_writer(kTabletId).ok());
+    ASSERT_TRUE(_writer->init().ok());
+    auto* pool = _writer->_memtable_writer->_flush_token->_thread_pool;
+    CountDownLatch release(1);
+    Defer drain {[&] {
+        release.count_down();
+        pool->wait();
+    }};
+    ASSERT_TRUE(pool->submit_func([&] { release.wait(); }).ok());
+
+    auto data = block();
+    TabletAddRowsPayload rows {.row_idxs = {0}};
+    ASSERT_TRUE(_writer->write(&data, rows).ok());
+    ASSERT_TRUE(_writer->flush_memtable_async().ok());
+    const auto& stats = _writer->_memtable_writer->get_flush_token_stats();
+    ASSERT_EQ(1, stats.flush_submit_count.load());
+    ASSERT_EQ(0, stats.flush_running_count.load());
+
+    CountDownLatch waiting(1);
+    on(GetParam() ? "CloudDeltaWriter::write:wait_for_flush" : "DeltaWriter::write:wait_for_flush",
+       [&](auto&&) { waiting.count_down(); });
+    auto next_write = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(_load_channel->_resource_ctx);
+        return _writer->write(&data, rows);
+    });
+    EXPECT_TRUE(waiting.wait_for(std::chrono::seconds(5)));
+    release.count_down();
+    if (next_write.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        _load_channel->_cancel_status->update(Status::Cancelled("flush did not unblock write"));
+    }
+    EXPECT_TRUE(next_write.get().ok());
+}
 
 TEST_P(DeltaWriterCancelIntegrationTest, OrdinaryAndIncrementalOpenWireBothPhases) {
     for (int i = 0; i < 2; ++i) {
