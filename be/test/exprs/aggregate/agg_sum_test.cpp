@@ -47,7 +47,7 @@ TEST_F(AggregateFunctionSumTest, test_incremental_mode_only_for_exact_sum) {
     EXPECT_FALSE(agg_fn->supported_incremental_mode());
 }
 
-TEST_F(AggregateFunctionSumTest, only_decimal_sum_opts_into_streaming_run_serialization) {
+TEST_F(AggregateFunctionSumTest, exact_sum_opts_into_streaming_run_serialization) {
     const auto make_function = [](const char* name, const DataTypePtr& input,
                                   const DataTypePtr& result) {
         return AggregateFunctionSimpleFactory::instance().get(
@@ -71,13 +71,23 @@ TEST_F(AggregateFunctionSumTest, only_decimal_sum_opts_into_streaming_run_serial
 
     const auto min = make_function("min", input, input);
     ASSERT_NE(min, nullptr);
-    EXPECT_FALSE(min->supports_streaming_agg_run_serialization());
+    EXPECT_TRUE(min->supports_streaming_agg_run_serialization());
 
     const auto integer = std::make_shared<DataTypeInt64>();
     const auto integer_sum = make_function("sum", integer, integer);
     ASSERT_NE(integer_sum, nullptr);
-    EXPECT_FALSE(integer_sum->supports_streaming_agg_run_serialization());
+    EXPECT_TRUE(integer_sum->supports_streaming_agg_run_serialization());
 }
+
+TEST_F(AggregateFunctionSumTest, floating_point_accumulation_keeps_per_row_order) {
+    const auto fp = std::make_shared<DataTypeFloat64>();
+    for (const auto* name : {"sum", "avg"}) {
+        create_agg(name, false, {fp}, fp);
+        ASSERT_NE(agg_fn, nullptr);
+        EXPECT_FALSE(agg_fn->supports_streaming_agg_run_serialization());
+    }
+}
+
 TEST_F(AggregateFunctionSumTest, java_sum_does_not_opt_into_streaming_run_serialization) {
     TFunctionName name;
     name.__set_function_name("sum");

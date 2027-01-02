@@ -198,14 +198,14 @@ struct AggregateFunctionMaxByData : public AggregateFunctionMinMaxByBaseData<KT>
     }
 
     void change_if_better_batch(const IColumn& value_column, const IColumn& key_column,
-                                size_t batch_size, Arena& arena) {
-        size_t best_pos = batch_size;
-        for (size_t i = 0; i < batch_size; ++i) {
+                                size_t begin, size_t end, Arena& arena) {
+        size_t best_pos = end;
+        for (size_t i = begin; i < end; ++i) {
             if (this->key.set_if_greater(key_column, i, arena)) {
                 best_pos = i;
             }
         }
-        if (best_pos < batch_size) {
+        if (best_pos < end) {
             this->value->set(value_column, best_pos, arena);
         }
     }
@@ -236,14 +236,14 @@ struct AggregateFunctionMinByData : public AggregateFunctionMinMaxByBaseData<KT>
     }
 
     void change_if_better_batch(const IColumn& value_column, const IColumn& key_column,
-                                size_t batch_size, Arena& arena) {
-        size_t best_pos = batch_size;
-        for (size_t i = 0; i < batch_size; ++i) {
+                                size_t begin, size_t end, Arena& arena) {
+        size_t best_pos = end;
+        for (size_t i = begin; i < end; ++i) {
             if (this->key.set_if_smaller(key_column, i, arena)) {
                 best_pos = i;
             }
         }
-        if (best_pos < batch_size) {
+        if (best_pos < end) {
             this->value->set(value_column, best_pos, arena);
         }
     }
@@ -279,6 +279,16 @@ public:
 
     String get_name() const override { return Data::name(); }
 
+    bool supports_streaming_agg_run_serialization() const override {
+        const auto supported = [](PrimitiveType type) {
+            return is_number(type) || is_date_type(type) || is_timestamp_ns_type(type) ||
+                   is_timestamptz_type(type) || is_time_type(type) || is_ip(type) ||
+                   is_string_type(type);
+        };
+        return supported(_value_type->get_primitive_type()) &&
+               supported(_key_type->get_primitive_type());
+    }
+
     DataTypePtr get_return_type() const override { return _value_type; }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
@@ -288,7 +298,12 @@ public:
 
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena) const override {
-        this->data(place).change_if_better_batch(*columns[0], *columns[1], batch_size, arena);
+        this->data(place).change_if_better_batch(*columns[0], *columns[1], 0, batch_size, arena);
+    }
+
+    void add_batch_range(size_t begin, size_t end, AggregateDataPtr place, const IColumn** columns,
+                         Arena& arena, bool) override {
+        this->data(place).change_if_better_batch(*columns[0], *columns[1], begin, end + 1, arena);
     }
 
     void reset(AggregateDataPtr place) const override { this->data(place).reset(); }

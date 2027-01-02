@@ -214,6 +214,10 @@ public:
         nested_function->reset(nested_place(place));
     }
 
+    bool supports_streaming_agg_run_serialization() const override {
+        return this->nested_function->supports_streaming_agg_run_serialization();
+    }
+
     bool is_trivial() const override { return false; }
 
     bool has_legacy_nullable_state_format() const override { return true; }
@@ -335,6 +339,12 @@ public:
     }
 
 protected:
+    // Pre-v21 receivers read the nested state even for NULL rows and all-NULL runs.
+    // For MIN(String), omitting Int32(-1) would make them read the next group's value.
+    bool can_skip_null_payload() const {
+        return result_is_nullable && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
+    }
+
     void streaming_serialize(const IColumn** columns, const UInt8* null_map, MutableColumnPtr& dst,
                              size_t num_rows, Arena& arena) const {
         if (num_rows == 0) {
@@ -371,21 +381,15 @@ protected:
                                                                arena);
             return;
         }
-        // Old receivers can decode a NULL row's nested payload in versions below 21.
-        // Keep a valid empty state for them. For example, MIN(String) needs Int32(-1);
-        // zero bytes can make the old reader consume the next row's value instead.
-        // Version 21 receivers skip NULL rows before decoding, so their payload can be empty.
         // A bare column needs a serialized empty state; an empty String is not a TOPN state.
         // Keep only one aligned state alive: wide/string/set states must not grow with batch size.
         Arena state_arena;
         Arena row_arena;
         AggregateDataPtr place = nullptr;
         for (size_t row = 0; row < num_rows; ++row) {
-            if constexpr (result_is_nullable) {
-                if (null_map[row] && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION) {
-                    nested_dst->insert_default();
-                    continue;
-                }
+            if (null_map[row] && can_skip_null_payload()) {
+                nested_dst->insert_default();
+                continue;
             }
             if (place == nullptr) {
                 // From version 21, an all-NULL nullable state column needs no temporary state.
@@ -410,14 +414,13 @@ public:
             auto& nested_col = nullable_col.get_nested_column();
             auto& null_map = nullable_col.get_null_map_data();
 
-            bool flag = get_flag(place);
-            if (flag) {
-                nested_function->serialize_without_key_to_column(nested_place(place), nested_col);
-                null_map.push_back(0);
-            } else {
+            const bool is_null = !get_flag(place);
+            if (is_null && can_skip_null_payload()) {
                 nested_col.insert_default();
-                null_map.push_back(1);
+            } else {
+                nested_function->serialize_without_key_to_column(nested_place(place), nested_col);
             }
+            null_map.push_back(is_null);
         } else {
             nested_function->serialize_without_key_to_column(nested_place(place), to);
         }
@@ -632,10 +635,6 @@ public:
                       NestFuction, result_is_nullable,
                       AggregateFunctionNullUnaryInlineV2<NestFuction, result_is_nullable>>(
                       nested_function_, arguments, is_window_function_, be_exec_version) {}
-
-    bool supports_streaming_agg_run_serialization() const override {
-        return this->nested_function->supports_streaming_agg_run_serialization();
-    }
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena& arena) const override {
@@ -956,6 +955,27 @@ public:
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena) const override {
         add_batch_selected_impl(batch_size, columns, arena, [&](size_t) { return place; });
+    }
+
+    void add_batch_range(size_t begin, size_t end, AggregateDataPtr place, const IColumn** columns,
+                         Arena& arena, bool has_null) override {
+        if (has_null) {
+            // A NULL in either argument disqualifies the row, including the largest BY key.
+            for (size_t row = begin; row <= end; ++row) {
+                add(place, columns, row, arena);
+            }
+        } else if (begin <= end) {
+            std::array<const IColumn*, MAX_ARGS> nested_columns;
+            for (size_t i = 0; i < number_of_arguments; ++i) {
+                nested_columns[i] = is_nullable[i]
+                                            ? &assert_cast<const ColumnNullable&>(*columns[i])
+                                                       .get_nested_column()
+                                            : columns[i];
+            }
+            this->set_flag(place);
+            this->nested_function->add_batch_range(begin, end, this->nested_place(place),
+                                                   nested_columns.data(), arena, false);
+        }
     }
 
     template <typename Serialize>
