@@ -1,0 +1,46 @@
+{
+  "table": {"format": "parquet", "version": 2, "spark": true, "sort": [{"column": "v", "direction": "asc", "nulls": "last"}, {"column": "id", "direction": "desc", "nulls": "first"}], "distribution": "hash"},
+  "seed": 600,
+  "actions": [{"op": "insert", "rows": [[1, 10, null, 0], [2, null, 3, 0], [3, 15, 0, 1], [4, 4, 4, 1]]}],
+  "random": [
+    {
+      "steps": 5,
+      "weights": {
+        "insert": 6,
+        "overwrite": 1,
+        "insertPartition": 3,
+        "overwritePartition": 1,
+        "sparkInsert": 3,
+        "setSort": {"weight": 3, "sorts": [[], [{"column": "v", "direction": "asc", "nulls": "last"}, {"column": "id", "direction": "desc", "nulls": "first"}]]},
+        "setDistribution": 1,
+        "setFormat": 1
+      },
+      "options": {"batchSize": {"min": 2, "max": 6}, "nullRatio": 0.3, "existingKeyRatio": 0.6, "partitionCount": 3}
+    },
+    {
+      "steps": 10,
+      "weights": {
+        "insert": 6,
+        "overwrite": 1,
+        "read": 1,
+        "insertPartition": 3,
+        "overwritePartition": 1,
+        "delete": {"weight": 2, "predicates": {"key": 4, "id": 2, "value": 2, "partition": 1, "range": 2}},
+        "update": {"weight": 4, "predicates": {"key": 4, "id": 2, "value": 2, "partition": 1, "range": 2}, "columns": ["v", "n"]},
+        "merge": 3,
+        "compact": 1,
+        "upgrade": 2,
+        "setPartition": 1,
+        "setFormat": 1,
+        "setDistribution": 1,
+        "setSort": 2,
+        "rewriteManifests": 1,
+        "createTag": 1,
+        "readTag": 1,
+        "rollback": 1,
+        "dropTag": 1
+      },
+      "options": {"batchSize": {"min": 2, "max": 6}, "nullRatio": 0.3, "existingKeyRatio": 0.6, "partitionCount": 3}
+    }
+  ]
+}

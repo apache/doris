@@ -1,0 +1,11 @@
+{
+  "table":{"format":"parquet","version":2,"partition":"none","equalityDeletes":true},"seed":710,
+  "actions":[
+    {"op":"insert","rows":[[1,10,1,0],[1,20,2,1],[2,30,3,1]]},
+    {"op":"equalityDelete","id":1},
+    {"op":"alterPartition","partition":"identity"},
+    {"op":"insert","rows":[[1,40,4,0],[3,50,5,0]]},
+    {"op":"upgrade","version":3},
+    {"op":"update","id":3,"pt":0,"set":55,"requireVector":true}
+  ]
+}
