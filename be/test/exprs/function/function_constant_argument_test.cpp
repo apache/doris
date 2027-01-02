@@ -560,6 +560,37 @@ TEST_F(FunctionConstantArgumentTest, sha2_rejects_null_digest_length) {
     EXPECT_NE(status.to_string().find("digest length"), std::string::npos) << status.to_string();
 }
 
+TEST_F(FunctionConstantArgumentTest, split_by_regexp_invalid_pattern) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto return_type = std::make_shared<DataTypeArray>(make_nullable(string_type));
+
+    // A conditional expression can produce a constant or a full column for the
+    // same pattern.
+    for (bool constant_pattern : {false, true}) {
+        for (int limit : {0, 1, 2}) {
+            SCOPED_TRACE(testing::Message()
+                         << "constant=" << constant_pattern << ", limit=" << limit);
+            Block block;
+            block.insert({strings({"abc", "xyz"}), string_type, "s"});
+            ColumnPtr pattern =
+                    constant_pattern ? ColumnConst::create(strings({"["}), 2) : strings({"[", "["});
+            block.insert({pattern, string_type, "pattern"});
+            if (limit != 0) {
+                block.insert({ColumnHelper::create_column<DataTypeInt32>({limit, limit}),
+                              std::make_shared<DataTypeInt32>(), "limit"});
+            }
+            const auto args = block.columns();
+            Status status = execute("split_by_regexp", block, return_type,
+                                    std::vector<std::shared_ptr<ConstantExprResult>>(args));
+            ASSERT_TRUE(status.ok()) << status.to_string();
+            const auto& result = *block.get_by_position(args).column;
+            ASSERT_EQ(result.size(), 2);
+            EXPECT_EQ(return_type->to_string(result, 0), "[null]");
+            EXPECT_EQ(return_type->to_string(result, 1), "[null]");
+        }
+    }
+}
+
 TEST_F(FunctionConstantArgumentTest, split_by_regexp_limit) {
     auto string_type = std::make_shared<DataTypeString>();
     auto int_type = std::make_shared<DataTypeInt32>();
