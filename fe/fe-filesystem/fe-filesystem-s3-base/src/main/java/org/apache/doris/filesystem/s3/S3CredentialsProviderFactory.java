@@ -36,6 +36,7 @@ import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.BiFunction;
 
@@ -65,6 +66,11 @@ public final class S3CredentialsProviderFactory {
 
     public static AwsCredentialsProvider create(
             S3CredentialsProviderType type, boolean includeAnonymousInDefault) {
+        return create(type, includeAnonymousInDefault, System.getenv());
+    }
+
+    static AwsCredentialsProvider create(
+            S3CredentialsProviderType type, boolean includeAnonymousInDefault, Map<String, String> env) {
         switch (type) {
             case ENV:
                 return EnvironmentVariableCredentialsProvider.create();
@@ -79,7 +85,7 @@ public final class S3CredentialsProviderFactory {
             case ANONYMOUS:
                 return AnonymousCredentialsProvider.create();
             case DEFAULT:
-                return createDefault(includeAnonymousInDefault);
+                return createDefault(includeAnonymousInDefault, env);
             default:
                 throw new UnsupportedOperationException(
                         "AWS SDK V2 does not support credentials provider mode: " + type);
@@ -88,6 +94,11 @@ public final class S3CredentialsProviderFactory {
 
     public static String hadoopClassName(
             S3CredentialsProviderType type, boolean includeAnonymousInDefault) {
+        return hadoopClassName(type, includeAnonymousInDefault, System.getenv());
+    }
+
+    static String hadoopClassName(
+            S3CredentialsProviderType type, boolean includeAnonymousInDefault, Map<String, String> env) {
         switch (type) {
             case ENV:
                 return EnvironmentVariableCredentialsProvider.class.getName();
@@ -105,13 +116,14 @@ public final class S3CredentialsProviderFactory {
                 List<String> providers = new ArrayList<>();
                 providers.add(EnvironmentVariableCredentialsProvider.class.getName());
                 providers.add(SystemPropertyCredentialsProvider.class.getName());
-                providers.add(InstanceProfileCredentialsProvider.class.getName());
-                if (isWebIdentityConfigured()) {
+                // As in createDefault, the role of the machine comes after the identity of the Pod.
+                if (isWebIdentityConfigured(env)) {
                     providers.add(WebIdentityTokenFileCredentialsProvider.class.getName());
                 }
-                if (isContainerCredentialsConfigured()) {
+                if (isContainerCredentialsConfigured(env)) {
                     providers.add(ContainerCredentialsProvider.class.getName());
                 }
+                providers.add(InstanceProfileCredentialsProvider.class.getName());
                 providers.add(ProfileCredentialsProvider.class.getName());
                 if (includeAnonymousInDefault) {
                     providers.add(AnonymousCredentialsProvider.class.getName());
@@ -169,15 +181,19 @@ public final class S3CredentialsProviderFactory {
         return StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey));
     }
 
-    private static AwsCredentialsProvider createDefault(boolean includeAnonymous) {
+    /**
+     * Same order as in BE, see {@code CustomAwsCredentialsProviderChain}. A Pod with an identity of its own (IRSA
+     * or EKS Pod Identity) can usually reach the role of its node as well, so its own identity has to come first.
+     */
+    private static AwsCredentialsProvider createDefault(boolean includeAnonymous, Map<String, String> env) {
         List<AwsCredentialsProvider> providers = new ArrayList<>();
-        providers.add(InstanceProfileCredentialsProvider.create());
-        if (isWebIdentityConfigured()) {
+        if (isWebIdentityConfigured(env)) {
             providers.add(WebIdentityTokenFileCredentialsProvider.create());
         }
-        if (isContainerCredentialsConfigured()) {
+        if (isContainerCredentialsConfigured(env)) {
             providers.add(ContainerCredentialsProvider.create());
         }
+        providers.add(InstanceProfileCredentialsProvider.create());
         providers.add(EnvironmentVariableCredentialsProvider.create());
         providers.add(SystemPropertyCredentialsProvider.create());
         providers.add(ProfileCredentialsProvider.create());
@@ -189,13 +205,13 @@ public final class S3CredentialsProviderFactory {
                 .build();
     }
 
-    private static boolean isWebIdentityConfigured() {
-        return StringUtils.isNotBlank(System.getenv("AWS_ROLE_ARN"))
-                && StringUtils.isNotBlank(System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE"));
+    private static boolean isWebIdentityConfigured(Map<String, String> env) {
+        return StringUtils.isNotBlank(env.get("AWS_ROLE_ARN"))
+                && StringUtils.isNotBlank(env.get("AWS_WEB_IDENTITY_TOKEN_FILE"));
     }
 
-    private static boolean isContainerCredentialsConfigured() {
-        return StringUtils.isNotBlank(System.getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI"))
-                || StringUtils.isNotBlank(System.getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
+    private static boolean isContainerCredentialsConfigured(Map<String, String> env) {
+        return StringUtils.isNotBlank(env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI"))
+                || StringUtils.isNotBlank(env.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
     }
 }
