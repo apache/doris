@@ -2082,7 +2082,7 @@ void drop_tablet_callback(CloudStorageEngine& engine, const TAgentTaskRequest& r
             count++;
         }
 
-        CloudTablet::recycle_cached_data(clean_rowsets);
+        engine.tablet_mgr().recycle_cached_data_on_drop(clean_rowsets);
         break;
     }
 

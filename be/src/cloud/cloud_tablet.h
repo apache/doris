@@ -412,10 +412,10 @@ public:
     void add_unused_rowsets(const std::vector<RowsetSharedPtr>& rowsets);
     void remove_unused_rowsets();
 
-    // For each given rowset not in active use, clears its file cache and returns its
-    // ID, segment count, and index file names as RecycledRowsets entries.
+    // Clear idle rowsets' caches and optionally collect busy rowsets for a later retry.
     static std::vector<RecycledRowsets> recycle_cached_data(
-            const std::vector<RowsetSharedPtr>& rowsets);
+            const std::vector<RowsetSharedPtr>& rowsets,
+            std::vector<RowsetSharedPtr>* deferred = nullptr);
 
     // Add warmup state management
     WarmUpState get_rowset_warmup_state(RowsetId rowset_id);

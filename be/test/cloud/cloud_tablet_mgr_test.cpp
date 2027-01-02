@@ -17,6 +17,7 @@
 
 #include "cloud/cloud_tablet_mgr.h"
 
+#include <gen_cpp/AgentService_types.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
@@ -31,11 +32,23 @@
 #include <unordered_map>
 #include <vector>
 
+#include "agent/task_worker_pool.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/config.h"
 #include "cpp/sync_point.h"
+#include "io/cache/block_file_cache.h"
+#include "io/cache/block_file_cache_factory.h"
+#include "io/cache/cache_context.h"
+#include "io/cache/file_cache_common.h"
 #include "io/cache/tablet_cache_policy_registry.h"
+#include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
+#include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_factory.h"
+#include "storage/rowset/rowset_meta.h"
+#include "storage/segment/segment.h"
+#include "storage/segment/segment_loader.h"
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/test_config.h"
 #include "util/countdown_latch.h"
@@ -57,9 +70,142 @@ public:
     void TearDown() override {}
 
 protected:
+    Status load_drop_rowset(const RowsetMetaSharedPtr& meta, RowsetSharedPtr& rowset);
+    void check_drop_caches(bool reload);
+
     TabletMetaSharedPtr _tablet_meta;
     CloudStorageEngine _engine;
 };
+
+static void cache_rowset_for_drop(const RowsetSharedPtr& reader) {
+    auto& cache = *SegmentLoader::instance()->_segment_cache;
+    const SegmentCache::CacheKey key(reader->rowset_id(), 0);
+    {
+        auto segment = std::make_shared<segment_v2::Segment>(0, reader->rowset_id(),
+                                                             reader->tablet_schema());
+        SegmentCacheHandle handle;
+        cache.insert(key, *new SegmentCache::CacheValue(segment), &handle);
+    }
+    auto file_key = segment_v2::Segment::file_cache_key(reader->rowset_id().to_string(), 0);
+    {
+        io::CacheContext context;
+        io::ReadStatistics stats;
+        context.stats = &stats;
+        context.tablet_id = reader->rowset_meta()->tablet_id();
+        auto blocks = io::FileCacheFactory::instance()->get_by_path(file_key)->get_or_set(
+                file_key, 0, 1, context);
+        ASSERT_EQ(blocks.file_blocks.size(), 1);
+        auto& block = blocks.file_blocks.front();
+        ASSERT_EQ(block->get_or_set_downloader(), io::FileBlock::get_caller_id());
+        ASSERT_TRUE(block->append(Slice("x", 1)).ok());
+        ASSERT_TRUE(block->finalize().ok());
+    }
+}
+
+Status CloudTabletMgrTest::load_drop_rowset(const RowsetMetaSharedPtr& meta,
+                                            RowsetSharedPtr& rowset) {
+    auto* sp = SyncPoint::get_instance();
+    Defer cleanup([sp] {
+        sp->disable_processing();
+        sp->clear_call_back("CloudMetaMgr::get_tablet_meta");
+        sp->clear_call_back("CloudMetaMgr::sync_tablet_rowsets");
+    });
+    sp->set_call_back("CloudMetaMgr::get_tablet_meta", [this](auto&& args) {
+        *try_any_cast<TabletMetaSharedPtr*>(args[1]) = _tablet_meta;
+        try_any_cast_ret<Status>(args)->second = true;
+    });
+    sp->set_call_back("CloudMetaMgr::sync_tablet_rowsets",
+                      [](auto&& args) { try_any_cast_ret<Status>(args)->second = true; });
+    sp->enable_processing();
+
+    auto tablet = _engine.tablet_mgr().get_tablet(meta->tablet_id());
+    if (!tablet.has_value()) {
+        return tablet.error();
+    }
+    RETURN_IF_ERROR(RowsetFactory::create_rowset((*tablet)->tablet_schema(), "", meta, &rowset));
+    std::unique_lock lock((*tablet)->get_header_lock());
+    (*tablet)->_rs_version_map.emplace(rowset->version(), rowset);
+    return Status::OK();
+}
+
+static void expect_drop_cache_entries(const RowsetId& id, bool present) {
+    SegmentCacheHandle handle;
+    EXPECT_EQ(SegmentLoader::instance()->_segment_cache->lookup({id, 0}, &handle), present);
+    auto file_key = segment_v2::Segment::file_cache_key(id.to_string(), 0);
+    EXPECT_EQ(io::FileCacheFactory::instance()->get_cache_file_size_by_path(file_key),
+              present ? 1 : 0);
+}
+
+void CloudTabletMgrTest::check_drop_caches(bool reload) {
+    test::set_config(config::enable_file_cache, true);
+    auto* env = ExecEnv::GetInstance();
+    auto* previous = env->file_cache_factory();
+    auto* previous_loader = env->segment_loader();
+    // The test process defaults to 1000 bytes across 64 shards, too small for one entry.
+    SegmentLoader loader(64 * 1024 * 1024, 1024);
+    env->set_segment_loader(&loader);
+    io::FileCacheFactory factory;
+    env->set_file_cache_factory(&factory);
+    Defer restore([&] {
+        env->set_file_cache_factory(previous);
+        env->set_segment_loader(previous_loader);
+        env->get_cache_manager()->register_cache(previous_loader->_segment_cache.get());
+    });
+    auto settings = io::get_file_cache_settings(64 * 1024 * 1024, 0);
+    settings.storage = "memory";
+    ASSERT_TRUE(factory.create_file_cache("memory", settings).ok());
+
+    auto& mgr = _engine.tablet_mgr();
+    const auto id = _tablet_meta->tablet_id();
+    auto meta = std::make_shared<RowsetMeta>();
+    meta->set_tablet_id(id);
+    meta->set_rowset_type(BETA_ROWSET);
+    meta->set_version({2, 2});
+    meta->set_rowset_id(_engine.next_rowset_id());
+    meta->set_num_segments(1);
+    RowsetSharedPtr reader;
+    ASSERT_TRUE(load_drop_rowset(meta, reader).ok());
+    std::weak_ptr<Rowset> old = reader;
+
+    ASSERT_NO_FATAL_FAILURE(cache_rowset_for_drop(reader));
+    expect_drop_cache_entries(meta->rowset_id(), true);
+
+    TAgentTaskRequest request;
+    request.task_type = TTaskType::DROP;
+    request.signature = id;
+    request.drop_tablet_req.tablet_id = id;
+    drop_tablet_callback(_engine, request);
+    ASSERT_EQ(mgr.get_tablet_if_cached(id), nullptr);
+    CountDownLatch stop_latch(1);
+    mgr.vacuum_dropped_rowsets(stop_latch);
+    expect_drop_cache_entries(meta->rowset_id(), true);
+
+    RowsetSharedPtr replacement;
+    if (reload) {
+        ASSERT_TRUE(load_drop_rowset(meta, replacement).ok());
+    }
+    reader.reset();
+    // A stale-only sweep must leave DROP cleanup to the separate background pass.
+    mgr.vacuum_stale_rowsets(stop_latch);
+    expect_drop_cache_entries(meta->rowset_id(), true);
+    mgr.vacuum_dropped_rowsets(stop_latch);
+    EXPECT_TRUE(old.expired());
+    if (reload) {
+        expect_drop_cache_entries(meta->rowset_id(), true);
+        // With no reader left, the new tablet's own DROP clears both caches immediately.
+        replacement.reset();
+        drop_tablet_callback(_engine, request);
+    }
+    expect_drop_cache_entries(meta->rowset_id(), false);
+}
+
+TEST_F(CloudTabletMgrTest, DropReclaimsCachesAfterRowsetRelease) {
+    check_drop_caches(false);
+}
+
+TEST_F(CloudTabletMgrTest, DropPreservesCachesOfReloadedRowset) {
+    check_drop_caches(true);
+}
 
 TEST_F(CloudTabletMgrTest, VacuumReclaimsWarmupStatesWithoutStaleOrUnusedRowsets) {
     auto sp = SyncPoint::get_instance();
