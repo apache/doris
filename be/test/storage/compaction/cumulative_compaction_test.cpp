@@ -40,6 +40,7 @@
 #include "storage/data_dir.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_factory.h"
+#include "storage/rowset/rowset_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/test_config.h"
@@ -594,6 +595,149 @@ TEST_F(CumulativeCompactionTest, TestRecordChangelogTtlCleanup) {
     EXPECT_EQ(unchanged.failures, failed.failures);
     EXPECT_EQ(unchanged.reclaimed_bytes, failed.reclaimed_bytes);
     EXPECT_EQ(unchanged.last_success_s, failed.last_success_s);
+}
+
+TEST_F(CumulativeCompactionTest, TestCommitTsoRangeSkipsEmptyRowsets) {
+    class StubOutputRowsetWriter final : public RowsetWriter {
+    public:
+        explicit StubOutputRowsetWriter(RowsetSharedPtr output_rowset)
+                : _output_rowset(std::move(output_rowset)) {}
+
+        Status init(const RowsetWriterContext&) override { return Status::OK(); }
+        Status add_rowset(RowsetSharedPtr) override { return Status::OK(); }
+        Status add_rowset_for_linked_schema_change(RowsetSharedPtr) override {
+            return Status::OK();
+        }
+        Status flush() override { return Status::OK(); }
+        Status build(RowsetSharedPtr& rowset) override {
+            rowset = _output_rowset;
+            return Status::OK();
+        }
+        RowsetSharedPtr manual_build(const RowsetMetaSharedPtr&) override { return _output_rowset; }
+        PUniqueId load_id() override { return {}; }
+        Version version() override { return _output_rowset->version(); }
+        int64_t num_rows() const override { return _output_rowset->num_rows(); }
+        int64_t num_rows_updated() const override { return 0; }
+        int64_t num_rows_deleted() const override { return 0; }
+        int64_t num_rows_new_added() const override { return 0; }
+        int64_t num_rows_filtered() const override { return 0; }
+        RowsetId rowset_id() override { return _output_rowset->rowset_id(); }
+        RowsetTypePB type() const override { return BETA_ROWSET; }
+        Result<int32_t> allocate_segment_id() override { return 0; }
+        int32_t get_allocated_segment_id() override { return 0; }
+        std::shared_ptr<PartialUpdateInfo> get_partial_update_info() override { return nullptr; }
+        bool is_partial_update() override { return false; }
+
+    private:
+        RowsetSharedPtr _output_rowset;
+    };
+
+    EngineOptions options;
+    StorageEngine storage_engine(options);
+    auto tablet_meta = std::make_shared<TabletMeta>(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6,
+                                                    std::unordered_map<uint32_t, uint32_t> {{7, 8}},
+                                                    UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
+                                                    TCompressionType::LZ4F);
+    auto tablet = std::make_shared<Tablet>(storage_engine, tablet_meta, nullptr,
+                                           CUMULATIVE_SIZE_BASED_POLICY);
+
+    auto run_finish_merge = [&](const std::vector<RowsetSharedPtr>& inputs,
+                                Version output_version) -> RowsetSharedPtr {
+        int64_t total_rows = 0;
+        for (const auto& rs : inputs) {
+            total_rows += rs->num_rows();
+        }
+        auto output_meta = std::make_shared<RowsetMeta>();
+        output_meta->set_rowset_type(BETA_ROWSET);
+        output_meta->_rowset_meta_pb.set_start_version(output_version.first);
+        output_meta->_rowset_meta_pb.set_end_version(output_version.second);
+        output_meta->set_num_rows(total_rows);
+        output_meta->set_num_segments(total_rows > 0 ? 1 : 0);
+        output_meta->set_segments_overlap(NONOVERLAPPING);
+        output_meta->set_total_disk_size(total_rows > 0 ? 1024 : 0);
+        output_meta->set_tablet_schema(tablet->tablet_schema());
+        RowsetSharedPtr output_rowset;
+        EXPECT_TRUE(RowsetFactory::create_rowset(tablet->tablet_schema(), "",
+                                                 std::move(output_meta), &output_rowset)
+                            .ok());
+        EXPECT_NE(output_rowset, nullptr);
+
+        TestableCumulativeCompactionMixin compaction(storage_engine, tablet);
+        compaction._cur_tablet_schema = tablet->tablet_schema();
+        compaction._input_rowsets = inputs;
+        compaction._data_input_rowsets = inputs;
+        compaction._input_row_num = total_rows;
+        compaction._output_version = output_version;
+        compaction._output_rs_writer = std::make_unique<StubOutputRowsetWriter>(output_rowset);
+
+        Compaction::MergeInputRowsetsContext context;
+        Status st = compaction.finish_merge_input_rowsets_execution(&context);
+        EXPECT_TRUE(st.ok()) << st;
+        return compaction._output_rowset;
+    };
+
+    // Case 1: Mixed valid rowsets and 0-row placeholder/hole rowsets (unset and explicit [-1, -1]).
+    {
+        auto init_empty = create_rowset({0, 1}, 0, false, 0);
+        init_empty->rowset_meta()->set_num_rows(0);
+
+        auto rs2 = create_rowset({2, 2}, 1, false, 1024);
+        rs2->rowset_meta()->set_num_rows(1);
+        rs2->rowset_meta()->set_commit_tso(100);
+
+        auto rs3 = create_rowset({3, 3}, 1, false, 1024);
+        rs3->rowset_meta()->set_num_rows(2);
+        rs3->rowset_meta()->set_commit_tso({200, 250});
+
+        auto hole_unset = create_rowset({4, 4}, 0, false, 0);
+        hole_unset->rowset_meta()->set_num_rows(0);
+
+        auto hole_negative = create_rowset({5, 5}, 0, false, 0);
+        hole_negative->rowset_meta()->set_num_rows(0);
+        hole_negative->rowset_meta()->set_commit_tso({-1, -1});
+
+        auto rs6 = create_rowset({6, 6}, 1, false, 1024);
+        rs6->rowset_meta()->set_num_rows(3);
+        rs6->rowset_meta()->set_commit_tso({150, 400});
+
+        auto output = run_finish_merge({init_empty, rs2, rs3, hole_unset, hole_negative, rs6},
+                                       Version(0, 6));
+        ASSERT_NE(output, nullptr);
+        EXPECT_TRUE(output->rowset_meta()->has_commit_tso());
+        EXPECT_EQ(output->commit_tso(), TsoRange(100, 400));
+    }
+
+    // Case 2: All-empty / hole rowsets produce std::nullopt, leaving output commit_tso unset.
+    {
+        auto init_empty = create_rowset({0, 1}, 0, false, 0);
+        init_empty->rowset_meta()->set_num_rows(0);
+
+        auto hole_unset = create_rowset({2, 2}, 0, false, 0);
+        hole_unset->rowset_meta()->set_num_rows(0);
+
+        auto hole_negative = create_rowset({3, 3}, 0, false, 0);
+        hole_negative->rowset_meta()->set_num_rows(0);
+        hole_negative->rowset_meta()->set_commit_tso({-1, -1});
+
+        auto output = run_finish_merge({init_empty, hole_unset, hole_negative}, Version(0, 3));
+        ASSERT_NE(output, nullptr);
+        EXPECT_FALSE(output->rowset_meta()->has_commit_tso());
+        EXPECT_EQ(output->commit_tso(), TsoRange(-1, -1));
+    }
+
+    // Case 3: A non-empty input without commit_tso makes commit_tso_range() return std::nullopt.
+    {
+        auto rs2 = create_rowset({2, 2}, 1, false, 1024);
+        rs2->rowset_meta()->set_num_rows(1);
+        rs2->rowset_meta()->set_commit_tso(100);
+
+        auto rs3_no_tso = create_rowset({3, 3}, 1, false, 1024);
+        rs3_no_tso->rowset_meta()->set_num_rows(1);
+
+        auto output = run_finish_merge({rs2, rs3_no_tso}, Version(2, 3));
+        ASSERT_NE(output, nullptr);
+        EXPECT_FALSE(output->rowset_meta()->has_commit_tso());
+    }
 }
 
 } // namespace doris
