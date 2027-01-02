@@ -26,6 +26,7 @@ import org.apache.doris.job.cdc.request.JobBaseConfig;
 import org.apache.doris.job.cdc.request.JobBaseRecordRequest;
 import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
 import org.apache.doris.job.cdc.split.AbstractSourceSplit;
+import org.apache.doris.job.cdc.split.BinlogSplit;
 
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -42,6 +43,13 @@ import io.debezium.relational.history.TableChanges;
 public interface SourceReader {
     String SPLIT_ID = "splitId";
 
+    static boolean isBinlogSplitMeta(Map<String, Object> meta) {
+        if (meta == null || meta.isEmpty()) {
+            throw new IllegalArgumentException("Offset metadata is missing.");
+        }
+        return BinlogSplit.BINLOG_SPLIT_ID.equals(meta.get(SPLIT_ID));
+    }
+
     /** Initialization, called when the program starts */
     void initialize(String jobId, DataSource dataSource, Map<String, String> config);
 
@@ -55,10 +63,16 @@ public interface SourceReader {
     /** Divide the data to be read. For example: split mysql to chunks */
     List<AbstractSourceSplit> getSourceSplits(FetchTableSplitsRequest config);
 
-    /** Construct a split and submit a split reading task. */
-    SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception;
+    /** Synchronous requests do not claim a reader or wait for snapshot slots. */
+    default SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception {
+        return prepareAndSubmitSplit(baseReq, null);
+    }
 
-    /** Retrieve data from the current split(s). */
+    /** Scheduled tasks pass the task ID used to claim the reader. */
+    SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq, String ownerTaskId)
+            throws Exception;
+
+    /** Consume the returned iterator before polling the next batch. */
     Iterator<SourceRecord> pollRecords() throws Exception;
 
     /** Extract offset information from snapshot split state. */

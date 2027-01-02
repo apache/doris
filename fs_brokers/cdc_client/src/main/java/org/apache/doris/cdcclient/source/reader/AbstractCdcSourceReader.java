@@ -17,6 +17,10 @@
 
 package org.apache.doris.cdcclient.source.reader;
 
+import org.apache.doris.cdcclient.common.CdcResourceManager;
+import org.apache.doris.cdcclient.common.CdcResourceManager.SnapshotQuota;
+import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.common.ManagedReader;
 import org.apache.doris.cdcclient.source.deserialize.DeserializeResult;
 import org.apache.doris.cdcclient.source.deserialize.SourceRecordDeserializer;
 import org.apache.doris.cdcclient.utils.SchemaChangeManager;
@@ -29,11 +33,23 @@ import org.apache.flink.cdc.debezium.history.FlinkJsonTableChangeSerializer;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -51,7 +67,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Abstract base class providing common schema-tracking functionality for CDC source readers.
+ * Shared snapshot reader lifecycle and schema tracking for CDC sources.
  *
  * <p>Handles serialization/deserialization of {@code tableSchemas} between FE and cdc_client, and
  * provides a helper to load schemas from the incoming {@link JobBaseRecordRequest}.
@@ -73,6 +89,228 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
     private final Map<String, Set<String>> targetKeyCache = new HashMap<>();
     private final Map<String, Class<?>> splitKeyClassCache = new ConcurrentHashMap<>();
 
+    protected volatile SnapshotQuota snapshotQuota;
+    private volatile boolean preparingSnapshot;
+    protected JobBaseRecordRequest snapshotRequest;
+    protected ExecutorService snapshotPollExecutor;
+    protected final Set<String> completedSplitIds = new HashSet<>();
+    protected int nextSnapshotSplit;
+    private int nextPollReader;
+
+    /**
+     * Publish the quota under the reader lock before waiting so release can interrupt admission.
+     */
+    protected SnapshotQuota newSnapshotQuota(String jobId) {
+        preparingSnapshot = true;
+        snapshotQuota = Env.getCurrentEnv().getCdcResourceManager().newSnapshotQuota(jobId);
+        return snapshotQuota;
+    }
+
+    // A close or a new preparation can replace the snapshot while an operation is outside the lock.
+    protected boolean isCurrentSnapshot(SnapshotQuota quota) {
+        return snapshotQuota == quota;
+    }
+
+    // A displaced task must not close its successor's readers or acquire slots for another split.
+    protected void checkSnapshotOwner(String jobId, String ownerTaskId) {
+        if (ownerTaskId != null && !Env.getCurrentEnv().isOwner(jobId, ownerTaskId)) {
+            throw new CancellationException(
+                    "Snapshot reader released or replaced for job "
+                            + jobId
+                            + " task "
+                            + ownerTaskId);
+        }
+    }
+
+    /** Wait outside the reader lock so release can cancel this preparation. */
+    protected void prepareSnapshotReaders(
+            SnapshotQuota quota, JobBaseRecordRequest request, int splitCount, String ownerTaskId) {
+        String jobId = request.getJobId();
+        long acquireStartNanos = System.nanoTime();
+        int readerSlots =
+                ownerTaskId == null
+                        ? quota.tryAcquireReaderSlots(splitCount)
+                        : quota.acquireReaderSlots(splitCount, ownerTaskId);
+        long slotAcquireMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - acquireStartNanos);
+        if (readerSlots == 0) {
+            CdcResourceManager resources = Env.getCurrentEnv().getCdcResourceManager();
+            throw new IllegalStateException(
+                    "CDC snapshot reader memory quota unavailable: jobId="
+                            + jobId
+                            + ", requestedBytes="
+                            + resources.getBytesPerSnapshotReader()
+                            + ", availableBytes="
+                            + resources.getAvailableSnapshotBytes());
+        }
+        synchronized (this) {
+            checkSnapshotOwner(jobId, ownerTaskId);
+            if (!isCurrentSnapshot(quota) || Thread.currentThread().isInterrupted()) {
+                throw new CancellationException("Snapshot preparation cancelled for job " + jobId);
+            }
+            snapshotRequest = request;
+            snapshotPollExecutor =
+                    Executors.newFixedThreadPool(
+                            readerSlots,
+                            runnable -> {
+                                Thread thread = new Thread(runnable, "snapshot-reader-" + jobId);
+                                thread.setDaemon(true);
+                                return thread;
+                            });
+        }
+        LOG.info(
+                "Snapshot task admitted, jobId={}, taskId={}, splits={}, readerSlots={}, slotAcquireMs={}",
+                jobId,
+                ownerTaskId,
+                splitCount,
+                readerSlots,
+                slotAcquireMs);
+    }
+
+    protected synchronized void closeFailedSnapshot(SnapshotQuota quota, Throwable failure) {
+        if (isCurrentSnapshot(quota)) {
+            try {
+                finishSplitRecords();
+            } catch (RuntimeException cleanupFailure) {
+                failure.addSuppressed(cleanupFailure);
+            }
+        }
+    }
+
+    /** The reader lock protects the handoff from a completed poll to the downstream consumer. */
+    protected <R> void startSnapshotPoll(
+            SnapshotReaderContext<?, R, ?> context,
+            ManagedReader.ReaderPoll<R, SourceRecord> poll) {
+        var future =
+                context.getSubmitFuture()
+                        .thenApplyAsync(
+                                ignored -> {
+                                    try {
+                                        return context.getManagedReader().poll(poll);
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                        throw new CompletionException(e);
+                                    }
+                                },
+                                snapshotPollExecutor);
+        context.setPollFuture(future);
+        future.whenComplete(
+                (records, failure) -> {
+                    synchronized (this) {
+                        notifyAll();
+                    }
+                });
+    }
+
+    /**
+     * Wake promptly for data, but bound empty polls so the caller can check cancellation and refill
+     * slots.
+     */
+    protected Iterator<SourceRecord> waitForAnyCompletion(
+            SnapshotQuota quota, List<? extends SnapshotReaderContext<?, ?, ?>> contexts)
+            throws Exception {
+        // Once polling starts, the task refreshes its own liveness even during split refills.
+        if (preparingSnapshot) {
+            preparingSnapshot = false;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
+        while (isCurrentSnapshot(quota) && completedSplitIds.size() < contexts.size()) {
+            // Rotate the first reader checked to avoid starving slower splits.
+            for (int i = 0; i < nextSnapshotSplit; i++) {
+                int index = (nextPollReader + i) % nextSnapshotSplit;
+                Iterator<SourceRecord> records = contexts.get(index).pollReadyRecords();
+                if (records != null && records.hasNext()) {
+                    nextPollReader = (index + 1) % nextSnapshotSplit;
+                    return records;
+                }
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                break;
+            }
+            TimeUnit.NANOSECONDS.timedWait(this, remaining);
+        }
+        return Collections.emptyIterator();
+    }
+
+    protected <ST> void refreshCompletedSplits(
+            SnapshotQuota quota,
+            List<? extends SnapshotReaderContext<?, ?, ST>> contexts,
+            Predicate<ST> hasHighWatermark) {
+        List<ManagedReader<?>> completed = new ArrayList<>();
+        synchronized (this) {
+            if (!isCurrentSnapshot(quota)) {
+                return;
+            }
+            // The consumer advances the split state as it drains the returned iterator.
+            for (int i = 0; i < nextSnapshotSplit; i++) {
+                var context = contexts.get(i);
+                String splitId = context.getSplit().splitId();
+                if (hasHighWatermark.test(context.getSplitState())
+                        && completedSplitIds.add(splitId)) {
+                    completed.add(context.getManagedReader());
+                    LOG.info(
+                            "Finished consuming snapshot split, jobId={}, splitId={}, completedSplits={}, totalSplits={}",
+                            snapshotRequest.getJobId(),
+                            splitId,
+                            completedSplitIds.size(),
+                            contexts.size());
+                }
+            }
+        }
+        // Closing a connector may wait for its worker; keep cancellation free to take the lock.
+        RuntimeException closeFailure = closeAll(completed, ManagedReader::close);
+        if (closeFailure != null) {
+            throw closeFailure;
+        }
+    }
+
+    /** Defer a snapshot close failure until the caller has also closed its stream reader. */
+    protected RuntimeException closeSnapshotReaders(
+            List<? extends SnapshotReaderContext<?, ?, ?>> contexts) {
+        shutdownSnapshotPollExecutor();
+        // Clean up snapshot readers
+        if (nextSnapshotSplit > 0) {
+            LOG.info("Closing {} snapshot readers", nextSnapshotSplit);
+        }
+        RuntimeException closeFailure = closeAll(contexts, SnapshotReaderContext::close);
+        contexts.clear();
+        completedSplitIds.clear();
+        nextSnapshotSplit = 0;
+        nextPollReader = 0;
+        return closeFailure;
+    }
+
+    private static <T> RuntimeException closeAll(List<T> readers, Consumer<T> closeReader) {
+        RuntimeException closeFailure = null;
+        for (T reader : readers) {
+            try {
+                closeReader.accept(reader);
+            } catch (RuntimeException failure) {
+                if (closeFailure == null) {
+                    closeFailure = failure;
+                } else {
+                    closeFailure.addSuppressed(failure);
+                }
+            }
+        }
+        return closeFailure;
+    }
+
+    private void shutdownSnapshotPollExecutor() {
+        if (snapshotQuota != null) {
+            snapshotQuota.close();
+            snapshotQuota = null;
+        }
+        if (snapshotPollExecutor != null) {
+            // Let queued submit operations finish their reader cleanup.
+            snapshotPollExecutor.shutdown();
+            snapshotPollExecutor = null;
+        }
+        preparingSnapshot = false;
+        snapshotRequest = null;
+        notifyAll();
+    }
+
     /** Keep the reader and deserializer on the same schema baseline. */
     public void setTableSchemas(Map<TableId, TableChanges.TableChange> tableSchemas) {
         this.tableSchemas = tableSchemas;
@@ -85,11 +323,7 @@ public abstract class AbstractCdcSourceReader implements SourceReader {
         // backend to take over.
         LOG.info("Release source reader for job {}", jobConfig.getJobId());
         finishSplitRecords();
-        shutdownSnapshotPollExecutor();
     }
-
-    /** Stop the snapshot-phase poll thread pool; called when this reader instance is discarded. */
-    protected void shutdownSnapshotPollExecutor() {}
 
     /** Drop source-side owned resources. Returns false if cleanup is incomplete (retry later). */
     public boolean releaseSourceResources(JobBaseConfig jobConfig) {

@@ -18,12 +18,13 @@
 package org.apache.doris.cdcclient.sink;
 
 import java.util.LinkedList;
+import java.util.function.LongConsumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** buffer to queue. */
-public class BatchRecordBuffer {
+public class BatchRecordBuffer implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(BatchRecordBuffer.class);
     public static final String LINE_SEPARATOR = "\n";
     private String labelName;
@@ -31,34 +32,37 @@ public class BatchRecordBuffer {
     private byte[] lineDelimiter;
     private int numOfRecords = 0;
     private long bufferSizeBytes = 0;
-    private boolean loadBatchFirstRecord = true;
     private String database;
     private String table;
+    private final LongConsumer onBytesChanged;
 
     public BatchRecordBuffer() {
-        this.buffer = new LinkedList<>();
+        this(null, null, null);
     }
 
     public BatchRecordBuffer(String database, String table, byte[] lineDelimiter) {
-        super();
+        this(database, table, lineDelimiter, bytes -> {});
+    }
+
+    public BatchRecordBuffer(
+            String database, String table, byte[] lineDelimiter, LongConsumer onBytesChanged) {
         this.database = database;
         this.table = table;
         this.lineDelimiter = lineDelimiter;
         this.buffer = new LinkedList<>();
+        this.onBytesChanged = onBytesChanged;
     }
 
-    public int insert(byte[] record) {
-        int recordSize = record.length;
-        if (loadBatchFirstRecord) {
-            loadBatchFirstRecord = false;
-        } else if (lineDelimiter != null) {
+    public long insert(byte[] record) {
+        long recordSize = record.length;
+        if (!isEmpty() && lineDelimiter != null) {
             this.buffer.add(this.lineDelimiter);
-            setBufferSizeBytes(this.bufferSizeBytes + this.lineDelimiter.length);
             recordSize += this.lineDelimiter.length;
         }
         this.buffer.add(record);
-        setNumOfRecords(this.numOfRecords + 1);
-        setBufferSizeBytes(this.bufferSizeBytes + record.length);
+        numOfRecords++;
+        bufferSizeBytes += recordSize;
+        onBytesChanged.accept(recordSize);
         return recordSize;
     }
 
@@ -78,11 +82,19 @@ public class BatchRecordBuffer {
     }
 
     public void clear() {
-        this.buffer.clear();
-        this.numOfRecords = 0;
-        this.bufferSizeBytes = 0;
-        this.labelName = null;
-        this.loadBatchFirstRecord = true;
+        long bytes = bufferSizeBytes;
+        buffer.clear();
+        numOfRecords = 0;
+        bufferSizeBytes = 0;
+        labelName = null;
+        if (bytes != 0) {
+            onBytesChanged.accept(-bytes);
+        }
+    }
+
+    @Override
+    public void close() {
+        clear();
     }
 
     public LinkedList<byte[]> getBuffer() {
@@ -101,20 +113,6 @@ public class BatchRecordBuffer {
      */
     public long getBufferSizeBytes() {
         return bufferSizeBytes;
-    }
-
-    /**
-     * @param numOfRecords Updates number of records (Usually by 1)
-     */
-    public void setNumOfRecords(int numOfRecords) {
-        this.numOfRecords = numOfRecords;
-    }
-
-    /**
-     * @param bufferSizeBytes Updates sum of size of records present in this buffer (Bytes)
-     */
-    public void setBufferSizeBytes(long bufferSizeBytes) {
-        this.bufferSizeBytes = bufferSizeBytes;
     }
 
     public String getDatabase() {

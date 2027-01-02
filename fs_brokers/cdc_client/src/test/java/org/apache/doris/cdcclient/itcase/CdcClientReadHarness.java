@@ -35,9 +35,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-
-import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 /**
  * Test-only driver that exercises the real cdc_client TVF read path against a containerized
@@ -46,7 +45,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
  * <ol>
  *   <li>{@code /api/fetchSplits} -> {@link SourceReader#getSourceSplits} computes the chunk
  *       boundaries (flink-cdc ChunkSplitter). See {@link #fetchAllSnapshotSplits}.
- *   <li>{@code /api/fetchRecordStream} -> {@link PipelineCoordinator#fetchRecordStream} streams the
+ *   <li>{@code /api/fetchRecordStream} -> {@link PipelineCoordinator#submitJobTvf} streams the
  *       deserialized JSON rows; the per-task offset is published into the coordinator's task-offset
  *       cache. See {@link #readSnapshot} / {@link #readBinlogUntil}.
  *   <li>{@code /api/getTaskOffset} -> {@link PipelineCoordinator#getOffsetWithTaskId} returns that
@@ -153,6 +152,11 @@ public final class CdcClientReadHarness implements AutoCloseable {
         return Env.getCurrentEnv().getReader(baseConfig(), true);
     }
 
+    CdcClientReadHarness withSplitSize(int splitSize) {
+        config.put(DataSourceConfigKeys.SNAPSHOT_SPLIT_SIZE, String.valueOf(splitSize));
+        return this;
+    }
+
     /**
      * Compute every snapshot chunk for one table by advancing the FE-style cursor (nextSplitStart /
      * nextSplitId) until the final chunk (the one whose splitEnd is null) is reached.
@@ -192,6 +196,10 @@ public final class CdcClientReadHarness implements AutoCloseable {
 
     /** Read the full snapshot for the given splits in one blocking stream. */
     public SnapshotResult readSnapshot(List<SnapshotSplit> splits) throws Exception {
+        return readSnapshot(splits, nextTaskId());
+    }
+
+    SnapshotResult readSnapshot(List<SnapshotSplit> splits, String taskId) throws Exception {
         List<Map<String, Object>> splitMaps = new ArrayList<>();
         for (SnapshotSplit split : splits) {
             splitMaps.add(toMap(split));
@@ -199,7 +207,6 @@ public final class CdcClientReadHarness implements AutoCloseable {
         Map<String, Object> meta = new HashMap<>();
         meta.put("splits", splitMaps);
 
-        String taskId = nextTaskId();
         List<String> records = streamRecords(meta, taskId);
         return new SnapshotResult(records, coordinator.getOffsetWithTaskId(taskId));
     }
@@ -274,9 +281,13 @@ public final class CdcClientReadHarness implements AutoCloseable {
         req.setTaskId(taskId);
 
         openReader();
-        StreamingResponseBody body = coordinator.fetchRecordStream(req);
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        body.writeTo(out);
+        var task = coordinator.submitJobTvf(req, out);
+        try {
+            task.get(90, TimeUnit.SECONDS);
+        } finally {
+            coordinator.cancelJobTvf(taskId, task);
+        }
 
         List<String> records = new ArrayList<>();
         String payload = out.toString(StandardCharsets.UTF_8);
@@ -314,8 +325,13 @@ public final class CdcClientReadHarness implements AutoCloseable {
         return jobId + "-t" + taskSeq.incrementAndGet();
     }
 
+    String taskWaitReason(String taskId) {
+        return coordinator.getTaskStatus(taskId).getFailReason();
+    }
+
     @Override
     public void close() {
+        coordinator.closeTaskScheduler();
         Env.getCurrentEnv().close(jobId);
     }
 

@@ -18,6 +18,7 @@
 package org.apache.doris.cdcclient.itcase;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import org.apache.doris.cdcclient.common.Env;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
@@ -93,18 +94,30 @@ class PostgresWriteResumeITCase {
 
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             harness.writeSnapshot(splits);
+            List<Thread> writers = jobWriters();
+            assertThat(writers).hasSize(1);
             harness.enterBinlog(splits);
 
             insert(3, "carol");
             List<Integer> first = ids(harness.continueBinlog(1, Duration.ofSeconds(90)));
             assertThat(first).containsExactly(3);
+            assertThat(jobWriters()).isEqualTo(writers);
 
             insert(4, "dave");
             List<Integer> second = ids(harness.continueBinlog(1, Duration.ofSeconds(90)));
             // resumed from the committed offset: only the new row, no re-read of id=3
             assertThat(second).containsExactly(4);
             assertThat(second).doesNotContain(3);
+            assertThat(jobWriters()).isEqualTo(writers);
         }
+        await().atMost(Duration.ofSeconds(5)).until(() -> jobWriters().isEmpty());
+    }
+
+    private List<Thread> jobWriters() {
+        String name = "-stream-load-executor-" + jobId + "-";
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().contains(name))
+                .toList();
     }
 
     private List<Integer> ids(List<String> records) throws Exception {

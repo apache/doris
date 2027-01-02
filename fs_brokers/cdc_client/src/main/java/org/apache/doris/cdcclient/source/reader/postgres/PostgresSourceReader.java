@@ -39,9 +39,11 @@ import org.apache.flink.cdc.connectors.base.dialect.JdbcDataSourceDialect;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
 import org.apache.flink.cdc.connectors.base.source.meta.offset.Offset;
 import org.apache.flink.cdc.connectors.base.source.meta.offset.OffsetFactory;
+import org.apache.flink.cdc.connectors.base.source.meta.split.SourceRecords;
 import org.apache.flink.cdc.connectors.base.source.meta.split.SourceSplitBase;
 import org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplit;
 import org.apache.flink.cdc.connectors.base.source.reader.external.FetchTask;
+import org.apache.flink.cdc.connectors.base.source.reader.external.Fetcher;
 import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceScanFetcher;
 import org.apache.flink.cdc.connectors.base.source.reader.external.IncrementalSourceStreamFetcher;
 import org.apache.flink.cdc.connectors.postgres.source.PostgresDialect;
@@ -397,7 +399,7 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
     }
 
     @Override
-    protected IncrementalSourceStreamFetcher getBinlogSplitReader(JobBaseConfig config) {
+    protected Fetcher<SourceRecords, SourceSplitBase> getBinlogSplitReader(JobBaseConfig config) {
         PostgresSourceConfig sourceConfig = getSourceConfig(config);
         PostgresDialect dialect = new PostgresDialect(sourceConfig);
         PostgresSourceFetchTaskContext taskContext =
@@ -613,15 +615,14 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
         try {
             if (sourceSplit instanceof StreamSplit) {
                 Offset offsetToCommit = ((StreamSplit) sourceSplit).getStartingOffset();
-                if (getCurrentFetchTask() != null
-                        && getCurrentFetchTask() instanceof PostgresStreamFetchTask) {
-                    ((PostgresStreamFetchTask) getCurrentFetchTask())
-                            .commitCurrentOffset(offsetToCommit);
+                FetchTask<SourceSplitBase> task = getCurrentFetchTask();
+                if (task instanceof PostgresStreamFetchTask) {
+                    ((PostgresStreamFetchTask) task).commitCurrentOffset(offsetToCommit);
                     LOG.info(
                             "Committing job {} postgres offset {} for {}",
                             jobId,
                             offsetToCommit,
-                            getCurrentFetchTask().getSplit());
+                            task.getSplit());
                 }
             }
         } catch (Exception e) {
