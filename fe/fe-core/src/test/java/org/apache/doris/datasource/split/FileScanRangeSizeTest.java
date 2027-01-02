@@ -18,19 +18,24 @@
 package org.apache.doris.datasource.split;
 
 import org.apache.doris.thrift.TExternalScanRange;
+import org.apache.doris.thrift.TFetchSplitBatchResult;
 import org.apache.doris.thrift.TFileEncryptionInfo;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TIcebergFileDesc;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
+import org.apache.thrift.transport.TIOStreamTransport;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,6 +43,25 @@ import java.util.Map;
 import java.util.Random;
 
 class FileScanRangeSizeTest {
+    @Test
+    void largeBinaryPayloadIsMeasuredWithoutEnforcingATransportLimit() {
+        // Share the backing bytes so the test exercises wire accounting without allocating a large message.
+        ByteBuffer payload = ByteBuffer.allocate(1 << 20);
+        Map<Integer, ByteBuffer> keys = new LinkedHashMap<>();
+        for (int index = 0; index < 101; index++) {
+            keys.put(index, payload);
+        }
+        TScanRangeLocations range = range("file");
+        TFileEncryptionInfo info = new TFileEncryptionInfo().setVersion(2).setKey(new byte[32])
+                .setAadPrefix(new byte[0]).setColumnKeys(keys);
+        range.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0).setTableFormatParams(
+                new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc().setEncryptionInfo(info)));
+        long bytes = FileScanRangeSize.bytes(range);
+        Assertions.assertTrue(bytes > (100L << 20));
+        keys.remove(100);
+        Assertions.assertEquals((1L << 20) + 8, bytes - FileScanRangeSize.bytes(range));
+    }
+
     @Test
     void binarySizeIncludesProtectedKeyMapsAndMatchesRealWireBytes() throws Exception {
         Map<Integer, ByteBuffer> keys = new LinkedHashMap<>();
@@ -70,6 +94,28 @@ class FileScanRangeSizeTest {
             Assertions.assertEquals(new TSerializer(new TBinaryProtocol.Factory()).serialize(range).length,
                     FileScanRangeSize.bytes(range));
         }
+    }
+
+    @Test
+    void splitResponsePreservesBinaryWireAndBoundsIndividualStringWrites() throws Exception {
+        String partition = "a".repeat(8191) + "😀" + "中文".repeat(65000) + (char) 0xD800;
+        TScanRangeLocations range = range("file");
+        TFileEncryptionInfo key = new TFileEncryptionInfo().setKey(new byte[32]).setAadPrefix(new byte[0]);
+        range.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0).setTableFormatParams(
+                new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc()
+                        .setPartitionDataJson(partition).setEncryptionInfo(key)));
+        TFetchSplitBatchResult result = new SplitBatchResult().setStatus(new TStatus(TStatusCode.OK))
+                .setSplits(List.of(range));
+        ByteArrayOutputStream output = new ByteArrayOutputStream() {
+            @Override
+            public void write(byte[] bytes, int offset, int length) {
+                Assertions.assertTrue(bytes.length <= 32 * 1024, "Unexpected full-field UTF-8 allocation");
+                super.write(bytes, offset, length);
+            }
+        };
+        result.write(new TBinaryProtocol(new TIOStreamTransport(output)));
+        Assertions.assertArrayEquals(new TSerializer(new TBinaryProtocol.Factory())
+                .serialize(new TFetchSplitBatchResult(result)), output.toByteArray());
     }
 
     private static TScanRangeLocations range(String path) {

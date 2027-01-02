@@ -138,7 +138,16 @@ public class IcebergScanRange implements ConnectorScanRange {
     @Override
     public long estimatedRetainedSizeInBytes() {
         // Charge shared carriers conservatively per range: producer staging precedes queue backpressure.
-        long bytes = 512L + (serializedSplit == null ? 0 : 2L * serializedSplit.length());
+        // Binary partition values can expand to large hex strings before the first queue offer.
+        long bytes = 512L + stringBytes(serializedSplit) + stringBytes(path) + stringBytes(partitionDataJson)
+                + stringBytes(rawPartitionKey) + stringBytes(positionDeleteOriginalPath)
+                + stringBytes(positionDeleteReferencedDataFilePath);
+        if (originalPath != path) {
+            bytes += stringBytes(originalPath);
+        }
+        for (Map.Entry<String, String> entry : partitionValues.entrySet()) {
+            bytes += 64L + stringBytes(entry.getKey()) + stringBytes(entry.getValue());
+        }
         bytes += encryption == null ? 0 : encryption.cacheWeight();
         for (DeleteFile delete : deleteFiles) {
             bytes += 256L + 2L * delete.path.length();
@@ -146,6 +155,10 @@ public class IcebergScanRange implements ConnectorScanRange {
             bytes += delete.encryption == null ? 0 : delete.encryption.cacheWeight();
         }
         return bytes + 48L * partitionEnforcedConjuncts.size();
+    }
+
+    private static long stringBytes(String value) {
+        return value == null ? 0L : 2L * value.length();
     }
 
     @Override

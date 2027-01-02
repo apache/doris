@@ -18,6 +18,7 @@
 package org.apache.doris.service;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.datasource.split.SplitBatchResult;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.datasource.split.SplitSourceManager;
 import org.apache.doris.thrift.TFetchSplitBatchRequest;
@@ -56,6 +57,7 @@ public class FrontendServiceSplitGenerationTest {
             environments.when(Env::getCurrentEnv).thenReturn(env);
             TFetchSplitBatchResult result = new FrontendServiceImpl(execute).fetchSplitBatch(request);
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+            Assertions.assertInstanceOf(SplitBatchResult.class, result);
             Assertions.assertEquals(batch, result.getSplits());
             Mockito.verify(source).getNextBatch(3);
         }
