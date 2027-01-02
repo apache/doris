@@ -112,6 +112,11 @@ private:
     bool _should_analyzer = false;
     bool _write_norms = false;
     bool _sparse_norms = false;
+
+    // Whether a string value gets terms: an analyzed index skips an empty value, a keyword index
+    // one over ignore_above or, except for CHAR, holding a NUL byte. A skipped value is a row
+    // without terms, not a NULL row.
+    bool _is_indexable(const Slice& value) const;
 };
 
 /// Instantiated once in inverted_index_writer.cpp; suppresses per-TU implicit instantiation.

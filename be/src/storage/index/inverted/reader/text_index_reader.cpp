@@ -328,6 +328,7 @@ Status TextIndexReader::_query_raw(const IndexQueryContextPtr& context,
                                    const InvertedIndexAnalyzerCtx* analyzer_ctx) {
     const LeafRequest request {.query_type = query_type,
                                .longest_value_bytes = value.size(),
+                               .has_nul_byte = value.find('\0') != std::string::npos,
                                .text = value,
                                .analyzer_ctx = analyzer_ctx};
     return _execute(context, column_name, request, bit_map, null_bitmap_cache_handle);
@@ -341,6 +342,12 @@ Status TextIndexReader::_admit(const IndexQueryContextPtr& /*context*/,
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "{} requires SNII storage format for column {}",
                 query_type_to_string(request.query_type), column_name);
+    }
+    // No term of a CLucene keyword index holds a NUL byte (see has_nul in
+    // clucene/inverted_index_writer.cpp), so such a value finds nothing in it and rows answer it.
+    if (request.has_nul_byte && type() == InvertedIndexReaderType::STRING_TYPE) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_EVALUATE_SKIPPED>(
+                "query value holds a NUL byte, evaluate skipped.");
     }
     // Every scanner of a split segment asks for the whole segment at once, so concurrent identical
     // queries share one run, as SNII's do: with 6.3M-row segments cut at 2M rows per scanner,

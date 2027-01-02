@@ -2161,6 +2161,151 @@ TEST_F(InvertedIndexWriterTest, ArrayColumnWriterIndexesCharItemsPaddedToTheirLe
     EXPECT_EQ(terms(3), Terms {});
 }
 
+// CLucene rejects a term with a NUL byte followed by more bytes and cuts one at a trailing NUL,
+// so a keyword index leaves out every value with a NUL byte, as it does one over ignore_above:
+// the row gets no term and stays out of the null bitmap, and the rows around it are indexed.
+// Before, the first such value failed the whole write.
+TEST_F(InvertedIndexWriterTest, CluceneKeywordLeavesOutValuesWithNulBytes) {
+    TabletColumn column;
+    column.set_name("c_varchar");
+    column.set_unique_id(1);
+    column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    column.set_length(32);
+    column.set_is_nullable(true);
+
+    const std::vector<std::string> values {
+            "ok",
+            std::string("a\0b", 3),
+            std::string("\0lead", 5),
+            std::string("trail\0", 6),
+            std::string("\0", 1),
+            "ok",
+            "",
+    };
+    TabletIndex index_meta;
+    std::string index_path_prefix;
+    write_clucene_keyword_index(
+            column, "clucene_keyword_nul_bytes", 256,
+            [&](IndexFileWriter* index_file_writer) {
+                std::unique_ptr<IndexColumnWriter> writer;
+                ASSERT_TRUE(
+                        IndexColumnWriter::create(&column, &writer, index_file_writer, &index_meta)
+                                .ok());
+                std::vector<Slice> slices(values.begin(), values.end());
+                const Status st = writer->add_values(
+                        reinterpret_cast<const uint8_t*>(slices.data()), slices.size());
+                ASSERT_TRUE(st.ok()) << st;
+                ASSERT_TRUE(writer->add_nulls(1).ok());
+                ASSERT_TRUE(writer->finish().ok());
+            },
+            &index_meta, &index_path_prefix);
+
+    using Terms = std::vector<std::pair<std::string, std::vector<int>>>;
+    EXPECT_EQ(clucene_terms(index_path_prefix, InvertedIndexStorageFormatPB::V2, &index_meta),
+              (Terms {{"", {6}}, {"ok", {0, 5}}}));
+
+    auto file_reader = std::make_shared<IndexFileReader>(
+            io::global_local_filesystem(), index_path_prefix, InvertedIndexStorageFormatPB::V2);
+    ASSERT_TRUE(file_reader->init().ok());
+    auto reader = StringTypeInvertedIndexReader::create_shared(&index_meta, file_reader);
+    OlapReaderStatistics stats;
+    RuntimeState runtime_state;
+    TQueryOptions query_options;
+    query_options.enable_inverted_index_searcher_cache = false;
+    query_options.enable_inverted_index_query_cache = false;
+    runtime_state.set_query_options(query_options);
+    io::IOContext io_ctx;
+    auto context = std::make_shared<IndexQueryContext>();
+    context->io_ctx = &io_ctx;
+    context->stats = &stats;
+    context->runtime_state = &runtime_state;
+
+    // Only the NULL row is in the null bitmap.
+    InvertedIndexQueryCacheHandle null_bitmap_handle;
+    ASSERT_TRUE(reader->read_null_bitmap(context, &null_bitmap_handle).ok());
+    ASSERT_NE(null_bitmap_handle.get_bitmap(), nullptr);
+    EXPECT_EQ(*null_bitmap_handle.get_bitmap(), roaring::Roaring({7}));
+
+    const std::string field_name = std::to_string(column.unique_id());
+    auto bitmap = std::make_shared<roaring::Roaring>();
+    Status st = reader->query(context, field_name, Field::create_field<TYPE_VARCHAR>("ok"),
+                              InvertedIndexQueryType::EQUAL_QUERY, bitmap);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(*bitmap, roaring::Roaring({0, 5}));
+    // A value with a NUL byte is never in the index, so the rows answer it.
+    for (const auto& value : {values[1], values[3], values[4]}) {
+        bitmap = std::make_shared<roaring::Roaring>();
+        st = reader->query(context, field_name, Field::create_field<TYPE_VARCHAR>(value),
+                           InvertedIndexQueryType::EQUAL_QUERY, bitmap);
+        EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_EVALUATE_SKIPPED>()) << st;
+    }
+}
+
+// A CHAR value reaches the index padded with NULs to its length and reads back cut at its first
+// NUL, so it is indexed as that prefix instead of failing the write.
+TEST_F(InvertedIndexWriterTest, CluceneCharKeywordIndexesValueUpToFirstNul) {
+    TabletColumn column;
+    column.set_name("c_char");
+    column.set_unique_id(1);
+    column.set_type(FieldType::OLAP_FIELD_TYPE_CHAR);
+    column.set_length(6);
+    column.set_is_nullable(true);
+    auto values = ColumnString::create();
+    for (const auto& value : {std::string("ab"), std::string("a\0b", 3), std::string("abcdef"),
+                              std::string("ab\0", 3)}) {
+        values->insert_data(value.data(), value.size());
+    }
+    auto null_map = ColumnUInt8::create(4, 0);
+    const auto rows = ColumnNullable::create(std::move(values), std::move(null_map));
+
+    TabletIndex index_meta;
+    std::string index_path_prefix;
+    write_clucene_keyword_index(
+            column, "clucene_char_keyword_nul_bytes", 256,
+            [&](IndexFileWriter* index_file_writer) {
+                write_through_column_writer(column, char_column_meta(0, 6),
+                                            "clucene_char_keyword_nul_bytes", *rows, {{0, 4}},
+                                            index_file_writer, &index_meta);
+            },
+            &index_meta, &index_path_prefix);
+    // 'a\0b' reads back as 'a', and 'ab\0' as 'ab'.
+    using Terms = std::vector<std::pair<std::string, std::vector<int>>>;
+    EXPECT_EQ(clucene_terms(index_path_prefix, InvertedIndexStorageFormatPB::V2, &index_meta),
+              (Terms {{"a", {1}}, {"ab", {0, 3}}, {"abcdef", {2}}}));
+}
+
+// An array item with a NUL byte is left out of its row's terms; the other items stay.
+TEST_F(InvertedIndexWriterTest, CluceneKeywordArrayLeavesOutItemsWithNulBytes) {
+    const auto column = string_array_column(
+            {{"x", std::string("a\0b", 3)}, {std::string("\0", 1)}, {"y", std::nullopt}});
+    const auto& col_array = assert_cast<const ColumnArray&>(*column);
+    auto offsets = ColumnOffset64::create();
+    rebase_offsets(col_array.get_offsets(), 0, 3, 0, offsets.get());
+
+    const TabletColumn tablet_column = string_array_tablet_column();
+    TabletIndex index_meta;
+    std::string index_path_prefix;
+    write_clucene_keyword_index(
+            tablet_column, "clucene_string_array_nul_bytes", 256,
+            [&](IndexFileWriter* index_file_writer) {
+                std::unique_ptr<IndexColumnWriter> writer;
+                ASSERT_TRUE(IndexColumnWriter::create(&tablet_column, &writer, index_file_writer,
+                                                      &index_meta)
+                                    .ok());
+                StorageBuffers buffer;
+                const Status st =
+                        feed_array_index(writer.get(), FieldType::OLAP_FIELD_TYPE_VARCHAR,
+                                         col_array.get_data(), 0, *offsets, nullptr, buffer);
+                ASSERT_TRUE(st.ok()) << st;
+                ASSERT_TRUE(writer->finish().ok());
+            },
+            &index_meta, &index_path_prefix);
+
+    using Terms = std::vector<std::pair<std::string, std::vector<int>>>;
+    EXPECT_EQ(clucene_terms(index_path_prefix, InvertedIndexStorageFormatPB::V2, &index_meta),
+              (Terms {{"x", {0}}, {"y", {2}}}));
+}
+
 // Test case to verify .nrm file creation behavior with different tokenization settings
 // This test verifies the change in inverted_index_writer.cpp lines 165-171
 // where .nrm file is only created when field requires tokenization (_should_analyzer == true)

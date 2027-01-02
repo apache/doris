@@ -17,7 +17,11 @@
 
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 
+#include <algorithm>
+#include <cstring>
+#include <deque>
 #include <mutex>
+#include <string>
 
 #include "common/config.h"
 #include "storage/index/index_common_impl.h"
@@ -31,6 +35,31 @@
 #include "util/faststring.h"
 
 namespace doris::segment_v2 {
+
+namespace {
+
+// CLucene cannot hold a term with a NUL byte: it rejects a NUL followed by more bytes, failing
+// the load, compaction or BUILD INDEX that writes it, and it cuts a term at a trailing NUL, so
+// 'a' and 'a\0' become entries of one term that lookups no longer tell apart. A keyword index
+// therefore leaves such a value out, as it does a value over ignore_above.
+bool has_nul(const Slice& value) {
+    return memchr(value.get_data(), '\0', value.get_size()) != nullptr;
+}
+
+// A CHAR value arrives padded with NULs to its column length and reads back cut at its first NUL,
+// so its term is that prefix, padded as the column writer pads it (as BUILD INDEX writes it).
+Slice char_keyword_term(const Slice& value, std::string* buffer) {
+    const size_t prefix = strnlen(value.get_data(), value.get_size());
+    const auto* rest = value.get_data() + prefix;
+    if (std::all_of(rest, value.get_data() + value.get_size(), [](char c) { return c == '\0'; })) {
+        return value;
+    }
+    buffer->assign(value.get_data(), prefix);
+    buffer->append(value.get_size() - prefix, '\0');
+    return Slice(*buffer);
+}
+
+} // namespace
 
 const int32_t MAX_FIELD_LEN = 0x7FFFFFFFL;
 const int32_t MERGE_FACTOR = 100000000;
@@ -391,6 +420,18 @@ void InvertedIndexColumnWriter<field_type>::new_field_char_value(const char* s, 
 }
 
 template <FieldType field_type>
+bool InvertedIndexColumnWriter<field_type>::_is_indexable(const Slice& value) const {
+    if (_should_analyzer) {
+        return !value.empty();
+    }
+    if constexpr (field_type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+        return value.get_size() <= _ignore_above;
+    } else {
+        return value.get_size() <= _ignore_above && !has_nul(value);
+    }
+}
+
+template <FieldType field_type>
 // Preserve the existing scalar write logic while changing its input type.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 Status InvertedIndexColumnWriter<field_type>::add_values(const uint8_t* values, size_t count) {
@@ -405,12 +446,17 @@ Status InvertedIndexColumnWriter<field_type>::add_values(const uint8_t* values, 
         }
         const auto* v = (Slice*)values;
         for (size_t i = 0; i < count; ++i) {
-            // only ignore_above UNTOKENIZED strings and empty strings not tokenized
-            if ((!_should_analyzer && v->get_size() > _ignore_above) ||
-                (_should_analyzer && v->empty())) {
+            if (!_is_indexable(*v)) {
                 RETURN_IF_ERROR(add_null_document());
             } else {
-                RETURN_IF_ERROR(new_inverted_index_field(v->get_data(), v->get_size()));
+                Slice term = *v;
+                std::string char_term;
+                if constexpr (field_type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+                    if (!_should_analyzer) {
+                        term = char_keyword_term(*v, &char_term);
+                    }
+                }
+                RETURN_IF_ERROR(new_inverted_index_field(term.get_data(), term.get_size()));
                 RETURN_IF_ERROR(add_document());
             }
             ++v;
@@ -442,6 +488,8 @@ Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size
         }
         size_t start_off = 0;
         std::vector<ReaderPtr> keep_readers;
+        // A CHAR item's field points into its term here until the row's document is added.
+        std::deque<std::string> char_terms;
         for (size_t i = 0; i < count; ++i) {
             // nullmap & value ptr-array may not from offsets[i] because rebase_offsets makes offsets start from the segment's item ordinal which may not be 0, but nullmap & value in this segment is from 0, we only need
             // every single array row element size to go through the nullmap & value ptr-array, and also can go through the every row in array to keep with _rid++
@@ -454,8 +502,7 @@ Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size
                     continue;
                 }
                 const auto* v = reinterpret_cast<const Slice*>(value_ptr + j * field_size);
-                if ((!_should_analyzer && v->get_size() > _ignore_above) ||
-                    (_should_analyzer && v->empty())) {
+                if (!_is_indexable(*v)) {
                     // is here a null value?
                     // TODO. Maybe here has performance problem for large size string.
                     continue;
@@ -502,7 +549,11 @@ Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size
                                     e.what());
                         }
                     } else {
-                        new_field_char_value(v->get_data(), v->get_size(), new_field.get());
+                        Slice term = *v;
+                        if constexpr (field_type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+                            term = char_keyword_term(*v, &char_terms.emplace_back());
+                        }
+                        new_field_char_value(term.get_data(), term.get_size(), new_field.get());
                     }
                     // NOTE: new_field is managed by doc now, so we need to use release() to get the pointer
                     _doc->add(*new_field.release());
@@ -553,6 +604,7 @@ Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size
             }
             _rid++;
             keep_readers.clear();
+            char_terms.clear();
         }
     } else if constexpr (field_is_numeric_type(field_type)) {
         size_t start_off = 0;
