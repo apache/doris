@@ -348,8 +348,10 @@ private:
 
             auto build_idx = build_idx_map[probe_idx];
 
-            while (build_idx && keys[probe_idx] != build_keys[build_idx]) {
-                build_idx = next[build_idx];
+            if constexpr (!DirectMapping) {
+                while (build_idx && keys[probe_idx] != build_keys[build_idx]) {
+                    build_idx = next[build_idx];
+                }
             }
             bool matched = JoinOpType == TJoinOp::LEFT_SEMI_JOIN ? build_idx != 0 : build_idx == 0;
             probe_idxs[matched_cnt] = probe_idx++;
