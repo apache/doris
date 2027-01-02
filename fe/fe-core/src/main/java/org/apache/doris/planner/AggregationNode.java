@@ -66,6 +66,9 @@ public class AggregationNode extends PlanNode {
     // If true, use streaming preaggregation algorithm. Not valid if this is a merge agg.
     private boolean useStreamingPreagg;
 
+    // Estimated grouping key NDV when all grouping columns have known statistics; -1 if unknown.
+    private double estimatedKnownGroupCount = -1;
+
     private SortInfo sortByGroupKey;
 
     private boolean queryCacheCandidate;
@@ -97,6 +100,14 @@ public class AggregationNode extends PlanNode {
     // Used by new optimizer
     public void setUseStreamingPreagg(boolean useStreamingPreagg) {
         this.useStreamingPreagg = useStreamingPreagg;
+    }
+
+    public void setEstimatedKnownGroupCount(double estimatedKnownGroupCount) {
+        this.estimatedKnownGroupCount = estimatedKnownGroupCount;
+    }
+
+    public double getEstimatedKnownGroupCount() {
+        return estimatedKnownGroupCount;
     }
 
     private void updateplanNodeName() {
@@ -320,9 +331,13 @@ public class AggregationNode extends PlanNode {
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
-                    && !childBreaksLocalKeyDistribution(connectContext)) {
+                    && (!childBreaksLocalKeyDistribution(connectContext)
+                            || (children.get(0).isSerialOperatorOnBe(connectContext)
+                                    && canUseLowNdvPassthrough(sessionVariable)))) {
                 // PR #66222: keep the inherited distribution by default, but still reshuffle
-                // after a child that breaks the grouping-key distribution.
+                // after a child that breaks the grouping-key distribution. When the child is
+                // serial and grouping NDV is known to be low, use PASSTHROUGH instead of
+                // PASSTHROUGH + HASH_SHUFFLE to avoid per-row hashing and severe skew.
                 requireChild = baseClassRequire(connectContext);
             } else if (!hasKeys) {
                 requireChild = needsFinalize
@@ -393,6 +408,14 @@ public class AggregationNode extends PlanNode {
         return children.get(0).isSerialOperatorOnBe(connectContext)
                 ? LocalExchangeTypeRequire.requirePassthrough()
                 : LocalExchangeTypeRequire.noRequire();
+    }
+
+    private boolean canUseLowNdvPassthrough(SessionVariable sessionVariable) {
+        return !needsFinalize
+                && !hasDistinctAggregate()
+                && sessionVariable.streamingAggPassthroughNdvThreshold > 0
+                && estimatedKnownGroupCount >= 0
+                && estimatedKnownGroupCount <= sessionVariable.streamingAggPassthroughNdvThreshold;
     }
 
     /**
