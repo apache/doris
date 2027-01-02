@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.alter.MaterializedViewHandler;
 import org.apache.doris.analysis.ColumnDef;
 import org.apache.doris.analysis.DataSortInfo;
+import org.apache.doris.analysis.InvertedIndexProperties;
 import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.backup.Status;
 import org.apache.doris.backup.Status.ErrCode;
@@ -4214,6 +4215,15 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     public boolean hasVariantValuesIndex(Column column) {
         return indexes != null && getInvertedIndexes(column).stream().anyMatch(Index::isVariantValuesIndex);
+    }
+
+    /**
+     * A named analyzer may use a gram tokenizer. Resolving it during planning would acquire
+     * the global index policy lock while holding table locks, so use only table metadata.
+     */
+    public boolean mayHaveGramIndex(Column column) {
+        return indexes != null && getInvertedIndexes(column).stream()
+                .anyMatch(index -> !InvertedIndexProperties.getPreferredAnalyzer(index.getProperties()).isEmpty());
     }
 
     /**
