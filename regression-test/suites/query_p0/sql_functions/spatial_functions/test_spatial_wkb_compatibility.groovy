@@ -53,21 +53,23 @@ suite("test_spatial_wkb_compatibility") {
             ST_GeogFromWKB(ST_AsBinary(ST_Point(0, -20.0 + number / 10000.0))) p
             from numbers("number" = "10000")) shapes"""
 
-    // Legacy STRING functions keep their historical XY interpretation of EWKB dimension flags.
-    // Typed functions reject PostGIS EWKB flags/SRID; ISO Z/M is retained separately.
-    ["0101000080", "0101000040", "01010000C0", "01010000A0E6100000",
-     "0101000060E6100000", "01010000E0E6100000"].eachWithIndex { header, index ->
-        def ewkb = header + "000000000000F03F0000000000000040" + "00000000000008400000000000001040"
-        "qt_ewkb_${index}"("""select ST_AsText(ST_GeometryFromWKB('${ewkb}')),
-            ST_AsText(ST_GeomFromWKB('${ewkb}')),
+    // Legacy constructors preserve Z/M, while ST_AsBinary projects to standard XY WKB.
+    // Typed functions reject PostGIS EWKB flags/SRID and accept ISO dimensions.
+    def xy = "000000000000F03F0000000000000040"
+    def z = "0000000000000840"
+    def m = "0000000000001040"
+    ["0101000080" + xy + z, "0101000040" + xy + m, "01010000C0" + xy + z + m,
+     "01010000A0E6100000" + xy + z, "0101000060E6100000" + xy + m,
+     "01010000E0E6100000" + xy + z + m].eachWithIndex { ewkb, index ->
+        "qt_ewkb_${index}"("""select
+            ST_AsText(ST_GeomFromWKB(ST_AsBinary(ST_GeometryFromWKB('${ewkb}')))),
+            ST_AsText(ST_GeomFromWKB(ST_AsBinary(ST_GeomFromWKB('${ewkb}')))),
             ST_GeometryFromWKBTyped('${ewkb}') is null,
             ST_GeogFromWKB('${ewkb}') is null""")
     }
-    // ISO WKB dimensional type codes were never part of the legacy XY contract.
-    qt_iso_dimensions """select ST_GeometryFromWKB(
-        '01E9030000000000000000F03F00000000000000400000000000000840') is null,
-        ST_GeometryFromWKBTyped(
-        '01E9030000000000000000F03F00000000000000400000000000000840') is null"""
+    def isoPointZ = "01E9030000" + xy + z
+    qt_iso_dimensions """select ST_Z(ST_GeometryFromWKB('${isoPointZ}')) = 3,
+        ST_GeometryFromWKBTyped('${isoPointZ}') is null"""
     qt_spherical_dateline """select ST_Intersects(ST_GeogFromWKB('0102000000020000000000000000406540000000000000000000000000004065c00000000000000000'), ST_GeogFromWKB('010100000000000000008066400000000000000000')),
         ST_Disjoint(ST_GeogFromWKB('0102000000020000000000000000406540000000000000000000000000004065c00000000000000000'), ST_GeogFromWKB('010100000000000000008066400000000000000000')), ST_Distance(ST_GeogFromWKB('0102000000020000000000000000406540000000000000000000000000004065c00000000000000000'), ST_GeogFromWKB('010100000000000000008066400000000000000000')),
         ST_Intersects(ST_GeogFromWKB('01030000000100000005000000000000000040654000000000000024c000000000004065c000000000000024c000000000004065c0000000000000244000000000004065400000000000002440000000000040654000000000000024c0'), ST_GeogFromWKB('010100000000000000000000000000000000000000')), ST_Intersects(ST_GeogFromWKB('01030000000100000005000000000000000040654000000000000024c000000000004065c000000000000024c000000000004065c0000000000000244000000000004065400000000000002440000000000040654000000000000024c0'), ST_GeogFromWKB('010100000000000000008066400000000000000000'))"""

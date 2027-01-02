@@ -57,24 +57,18 @@ GeoParseStatus read_wkb_type(WkbParseContext& ctx, uint32_t* type, uint32_t* dim
                              ? ByteOrderValues::EndianType::ENDIAN_LITTLE
                              : ByteOrderValues::EndianType::ENDIAN_BIG);
     auto encoded = ctx.dis.readUnsigned();
-    constexpr uint32_t ewkb_metadata_flags = 0x80000000 | 0x40000000 | WKB_SRID_FLAG;
-    // CRS belongs to the typed schema; PostGIS EWKB flags/SRID remain legacy-only.
-    // Historical STRING constructors retain their EWKB XY interpretation.
-    if (!ctx.allow_ewkb_srid && (encoded & ewkb_metadata_flags) != 0) {
+    // Typed WKB carries CRS in the schema. Only STRING constructors accept EWKB.
+    if (!ctx.allow_ewkb_srid && (encoded & WKB_EWKB_FLAGS) != 0) {
         return GeoParseStatus::GEO_PARSE_WKB_UNSUPPORTED_METADATA;
     }
     if ((encoded & WKB_SRID_FLAG) != 0) {
-        if (!ctx.allow_ewkb_srid || ctx.dis.size() < sizeof(uint32_t)) {
+        if (ctx.dis.size() < sizeof(uint32_t)) {
             return GeoParseStatus::GEO_PARSE_WKB_SYNTAX_ERROR;
         }
-        ctx.srid = static_cast<int>(ctx.dis.readUnsigned());
-        encoded &= ~WKB_SRID_FLAG;
+        ctx.srid = ctx.dis.readUnsigned();
     }
-    if (ctx.allow_ewkb_srid) {
-        // Preserve the legacy parser: ignore EWKB dimension flags and read XY coordinates.
-        // Typed constructors keep rejecting these EWKB flags above.
-        encoded &= 0xFF;
-    }
+    const auto flags = encoded & WKB_EWKB_FLAGS;
+    encoded &= ~WKB_EWKB_FLAGS;
     const uint32_t dimension = encoded / 1000;
     // Raw access preserves ISO XYZ/XYM/XYZM. The S2 parser does not request dimensions,
     // so POINT Z (1 2 3) is rejected before it can be read as an XY calculation point.
@@ -92,6 +86,16 @@ GeoParseStatus read_wkb_type(WkbParseContext& ctx, uint32_t* type, uint32_t* dim
     if (encoded < static_cast<uint32_t>(wkbType::wkbPoint) ||
         encoded > static_cast<uint32_t>(wkbType::wkbGeometryCollection)) {
         return GeoParseStatus::GEO_PARSE_WKB_SYNTAX_ERROR;
+    }
+    if (ctx.allow_ewkb_srid) {
+        const bool has_z = dimension == 1 || dimension == 3 || (flags & WKB_Z_FLAG) != 0;
+        const bool has_m = dimension == 2 || dimension == 3 || (flags & WKB_M_FLAG) != 0;
+        ctx.inputDimension = 2 + has_z + has_m;
+        if (has_z) {
+            ctx.coordinate_type = has_m ? GeoCoordinateType::XYZM : GeoCoordinateType::XYZ;
+        } else {
+            ctx.coordinate_type = has_m ? GeoCoordinateType::XYM : GeoCoordinateType::XY;
+        }
     }
     *type = encoded;
     return GeoParseStatus::GEO_PARSE_OK;
@@ -635,7 +639,7 @@ void WkbParse::read(std::istream& is, WkbParseContext& ctx) {
     }
 
     std::unique_ptr<GeoShape> shape = readGeometry(ctx);
-    if (!shape) {
+    if (!shape || ctx.dis.size() != 0) {
         ctx.parse_status = GeoParseStatus::GEO_PARSE_WKB_SYNTAX_ERROR;
         return;
     }
@@ -667,6 +671,9 @@ std::unique_ptr<GeoShape> WkbParse::readGeometry(WkbParseContext& ctx) {
         case wkbType::wkbPolygon:
             shape = readPolygon(ctx);
             break;
+        case wkbType::wkbMultiPolygon:
+            shape = readMultiPolygon(ctx);
+            break;
         default:
             return nullptr;
         }
@@ -693,6 +700,9 @@ std::unique_ptr<GeoPoint> WkbParse::readPoint(WkbParseContext& ctx) {
 }
 
 std::unique_ptr<GeoLine> WkbParse::readLine(WkbParseContext& ctx) {
+    if (ctx.dis.size() < sizeof(uint32_t)) {
+        return nullptr;
+    }
     uint32_t size = ctx.dis.readUnsigned();
     if (minMemSize(wkbType::wkbLine, size, ctx) != GeoParseStatus::GEO_PARSE_OK) {
         return nullptr;
@@ -712,6 +722,9 @@ std::unique_ptr<GeoLine> WkbParse::readLine(WkbParseContext& ctx) {
 }
 
 std::unique_ptr<GeoPolygon> WkbParse::readPolygon(WkbParseContext& ctx) {
+    if (ctx.dis.size() < sizeof(uint32_t)) {
+        return nullptr;
+    }
     uint32_t num_loops = ctx.dis.readUnsigned();
     if (minMemSize(wkbType::wkbPolygon, num_loops, ctx) != GeoParseStatus::GEO_PARSE_OK) {
         return nullptr;
@@ -719,6 +732,9 @@ std::unique_ptr<GeoPolygon> WkbParse::readPolygon(WkbParseContext& ctx) {
 
     GeoCoordinateListList coordss;
     for (uint32_t i = 0; i < num_loops; ++i) {
+        if (ctx.dis.size() < sizeof(uint32_t)) {
+            return nullptr;
+        }
         uint32_t size = ctx.dis.readUnsigned();
         if (size < 3) { // A polygon loop must have at least 3 points
             return nullptr;
@@ -740,6 +756,39 @@ std::unique_ptr<GeoPolygon> WkbParse::readPolygon(WkbParseContext& ctx) {
     return polygon;
 }
 
+std::unique_ptr<GeoMultiPolygon> WkbParse::readMultiPolygon(WkbParseContext& ctx) {
+    if (ctx.dis.size() < sizeof(uint32_t)) {
+        return nullptr;
+    }
+    const auto coordinate_type = ctx.coordinate_type;
+    const uint32_t polygon_count = ctx.dis.readUnsigned();
+    if (polygon_count > ctx.dis.size() / 5) {
+        return nullptr;
+    }
+
+    std::vector<GeoCoordinateListList> coordinates;
+    coordinates.reserve(polygon_count);
+    for (uint32_t i = 0; i < polygon_count; ++i) {
+        uint32_t child_type;
+        if (read_geometry_type(ctx, &child_type) != GeoParseStatus::GEO_PARSE_OK ||
+            child_type != static_cast<uint32_t>(wkbType::wkbPolygon) ||
+            ctx.coordinate_type != coordinate_type) {
+            return nullptr;
+        }
+        auto polygon = readPolygon(ctx);
+        if (!polygon) {
+            return nullptr;
+        }
+        coordinates.push_back(std::move(*polygon->to_coords()));
+    }
+
+    auto multi_polygon = GeoMultiPolygon::create_unique();
+    if (!multi_polygon || multi_polygon->from_coords(coordinates) != GeoParseStatus::GEO_PARSE_OK) {
+        return nullptr;
+    }
+    return multi_polygon;
+}
+
 GeoCoordinateList WkbParse::readCoordinateList(unsigned size, WkbParseContext& ctx) {
     GeoCoordinateList coords;
     for (uint32_t i = 0; i < size; i++) {
@@ -750,6 +799,13 @@ GeoCoordinateList WkbParse::readCoordinateList(unsigned size, WkbParseContext& c
         GeoCoordinate coord;
         coord.x = ctx.ordValues[j++];
         coord.y = ctx.ordValues[j++];
+        coord.type = ctx.coordinate_type;
+        if (coord.has_z()) {
+            coord.z = ctx.ordValues[j++];
+        }
+        if (coord.has_m()) {
+            coord.m = ctx.ordValues[j++];
+        }
         coords.add(coord);
     }
     return coords;
@@ -757,7 +813,7 @@ GeoCoordinateList WkbParse::readCoordinateList(unsigned size, WkbParseContext& c
 
 GeoParseStatus WkbParse::minMemSize(wkbType type, uint64_t size, WkbParseContext& ctx) {
     uint64_t minSize = 0;
-    constexpr uint64_t minCoordSize = 2 * sizeof(double);
+    const uint64_t minCoordSize = ctx.inputDimension * sizeof(double);
     //constexpr uint64_t minPtSize = (1+4) + minCoordSize;
     //constexpr uint64_t minLineSize = (1+4+4); // empty line
     constexpr uint64_t minLoopSize = 4; // empty loop
@@ -781,6 +837,10 @@ GeoParseStatus WkbParse::minMemSize(wkbType type, uint64_t size, WkbParseContext
     return GeoParseStatus::GEO_PARSE_OK;
 }
 bool WkbParse::readCoordinate(WkbParseContext& ctx) {
+    if (ctx.inputDimension > ctx.ordValues.size() ||
+        ctx.dis.size() < ctx.inputDimension * sizeof(double)) {
+        return false;
+    }
     for (std::size_t i = 0; i < ctx.inputDimension; ++i) {
         ctx.ordValues[i] = ctx.dis.readDouble();
     }

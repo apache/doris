@@ -24,6 +24,7 @@
 #include <string>
 
 #include "exprs/function/geo/geo_common.h"
+#include "exprs/function/geo/geo_tobinary_type.h"
 #include "exprs/function/geo/wkt_parse_type.h"
 
 struct WkbParseContext;
@@ -37,9 +38,7 @@ class GeoShape;
 class GeoLine;
 class GeoPoint;
 class GeoPolygon;
-
-// Legacy EWKB may embed an SRID; typed WKB carries CRS in its schema instead.
-constexpr uint32_t WKB_SRID_FLAG = 0x20000000;
+class GeoMultiPolygon;
 
 class WkbParse {
 public:
@@ -71,6 +70,8 @@ private:
     static std::unique_ptr<GeoLine> readLine(WkbParseContext& ctx);
 
     static std::unique_ptr<GeoPolygon> readPolygon(WkbParseContext& ctx);
+
+    static std::unique_ptr<GeoMultiPolygon> readMultiPolygon(WkbParseContext& ctx);
 
     static GeoCoordinateList readCoordinateList(unsigned size, WkbParseContext& ctx);
 
