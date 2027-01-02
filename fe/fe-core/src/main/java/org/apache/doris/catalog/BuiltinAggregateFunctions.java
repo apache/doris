@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.CountMap;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Covar;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CovarSamp;
 import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllUnionAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesQuantilesDoublesUnionAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ExponentialMovingAverage;
 import org.apache.doris.nereids.trees.expressions.functions.agg.GroupArrayIntersect;
 import org.apache.doris.nereids.trees.expressions.functions.agg.GroupArrayUnion;
@@ -115,9 +116,11 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.WindowFunnelV2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedMap;
+import com.google.common.collect.ImmutableSortedSet;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Builtin aggregate functions.
@@ -128,6 +131,7 @@ import java.util.Map;
 public class BuiltinAggregateFunctions implements FunctionHelper {
     public final List<AggregateFunc> aggregateFunctions;
     public final Map<String, Boolean> aggFuncNameNullableMap;
+    public final Set<String> notSupportAggStateDdlFuncNames;
 
     public static final BuiltinAggregateFunctions INSTANCE = new BuiltinAggregateFunctions();
 
@@ -171,6 +175,8 @@ public class BuiltinAggregateFunctions implements FunctionHelper {
                 agg(HllUnionAgg.class, "hll_union_agg"),
                 agg(DataSketchesHllUnionAgg.class, "datasketches_hll_union_agg",
                     "ds_hll_estimate", "datasketches_hll_estimate"),
+                agg(DataSketchesQuantilesDoublesUnionAgg.class, DataSketchesQuantilesDoublesUnionAgg.NAME,
+                    "ds_quantiles_doubles_estimate", "datasketches_quantiles_doubles_estimate"),
                 agg(IntersectCount.class, "intersect_count"),
                 agg(Kurt.class, "kurt", "kurt_pop", "kurtosis"),
                 agg(LinearHistogram.class, "linear_histogram"),
@@ -231,13 +237,19 @@ public class BuiltinAggregateFunctions implements FunctionHelper {
 
         ImmutableMap.Builder<String, Boolean> aggFuncNameNullableMapBuilder
                 = ImmutableSortedMap.<String, Boolean>orderedBy(String.CASE_INSENSITIVE_ORDER);
+        ImmutableSortedSet.Builder<String> unsupported = ImmutableSortedSet.orderedBy(String.CASE_INSENSITIVE_ORDER);
         for (AggregateFunc aggregateFunc : aggregateFunctions) {
             for (String name : aggregateFunc.names) {
                 boolean resultNullable = !(NotNullableAggregateFunction.class
                         .isAssignableFrom(aggregateFunc.functionClass));
                 aggFuncNameNullableMapBuilder.put(name, resultNullable);
+                // Preserve DDL compatibility for existing functions marked NotSupportAggState.
+                if (aggregateFunc.functionClass == DataSketchesQuantilesDoublesUnionAgg.class) {
+                    unsupported.add(name);
+                }
             }
         }
         aggFuncNameNullableMap = aggFuncNameNullableMapBuilder.build();
+        notSupportAggStateDdlFuncNames = unsupported.build();
     }
 }

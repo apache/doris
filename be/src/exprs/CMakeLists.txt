@@ -34,7 +34,7 @@ add_library(Exprs STATIC ${SRC_FILES})
 # which are exported by ann_index via PUBLIC linkage with faiss.
 target_link_libraries(Exprs
     PRIVATE ann_index h3
-    PUBLIC DataSketches::HLL)
+    PUBLIC DataSketches::HLL DataSketches::QUANTILES)
 
 pch_reuse(Exprs)
 
@@ -57,6 +57,7 @@ pch_reuse(Exprs)
 #    pulled in for its siblings and the linker sees a duplicate definition.
 set(EXPRS_UNITY_SKIP
     # Keep the DataSketches template-heavy implementation out of the registration batches.
+    ${CMAKE_CURRENT_SOURCE_DIR}/aggregate/aggregate_function_datasketches_quantiles.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/datasketches_hll_util.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/function/function_datasketches_hll.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/aggregate/aggregate_function_array_agg.cpp
