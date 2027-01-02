@@ -243,7 +243,9 @@ for script in "$runtime/be/resource/"*entrypoint.sh; do
         : > "$work/added"
         show_backends() {
             echo probe >> "$work/probes"
-            if [[ $(wc -l < "$work/probes") -ge 3 ]]; then echo "$MY_SELF"; fi
+            if [[ $(wc -l < "$work/probes") -ge 3 ]]; then
+                printf '1\t%s\t%s\n' "$MY_SELF" "$HEARTBEAT_PORT"
+            fi
         }
         show_frontends() { printf 'Name\tHost\tRole\tIsMaster\tAlive\n1\tfe-0\tFOLLOWER\ttrue\ttrue\n'; }
         create_account() { :; }
