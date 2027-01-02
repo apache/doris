@@ -24,6 +24,7 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWor
 import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorkerManager;
 import org.apache.doris.nereids.trees.plans.distribute.worker.ScanWorkerSelector;
 import org.apache.doris.planner.DataPartition;
+import org.apache.doris.planner.GroupCommitScanNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
@@ -47,6 +48,37 @@ import org.mockito.Mockito;
 import java.util.List;
 
 public class UnassignedScanSingleRemoteTableJobTest {
+
+    @Test
+    public void testGroupCommitScanUsesRequestBackendForAdaptiveRouting() {
+        // The queue is on BE 20, while a random worker would prefer BE 10's buckets.
+        Assertions.assertEquals(20L, assignEmptyScan(GroupCommitScanNode.class, 20L));
+    }
+
+    @Test
+    public void testEmptyScanKeepsRandomWorkerWithoutGroupCommitBackend() {
+        Assertions.assertEquals(10L, assignEmptyScan(GroupCommitScanNode.class, 0L));
+        Assertions.assertEquals(10L, assignEmptyScan(TVFScanNode.class, 20L));
+    }
+
+    private static long assignEmptyScan(Class<? extends ScanNode> scanNodeClass, long backendId) {
+        UnassignedScanSingleRemoteTableJob job = createJob(TPushAggOp.NONE, scanNodeClass);
+        job.getStatementContext().getConnectContext().setBackendId(backendId);
+        Mockito.when(job.getScanNodes().get(0).getCatalogId()).thenReturn(1L);
+        DistributedPlanWorkerManager workers = Mockito.mock(DistributedPlanWorkerManager.class);
+        DistributedPlanWorker randomWorker = Mockito.mock(DistributedPlanWorker.class);
+        Mockito.when(randomWorker.id()).thenReturn(10L);
+        Mockito.when(workers.randomAvailableWorker(1L)).thenReturn(randomWorker);
+        DistributedPlanWorker requestWorker = Mockito.mock(DistributedPlanWorker.class);
+        Mockito.when(requestWorker.id()).thenReturn(20L);
+        Mockito.when(workers.getWorker(1L, 20L)).thenReturn(requestWorker);
+
+        List<AssignedJob> instances = job.computeAssignedJobs(
+                new DistributeContext(workers, true), ArrayListMultimap.create());
+        Assertions.assertEquals(1, instances.size());
+        Assertions.assertTrue(instances.get(0).getScanSource().isEmpty());
+        return instances.get(0).getAssignedWorker().id();
+    }
 
     @Test
     public void testOneAssignedRangeCountPushdownUsesOneInstance() {
