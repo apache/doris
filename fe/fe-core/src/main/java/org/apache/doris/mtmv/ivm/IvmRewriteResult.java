@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 
 import com.google.common.base.Preconditions;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -48,6 +49,9 @@ public class IvmRewriteResult {
     private boolean incrRefreshRewritten;
     private boolean canPruneApplyMvPartitions;
     private List<Slot> identityKeySlots;
+    // Maps derived identity-key ExprIds (aliases or hidden key carriers created by projects/sinks)
+    // back to their originating key slot so downstream apply joins resolve them by slot identity.
+    private Map<ExprId, Slot> identityKeySources = Collections.emptyMap();
     private final Map<ExprId, ExprId> identityKeyOriginByExprId = new HashMap<>();
     // The key type -- and with it the table model, DUP or UNIQUE + merge-on-write -- the MV this
     // statement builds is created with. Fixed while the MV is created and read back from its own
@@ -140,6 +144,15 @@ public class IvmRewriteResult {
 
     public void setIdentityKeySlots(List<Slot> identityKeySlots) {
         this.identityKeySlots = identityKeySlots;
+    }
+
+    public Slot getIdentityKeySource(ExprId exprId) {
+        return identityKeySources.get(exprId);
+    }
+
+    public void setIdentityKeySources(Map<ExprId, Slot> identityKeySources) {
+        this.identityKeySources = identityKeySources == null
+                ? Collections.emptyMap() : new LinkedHashMap<>(identityKeySources);
     }
 
     /** Records that a materialized or forwarding identity-key alias originated from {@code originalKeyExprId}. */

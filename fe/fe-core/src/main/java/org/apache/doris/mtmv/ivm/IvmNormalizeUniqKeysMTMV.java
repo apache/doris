@@ -214,6 +214,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     private Long resolvedMinMaxTopK;
     private Set<TableNameInfo> excludedTriggerTables = ImmutableSet.of();
     private final IdentityHashMap<Plan, List<Slot>> identityKeysByNode = new IdentityHashMap<>();
+    private final Map<ExprId, Slot> identityKeySources = new LinkedHashMap<>();
     private int sinkKeyCounter;
     private int unionIdxCounter;
     private int baseTableRowIdRenameCounter;
@@ -472,10 +473,14 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             for (Slot keySlot : childKeys) {
                 NamedExpression projected = findProjectedKey(baseOutputs, keySlot);
                 if (projected != null) {
+                    Slot projectedSlot = projected.toSlot();
                     if (!projected.getExprId().equals(keySlot.getExprId())) {
                         rewriteResult.recordIdentityKeyOrigin(projected.getExprId(), keySlot.getExprId());
                     }
-                    survivingKeys.add(projected.toSlot());
+                    survivingKeys.add(projectedSlot);
+                    if (!projectedSlot.getExprId().equals(keySlot.getExprId())) {
+                        recordIdentityKeySource(projectedSlot.getExprId(), keySlot);
+                    }
                 } else if (IvmUtil.isIvmHiddenColumn(keySlot.getName())) {
                     // Already materialized by a lower layer: keep the hidden key slot as is.
                     survivingKeys.add(keySlot);
@@ -488,7 +493,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                     // still gets its own hidden column.
                     Alias hiddenAlias = materializeHiddenKey(keySlot);
                     extendedOutputs.add(hiddenAlias);
-                    survivingKeys.add(hiddenAlias.toSlot());
+                    Slot hiddenSlot = hiddenAlias.toSlot();
+                    survivingKeys.add(hiddenSlot);
+                    recordIdentityKeySource(hiddenSlot.getExprId(), keySlot);
                 }
             }
             finalOutputs = ImmutableList.copyOf(extendedOutputs);
@@ -520,13 +527,22 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     }
 
     /**
+     * Records the originating group/key slot behind a derived alias or hidden key carrier so
+     * downstream aggregate apply joins can resolve it by slot identity before name fallback.
+     */
+    private void recordIdentityKeySource(ExprId derivedExprId, Slot parentKey) {
+        Slot origin = identityKeySources.getOrDefault(parentKey.getExprId(), parentKey);
+        identityKeySources.put(derivedExprId, origin);
+    }
+
+    /**
      * Materializes an unprojected identity key under a unique hidden key column name. The
      * same helper is used by the project layer (where refresh and CREATE plans first drop a
      * key) and by the sink (direct-child fallback), so both paths agree on hidden names.
      *
-     * <p>Note: the returned alias owns a fresh ExprId, so a later delta rewrite cannot match
-     * the hidden column to the original key slot by identity; it resolves it through the
-     * hidden column name (see the agg handler's sanitized-name fallback).
+     * <p>Note: the returned alias owns a fresh ExprId; callers record its originating key via
+     * {@link #recordIdentityKeySource} so downstream delta rewrites resolve it by slot identity
+     * first and fall back to the sanitized embedded hidden column name only for legacy callers.
      */
     private Alias materializeHiddenKey(Slot keySlot) {
         String hiddenName = Column.IVM_KEY_COL_PREFIX + (++sinkKeyCounter) + "_"
@@ -1095,7 +1111,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                     } else {
                         Alias hiddenAlias = materializeHiddenKey(keySlot);
                         finalOutputs.add(hiddenAlias);
-                        sinkKeys.add(hiddenAlias.toSlot());
+                        Slot hiddenSlot = hiddenAlias.toSlot();
+                        sinkKeys.add(hiddenSlot);
+                        recordIdentityKeySource(hiddenSlot.getExprId(), keySlot);
                     }
                 }
             }
@@ -1109,6 +1127,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         if (useFullKeys) {
             rewriteResult.setIdentityKeySlots(sinkKeys);
+            rewriteResult.setIdentityKeySources(identityKeySources);
         }
         return result;
     }
@@ -1130,6 +1149,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // Incremental/full refresh plans root at an olap table sink (no ResultSink above),
             // so the identity keys must be published here for the agg apply join.
             rewriteResult.setIdentityKeySlots(childKeys);
+            rewriteResult.setIdentityKeySources(identityKeySources);
         }
         return result;
     }
@@ -1394,7 +1414,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         Set<String> persistedColumns = normalizedPlan.getOutput().stream()
                 .map(Slot::getName)
-                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
+                .collect(Collectors.toSet());
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
@@ -1405,11 +1425,20 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             requiredStateSlots.addAll(target.getHiddenStateSlots().values());
         }
         MTMV mtmv = ivmRewriteContext.getMtmv();
+        Set<String> persistedColumnsCaseInsensitive = null;
         for (Slot stateSlot : requiredStateSlots) {
-            if (!persistedColumns.contains(stateSlot.getName())
-                    || (mtmv != null && mtmv.getColumn(stateSlot.getName()) == null)) {
+            String stateName = stateSlot.getName();
+            boolean inPersisted = persistedColumns.contains(stateName);
+            if (!inPersisted) {
+                if (persistedColumnsCaseInsensitive == null) {
+                    persistedColumnsCaseInsensitive = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+                    persistedColumnsCaseInsensitive.addAll(persistedColumns);
+                }
+                inPersisted = persistedColumnsCaseInsensitive.contains(stateName);
+            }
+            if (!inPersisted || (mtmv != null && mtmv.getColumn(stateName) == null)) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
-                        "IVM normalization error: aggregate state column '" + stateSlot.getName()
+                        "IVM normalization error: aggregate state column '" + stateName
                                 + "' is missing from the normalized MV output, so incremental refresh"
                                 + " could not read the old aggregate state");
             }
