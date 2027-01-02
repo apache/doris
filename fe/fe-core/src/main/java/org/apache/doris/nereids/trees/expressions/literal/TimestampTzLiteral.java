@@ -391,11 +391,14 @@ public class TimestampTzLiteral extends DateTimeLiteral {
     }
 
     public Expression plusMonths(long months) {
-        return fromJavaDateType(toJavaDateType().plusMonths(months), getDataType().getScale());
+        return fromJavaDateType(clampYear0Feb29(toJavaDateType().plusMonths(months)),
+                getDataType().getScale());
     }
 
     public Expression plusWeeks(long weeks) {
-        return fromJavaDateType(toJavaDateType().plusWeeks(weeks), getDataType().getScale());
+        LocalDateTime start = toJavaDateType();
+        return fromJavaDateType(adjustYear0ForDayArithmetic(start, start.plusWeeks(weeks)),
+                getDataType().getScale());
     }
 
     /**
@@ -406,12 +409,9 @@ public class TimestampTzLiteral extends DateTimeLiteral {
         // +08:00 must become 2025-02-28 00:00, although its UTC date is February 28.
         ZoneId zone = TimeZoneParser.parse(getSessionTimeZone(), TimeZoneParser.Usage.SESSION);
         ZonedDateTime local = toJavaDateType().atZone(ZoneOffset.UTC).withZoneSameInstant(zone);
-        LocalDateTime target = local.toLocalDateTime().plusYears(years);
         // Java treats year zero as leap; Doris clamps its February 29 to February 28.
         // Clamp locally: converting the invalid date first can produce a valid UTC date.
-        if (target.getYear() == 0 && target.getMonthValue() == 2 && target.getDayOfMonth() == 29) {
-            target = target.withDayOfMonth(28);
-        }
+        LocalDateTime target = clampYear0Feb29(local.toLocalDateTime().plusYears(years));
         // The BE requires valid local dates as well as a valid UTC result.
         // For example, 9999-12-31 20:00 UTC is in local year 10000 in +08:00.
         // UTC 0000-03-01 04:00 in -08:00 also has an invalid local leap day.
