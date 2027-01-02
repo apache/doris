@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -36,6 +37,7 @@
 #include "storage/index/index_reader_helper.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/query/logical/match_lowering.h"
+#include "storage/index/inverted/query/phrase/sloppy_phrase_matcher.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/hyperscan_util.h"
@@ -400,6 +402,57 @@ private:
     int64_t _previous_position = -1;
     uint64_t _generation = 1;
     bool _pending_sorted = true;
+};
+
+// Matches a phrase of two or more words with slop, with the matcher of the index queries.
+class SloppyPhraseTokenMatcher {
+public:
+    SloppyPhraseTokenMatcher(const std::vector<segment_v2::TermInfo>& query_tokens, uint32_t slop,
+                             bool ordered)
+            : _spans(query_tokens.size()) {
+        std::vector<uint32_t> offsets;
+        for (const auto& token : query_tokens) {
+            const auto it = _term_ids.emplace(token.get_single_term(), _term_ids.size()).first;
+            _query_terms.push_back(it->second);
+            offsets.push_back(cast_set<uint32_t>(offsets.size()));
+        }
+        _positions.resize(_term_ids.size());
+        _matcher = std::make_unique<index_query::SloppyPhraseMatcher>(_query_terms, offsets, slop,
+                                                                      ordered);
+    }
+
+    bool match(std::span<const segment_v2::TermInfo> tokens) {
+        // Every query word needs a token of its own. This also keeps a long phrase cheap on short
+        // values.
+        if (tokens.size() < _query_terms.size()) {
+            return false;
+        }
+        for (auto& positions : _positions) {
+            positions.clear();
+        }
+        for (const auto& token : tokens) {
+            const auto it = _term_ids.find(token.get_single_term());
+            if (it != _term_ids.end()) {
+                _positions[it->second].push_back(cast_set<uint32_t>(token.position));
+            }
+        }
+        for (size_t i = 0; i < _query_terms.size(); ++i) {
+            const auto& positions = _positions[_query_terms[i]];
+            if (positions.empty()) {
+                return false;
+            }
+            _spans[i] = {positions.data(), positions.data() + positions.size()};
+        }
+        return _matcher->match(_spans, false) > 0;
+    }
+
+private:
+    std::unordered_map<std::string_view, size_t> _term_ids;
+    // The term of each query word, and the positions of each term in the current value.
+    std::vector<size_t> _query_terms;
+    std::vector<std::vector<uint32_t>> _positions;
+    std::vector<index_query::PhrasePositionSpan> _spans;
+    std::unique_ptr<index_query::SloppyPhraseMatcher> _matcher;
 };
 
 template <typename Callback>
@@ -805,11 +858,9 @@ Status FunctionMatchPhrase::execute_match(
         const ColumnUInt8::Container* array_element_null_map) const {
     RETURN_IF_ERROR(check(context, name));
 
-    // Keyword indexes read a trailing " ~N" as the phrase slop and match the rest as one term.
+    // Like index queries, read a trailing " ~N" or " ~N+" as the slop.
     std::string_view query = match_query_str;
-    if (analyzer_ctx != nullptr && !analyzer_ctx->requires_analysis()) {
-        index_query::logical::take_slop(&query);
-    }
+    const auto [slop, ordered] = index_query::logical::take_slop(&query);
     auto query_tokens = analyse_query_str_token(analyzer_ctx, std::string(query), column_name);
     if (query_tokens.empty()) {
         VLOG_DEBUG << fmt::format(
@@ -821,8 +872,20 @@ Status FunctionMatchPhrase::execute_match(
         return Status::OK();
     }
 
-    StreamingPhraseMatcher matcher(query_tokens, PhraseMode::EXACT);
     BlockTokenizer tokenizer(analyzer_ctx);
+    if (slop > 0 && query_tokens.size() > 1) {
+        SloppyPhraseTokenMatcher sloppy_matcher(query_tokens, cast_set<uint32_t>(slop), ordered);
+        for (size_t i = 0; i < input_rows_count; ++i) {
+            result[i] = for_each_data_element_tokens(
+                    *this, column_name, analyzer_ctx, tokenizer, string_col, i, array_offsets,
+                    array_element_null_map, [&](std::span<const segment_v2::TermInfo> tokens) {
+                        return sloppy_matcher.match(tokens);
+                    });
+        }
+        return Status::OK();
+    }
+
+    StreamingPhraseMatcher matcher(query_tokens, PhraseMode::EXACT);
     for (int i = 0; i < input_rows_count; i++) {
         if (match_phrase_data_tokens(*this, column_name, analyzer_ctx, tokenizer, string_col, i,
                                      array_offsets, array_element_null_map, matcher)) {

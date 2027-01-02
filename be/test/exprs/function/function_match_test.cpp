@@ -694,6 +694,108 @@ TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
     EXPECT_EQ(result[0], 1);
 }
 
+TEST(FunctionMatchTest, phrase_slop) {
+    TQueryOptions query_options;
+    query_options.__set_enable_match_without_inverted_index(true);
+    RuntimeState runtime_state(query_options, TQueryGlobals {});
+    auto context = FunctionContext::create_context(&runtime_state, {}, {});
+    auto ctx = create_inverted_index_ctx(InvertedIndexParserType::PARSER_ENGLISH);
+
+    auto string_col = ColumnString::create();
+    for (const std::string value : {"quick fox", "Quick brown fox", "fox quick", "", "quick",
+                                    "quick big brown fox", "quick fox 1", "quick red quick"}) {
+        string_col->insert_data(value.data(), value.size());
+    }
+    struct TestCase {
+        std::string query;
+        std::vector<uint8_t> expected;
+    };
+    const std::vector<TestCase> cases = {
+            {"quick fox", {1, 0, 0, 0, 0, 0, 1, 0}},
+            {"quick fox ~0", {1, 0, 0, 0, 0, 0, 1, 0}},
+            {"quick fox ~1", {1, 1, 0, 0, 0, 0, 1, 0}},
+            // Without "+" the words can be in any order, and swapping two of them takes two moves.
+            {"quick fox ~2", {1, 1, 1, 0, 0, 1, 1, 0}},
+            {"quick fox ~2+", {1, 1, 0, 0, 0, 1, 1, 0}},
+            // A repeated word needs one position for each time.
+            {"quick quick ~1", {0, 0, 0, 0, 0, 0, 0, 1}},
+            {"quick ~1", {1, 1, 1, 0, 1, 1, 1, 1}},
+            {"~1", {0, 0, 0, 0, 0, 0, 1, 0}},
+            // These do not end with a slop, so "1" is a word of the phrase.
+            {"quick fox~1", {0, 0, 0, 0, 0, 0, 1, 0}},
+            {"quick fox ~1 ", {0, 0, 0, 0, 0, 0, 1, 0}},
+    };
+    FunctionMatchPhrase match_phrase;
+    for (const auto& [query, expected] : cases) {
+        SCOPED_TRACE(query);
+        ColumnUInt8::Container result(expected.size(), 0);
+        ASSERT_TRUE(match_phrase
+                            .execute_match(context.get(), "body", query, expected.size(),
+                                           string_col.get(), ctx.ctx.get(), nullptr, result)
+                            .ok());
+        for (size_t row = 0; row < expected.size(); ++row) {
+            EXPECT_EQ(result[row], expected[row]) << "row: " << row;
+        }
+    }
+}
+
+TEST(FunctionMatchTest, phrase_slop_uses_analyzer_positions_of_one_element) {
+    TQueryOptions query_options;
+    query_options.__set_enable_match_without_inverted_index(true);
+    RuntimeState runtime_state(query_options, TQueryGlobals {});
+    auto context = FunctionContext::create_context(&runtime_state, {}, {});
+
+    segment_v2::inverted_index::Settings tokenizer_settings;
+    tokenizer_settings.set("tokenize_on_chars", "[whitespace]");
+    segment_v2::inverted_index::Settings delimiter_settings;
+    delimiter_settings.set("preserve_original", "true");
+    segment_v2::inverted_index::CustomAnalyzerConfig::Builder builder;
+    builder.with_tokenizer_config("char_group", tokenizer_settings);
+    builder.add_token_filter_config("word_delimiter", delimiter_settings);
+    auto provider =
+            std::make_shared<segment_v2::inverted_index::CustomAnalyzerProvider>(builder.build());
+    auto ctx = std::make_unique<InvertedIndexAnalyzerCtx>();
+    ctx->analyzer_name = "word_delimiter_with_original";
+    ctx->analyzer_provider = provider;
+    ctx->analyzer = provider->get_analyzer();
+
+    // The elements of the rows are {0}, {1, 2}, {3, NULL, 5} and {6}.
+    auto string_col = ColumnString::create();
+    for (const std::string value :
+         {"foo-bar baz", "foo", "baz", "foo", "x", "baz", "foo --- baz"}) {
+        string_col->insert_data(value.data(), value.size());
+    }
+    ColumnArray::Offsets64 offsets = {1, 3, 6, 7};
+    ColumnUInt8::Container null_map = {0, 0, 0, 0, 1, 0, 0};
+
+    // "foo-bar" and "foo" are both at position 1 of the first row, and "---" leaves the gap at
+    // position 2 of the last one.
+    FunctionMatchPhrase match_phrase;
+    int32_t unused_offset = 0;
+    auto tokens = data_tokens_of(match_phrase, "tags", ctx.get(), string_col.get(), 0, nullptr,
+                                 unused_offset);
+    ASSERT_EQ(tokens.size(), 4);
+    EXPECT_EQ(tokens[0].position, tokens[1].position);
+
+    auto check_match = [&](const std::string& query, const std::vector<uint8_t>& expected) {
+        SCOPED_TRACE(query);
+        ColumnUInt8::Container result(expected.size(), 0);
+        ASSERT_TRUE(match_phrase
+                            .execute_match(context.get(), "tags", query, expected.size(),
+                                           string_col.get(), ctx.get(), &offsets, result, &null_map)
+                            .ok());
+        for (size_t row = 0; row < expected.size(); ++row) {
+            EXPECT_EQ(result[row], expected[row]) << "row: " << row;
+        }
+    };
+    check_match("foo baz ~0", {0, 0, 0, 0});
+    check_match("foo baz ~1", {1, 0, 0, 1});
+    check_match("foo baz ~100", {1, 0, 0, 1});
+    // The query has the words foo-bar, foo, bar and baz one after another.
+    check_match("foo-bar baz ~0", {0, 0, 0, 0});
+    check_match("foo-bar baz ~1", {1, 0, 0, 0});
+}
+
 TEST(FunctionMatchTest, long_unrelated_phrase_miss) {
     TQueryOptions query_options;
     query_options.__set_enable_match_without_inverted_index(true);
@@ -742,6 +844,33 @@ TEST(FunctionMatchTest, long_phrase_with_many_short_rows) {
                                        ctx.ctx.get(), nullptr, result)
                         .ok());
     EXPECT_EQ(std::count(result.begin(), result.end(), 1), 0);
+}
+
+TEST(FunctionMatchTest, long_phrase_with_slop_and_many_short_rows) {
+    TQueryOptions query_options;
+    query_options.__set_enable_match_without_inverted_index(true);
+    RuntimeState runtime_state(query_options, TQueryGlobals {});
+    auto context = FunctionContext::create_context(&runtime_state, {}, {});
+    auto ctx = create_inverted_index_ctx(InvertedIndexParserType::PARSER_ENGLISH);
+
+    std::string words;
+    for (int i = 0; i < 1000; ++i) {
+        words += "word" + std::to_string(i) + " ";
+    }
+    // Only the last row is as long as the phrase, which has 1000 different words.
+    auto string_col = ColumnString::create();
+    for (int i = 0; i < 2000; ++i) {
+        string_col->insert_data("word0", 5);
+    }
+    string_col->insert_data(words.data(), words.size());
+    ColumnUInt8::Container result(2001, 0);
+    FunctionMatchPhrase match_phrase;
+    ASSERT_TRUE(match_phrase
+                        .execute_match(context.get(), "body", words + "~1", 2001, string_col.get(),
+                                       ctx.ctx.get(), nullptr, result)
+                        .ok());
+    EXPECT_EQ(std::count(result.begin(), result.end(), 1), 1);
+    EXPECT_EQ(result[2000], 1);
 }
 
 TEST(FunctionMatchTest, long_phrase_with_unique_start_miss) {
