@@ -7704,6 +7704,43 @@ TEST(CheckerTest, meta_rowset_key_check_abnormal) {
     ASSERT_EQ(checker.check_meta_rowset_key(key, val), 1);
 }
 
+TEST(CheckerTest, packed_file_check_includes_tmp_rowset) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    InstanceInfoPB instance;
+    instance.set_instance_id(instance_id);
+    instance.add_obj_info()->set_id("1");
+    InstanceChecker checker(txn_kv, instance_id);
+    ASSERT_EQ(checker.init(instance), 0);
+    auto* accessor = checker.get_accessor("1");
+    ASSERT_NE(accessor, nullptr);
+
+    const std::string packed_path = "data/packed_file/tmp_rowset.dat";
+    ASSERT_EQ(accessor->put_file(packed_path, "payload"), 0);
+    auto rowset = create_rowset("1", 3000, 4000, 1, {}, RowsetStatePB::PREPARED, 2000);
+    const auto small_path = segment_path(rowset.tablet_id(), rowset.rowset_id_v2(), 0);
+    (*rowset.mutable_packed_slice_locations())[small_path].set_packed_file_path(packed_path);
+    ASSERT_EQ(create_tmp_rowset(txn_kv.get(), accessor, rowset, false), 0);
+
+    PackedFileInfoPB packed_info;
+    packed_info.set_resource_id(rowset.resource_id());
+    packed_info.set_ref_cnt(1);
+    packed_info.add_slices()->set_path(small_path);
+    const auto key = packed_file_key({instance_id, packed_path});
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, packed_info.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(checker.do_packed_file_check(), 0);
+
+    packed_info.mutable_slices(0)->set_path("data/3000/other_0.dat");
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(key, packed_info.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(checker.do_packed_file_check(), 1);
+}
+
 TEST(CheckerTest, meta_tmp_rowset_key_check_normal) {
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);
