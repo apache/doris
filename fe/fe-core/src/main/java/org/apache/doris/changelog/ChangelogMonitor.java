@@ -197,7 +197,13 @@ public class ChangelogMonitor extends MasterDaemon {
             }
             priorHealths = current.lastStreamHealths;
         }
-        BooleanSupplier cancelled = () -> current != state || !isActive();
+        boolean[] cancelledFlag = new boolean[] {false};
+        BooleanSupplier cancelled = () -> {
+            if (!cancelledFlag[0] && (current != state || !isActive())) {
+                cancelledFlag[0] = true;
+            }
+            return cancelledFlag[0];
+        };
         try {
             List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = streamCollector.collect(
                     env, wallClockMs, nanoClock, current.pendingAgeTracker, priorHealths, cancelled);
@@ -205,7 +211,7 @@ public class ChangelogMonitor extends MasterDaemon {
                 return;
             }
             synchronized (current.publishLock) {
-                if (current != state || !isActive()) {
+                if (cancelled.getAsBoolean()) {
                     return;
                 }
                 if (streamHealths.isEmpty() && current.lastStreamHealths.isEmpty()) {
@@ -289,5 +295,11 @@ public class ChangelogMonitor extends MasterDaemon {
 
     public ChangelogMonitorSnapshot getSnapshot() {
         return isActive() ? state.snapshot : null;
+    }
+
+    /** Deterministic happens-before barrier for unit tests on the single-thread streamExecutor. */
+    void awaitStreamExecutorIdleForTest() throws Exception {
+        streamExecutor.submit(() -> {
+        }).get(5, TimeUnit.SECONDS);
     }
 }

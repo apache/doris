@@ -101,7 +101,13 @@ public final class OlapStreamMonitorCollector {
     public static List<StreamHealth> collect(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
             StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
             CloudStateFetcher cloudFetcher, BooleanSupplier cancelled) {
-        BooleanSupplier isCancelled = cancelled != null ? cancelled : () -> false;
+        boolean[] cancelledLatched = new boolean[] {false};
+        BooleanSupplier isCancelled = () -> {
+            if (!cancelledLatched[0] && cancelled != null && cancelled.getAsBoolean()) {
+                cancelledLatched[0] = true;
+            }
+            return cancelledLatched[0];
+        };
         if (isCancelled.getAsBoolean()) {
             return List.of();
         }
@@ -134,16 +140,21 @@ public final class OlapStreamMonitorCollector {
         return status != null && status.isInitialized() ? status.getCurrentTso() : null;
     }
 
-    private static Long getCloudCaughtUpWatermarkTso(Env env) {
+    private static CloudWatermarkSnapshot getCloudCaughtUpWatermark(Env env) {
         TSOService tsoService = env.getTSOService();
         if (tsoService == null) {
-            return null;
+            return new CloudWatermarkSnapshot(null, 0L);
         }
         TSOService.TSOStatusSnapshot status = tsoService.getStatusSnapshot();
         if (status == null || !status.isInitialized() || status.getCommittedTso() <= 0) {
-            return null;
+            return new CloudWatermarkSnapshot(null, 0L);
         }
-        return status.getCommittedTso();
+        long committedTso = status.getCommittedTso();
+        long preCurrentMs = extractTsoPhysicalTimeMs(status.getCurrentTso());
+        long preCommittedMs = extractTsoPhysicalTimeMs(committedTso);
+        long boundLagMs = (preCurrentMs > 0 && preCommittedMs > 0)
+                ? Math.max(0L, preCurrentMs - preCommittedMs) : 0L;
+        return new CloudWatermarkSnapshot(committedTso, boundLagMs);
     }
 
     private static long extractTsoPhysicalTimeMs(Long tso) {
@@ -237,6 +248,7 @@ public final class OlapStreamMonitorCollector {
                         partition.getVisibleVersionTime(),
                         partition.getCommittedVersion() > partition.getVisibleVersion(),
                         0L,
+                        0L,
                         0L));
             }
             caughtUpRefTso = getReferenceTso(env);
@@ -253,7 +265,7 @@ public final class OlapStreamMonitorCollector {
             resolvedInputs.add(new PartitionInput(
                     input.partitionId, input.hasData, input.offset, input.historicalTso,
                     input.endTso, input.fallbackVisibleTimeMs, input.hasUnpublishedCommit,
-                    input.hasUnpublishedCommit ? 0L : caughtUpTsoTimeMs, postNanos));
+                    input.hasUnpublishedCommit ? 0L : caughtUpTsoTimeMs, postNanos, 0L));
         }
         return evaluatePartitions(dbName, streamName, streamId, resolvedInputs, refTimeMs,
                 postWallMs, postNanos, ageRound);
@@ -382,7 +394,7 @@ public final class OlapStreamMonitorCollector {
                     offset = pb.getOffsetTso();
                 }
                 inputs.add(new PartitionInput(partId, hasData, offset, historicalTso, pb.getEndTso(), 0L, false,
-                        extractTsoPhysicalTimeMs(sample.preRefTso), sample.preNanos));
+                        extractTsoPhysicalTimeMs(sample.preRefTso), sample.preNanos, sample.boundLagMs));
             }
             if (incomplete) {
                 results.add(handleTransientSampleFailure(meta.dbName, meta.streamName, meta.streamId,
@@ -591,7 +603,7 @@ public final class OlapStreamMonitorCollector {
             return true;
         }
         try {
-            Long preRefTso = getCloudCaughtUpWatermarkTso(env);
+            CloudWatermarkSnapshot preWatermark = getCloudCaughtUpWatermark(env);
             long preWallMs = wallClockMs.getAsLong();
             long preNanos = nanoClock.getAsLong();
             Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> resp =
@@ -603,7 +615,8 @@ public final class OlapStreamMonitorCollector {
                         : resp.entrySet()) {
                     if (e.getValue() != null) {
                         mergeFetchedStates(output, e.getKey(), e.getValue(),
-                                preWallMs, preNanos, preRefTso, postWallMs, postRefTso);
+                                preWallMs, preNanos, preWatermark.committedTso, preWatermark.boundLagMs,
+                                postWallMs, postRefTso);
                     }
                 }
             }
@@ -633,7 +646,7 @@ public final class OlapStreamMonitorCollector {
             Cloud.TableStreamIdentityPB id = entry.getKey();
             CloudStreamMetadata meta = allTargets.get(id);
             try {
-                Long preRefTso = getCloudCaughtUpWatermarkTso(env);
+                CloudWatermarkSnapshot preWatermark = getCloudCaughtUpWatermark(env);
                 long preWallMs = wallClockMs.getAsLong();
                 long preNanos = nanoClock.getAsLong();
                 Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> single =
@@ -643,7 +656,8 @@ public final class OlapStreamMonitorCollector {
                 Map<Long, Cloud.TableStreamPartitionReadStatePB> states = single == null ? null : single.get(id);
                 if (states != null) {
                     mergeFetchedStates(output, id, states,
-                            preWallMs, preNanos, preRefTso, postWallMs, postRefTso);
+                            preWallMs, preNanos, preWatermark.committedTso, preWatermark.boundLagMs,
+                            postWallMs, postRefTso);
                 }
             } catch (UserException | RuntimeException e) {
                 if (isServiceOutageError(e)) {
@@ -662,18 +676,20 @@ public final class OlapStreamMonitorCollector {
 
     private static void mergeFetchedStates(Map<Cloud.TableStreamIdentityPB, CloudFetchResult> output,
             Cloud.TableStreamIdentityPB id, Map<Long, Cloud.TableStreamPartitionReadStatePB> states,
-            long preWallMs, long preNanos, Long preRefTso, long postWallMs, Long postRefTso) {
+            long preWallMs, long preNanos, Long preRefTso, long boundLagMs, long postWallMs, Long postRefTso) {
         CloudFetchResult existing = output.get(id);
         if (existing == null) {
             Map<Long, PartitionFetchSample> wrapped = new LinkedHashMap<>(states.size() * 2);
             for (Map.Entry<Long, Cloud.TableStreamPartitionReadStatePB> entry : states.entrySet()) {
-                wrapped.put(entry.getKey(), new PartitionFetchSample(entry.getValue(), preNanos, preRefTso));
+                wrapped.put(entry.getKey(),
+                        new PartitionFetchSample(entry.getValue(), preNanos, preRefTso, boundLagMs));
             }
             output.put(id, new CloudFetchResult(wrapped, preWallMs, preNanos, postWallMs, postRefTso));
             return;
         }
         for (Map.Entry<Long, Cloud.TableStreamPartitionReadStatePB> entry : states.entrySet()) {
-            existing.states.put(entry.getKey(), new PartitionFetchSample(entry.getValue(), preNanos, preRefTso));
+            existing.states.put(entry.getKey(),
+                    new PartitionFetchSample(entry.getValue(), preNanos, preRefTso, boundLagMs));
         }
         boolean earlierSlice = preNanos - existing.preNanos < 0;
         output.put(id, new CloudFetchResult(existing.states,
@@ -728,7 +744,8 @@ public final class OlapStreamMonitorCollector {
         for (PartitionInput input : inputs) {
             StreamPendingAgeTracker.AgeMeasurement age = ageRound.recordPartition(streamId, input.partitionId,
                     input.hasData, input.offset, input.historicalTso, input.endTso,
-                    input.fallbackVisibleTimeMs, refTimeMs, input.caughtUpTsoTimeMs, input.sampleTimeNanos);
+                    input.fallbackVisibleTimeMs, refTimeMs, input.caughtUpTsoTimeMs,
+                    input.sampleTimeNanos, input.caughtUpBoundLagMs);
             if (age.pendingAgeSeconds() < 0) {
                 unknownAge = true;
             } else if (!unknownAge) {
@@ -739,15 +756,19 @@ public final class OlapStreamMonitorCollector {
                 unknownAge ? -1.0 : maxPendingAge);
     }
 
+    private record CloudWatermarkSnapshot(Long committedTso, long boundLagMs) {
+    }
+
     private record PartitionInput(long partitionId, boolean hasData, Long offset, Long historicalTso,
             long endTso, long fallbackVisibleTimeMs, boolean hasUnpublishedCommit,
-            long caughtUpTsoTimeMs, long sampleTimeNanos) {
+            long caughtUpTsoTimeMs, long sampleTimeNanos, long caughtUpBoundLagMs) {
     }
 
     private record CloudStreamMetadata(String dbName, String streamName, long streamId, Set<Long> partitionIds) {
     }
 
-    record PartitionFetchSample(Cloud.TableStreamPartitionReadStatePB state, long preNanos, Long preRefTso) {
+    record PartitionFetchSample(Cloud.TableStreamPartitionReadStatePB state,
+            long preNanos, Long preRefTso, long boundLagMs) {
     }
 
     record CloudFetchResult(Map<Long, PartitionFetchSample> states,

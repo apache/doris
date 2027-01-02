@@ -134,6 +134,13 @@ public final class StreamPendingAgeTracker {
         public AgeMeasurement recordPartition(long streamId, long partitionId, boolean hasData,
                 Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long referenceTimeMs,
                 long caughtUpTsoTimeMs, long sampleTimeNanos) {
+            return recordPartition(streamId, partitionId, hasData, offset, historicalTso, endTso,
+                    fallbackVisibleTimeMs, referenceTimeMs, caughtUpTsoTimeMs, sampleTimeNanos, 0L);
+        }
+
+        public AgeMeasurement recordPartition(long streamId, long partitionId, boolean hasData,
+                Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs, long referenceTimeMs,
+                long caughtUpTsoTimeMs, long sampleTimeNanos, long caughtUpBoundLagMs) {
             long baseline = baselineKey(offset, historicalTso);
             if (isCaughtUp(hasData, offset, historicalTso, endTso)) {
                 Map<Long, PendingAnchor> prevStream = previousAnchorsByStream.get(streamId);
@@ -141,14 +148,17 @@ public final class StreamPendingAgeTracker {
                 boolean hasFreshPrevCaughtUp = prev != null && prev.caughtUp() && prev.baselineOffset() == baseline
                         && prev.caughtUpTimeMs() > 0
                         && sampleTimeNanos - prev.caughtUpObservedNanos() <= caughtUpExpireNanos;
+                long clampedLagMs = Math.max(0L, caughtUpBoundLagMs);
                 long expireMs = TimeUnit.NANOSECONDS.toMillis(caughtUpExpireNanos);
+                long effectiveObservedNanos = sampleTimeNanos - TimeUnit.MILLISECONDS.toNanos(clampedLagMs);
                 boolean freshCaughtUpBound = caughtUpTsoTimeMs > 0
+                        && clampedLagMs <= expireMs
                         && (referenceTimeMs <= 0 || referenceTimeMs - caughtUpTsoTimeMs <= expireMs);
                 boolean advancingBound = !hasFreshPrevCaughtUp || caughtUpTsoTimeMs > prev.caughtUpTimeMs();
                 if (freshCaughtUpBound && advancingBound) {
                     nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
                             .put(partitionId, new PendingAnchor(
-                                    baseline, true, caughtUpTsoTimeMs, sampleTimeNanos, 0L));
+                                    baseline, true, caughtUpTsoTimeMs, effectiveObservedNanos, 0L));
                     return new AgeMeasurement(0.0, 0L, true, caughtUpTsoTimeMs);
                 }
                 if (hasFreshPrevCaughtUp) {

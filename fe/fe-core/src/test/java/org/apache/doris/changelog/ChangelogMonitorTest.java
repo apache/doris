@@ -735,7 +735,7 @@ class ChangelogMonitorTest {
             Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("tick1 ivm boom"));
             monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
             Assertions.assertTrue(call1Done.await(5, TimeUnit.SECONDS));
-            Thread.sleep(50);
+            monitor.awaitStreamExecutorIdleForTest();
             Assertions.assertNull(monitor.getSnapshot());
 
             // 2. Tick 2: IVM succeeds at 2_000ms.
@@ -763,7 +763,7 @@ class ChangelogMonitorTest {
                 }
             }
             Assertions.assertEquals(0, call3Done.getCount());
-            Thread.sleep(50);
+            monitor.awaitStreamExecutorIdleForTest();
             Assertions.assertEquals(2_000L, monitor.getSnapshot().sampleTimeMs());
 
             // 4. Tick 4: a stream appears, then Tick 5 drops all streams during IVM failure -> clears streamHealths.
@@ -819,6 +819,63 @@ class ChangelogMonitorTest {
             Assertions.assertEquals(0, postReenableTracker.get().getNextCloudStreamIndex());
         } finally {
             releaseDisableRound.countDown();
+            Config.enable_changelog_monitor = enabled;
+            Config.changelog_monitor_interval_seconds = interval;
+        }
+    }
+
+    @Test
+    void cancellationLatchesMonotonicallyAcrossConfigFlapWithoutPublishingStaleResults() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
+        Mockito.when(env.isMaster()).thenReturn(true);
+        Mockito.when(env.isReady()).thenReturn(true);
+        Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(catalog.getDbs()).thenReturn(List.of());
+
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch observeFalse = new CountDownLatch(1);
+        CountDownLatch sawFalse = new CountDownLatch(1);
+        CountDownLatch observeReenabled = new CountDownLatch(1);
+        AtomicBoolean secondCheckRemainedCancelled = new AtomicBoolean(false);
+
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, cancelled) -> {
+            started.countDown();
+            try {
+                observeFalse.await(5, TimeUnit.SECONDS);
+                boolean first = cancelled.getAsBoolean();
+                sawFalse.countDown();
+                observeReenabled.await(5, TimeUnit.SECONDS);
+                secondCheckRemainedCancelled.set(first && cancelled.getAsBoolean());
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            return List.of(new ChangelogMonitorSnapshot.StreamHealth(
+                    "sales", "s_stale", 701L, true, 1_000L, 0L, 0.0));
+        });
+
+        boolean enabled = Config.enable_changelog_monitor;
+        int interval = Config.changelog_monitor_interval_seconds;
+        try {
+            Config.enable_changelog_monitor = true;
+            Config.changelog_monitor_interval_seconds = 1;
+
+            monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
+            Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
+
+            // Flip enable_changelog_monitor false -> worker observes cancelled==true -> flip back true before return.
+            Config.enable_changelog_monitor = false;
+            observeFalse.countDown();
+            Assertions.assertTrue(sawFalse.await(5, TimeUnit.SECONDS));
+            Config.enable_changelog_monitor = true;
+            observeReenabled.countDown();
+
+            monitor.awaitStreamExecutorIdleForTest();
+            Assertions.assertTrue(secondCheckRemainedCancelled.get());
+            Assertions.assertNull(monitor.getSnapshot().findStreamHealth(701L));
+        } finally {
+            observeFalse.countDown();
+            observeReenabled.countDown();
             Config.enable_changelog_monitor = enabled;
             Config.changelog_monitor_interval_seconds = interval;
         }
