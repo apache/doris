@@ -105,6 +105,30 @@ suite('test_add_sub_union_type') {
 	testFoldConst("select extract(year_month from '2023-01-01 01:04:05.123456+12:00')")
 	testFoldConst("select extract(year_month from '2023-01-02 03:04:05.123456-05:30')")
 
+	// Use a column so the BE evaluates the compound interval.
+	[
+		["day_hour", "144115188075855873 0"],
+		["day_minute", "144115188075855873 0:00"],
+		["day_second", "144115188075855873 0:00:00"],
+		["day_microsecond", "144115188075855873 0:00:00.000001"],
+		["hour_minute", "1152921504606846977:00"],
+		["hour_second", "1152921504606846977:00:00"],
+		["hour_microsecond", "1152921504606846977:00:00.000001"],
+		["minute_second", "4611686018427387909:00"],
+		["minute_second", "307445734561825860:16"],
+		["minute_microsecond", "4611686018427387909:00.000001"]
+	].each { unit, value ->
+		["date_add", "date_sub"].each { fn ->
+			["", "-"].each { sign ->
+				test {
+					sql """select ${fn}(dt, interval '${sign}${value}' ${unit})
+					       from test_add_sub_union_type"""
+					exception "out of range"
+				}
+			}
+		}
+	}
+
 	// DAY_HOUR add/sub
 	qt_day_hour_add_1 """select date_add('2023-01-02 03:04:05', interval '1 2' day_hour) AS day_hour"""
 	qt_day_hour_add_2 """select date_add('2023-01-02 03:04:05.123456', interval '-2 03' day_hour) AS day_hour"""
