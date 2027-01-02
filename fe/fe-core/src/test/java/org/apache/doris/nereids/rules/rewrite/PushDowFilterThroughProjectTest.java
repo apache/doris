@@ -27,9 +27,11 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.functions.window.Rank;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
@@ -41,6 +43,7 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class PushDowFilterThroughProjectTest implements MemoPatternMatchSupported {
@@ -136,6 +139,37 @@ class PushDowFilterThroughProjectTest implements MemoPatternMatchSupported {
                                                 .when(f -> f.getPredicate().toSql().equals(
                                                         "AND[id IS NULL,(id + random(1, 2)) IS NULL]"))))
                                 .when(f -> f.getPredicate().toSql().equals("b IS NULL")));
+    }
+
+    @Test
+    void notPushDownFilterThroughAIFunction() {
+        ConnectContext context = MemoTestUtils.createConnectContext();
+        Alias foldableAlias = new Alias(new ExprId(1), scan.getOutput().get(0), "a");
+        Alias aiAlias = new Alias(new ExprId(2),
+                new AIFilter(new StringLiteral("ai_resource"), scan.getOutput().get(0)), "ai");
+        Expression condition = new And(Lists.newArrayList(new IsNull(foldableAlias.toSlot()),
+                new IsNull(aiAlias.toSlot())));
+        LogicalPlan plan = new LogicalPlanBuilder(scan)
+                .projectExprs(ImmutableList.of(foldableAlias, aiAlias))
+                .filter(condition)
+                .build();
+
+        PlanChecker.from(context, plan)
+                .applyTopDown(new PushDownFilterThroughProject())
+                .matches(
+                        logicalFilter(
+                                logicalProject(
+                                        logicalFilter().when(f -> f.getPredicate().toSql().equals("id IS NULL"))))
+                                .when(f -> f.getPredicate().toSql().equals("ai IS NULL")));
+    }
+
+    @Test
+    void aiFunctionKeepsVolatileIdentityAcrossWithChildren() {
+        AIFilter aiFilter = new AIFilter(new StringLiteral("ai_resource"), scan.getOutput().get(0));
+        Assertions.assertTrue(aiFilter.isVolatile());
+        Assertions.assertEquals(aiFilter, aiFilter.withChildren(aiFilter.children()));
+        Assertions.assertNotEquals(aiFilter,
+                new AIFilter(new StringLiteral("ai_resource"), scan.getOutput().get(0)));
     }
 
     @Test

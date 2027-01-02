@@ -23,6 +23,8 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileExpression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -42,8 +44,8 @@ import java.util.List;
  * AggregateFunction 'AI_AGG'.
  */
 public class AIAgg extends NullableAggregateFunction
-        implements ExplicitlyCastableSignature, NotSupportAggState, NullIgnoringAggregateFunction {
-
+        implements ExplicitlyCastableSignature, NotSupportAggState, NullIgnoringAggregateFunction,
+        VolatileExpression {
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(StringType.INSTANCE).args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT),
@@ -52,6 +54,8 @@ public class AIAgg extends NullableAggregateFunction
             FunctionSignature.ret(StringType.INSTANCE)
                 .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
     );
+
+    private final VolatileIdentity volatileIdentity;
 
     /**
      * constructor with 1 argument.
@@ -64,14 +68,42 @@ public class AIAgg extends NullableAggregateFunction
      * constructor with 2 argument.
      */
     public AIAgg(Expression arg0, Expression arg1, Expression arg2) {
-        super("ai_agg", false, false, arg0, arg1, arg2);
+        this(new AIAggParams(VolatileIdentity.newVolatileIdentity(), "ai_agg", false, false, false,
+                ImmutableList.of(arg0, arg1, arg2)));
     }
 
     /**
      * constructor for withChildren and reuse signature
      */
-    private AIAgg(NullableAggregateFunctionParams functionParams) {
+    private AIAgg(AIAggParams functionParams) {
         super(functionParams);
+        this.volatileIdentity = functionParams.volatileIdentity;
+    }
+
+    @Override
+    public VolatileIdentity getVolatileIdentity() {
+        return volatileIdentity;
+    }
+
+    @Override
+    public AIAgg withIgnoreUniqueId(boolean ignoreUniqueId) {
+        Preconditions.checkState(isVolatile(), "Only volatile AI aggregate can ignore unique id");
+        return new AIAgg(new AIAggParams(volatileIdentity.withIgnoreUniqueId(ignoreUniqueId), this, getName(),
+                isDistinct(), isSkew(), isAlwaysNullable(), children, isInferred()));
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (!(o instanceof AIAgg)) {
+            return false;
+        }
+        AIAgg other = (AIAgg) o;
+        return volatileIdentity.equalsByIdentity(other.volatileIdentity, true) && super.equals(o);
+    }
+
+    @Override
+    public int computeHashCode() {
+        return volatileIdentity.hashCodeByIdentity(super.computeHashCode());
     }
 
     @Override
@@ -135,12 +167,14 @@ public class AIAgg extends NullableAggregateFunction
     public AIAgg withDistinctAndChildren(boolean distinct, List<Expression> children) {
         Preconditions.checkArgument(children.size() == 3,
                 "AI_AGG only accept two or three parameters");
-        return new AIAgg(getFunctionParams(distinct, children));
+        return new AIAgg(new AIAggParams(volatileIdentity, this, getName(), distinct, isSkew(), isAlwaysNullable(),
+                children, isInferred()));
     }
 
     @Override
-    public NullableAggregateFunction withAlwaysNullable(boolean alwaysNullable) {
-        return new AIAgg(getAlwaysNullableFunctionParams(alwaysNullable));
+    public AIAgg withAlwaysNullable(boolean alwaysNullable) {
+        return new AIAgg(new AIAggParams(volatileIdentity, this, getName(), isDistinct(), isSkew(), alwaysNullable,
+                children, isInferred()));
     }
 
     /**
@@ -167,5 +201,22 @@ public class AIAgg extends NullableAggregateFunction
     @Override
     public List<FunctionSignature> getSignatures() {
         return SIGNATURES;
+    }
+
+    private static class AIAggParams extends NullableAggregateFunctionParams {
+        private final VolatileIdentity volatileIdentity;
+
+        AIAggParams(VolatileIdentity volatileIdentity, String functionName, boolean isDistinct, boolean isSkew,
+                boolean alwaysNullable, List<Expression> arguments) {
+            super(functionName, isDistinct, isSkew, alwaysNullable, arguments);
+            this.volatileIdentity = volatileIdentity;
+        }
+
+        AIAggParams(VolatileIdentity volatileIdentity, AggregateFunction previousFunction, String functionName,
+                boolean isDistinct, boolean isSkew, boolean alwaysNullable, List<Expression> arguments,
+                boolean inferred) {
+            super(previousFunction, functionName, isDistinct, isSkew, alwaysNullable, arguments, inferred);
+            this.volatileIdentity = volatileIdentity;
+        }
     }
 }

@@ -24,6 +24,8 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileExpression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
@@ -33,22 +35,61 @@ import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Strings;
 
+import java.util.Arrays;
+import java.util.List;
+
 /**
  * Base class for AI related functions.
  */
 public abstract class AIFunction extends ScalarFunction
-        implements PropagateNullable, ExplicitlyCastableSignature {
+        implements PropagateNullable, ExplicitlyCastableSignature, VolatileExpression {
+    private final VolatileIdentity volatileIdentity;
+
     /**
      * constructor with at least 1 argument.
      */
     public AIFunction(String name, Expression... expressions) {
+        this(name, VolatileIdentity.newVolatileIdentity(), Arrays.asList(expressions));
+    }
+
+    /**
+     * constructor for withChildren and withIgnoreUniqueId.
+     */
+    protected AIFunction(String name, VolatileIdentity volatileIdentity, List<Expression> expressions) {
         super(name, expressions);
         if (children.isEmpty()) {
             throw new AnalysisException(name + " requires at least 1 argument.");
         }
+        this.volatileIdentity = volatileIdentity;
     }
 
     public abstract int getMaxArgsNum();
+
+    @Override
+    public VolatileIdentity getVolatileIdentity() {
+        return volatileIdentity;
+    }
+
+    @Override
+    public AIFunction withIgnoreUniqueId(boolean ignoreUniqueId) {
+        return withVolatileIdentity(volatileIdentity.withIgnoreUniqueId(ignoreUniqueId));
+    }
+
+    protected abstract AIFunction withVolatileIdentity(VolatileIdentity volatileIdentity);
+
+    @Override
+    public boolean equals(Object o) {
+        if (!(o instanceof AIFunction)) {
+            return false;
+        }
+        AIFunction other = (AIFunction) o;
+        return volatileIdentity.equalsByIdentity(other.volatileIdentity, true) && super.equals(o);
+    }
+
+    @Override
+    public int computeHashCode() {
+        return volatileIdentity.hashCodeByIdentity(super.computeHashCode());
+    }
 
     @Override
     public boolean isDeterministic() {

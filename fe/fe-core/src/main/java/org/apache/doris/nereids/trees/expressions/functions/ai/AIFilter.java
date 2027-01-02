@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
@@ -57,15 +58,24 @@ public class AIFilter extends AIFunction {
         super("ai_filter", arg0, arg1);
     }
 
+    private AIFilter(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_filter", volatileIdentity, children);
+    }
+
     @Override
     public AIFilter withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
                 "AI_FILTER only accepts 1 or 2 arguments");
         if (children.size() == 1) {
-            return new AIFilter(new StringLiteral(getResourceName()),
-                    children.get(0));
+            return new AIFilter(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0)));
         }
-        return new AIFilter(children.get(0), children.get(1));
+        return new AIFilter(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AIFilter withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AIFilter(volatileIdentity, children);
     }
 
     @Override

@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
@@ -60,15 +61,24 @@ public class AIExtract extends AIFunction {
         super("ai_extract", arg0, arg1, arg2);
     }
 
+    private AIExtract(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_extract", volatileIdentity, children);
+    }
+
     @Override
     public AIExtract withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2 || children.size() == 3,
                 "AI_EXTRACT only accepts 2 or 3 arguments");
         if (children.size() == 2) {
-            return new AIExtract(new StringLiteral(getResourceName()),
-                    children.get(0), children.get(1));
+            return new AIExtract(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0), children.get(1)));
         }
-        return new AIExtract(children.get(0), children.get(1), children.get(2));
+        return new AIExtract(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AIExtract withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AIExtract(volatileIdentity, children);
     }
 
     @Override

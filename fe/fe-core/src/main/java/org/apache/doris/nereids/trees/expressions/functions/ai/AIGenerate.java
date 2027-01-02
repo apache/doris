@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.VolatileIdentity;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.StringType;
@@ -56,15 +57,24 @@ public class AIGenerate extends AIFunction {
         super("ai_generate", arg0, arg1);
     }
 
+    private AIGenerate(VolatileIdentity volatileIdentity, List<Expression> children) {
+        super("ai_generate", volatileIdentity, children);
+    }
+
     @Override
     public AIGenerate withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
                 "AI_GENERATE only accepts 1 or 2 arguments");
         if (children.size() == 1) {
-            return new AIGenerate(new StringLiteral(getResourceName()),
-                    children.get(0));
+            return new AIGenerate(getVolatileIdentity(),
+                    ImmutableList.of(new StringLiteral(getResourceName()), children.get(0)));
         }
-        return new AIGenerate(children.get(0), children.get(1));
+        return new AIGenerate(getVolatileIdentity(), children);
+    }
+
+    @Override
+    public AIGenerate withVolatileIdentity(VolatileIdentity volatileIdentity) {
+        return new AIGenerate(volatileIdentity, children);
     }
 
     @Override
