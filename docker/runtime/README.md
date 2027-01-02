@@ -67,8 +67,8 @@ building both distributions does not overwrite either image family.
 | `DORIS_ARCHIVE` | Existing local release archive. It is still verified before extraction. |
 | `DORIS_ARCHIVE_SHA512` | Expected 128-character digest from a trusted release checksum. When omitted, download the release checksum document. |
 | `DORIS_DOWNLOAD_BASE_URL` | HTTPS release mirror; defaults to the Apache Doris release mirror. |
-| `UBUNTU_IMAGE`, `JDK17_IMAGE`, `JDK8_IMAGE`, `GO_IMAGE` | Ubuntu and shared build input overrides, for example an approved mirror with the same digest. |
-| `UBI9_IMAGE`, `JDK17_UBI9_IMAGE`, `JDK8_UBI9_IMAGE` | UBI Minimal and Temurin UBI 9 input overrides. |
+| `UBUNTU_IMAGE`, `JDK21_IMAGE`, `JDK17_IMAGE`, `JDK8_IMAGE`, `GO_IMAGE` | Ubuntu and shared build input overrides, for example an approved mirror with the same digest. |
+| `UBI9_IMAGE`, `JDK21_UBI9_IMAGE`, `JDK17_UBI9_IMAGE`, `JDK8_UBI9_IMAGE` | UBI Minimal and Temurin UBI 9 input overrides. |
 
 For an existing archive, obtain its expected digest from the trusted release
 metadata, independently of the local file:
@@ -82,21 +82,24 @@ bash docker/runtime/docker-build.sh -v 4.1.5
 
 ## Base images and Java compatibility
 
-The build script keeps the previous Java selection: Doris 3.x and newer use
-Java 17; older releases use Java 8. The base tags are
+The release builder selects the JDK from the package: Doris 2.x and older use
+Java 8, while Doris 3.x and newer select Java 17 or Java 21 from the FE
+entry-point class. Published 3.x and 4.x packages select Java 17; packages
+whose FE is compiled for Java 21 select Java 21. The base tags are
+`apache/doris:base-8.0-ubuntu26.04-jdk21`,
 `apache/doris:base-8.0-ubuntu26.04-jdk17` and
 `apache/doris:base-8.0-ubuntu26.04-jdk8`; the UBI equivalents replace
 `ubuntu26.04` with `ubi9`. Each image
 contains only the selected JDK, at `/usr/lib/jvm/java`, with a compatibility
-link at `/usr/lib/jvm/jdk-17` or `/usr/lib/jvm/jdk-8`.
+link at `/usr/lib/jvm/jdk-21`, `/usr/lib/jvm/jdk-17` or `/usr/lib/jvm/jdk-8`.
 
 Build a base independently:
 
 ```bash
 docker build --pull --no-cache \
-    --build-arg JAVA_VERSION=17 \
+    --build-arg JAVA_VERSION=21 \
     -f docker/runtime/base-image/Dockerfile_base \
-    -t apache/doris:base-8.0-ubuntu26.04-jdk17 docker/runtime/base-image
+    -t apache/doris:base-8.0-ubuntu26.04-jdk21 docker/runtime/base-image
 ```
 
 The same Dockerfile shares the JDK selection and operator-tool build between
@@ -104,9 +107,9 @@ both distributions. To build a UBI base independently:
 
 ```bash
 docker build --pull --no-cache \
-    --build-arg RUNTIME_DISTRO=ubi9 --build-arg JAVA_VERSION=17 \
+    --build-arg RUNTIME_DISTRO=ubi9 --build-arg JAVA_VERSION=21 \
     -f docker/runtime/base-image/Dockerfile_base \
-    -t apache/doris:base-8.0-ubi9-jdk17 docker/runtime/base-image
+    -t apache/doris:base-8.0-ubi9-jdk21 docker/runtime/base-image
 ```
 
 Pass that UBI base through `BASE_IMAGE` for manual component builds.
@@ -115,14 +118,14 @@ The default base is already minimal. `Dockerfile_base_slim` is a compatibility
 alias of that base, rather than a separate package list:
 
 ```bash
-docker build --build-arg BASE_IMAGE=apache/doris:base-8.0-ubuntu26.04-jdk17 \
+docker build --build-arg BASE_IMAGE=apache/doris:base-8.0-ubuntu26.04-jdk21 \
     -f docker/runtime/base-image/Dockerfile_base_slim \
-    -t apache/doris:base-8.0-ubuntu26.04-jdk17-slim docker/runtime/base-image
+    -t apache/doris:base-8.0-ubuntu26.04-jdk21-slim docker/runtime/base-image
 ```
 
 For manual component builds, extract the release under
 `<role>/resource/<arch>/apache-doris-<version>-bin-<release-arch>/<role>`.
-For example:
+For example, a released 4.1.5 package requires JDK 17:
 
 ```bash
 docker build --build-arg DORIS_VERSION=4.1.5 \
@@ -130,8 +133,13 @@ docker build --build-arg DORIS_VERSION=4.1.5 \
     -f docker/runtime/fe/Dockerfile -t doris.fe:4.1.5 docker/runtime/fe
 ```
 
-Manual builds default to Java 17. For an older release, build the Java 8 base
-and pass `JAVA_VERSION=8` or its explicit `BASE_IMAGE` to the component build.
+Manual builds default to Java 21, which is the base for packages whose FE is
+compiled for Java 21 (the current master branch). Published 3.x and 4.x
+releases (for example 3.1.4, 4.0.8, 4.1.5 and 4.2.0) start FE only on JDK 17;
+build the Java 17 base and pass `JAVA_VERSION=17` or its explicit `BASE_IMAGE`.
+Releases before 3.x require Java 8; pass `JAVA_VERSION=8` or the Java 8
+`BASE_IMAGE`. `build-runtime.sh` makes the same choice from the FE entry-point
+class.
 Do not use `--pull` on a component build that consumes a locally built base.
 
 ## Credentials for standalone FE and BE registration
