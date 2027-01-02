@@ -38,6 +38,10 @@ class Scanner;
 
 using ScannerSPtr = std::shared_ptr<Scanner>;
 
+// The BM25 statistics of a tablet, for all scanners that read a part of `entire_read_source`.
+std::shared_ptr<TabletCollectionStatistics> create_tablet_collection_statistics(
+        const TabletReadSource& entire_read_source);
+
 class ParallelScannerBuilder {
 public:
     ParallelScannerBuilder(OlapScanLocalState* parent,

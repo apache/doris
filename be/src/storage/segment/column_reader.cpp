@@ -3414,7 +3414,7 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
             }
 
             dict_page_decoder->set_dict_decoder(cast_set<uint32_t>(_dict_decoder->count()),
-                                                _dict_word_info.get());
+                                                _dict_word_info.data());
         }
     }
     return Status::OK();
@@ -3438,8 +3438,8 @@ Status FileColumnIterator::_read_dict_data() {
     RETURN_IF_ERROR(encoding_info->create_page_decoder(dict_data, {}, _dict_decoder));
     RETURN_IF_ERROR(_dict_decoder->init());
 
-    _dict_word_info.reset(new StringRef[_dict_decoder->count()]);
-    RETURN_IF_ERROR(_dict_decoder->get_dict_word_info(_dict_word_info.get()));
+    _dict_word_info.resize(_dict_decoder->count());
+    RETURN_IF_ERROR(_dict_decoder->get_dict_word_info(_dict_word_info.data()));
     return Status::OK();
 }
 
@@ -3474,7 +3474,7 @@ Status FileColumnIterator::get_row_ranges_by_dict(const AndBlockColumnPredicate*
         CHECK_NOTNULL(_dict_decoder);
     }
 
-    if (!col_predicates->evaluate_and(_dict_word_info.get(), _dict_decoder->count())) {
+    if (!col_predicates->evaluate_and(_dict_word_info.data(), _dict_decoder->count())) {
         row_ranges->clear();
     }
     return Status::OK();

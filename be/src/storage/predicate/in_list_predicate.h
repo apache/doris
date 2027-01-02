@@ -27,6 +27,7 @@
 #include "core/column/column_dictionary.h"
 #include "core/column/column_execute_util.h"
 #include "core/column/column_string.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
@@ -642,7 +643,7 @@ private:
     }
 
     std::shared_ptr<HybridSetBase> _values;
-    mutable std::map<std::pair<RowsetId, uint32_t>, std::vector<UInt8>>
+    mutable DorisMap<std::pair<RowsetId, uint32_t>, DorisVector<UInt8>>
             _segment_id_to_value_in_dict_flags;
     T _min_value;
     T _max_value;

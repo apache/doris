@@ -38,6 +38,7 @@
 #include "common/logging.h"
 #include "common/status.h"            // for Status
 #include "core/column/column_array.h" // ColumnArray
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/storage_field_type.h"
 #include "io/cache/cached_remote_file_reader.h"
@@ -665,7 +666,7 @@ private:
 
     bool _is_all_dict_encoding = false;
 
-    std::unique_ptr<StringRef[]> _dict_word_info;
+    DorisVector<StringRef> _dict_word_info;
 
     bool _enable_prefetch {false};
     std::unique_ptr<SegmentPrefetcher> _prefetcher;

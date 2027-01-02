@@ -20,9 +20,14 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <list>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
 
 #include "common/object_pool.h"
 #include "core/column/column_const.h"
@@ -31,6 +36,8 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "exec/scan/olap_scanner.h"
+#include "exprs/score_runtime.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vtopn_pred.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -39,6 +46,9 @@
 #include "runtime/runtime_predicate.h"
 #include "storage/predicate/predicate_creator.h"
 #include "storage/rowset/beta_rowset.h"
+#include "storage/storage_engine.h"
+#include "storage/tablet/tablet.h"
+#include "storage/tablet/tablet_meta.h"
 #include "testutil/column_helper.h"
 #include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_fn_call.h"
@@ -366,6 +376,78 @@ TEST_F(OlapScanOperatorTsoPruningTest, EmptyBootstrapDoesNotStartMinDeltaScanner
     EXPECT_EQ(_local_state->_rowsets_pruned_by_tso_counter->value(), 1);
     EXPECT_EQ(_local_state->_segments_pruned_by_tso_counter->value(), 2);
     EXPECT_EQ(_local_state->_tablets_pruned_by_tso_counter->value(), 1);
+}
+
+// Without a parallel scan, the key ranges of a large tablet are still divided among scanners.
+class OlapScanOperatorKeyRangeTest : public OlapScanOperatorChangelogPushDownTest {
+protected:
+    void SetUp() override {
+        OlapScanOperatorChangelogPushDownTest::SetUp();
+        _local_state->_scanner_profile = std::make_shared<RuntimeProfile>("KeyRangeTest");
+        _local_state->_scanner_init_timer =
+                ADD_TIMER(_local_state->_scanner_profile, "ScannerInitTime");
+        _local_state->_key_range_counter =
+                ADD_COUNTER(_local_state->_scanner_profile, "KeyRangesNum", TUnit::UNIT);
+    }
+
+    // Creates the scanners of two tablets, each read by four of them, by tablet.
+    std::map<int64_t, std::vector<std::shared_ptr<OlapScanner>>> create_scanners() {
+        constexpr int64_t kScannersPerTablet = 4;
+        _local_state->_scan_ranges.clear();
+        for (int64_t tablet_id : {1, 2}) {
+            auto rowset_meta = std::make_shared<RowsetMeta>();
+            rowset_meta->set_version({0, 1});
+            rowset_meta->set_total_disk_size(kScannersPerTablet * config::doris_scan_range_max_mb
+                                             << 20);
+            auto tablet_meta = std::make_shared<TabletMeta>(
+                    1, 2, tablet_id, 4, 5, 6, TTabletSchema(), 7,
+                    std::unordered_map<uint32_t, uint32_t> {}, UniqueId(8, tablet_id),
+                    TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F);
+            EXPECT_TRUE(tablet_meta->add_rs_meta(rowset_meta).ok());
+            _local_state->_tablets.push_back(
+                    {std::make_shared<Tablet>(_engine, tablet_meta, nullptr), 1});
+            _local_state->_read_sources.emplace_back();
+            _local_state->_scan_ranges.push_back(std::make_unique<TPaloScanRange>());
+        }
+        _local_state->_scan_keys._begin_scan_keys.resize(kScannersPerTablet);
+        _local_state->_scan_keys._end_scan_keys.resize(kScannersPerTablet);
+
+        std::list<ScannerSPtr> scanners;
+        EXPECT_TRUE(_local_state->_init_scanners(&scanners).ok());
+        std::map<int64_t, std::vector<std::shared_ptr<OlapScanner>>> by_tablet;
+        for (const auto& scanner : scanners) {
+            auto olap_scanner = std::static_pointer_cast<OlapScanner>(scanner);
+            by_tablet[olap_scanner->_tablet_reader_params.tablet->tablet_id()].push_back(
+                    olap_scanner);
+        }
+        EXPECT_EQ(by_tablet.size(), 2);
+        for (const auto& [_, tablet_scanners] : by_tablet) {
+            EXPECT_EQ(tablet_scanners.size(), kScannersPerTablet);
+        }
+        return by_tablet;
+    }
+
+    StorageEngine _engine {EngineOptions {}};
+};
+
+TEST_F(OlapScanOperatorKeyRangeTest, ScannersOfATabletShareItsCollectionStatistics) {
+    for (const auto& [_, scanners] : create_scanners()) {
+        for (const auto& scanner : scanners) {
+            EXPECT_EQ(scanner->_tablet_collection_statistics, nullptr);
+        }
+    }
+
+    _local_state->_score_runtime = ScoreRuntime::create_shared(nullptr, false, 10);
+    std::set<std::shared_ptr<TabletCollectionStatistics>> statistics;
+    for (const auto& [_, scanners] : create_scanners()) {
+        ASSERT_NE(scanners.front()->_tablet_collection_statistics, nullptr);
+        for (const auto& scanner : scanners) {
+            EXPECT_EQ(scanner->_tablet_collection_statistics,
+                      scanners.front()->_tablet_collection_statistics);
+        }
+        statistics.insert(scanners.front()->_tablet_collection_statistics);
+    }
+    EXPECT_EQ(statistics.size(), 2);
 }
 
 class OlapScanRuntimePredicateTest : public testing::TestWithParam<std::tuple<bool, bool>> {
