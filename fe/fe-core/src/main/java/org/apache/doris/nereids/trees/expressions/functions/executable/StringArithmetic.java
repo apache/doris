@@ -160,25 +160,19 @@ public class StringArithmetic {
     }
 
     private static String trimImpl(String first, String second, boolean left, boolean right) {
-        String result = first;
-        String afterReplace = first;
-        if (left) {
-            do {
-                result = afterReplace;
-                if (result.startsWith(second)) {
-                    afterReplace = result.substring(second.length());
-                }
-            } while (!afterReplace.equals(result));
+        int tokenLength = second.length();
+        if (tokenLength == 0) {
+            return first;
         }
-        if (right) {
-            do {
-                result = afterReplace;
-                if (result.endsWith(second)) {
-                    afterReplace = result.substring(0, result.length() - second.length());
-                }
-            } while (!afterReplace.equals(result));
+        int start = 0;
+        int end = first.length();
+        while (left && first.startsWith(second, start)) {
+            start += tokenLength;
         }
-        return result;
+        while (right && end - start >= tokenLength && first.startsWith(second, end - tokenLength)) {
+            end -= tokenLength;
+        }
+        return first.substring(start, end);
     }
 
     private static String trimInImpl(String first, String second, boolean left, boolean right) {
