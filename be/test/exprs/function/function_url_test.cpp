@@ -195,6 +195,16 @@ TEST(FunctionUrlTEST, ParseUrlAuthorityTest) {
             // FILE includes a query even when the URL has no path, while PATH remains empty.
             {{STRING("http://h?k=/v#frag"), STRING("FILE")}, STRING("?k=/v")},
             {{STRING("http://h?k=/v#frag"), STRING("PATH")}, STRING("")},
+            // PATH and FILE start where the authority ends, not at a '/' in the query or the
+            // fragment.
+            {{STRING("http://h#f/x?k=v"), STRING("AUTHORITY")}, STRING("h")},
+            {{STRING("http://h#f/x?k=v"), STRING("PATH")}, STRING("")},
+            {{STRING("http://h#f/x?k=v"), STRING("FILE")}, STRING("")},
+            {{STRING("http://h/p?a=/b#c?d"), STRING("PATH")}, STRING("/p")},
+            {{STRING("http://h/p?a=/b#c?d"), STRING("FILE")}, STRING("/p?a=/b")},
+            // PATH and FILE are empty when nothing follows the authority.
+            {{STRING("http://h"), STRING("PATH")}, STRING("")},
+            {{STRING("http://h"), STRING("FILE")}, STRING("")},
             // A real port and a real userinfo are still returned.
             {{STRING("http://user:pass@example.com:80/a:b"), STRING("HOST")},
              STRING("example.com")},

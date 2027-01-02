@@ -25,6 +25,7 @@
 #include <string>
 
 #include "core/string_ref.h"
+#include "exprs/function/url/find_symbols.h"
 #include "util/string_search.hpp"
 
 namespace doris {
@@ -39,13 +40,11 @@ const StringRef UrlParser::_s_url_userinfo("USERINFO", 8);
 const StringRef UrlParser::_s_url_port("PORT", 4);
 const StringRef UrlParser::_s_protocol("://", 3);
 const StringRef UrlParser::_s_at("@", 1);
-const StringRef UrlParser::_s_slash("/", 1);
 const StringRef UrlParser::_s_colon(":", 1);
 const StringRef UrlParser::_s_question("?", 1);
 const StringRef UrlParser::_s_hash("#", 1);
 const StringSearch UrlParser::_s_protocol_search(&_s_protocol);
 const StringSearch UrlParser::_s_at_search(&_s_at);
-const StringSearch UrlParser::_s_slash_search(&_s_slash);
 const StringSearch UrlParser::_s_colon_search(&_s_colon);
 const StringSearch UrlParser::_s_question_search(&_s_question);
 const StringSearch UrlParser::_s_hash_search(&_s_hash);
@@ -74,18 +73,10 @@ bool UrlParser::find_query_component(const StringRef& url, StringRef* query) {
 }
 
 StringRef UrlParser::find_authority(const StringRef& protocol_end) {
-    // The authority component runs from the end of '://' up to the first '/', '?' or '#',
-    // whichever comes first.
-    int32_t end_pos = _s_slash_search.search(&protocol_end);
-    int32_t question_pos = _s_question_search.search(&protocol_end);
-    if (question_pos >= 0 && (end_pos < 0 || question_pos < end_pos)) {
-        end_pos = question_pos;
-    }
-    int32_t hash_pos = _s_hash_search.search(&protocol_end);
-    if (hash_pos >= 0 && (end_pos < 0 || hash_pos < end_pos)) {
-        end_pos = hash_pos;
-    }
-    return protocol_end.substring(0, end_pos);
+    // The authority component runs from the end of '://' up to the first '/', '?' or '#'. Scan only
+    // up to that delimiter, so that the cost does not depend on what follows the authority.
+    const char* end = find_first_symbols<'/', '?', '#'>(protocol_end.begin(), protocol_end.end());
+    return {protocol_end.data, static_cast<size_t>(end - protocol_end.data)};
 }
 
 bool UrlParser::parse_url(const StringRef& url, UrlPart part, StringRef* result) {
@@ -111,35 +102,15 @@ bool UrlParser::parse_url(const StringRef& url, UrlPart part, StringRef* result)
 
     case FILE:
     case PATH: {
-        int32_t slash_pos = _s_slash_search.search(&protocol_end);
-        int32_t question_pos = _s_question_search.search(&protocol_end);
-        int32_t hash_pos = _s_hash_search.search(&protocol_end);
-        int32_t start_pos = slash_pos;
-        if (part == FILE && (start_pos < 0 || (question_pos >= 0 && question_pos < start_pos))) {
-            start_pos = question_pos;
+        // Both start where the authority ends and are empty if nothing follows it. This is what
+        // Hive does.
+        StringRef path_start =
+                protocol_end.substring(cast_set<int32_t>(find_authority(protocol_end).size));
+        if (part == PATH) {
+            // Drop the query first, so that '#' is not searched for in a long query.
+            path_start = path_start.substring(0, _s_question_search.search(&path_start));
         }
-        if (start_pos < 0 || (part == PATH && question_pos >= 0 && question_pos < start_pos) ||
-            (hash_pos >= 0 && hash_pos < start_pos)) {
-            // Return empty string. This is what Hive does.
-            return true;
-        }
-
-        StringRef path_start = protocol_end.substring(start_pos);
-        int32_t end_pos;
-
-        if (part == FILE) {
-            // End _s_at '#'.
-            end_pos = _s_hash_search.search(&path_start);
-        } else {
-            // End string _s_at next '?' or '#'.
-            end_pos = _s_question_search.search(&path_start);
-            int32_t path_hash_pos = _s_hash_search.search(&path_start);
-            if (end_pos < 0 || (path_hash_pos >= 0 && path_hash_pos < end_pos)) {
-                end_pos = path_hash_pos;
-            }
-        }
-
-        *result = path_start.substring(0, end_pos);
+        *result = path_start.substring(0, _s_hash_search.search(&path_start));
         break;
     }
 
