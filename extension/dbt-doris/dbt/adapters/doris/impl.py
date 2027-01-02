@@ -63,6 +63,7 @@ class DorisConfig(AdapterConfig):
     duplicate_key: Tuple[str]
     partition_by: Tuple[str]
     partition_type: PartitionType
+    auto_partition: Dict[str, Any]
     partition_by_init: List[str]
     distributed_by: Tuple[str]
     buckets: int
