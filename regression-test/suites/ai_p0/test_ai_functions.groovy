@@ -80,6 +80,12 @@ suite("test_ai_functions") {
         exception "AI_AGG must accept literal for the task."
     }
 
+    // AI_MASK labels must be an array, a single string is not a valid label list
+    test {
+        sql """SELECT AI_MASK('${resourceName}', 'this is a test', 'label');"""
+        exception "Can not find the compatibility function signature"
+    }
+
     // Dummy API keys may produce an HTTP error before the query timeout.
     def test_ai_request_exception = { sql_text ->
         try {
