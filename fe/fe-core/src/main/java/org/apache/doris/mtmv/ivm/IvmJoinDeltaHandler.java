@@ -545,19 +545,13 @@ class IvmJoinDeltaHandler {
         for (Slot slot : source.getOutput()) {
             retainedSourceSlots.put(slot, slot);
         }
-        Slot leftRowId = IvmUtil.findRowIdSlot(join.left().getOutput(), "left child of outer join");
-        Slot rightRowId = IvmUtil.findRowIdSlot(join.right().getOutput(), "right child of outer join");
         for (Slot slot : join.getOutput()) {
-            if (slot.equals(leftRowId) && deltaContext.isDeltaSideSlot(slot)) {
-                projects.add(new Alias(new NullLiteral(slot.getDataType()), slot.getName()));
-            } else if (slot.equals(rightRowId) && deltaContext.isDeltaSideSlot(slot)) {
-                // The delta side has no matching row here, so the parent normalize Project computes the row id
-                // with this side filled as NULL.
-                projects.add(new Alias(new NullLiteral(slot.getDataType()), slot.getName()));
-            } else if (deltaContext.isNonDeltaSideSlot(slot)) {
+            if (deltaContext.isNonDeltaSideSlot(slot)) {
                 projects.add(new Alias(resolveRetainedOutput(slot, retainedOutputMapping,
                         retainedSourceSlots), slot.getName()));
             } else if (deltaContext.isDeltaSideSlot(slot)) {
+                // The delta side has no matching row here, so project NULL for every null-side
+                // column (including its row-id when present above a non-aggregate outer join).
                 projects.add(new Alias(new NullLiteral(slot.getDataType()), slot.getName()));
             } else {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,

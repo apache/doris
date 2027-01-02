@@ -30,11 +30,13 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.cloud.proto.Cloud.TableStreamOffsetStatePB;
 import org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.mtmv.BaseColInfo;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo;
@@ -1835,6 +1837,102 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         AggRewriteResult scalarResult = rewriteAgg(buildScalarAgg(buildScan()));
         Assertions.assertTrue(getApplyProject(scalarResult).getOutput().stream()
                 .noneMatch(s -> s.getName().startsWith("__doris_ivm_old_mv_")));
+    }
+
+    @Test
+    void testAggregateOverOuterJoinNullSideRepairWithoutChildRowId() {
+        // Non-equi LEFT OUTER JOIN forces Case 4 (buildNullSideRepairProjects -> projectNullSideRepairOutputs)
+        // when the null-producing right side has delta rows. Under Aggregate, neither join child carries
+        // __DORIS_IVM_ROW_ID_COL__, and delta rewrite must succeed without looking up child row-ids.
+        LogicalOlapScan leftScan = buildScanForTable(8201L, "agg_loj_left");
+        LogicalOlapScan rightScan = buildScanForTable(8202L, "agg_loj_right");
+        // Mark left stream consumed so only the null-producing right side contributes delta.
+        advanceStreamToBaseTable(leftScan.getTable(), getRegisteredStream(leftScan.getTable(), 1L));
+
+        Slot leftId = leftScan.getOutput().get(0);
+        Slot rightId = rightScan.getOutput().get(0);
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> loj = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(),
+                ImmutableList.of(new GreaterThan(leftId, rightId)),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId),
+                ImmutableList.of(leftId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), loj);
+
+        AggRewriteResult result = rewriteAgg(agg);
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) result.finalProject
+                .collectFirst(LogicalAggregate.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing deltaAgg"));
+        Assertions.assertTrue(deltaAgg.child().collectToList(Plan.class::isInstance).stream()
+                .flatMap(node -> ((Plan) node).getOutput().stream())
+                .noneMatch(s -> Column.IVM_ROW_ID_COL.equals(s.getName())),
+                "aggregate delta child subtree must not contain child row_id columns");
+        // Confirm Case 4 repair path (LEFT_SEMI_JOIN + LEFT_ANTI_JOIN) was actually exercised.
+        Assertions.assertTrue(deltaAgg.child().anyMatch(
+                node -> node instanceof LogicalJoin
+                        && ((LogicalJoin<?, ?>) node).getJoinType() == JoinType.LEFT_ANTI_JOIN),
+                "expected Case 4 outer-join repair branch with LEFT_ANTI_JOIN");
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
+    }
+
+    @Test
+    void testAggregateOverOuterJoinWithExcludedDupRetainedUsesMatchedTupleRepair() {
+        // An excluded DUP table without changelog on the retained side of a LEFT OUTER JOIN under Aggregate
+        // must not inject uuid_numeric(), so Case 3 (buildMatchedTupleRepair) stays eligible when the
+        // null-producing side has a unique equi key plus a residual predicate.
+        OlapTable excludedDup = PlanConstructor.newOlapTable(8203L, "agg_loj_excluded_dup", 0, KeysType.DUP_KEYS);
+        addTestPartition(excludedDup, "p1", 82031L);
+        excludedDup.setQualifiedDbName("test_db");
+        LogicalOlapScan leftScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), excludedDup,
+                ImmutableList.of("test_db"));
+
+        OlapTable uniqueRight = PlanConstructor.newOlapTable(8204L, "agg_loj_unique_right", 0, KeysType.UNIQUE_KEYS);
+        uniqueRight.getColumn("name").setIsKey(false);
+        addTestPartition(uniqueRight, "p1", 82041L);
+        uniqueRight.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(uniqueRight);
+        uniqueRight.setQualifiedDbName("test_db");
+        registerTestStreams(uniqueRight);
+        LogicalOlapScan rightScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), uniqueRight,
+                ImmutableList.of("test_db"));
+
+        Slot leftId = leftScan.getOutput().get(0);
+        Slot leftName = leftScan.getOutput().get(1);
+        Slot rightId = rightScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> loj = new LogicalJoin<>(JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(leftId, rightId)),
+                ImmutableList.of(new GreaterThan(leftName, rightName)),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId),
+                ImmutableList.of(leftId, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), loj);
+
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().setExcludedTriggerTables(
+                Collections.singleton(new TableNameInfo("internal", "test_db", "agg_loj_excluded_dup")));
+        JobContext jobContext = newJobContextForRoot(agg, connectContext);
+        Plan normalizedPlan = new IvmNormalizeUniqKeysMTMV().normalize(agg, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedPlan);
+        MTMV mtmv = buildMtmvFromPlan(normalizedPlan.getOutput());
+        mtmv.setMvProperties(ImmutableMap.of(
+                PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES, "agg_loj_excluded_dup"));
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalizedPlan, rewriteResult, IvmRewriteContext.incremental(mtmv), connectContext);
+        Assertions.assertNotNull(rewritten);
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) rewritten
+                .collectFirst(LogicalAggregate.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing deltaAgg"));
+        // Case 3 (buildMatchedTupleRepair) uses an inner aggregate instead of Case 4's LEFT_SEMI/LEFT_ANTI.
+        Assertions.assertFalse(deltaAgg.child().anyMatch(
+                node -> node instanceof LogicalJoin
+                        && ((LogicalJoin<?, ?>) node).getJoinType() == JoinType.LEFT_ANTI_JOIN),
+                "retained excluded DUP without changelog must stay repeatable and use Case 3 instead of Case 4");
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren((LogicalPlan) rewritten);
     }
 
     private static final class AggRewriteResult {

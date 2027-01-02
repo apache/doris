@@ -390,10 +390,23 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         throw IvmNormalizeCommonChecker.unsupportedNode(plan);
     }
 
-    // whitelisted: only OlapScan — inject IVM row-id at index 0
+    // whitelisted: only OlapScan — inject IVM row-id at index 0 outside aggregate
     @Override
     public Plan visitLogicalOlapScan(LogicalOlapScan scan, NormalizeContext context) {
         OlapTable table = scan.getTable();
+        if (context.isInsideAggregate) {
+            // Aggregate MVs rebuild row-id from group-by keys above the aggregate, so leaf scans
+            // below the aggregate only need table/changelog validation and hidden-column masking.
+            validateScanKeysType(table, scan);
+            IvmUtil.validateChangelogEnabled(excludedTriggerTables, scan);
+            List<NamedExpression> visibleOutputs = scan.getOutput().stream()
+                    .filter(slot -> !IvmUtil.isIvmHiddenColumn(slot.getName())
+                            && !IvmUtil.isBaseScanStorageColumnToMask(slot.getName()))
+                    .collect(ImmutableList.toImmutableList());
+            return visibleOutputs.size() == scan.getOutput().size()
+                    ? scan
+                    : new LogicalProject<>(visibleOutputs, scan);
+        }
         ScanRowId scanRowId = computeScanRowIdAndKeys(table, scan);
         IvmUtil.validateChangelogEnabled(excludedTriggerTables, scan);
         Alias rowIdAlias = new Alias(scanRowId.mergedRowIdExpr, Column.IVM_ROW_ID_COL);
@@ -403,7 +416,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // a join, alias that base-table row-id under a renamed column so it survives the
         // project as a real output slot and can be used as an identity key without colliding
         // with the injected row-id name.
-        Alias renamedBaseRowIdAlias = useFullKeys && !context.isInsideAggregate
+        Alias renamedBaseRowIdAlias = useFullKeys
                 && context.isInsideJoin && scanRowId.baseTableRowId.isPresent()
                 ? new Alias(scanRowId.baseTableRowId.get(),
                         Column.IVM_HIDDEN_COLUMN_PREFIX + baseTableRowIdRenameCounter++
@@ -420,7 +433,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 .collect(ImmutableList.toImmutableList()));
         List<NamedExpression> outputs = outputsBuilder.build();
         LogicalProject<?> result = new LogicalProject<>(outputs, scan);
-        if (useFullKeys && !context.isInsideAggregate) {
+        if (useFullKeys) {
             // remainKeys excludes the base table's own row-id column, so cascading
             // MVs never accumulate ancestor row-id columns in their unique keys.
             // When no business key survives (only the scanned MV's own row-id is
@@ -445,6 +458,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     // whitelisted: one-row relation — its single row has a stable row-id within this plan node.
     @Override
     public Plan visitLogicalOneRowRelation(LogicalOneRowRelation oneRowRelation, NormalizeContext context) {
+        if (context.isInsideAggregate) {
+            return oneRowRelation;
+        }
         Alias rowIdAlias = new Alias(new LargeIntLiteral(BigInteger.ONE), Column.IVM_ROW_ID_COL);
         rewriteResult.addRowId(rowIdAlias.toSlot(), true);
         List<NamedExpression> outputs = ImmutableList.<NamedExpression>builder()
@@ -579,6 +595,14 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         NormalizeContext childContext = context.enterJoin();
         Plan newLeft = join.left().accept(this, childContext);
         Plan newRight = join.right().accept(this, childContext);
+        if (context.isInsideAggregate) {
+            // Aggregate MVs compute row-id from group-by keys above the aggregate; joins below it
+            // only feed signed aggregate input rows and do not need child row-ids, outer-join
+            // null-side match flags, or a compose project.
+            return newLeft == join.left() && newRight == join.right()
+                    ? join
+                    : join.withChildren(newLeft, newRight);
+        }
 
         // Inject a constant-1 match flag on each null side of an outer join (LOJ: right,
         // ROJ: left, FULL: both; inner/cross: none). The join's null filling turns the flag
@@ -586,10 +610,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // row-id from an unmatched null-side row. The preserved side needs no flag: its rows
         // are always real, so a NULL preserved-side row-id can only be a real value.
         // The flag is consumed by the compose project above the join and never stored in the MV.
-        List<Slot> leftKeys = useFullKeys && !context.isInsideAggregate
-                ? identityKeysByNode.get(newLeft) : null;
-        List<Slot> rightKeys = useFullKeys && !context.isInsideAggregate
-                ? identityKeysByNode.get(newRight) : null;
+        List<Slot> leftKeys = useFullKeys ? identityKeysByNode.get(newLeft) : null;
+        List<Slot> rightKeys = useFullKeys ? identityKeysByNode.get(newRight) : null;
         boolean flagOnLeft = isNullSideOnLeft(joinType);
         boolean flagOnRight = isNullSideOnRight(joinType);
         if (flagOnLeft) {
@@ -613,9 +635,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // Look up each child's row_id determinism from the accumulated map
         boolean leftDet = rewriteResult.isDeterministic(leftRowIdSlot);
         boolean rightDet = rewriteResult.isDeterministic(rightRowIdSlot);
-        // Aggregate MVs rebuild the final MV row-id from group-by keys. Child outer join row-ids only feed signed
-        // aggregate input rows, so retained-side determinism is not required below the aggregate.
-        if (joinType.isOuterJoin() && !context.isInsideAggregate) {
+        if (joinType.isOuterJoin()) {
             // If one side may be filled as NULL by an outer join, null-side repair rows
             // are keyed by the opposite side row_id plus NULL. That opposite row_id must be stable
             // across refreshes. FULL OUTER JOIN applies this rule to both sides.
@@ -655,7 +675,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         // Add composed row_id to map (don't clear — child entries are kept for strategy lookup)
         rewriteResult.addRowId(joinRowIdAlias.toSlot(), leftDet && rightDet);
         LogicalProject<?> result = new LogicalProject<>(projectOutputs.build(), newJoin);
-        if (useFullKeys && !context.isInsideAggregate) {
+        if (useFullKeys) {
             List<Slot> joinKeys = new ArrayList<>();
             if (leftKeys != null) {
                 joinKeys.addAll(leftKeys);
@@ -703,7 +723,18 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         IvmNormalizeCommonChecker.checkUnion(union);
 
         NormalizeContext childContext = context.afterNonSink();
-        boolean useUnionKeys = useFullKeys && !context.isInsideAggregate;
+        if (context.isInsideAggregate) {
+            List<Plan> normalizedChildren = new ArrayList<>(union.children().size());
+            boolean changed = false;
+            for (int i = 0; i < union.children().size(); i++) {
+                Plan child = union.child(i);
+                Plan normalizedChild = child.accept(this, childContext);
+                normalizedChildren.add(normalizedChild);
+                changed |= normalizedChild != child;
+            }
+            return changed ? union.withChildren(normalizedChildren) : union;
+        }
+        boolean useUnionKeys = useFullKeys;
         int unionIdx = useUnionKeys ? unionIdxCounter++ : -1;
 
         // Pass 1: normalize children and collect each arm's identity keys.
@@ -838,7 +869,8 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      *
      * <p>This method:
      * <ol>
-     *   <li>Recurses into child (injects base scan row-id, unused at agg level)</li>
+     *   <li>Recurses into child (validates scans/joins/unions and masks hidden scan columns
+     *       without injecting unused row-ids)</li>
      *   <li>Validates and normalizes all aggregate functions via {@link IvmAggFunctionRegistry}</li>
      *   <li>Adds hidden state aggregate columns to the Aggregate output</li>
      *   <li>Wraps with a Project that computes row-id = hash(group keys) or constant</li>
@@ -1479,10 +1511,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
      * exclude the row-id column, so cascading MVs never accumulate ancestor row-id columns in
      * their unique keys.
      */
-    private ScanRowId computeScanRowIdAndKeys(OlapTable table, LogicalOlapScan scan) {
+    private void validateScanKeysType(OlapTable table, LogicalOlapScan scan) {
         KeysType keysType = table.getKeysType();
         boolean isExcluded = IvmUtil.isExcludedTriggerTable(excludedTriggerTables, scan);
-        Set<String> keyColNames;
         if (keysType == KeysType.UNIQUE_KEYS) {
             if (!table.getEnableUniqueKeyMergeOnWrite() && !isExcluded) {
                 throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
@@ -1492,8 +1523,23 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                                 + " If this table does not participate in incremental refresh, "
                                 + "add it to 'excluded_trigger_tables'.");
             }
+        } else if (keysType != KeysType.DUP_KEYS && !(keysType == KeysType.AGG_KEYS && isExcluded)) {
+            throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                    "INCREMENTAL materialized view requires base tables to be "
+                            + "UNIQUE_KEYS with Merge-On-Write or DUP_KEYS. Table '"
+                            + table.getName() + "' is " + keysType
+                            + ". If this table does not participate in incremental refresh, "
+                            + "add it to 'excluded_trigger_tables'.");
+        }
+    }
+
+    private ScanRowId computeScanRowIdAndKeys(OlapTable table, LogicalOlapScan scan) {
+        validateScanKeysType(table, scan);
+        KeysType keysType = table.getKeysType();
+        Set<String> keyColNames;
+        if (keysType == KeysType.UNIQUE_KEYS || keysType == KeysType.AGG_KEYS) {
             keyColNames = baseSchemaKeyColNames(table);
-        } else if (keysType == KeysType.DUP_KEYS) {
+        } else {
             if (!table.hasChangelog()) {
                 // A DUP table without changelog has no __DORIS_ROW_LSN_COL__ column.
                 // Keep the legacy non-deterministic uuid row-id; validateChangelogEnabled
@@ -1505,15 +1551,6 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // stable per-row identity of a detail table, equivalent to a UNIQUE table's key
             // columns, and flows through the same deterministic row-id construction.
             keyColNames = ImmutableSet.of(Column.ROW_LSN_COL);
-        } else if (keysType == KeysType.AGG_KEYS && isExcluded) {
-            keyColNames = baseSchemaKeyColNames(table);
-        } else {
-            throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
-                    "INCREMENTAL materialized view requires base tables to be "
-                            + "UNIQUE_KEYS with Merge-On-Write or DUP_KEYS. Table '"
-                            + table.getName() + "' is " + keysType
-                            + ". If this table does not participate in incremental refresh, "
-                            + "add it to 'excluded_trigger_tables'.");
         }
         return buildDeterministicScanRowIdAndKeys(table, scan, keyColNames);
     }
