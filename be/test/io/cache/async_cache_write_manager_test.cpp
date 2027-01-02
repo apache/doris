@@ -601,9 +601,9 @@ TEST_F(AsyncCacheWriteManagerTest, QueuedWritesShareQueryByteLimitAcrossCaches) 
         io_context.remote_scan_cache_write_limiter =
                 std::make_shared<RemoteScanCacheWriteLimiter>(query_id, 4096);
         limiter = io_context.remote_scan_cache_write_limiter;
-        CacheContext context(&io_context);
-        first.admission_ctx = CacheAdmissionContext::from_cache_context(context, 0, *first_cache);
-        second.admission_ctx = CacheAdmissionContext::from_cache_context(context, 0, *second_cache);
+        CacheContext context(&io_context, 0);
+        first.admission_ctx = CacheAdmissionContext::from_cache_context(context, *first_cache);
+        second.admission_ctx = CacheAdmissionContext::from_cache_context(context, *second_cache);
     }
     ASSERT_FALSE(limiter.expired());
     ASSERT_TRUE(first_manager->try_submit(std::move(first)));
@@ -631,7 +631,7 @@ TEST_F(AsyncCacheWriteManagerTest, WriteUsesPercentageContextAfterQueryUnregiste
     const auto hash = task.cache_hash;
     CacheContext context;
     context.query_id = query_id;
-    task.admission_ctx = CacheAdmissionContext::from_cache_context(context, 0, *cache);
+    task.admission_ctx = CacheAdmissionContext::from_cache_context(context, *cache);
     holder.reset();
     ASSERT_EQ(cache->capture_query_context(query_id), nullptr);
 
