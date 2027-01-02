@@ -5131,9 +5131,9 @@ void MetaServiceImpl::get_delete_bitmap(google::protobuf::RpcController* control
             }
 
             if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                // Missing v2 data still completes the rowset for pagination, including its v1 bytes.
                 LOG(INFO) << "delete bitmap not found for tablet=" << tablet_id
                           << ", rowset=" << rowset_ids[i];
-                continue;
             } else if (err == TxnErrorCode::TXN_INVALID_DATA) {
                 code = MetaServiceCode::PROTOBUF_PARSE_ERR;
                 ss << "failed to parse DeleteBitmapStoragePB for tablet=" << tablet_id
@@ -5145,16 +5145,17 @@ void MetaServiceImpl::get_delete_bitmap(google::protobuf::RpcController* control
                 ss << "failed to get delete bitmap, ret=" << err;
                 msg = ss.str();
                 return;
+            } else {
+                response->add_delta_rowset_ids(rowset_ids[i]);
+                response->add_delete_bitmap_storages()->CopyFrom(delete_bitmap_storage);
+                LOG(INFO) << "get delete bitmap for tablet=" << tablet_id
+                          << ", rowset=" << rowset_ids[i]
+                          << ", store_in_fdb=" << delete_bitmap_storage.store_in_fdb()
+                          << ", delete_bitmap_num="
+                          << delete_bitmap_storage.delete_bitmap().rowset_ids_size();
+                delete_bitmap_num += delete_bitmap_storage.delete_bitmap().rowset_ids_size();
+                delete_bitmap_byte += delete_bitmap_storage.ByteSizeLong();
             }
-            response->add_delta_rowset_ids(rowset_ids[i]);
-            response->add_delete_bitmap_storages()->CopyFrom(delete_bitmap_storage);
-            LOG(INFO) << "get delete bitmap for tablet=" << tablet_id
-                      << ", rowset=" << rowset_ids[i]
-                      << ", store_in_fdb=" << delete_bitmap_storage.store_in_fdb()
-                      << ", delete_bitmap_num="
-                      << delete_bitmap_storage.delete_bitmap().rowset_ids_size();
-            delete_bitmap_num += delete_bitmap_storage.delete_bitmap().rowset_ids_size();
-            delete_bitmap_byte += delete_bitmap_storage.ByteSizeLong();
         }
 
         response->add_returned_rowset_ids(rowset_ids[i]);
