@@ -1131,4 +1131,18 @@ TEST_F(PartitionedAggregationSourceOperatorTest, RevocableMemSizeNullInMemStateS
     EXPECT_EQ(source_operator->revocable_mem_size(_helper.runtime_state.get()), block_bytes);
 }
 
+TEST_F(PartitionedAggregationSourceOperatorTest, FollowedByShuffledOperatorForwarding) {
+    auto [source_operator, sink_operator] = _helper.create_operators();
+    ASSERT_NE(source_operator, nullptr);
+
+    const auto tnode = _helper.create_test_plan_node();
+    EXPECT_FALSE(source_operator->followed_by_shuffled_operator());
+
+    source_operator->update_operator(tnode, true, false);
+    EXPECT_TRUE(source_operator->followed_by_shuffled_operator());
+
+    source_operator->update_operator(tnode, false, false);
+    EXPECT_FALSE(source_operator->followed_by_shuffled_operator());
+}
+
 } // namespace doris

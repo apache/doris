@@ -132,6 +132,9 @@ public:
     bool is_shuffled_operator() const override {
         return _agg_sink_operator->is_shuffled_operator();
     }
+    bool followed_by_shuffled_operator() const override {
+        return _agg_sink_operator->followed_by_shuffled_operator();
+    }
 
     Status set_child(OperatorPtr child) override {
         RETURN_IF_ERROR(DataSinkOperatorX<PartitionedAggSinkLocalState>::set_child(child));

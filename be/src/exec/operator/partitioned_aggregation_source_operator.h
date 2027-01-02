@@ -137,6 +137,7 @@ public:
     DataDistribution required_data_distribution(RuntimeState* state) const override;
     bool is_colocated_operator() const override;
     bool is_shuffled_operator() const override;
+    bool followed_by_shuffled_operator() const override;
 
     // Returns the current in-memory hash table size for the active partition.
     // The scheduler uses this to decide whether to trigger revoke_memory.
