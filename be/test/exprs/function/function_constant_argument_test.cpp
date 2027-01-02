@@ -299,6 +299,43 @@ TEST_F(FunctionConstantArgumentTest, regexp_replace_empty_pattern_options) {
     }
 }
 
+TEST_F(FunctionConstantArgumentTest, convert_tz_null_date_with_runtime_constant_zones) {
+    auto date_type = make_nullable(std::make_shared<DataTypeDateTimeV2>());
+    auto string_type = std::make_shared<DataTypeString>();
+    for (bool constant_zones : {false, true}) {
+        auto dates = date_type->create_column();
+        dates->insert_default();
+        Block block;
+        block.insert({std::move(dates), date_type, "date"});
+        for (const auto* zone : {"BadZone", "UTC"}) {
+            ColumnPtr zones = strings({zone});
+            if (constant_zones) {
+                zones = ColumnConst::create(zones, 1);
+            }
+            block.insert({zones, string_type, zone});
+        }
+        // A conditional expression can produce a ColumnConst only at execution time.
+        Status status = execute("convert_tz", block, date_type, {nullptr, nullptr, nullptr});
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        const auto& result = *block.get_by_position(3).column;
+        ASSERT_EQ(result.size(), 1);
+        EXPECT_TRUE(result.is_null_at(0));
+    }
+
+    DateV2Value<DateTimeV2ValueType> date;
+    date.unchecked_set_time(2024, 3, 15, 0, 0, 0, 0);
+    Block mixed;
+    auto dates = ColumnHelper::create_column<DataTypeDateTimeV2>({date, date});
+    mixed.insert({ColumnNullable::create(std::move(dates),
+                                         ColumnHelper::create_column<DataTypeUInt8>({1, 0})),
+                  date_type, "date"});
+    mixed.insert({ColumnConst::create(strings({"UTC"}), 2), string_type, "from"});
+    mixed.insert({ColumnConst::create(strings({"BadZone"}), 2), string_type, "to"});
+    auto status = execute("convert_tz", mixed, date_type, {nullptr, nullptr, nullptr});
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_NE(status.to_string().find("BadZone"), std::string::npos);
+}
+
 TEST_F(FunctionConstantArgumentTest, date_trunc_unit) {
     auto date_type = std::make_shared<DataTypeDateV2>();
     auto string_type = std::make_shared<DataTypeString>();
