@@ -34,8 +34,7 @@ namespace doris {
 */
 class PartitionRowBatch {
 public:
-    PartitionRowBatch(int64_t partition_key)
-            : _partition_key(partition_key), _cache_value(nullptr), _data_size(0) {}
+    PartitionRowBatch(int64_t partition_key) : _partition_key(partition_key) {}
 
     ~PartitionRowBatch() {}
 
@@ -47,7 +46,7 @@ public:
 
     PCacheValue* get_value() { return _cache_value; }
 
-    size_t get_data_size() { return _data_size; }
+    size_t get_memory_size() const { return _memory_size; }
 
     const CacheStat* get_stat() const { return &_cache_stat; }
 
@@ -93,7 +92,7 @@ private:
 private:
     int64_t _partition_key;
     PCacheValue* _cache_value = nullptr;
-    int64_t _data_size;
+    size_t _memory_size = 0;
     CacheStat _cache_stat;
 };
 
@@ -109,10 +108,9 @@ typedef std::unordered_map<PartitionKey, PartitionRowBatch*> PartitionRowBatchMa
 */
 class ResultNode {
 public:
-    ResultNode() : _sql_key(0, 0), _prev(nullptr), _next(nullptr), _data_size(0) {}
+    ResultNode() = default;
 
-    ResultNode(const UniqueId& sql_key)
-            : _sql_key(sql_key), _prev(nullptr), _next(nullptr), _data_size(0) {}
+    ResultNode(const UniqueId& sql_key) : _sql_key(sql_key) {}
 
     virtual ~ResultNode() {}
 
@@ -140,7 +138,7 @@ public:
 
     size_t get_partition_count() const { return _partition_list.size(); }
 
-    size_t get_data_size() const { return _data_size; }
+    size_t get_memory_size() const;
 
     UniqueId get_sql_key() { return _sql_key; }
 
@@ -175,7 +173,7 @@ private:
     UniqueId _sql_key;
     ResultNode* _prev = nullptr;
     ResultNode* _next = nullptr;
-    int64_t _data_size;
+    size_t _partition_bytes = 0;
     PartitionRowBatchList _partition_list;
     PartitionRowBatchMap _partition_map;
 };
