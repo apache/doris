@@ -667,7 +667,8 @@ public class WorkloadGroup implements Writable, GsonPostProcessable {
     }
 
     public TPipelineWorkloadGroup toThrift() {
-        return new TPipelineWorkloadGroup().setId(id);
+        // A BE can start with a temporary ID for normal before the first topic publication.
+        return new TPipelineWorkloadGroup().setId(id).setName(name);
     }
 
     public static TWgSlotMemoryPolicy findSlotPolicyValueByString(String slotPolicy) {

@@ -32,6 +32,7 @@ suite("test_s3_load_properties", "p2") {
 
     sql "create workload group if not exists broker_load_test $forComputeGroupStr properties ( 'min_cpu_percent'='0'); "
 
+    waitForWorkloadGroup("broker_load_test")
     sql "set workload_group=broker_load_test;"
 
     def tables = [

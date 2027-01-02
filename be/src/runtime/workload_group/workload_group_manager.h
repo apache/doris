@@ -78,7 +78,12 @@ public:
 
     void delete_workload_group_by_ids(std::set<uint64_t> id_set);
 
-    WorkloadGroupPtr get_group(std::vector<uint64_t>& id_list);
+    static constexpr const char* INTERNAL_NORMAL_WG_NAME = "normal";
+
+    // Peer RPCs carry a single ID that can belong to a different compute group.
+    // FE fragments can disable the fallback and check for a missing local match.
+    WorkloadGroupPtr get_group(const std::vector<uint64_t>& id_list,
+                               bool fallback_to_normal = true);
 
     // This method is used during workload group listener to update internal workload group's id.
     // This method does not acquire locks, so it should be called in a locked context.

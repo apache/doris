@@ -133,6 +133,7 @@ suite("test_crud_wlg") {
             "    'min_cpu_percent'='10', " +
             "    'max_memory_percent'='10%' " +
             ");"
+    waitForWorkloadGroup("test_group")
     sql "set workload_group=test_group;"
 
     qt_show_1 "select name,min_cpu_percent,max_memory_percent,max_concurrency,max_queue_size,queue_timeout,max_cpu_percent,scan_thread_num,read_bytes_per_second,remote_read_bytes_per_second from information_schema.workload_groups where name in ('normal','test_group') order by name;"
@@ -298,6 +299,8 @@ suite("test_crud_wlg") {
     // test query queue running query/waiting num
     sql "drop workload group if exists test_query_num_wg $forComputeGroupStr;"
     sql "create workload group if not exists test_query_num_wg $forComputeGroupStr properties ('max_concurrency'='1');"
+    sql "set workload_group=normal;"
+    waitForWorkloadGroup("test_query_num_wg")
     sql "set workload_group=test_query_num_wg;"
 
     sql """insert into ${table_name} values
@@ -416,6 +419,7 @@ suite("test_crud_wlg") {
 
     // test bypass
     sql "create workload group if not exists bypass_group $forComputeGroupStr properties (  'max_concurrency'='0','max_queue_size'='0','queue_timeout'='0');"
+    waitForWorkloadGroup("bypass_group")
     sql "set workload_group=bypass_group;"
     test {
         sql "select count(1) from ${table_name};"

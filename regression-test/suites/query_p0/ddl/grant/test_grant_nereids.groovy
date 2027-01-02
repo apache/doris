@@ -191,6 +191,7 @@ suite("test_grant_nereids)") {
         }
     }
     checkNereidsExecute("GRANT USAGE_PRIV ON WORKLOAD GROUP '${wg1}' TO '${user1}';")
+    waitForWorkloadGroup(wg1)
     connect(user1, "${pwd}", context.config.jdbcUrl) {
         sql """set workload_group = '${wg1}';"""
         sql """select username from ${dbName}.${tableName2}"""

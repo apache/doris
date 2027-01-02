@@ -43,7 +43,6 @@
 
 namespace doris {
 
-const static std::string INTERNAL_NORMAL_WG_NAME = "normal";
 const static uint64_t INTERNAL_NORMAL_WG_ID = 1;
 
 PausedQuery::PausedQuery(std::shared_ptr<ResourceContext> resource_ctx, double cache_ratio,
@@ -79,7 +78,8 @@ WorkloadGroupPtr WorkloadGroupMgr::get_or_create_workload_group(
     return new_task_group;
 }
 
-WorkloadGroupPtr WorkloadGroupMgr::get_group(std::vector<uint64_t>& id_list) {
+WorkloadGroupPtr WorkloadGroupMgr::get_group(const std::vector<uint64_t>& id_list,
+                                             bool fallback_to_normal) {
     WorkloadGroupPtr ret_wg = nullptr;
     int wg_cout = 0;
     {
@@ -107,6 +107,10 @@ WorkloadGroupPtr WorkloadGroupMgr::get_group(std::vector<uint64_t>& id_list) {
         LOG(ERROR) << ss.str();
     }
     DCHECK(wg_cout <= 1);
+
+    if (!fallback_to_normal) {
+        return ret_wg;
+    }
 
     if (ret_wg == nullptr) {
         std::shared_lock<std::shared_mutex> r_lock(_group_mutex);

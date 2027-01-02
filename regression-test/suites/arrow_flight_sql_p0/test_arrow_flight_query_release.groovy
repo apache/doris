@@ -54,6 +54,7 @@ suite("test_arrow_flight_query_release", "arrow_flight_sql") {
         PROPERTIES ('max_concurrency' = '1', 'max_queue_size' = '0', 'queue_timeout' = '0')
         """
     try {
+        waitForWorkloadGroup(wgName)
         // The Flight session is a session of its own, so it is bound to the group separately.
         sql "SET workload_group = '${wgName}'"
         arrow_flight_sql "SET workload_group = '${wgName}'"
