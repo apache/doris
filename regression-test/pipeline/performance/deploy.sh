@@ -60,6 +60,10 @@ export DORIS_HOME
 exit_flag=0
 
 (
+    if [[ "${target_branch}" == "master" ]]; then
+        select_packaged_doris_java || exit 1
+    fi
+
     echo "#### 1. try to kill old doris process"
     stop_doris
 

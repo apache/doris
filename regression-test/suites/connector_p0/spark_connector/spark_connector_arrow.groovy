@@ -133,20 +133,10 @@ suite("spark_connector_for_arrow", "connector") {
     def download_spark_jar = "/usr/bin/curl ${getS3Url()}/regression/spark-doris-regression-case.jar --output ${jar_name}".execute().getText()
     logger.info("finish download spark doris demo ...")
 
-    def systemJavaPath = ["bash", "-c", "which java"].execute().text.trim()
-    logger.info("System java path: ${systemJavaPath}")
-
-    def runtimeJavaHome = System.getProperty("java.home")
-    logger.info("Runtime java home: ${runtimeJavaHome}")
-    def javaPath = "${runtimeJavaHome}/bin/java"
-
-    def javaVersion = System.getProperty("java.version")
-    logger.info("Runtime java version: ${javaVersion}")
-
-    def addOpens = ""
-    if (javaVersion.startsWith("17")) {
-        addOpens = "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED  --add-opens=java.base/java.nio=ALL-UNNAMED"
-    }
+    // The Spark 3.4 fixture uses a DirectByteBuffer constructor removed in JDK 21.
+    def javaPath = getJdk17JavaExecutable()
+    logger.info("Spark fixture java path: ${javaPath}")
+    def addOpens = "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED  --add-opens=java.base/java.nio=ALL-UNNAMED"
 
     def run_cmd = [javaPath]
     run_cmd.addAll(addOpens.tokenize())
@@ -165,6 +155,7 @@ suite("spark_connector_for_arrow", "connector") {
     if (proc.exitValue() != 0) {
       logger.warn("failed to execute jar: code=${proc.exitValue()}, " + "output: ${sout.toString()}, error: ${serr.toString()}")
     }
+    assertEquals(0, proc.exitValue())
 
     qt_q01 """ select * from spark_connector_primitive """
     qt_q02 """ select * from spark_connector_array """

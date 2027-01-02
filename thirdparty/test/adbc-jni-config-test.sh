@@ -25,7 +25,7 @@ JNI_LIBRARY_OPTION='-Darrow.adbc.driver.jni.library.path=${DORIS_HOME}/lib'
 
 # External Regression replaces the packaged FE configuration instead of merging it.
 # Keep the JNI override in that replacement so ADBC cannot fall back to the jar binary.
-java_opts_assignment="$(grep '^JAVA_OPTS_FOR_JDK_17=' "${EXTERNAL_FE_CONF}" || true)"
+java_opts_assignment="$(grep '^JAVA_OPTS_FOR_JDK_21=' "${EXTERNAL_FE_CONF}" || true)"
 if [[ " ${java_opts_assignment} " != *" ${JNI_LIBRARY_OPTION} "* ]]; then
     echo "FAIL: ${EXTERNAL_FE_CONF} drops the packaged ADBC JNI library path." >&2
     echo "Add ${JNI_LIBRARY_OPTION} to its FE JVM options." >&2

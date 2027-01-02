@@ -77,12 +77,6 @@ if [[ "${arch}" == amd64 ]]; then
     fi
 fi
 
-major_version=${version%%.*}
-java_version=8
-if (( 10#${major_version} >= 3 )); then
-    java_version=17
-fi
-base_image=${DORIS_BASE_IMAGE:-"apache/doris:base-8.0-${runtime_variant}-jdk${java_version}"}
 package_name="apache-doris-${version}-bin-${url_arch}"
 archive_name="${package_name}.tar.gz"
 download_base=${DORIS_DOWNLOAD_BASE_URL:-https://apache-doris-downloads.oss-accelerate.aliyuncs.com}
@@ -140,8 +134,23 @@ fi
 echo "Verified SHA512 for ${archive_name}"
 tar -xzf "${archive}" -C "${staging_dir}"
 
+major_version=${version%%.*}
+java_version=8
+if (( 10#${major_version} >= 3 )); then
+    # shellcheck source=build-support/jdk-utils.sh
+    source "${runtime_dir}/../../build-support/jdk-utils.sh"
+    java_version=$(doris_packaged_fe_java_major "${staging_dir}/${package_name}/fe/lib/doris-fe.jar")
+    case "${java_version}" in
+        8|11|17) java_version=17 ;;
+        21) ;;
+        *) echo "Unsupported Java release in ${package_name}: ${java_version}" >&2; exit 1 ;;
+    esac
+fi
+base_image=${DORIS_BASE_IMAGE:-"apache/doris:base-8.0-${runtime_variant}-jdk${java_version}"}
+
+
 base_args=(--build-arg "JAVA_VERSION=${java_version}" --build-arg "RUNTIME_DISTRO=${runtime_distro}")
-for arg in UBUNTU_IMAGE UBI9_IMAGE JDK17_IMAGE JDK8_IMAGE JDK17_UBI9_IMAGE JDK8_UBI9_IMAGE GO_IMAGE; do
+for arg in UBUNTU_IMAGE UBI9_IMAGE JDK21_IMAGE JDK17_IMAGE JDK8_IMAGE JDK21_UBI9_IMAGE JDK17_UBI9_IMAGE JDK8_UBI9_IMAGE GO_IMAGE; do
     if [[ -n "${!arg:-}" ]]; then
         base_args+=(--build-arg "${arg}=${!arg}")
     fi

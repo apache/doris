@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.literal;
 
 import org.apache.doris.nereids.exceptions.CastException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.executable.NumericArithmetic;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
@@ -35,6 +36,41 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class DoubleLiteralTest {
+
+    @Test
+    void testDoubleRoundingUsesBinaryScale() {
+        DoubleLiteral input = new DoubleLiteral(20000000000000032.0);
+        IntegerLiteral scale = new IntegerLiteral(-1);
+        Assertions.assertEquals(20000000000000040.0,
+                ((DoubleLiteral) NumericArithmetic.ceil(input, scale)).getValue());
+        Assertions.assertEquals(20000000000000032.0,
+                ((DoubleLiteral) NumericArithmetic.floor(input, scale)).getValue());
+        Assertions.assertEquals(-20.0,
+                ((DoubleLiteral) NumericArithmetic.round(new DoubleLiteral(-15.0), scale)).getValue());
+    }
+
+    @Test
+    void testCastDoubleToBigIntNearBounds() {
+        double belowUpperBound = Math.nextDown(0x1p63);
+        BigIntLiteral positive = (BigIntLiteral) new DoubleLiteral(belowUpperBound)
+                .uncheckedCastTo(BigIntType.INSTANCE);
+        BigIntLiteral negative = (BigIntLiteral) new DoubleLiteral(-belowUpperBound)
+                .uncheckedCastTo(BigIntType.INSTANCE);
+        Assertions.assertEquals(9223372036854774784L, positive.getValue());
+        Assertions.assertEquals(-9223372036854774784L, negative.getValue());
+        BigIntLiteral minimum = (BigIntLiteral) new DoubleLiteral(-0x1p63)
+                .uncheckedCastTo(BigIntType.INSTANCE);
+        Assertions.assertEquals(Long.MIN_VALUE, minimum.getValue());
+        BigIntLiteral checkedMinimum = (BigIntLiteral) new DoubleLiteral(-0x1p63)
+                .checkedCastTo(BigIntType.INSTANCE, true);
+        Assertions.assertEquals(Long.MIN_VALUE, checkedMinimum.getValue());
+        Assertions.assertThrows(CastException.class,
+                () -> new DoubleLiteral(0x1p63).checkedCastTo(BigIntType.INSTANCE, true));
+        Assertions.assertThrows(CastException.class,
+                () -> new DoubleLiteral(0x1p63).uncheckedCastTo(BigIntType.INSTANCE));
+        Assertions.assertThrows(CastException.class,
+                () -> new DoubleLiteral(Math.nextDown(-0x1p63)).uncheckedCastTo(BigIntType.INSTANCE));
+    }
 
     @Test
     void testUncheckedCastTo() {
@@ -325,7 +361,8 @@ class DoubleLiteralTest {
         Assertions.assertEquals(18, ((DateTimeV2Literal) expression).hour);
         Assertions.assertEquals(24, ((DateTimeV2Literal) expression).minute);
         Assertions.assertEquals(3, ((DateTimeV2Literal) expression).second);
-        Assertions.assertEquals(300000, ((DateTimeV2Literal) expression).microSecond);
+        // The stored double has a .30078125 fraction, which BE rounds to .301 at scale 3.
+        Assertions.assertEquals(301000, ((DateTimeV2Literal) expression).microSecond);
 
         f1 = new DoubleLiteral(19991231235959.99);
         expression = f1.uncheckedCastTo(DateTimeV2Type.of(1));

@@ -42,7 +42,9 @@ the archive before extracting it, builds the base, and passes that same base
 image to each component build. A checksum failure stops the build. A download
 that stays below 1 KiB/s for 60 seconds is retried and continues the partial
 `.part` file, also in a later run. The host
-needs Docker with BuildKit, Bash, curl, tar, and either sha512sum or shasum.
+needs Docker with BuildKit, Bash, curl, tar, unzip, and either sha512sum or shasum.
+For 3.x and later packages, the FE entry-point class determines whether the
+builder selects the JDK 17 or JDK 21 base.
 
 The default working directories are `output/runtime-images/ubuntu26.04/` and
 `output/runtime-images/ubi9/`. Extracted build
@@ -306,7 +308,7 @@ certificates as production credentials.
 
 ## Updating and verifying dependencies
 
-`base-image/Dockerfile_base` pins the Ubuntu, UBI 9, Temurin 17, Temurin 8 and Go
+`base-image/Dockerfile_base` pins the Ubuntu, UBI 9, Temurin 21, Temurin 17, Temurin 8 and Go
 multi-platform image digests, plus the doris-operator commit and source archive
 SHA256. Update version and digest together, and update the source checksum
 when changing the operator commit. Go's module checksum verification remains

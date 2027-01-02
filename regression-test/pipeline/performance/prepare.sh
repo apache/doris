@@ -28,7 +28,6 @@ set +x
 export teamcity_build_checkoutDir="%teamcity.build.checkoutDir%"
 export commit_id_from_checkout="%build.vcs.number%"
 export target_branch='%teamcity.pullRequest.target.branch%'
-export JAVA_HOME="/usr/lib/jvm/java-17-openjdk-amd64/"
 if [[ -f "${teamcity_build_checkoutDir:-}"/regression-test/pipeline/performance/prepare.sh ]]; then
     cd "${teamcity_build_checkoutDir}"/regression-test/pipeline/performance/
     bash prepare.sh
@@ -80,8 +79,11 @@ if ! [[ "${target_branch}" == master || "${target_branch}" == branch-4.0 ]]; the
     # if target branch is not master or branch-4.0, set target_branch to master to use the same doris meta and storage
     bash "${teamcity_build_checkoutDir}"/regression-test/pipeline/common/get-or-set-tmp-env.sh 'set' "export target_branch=master"
 fi
-install_java
-JAVA_HOME="${JAVA_HOME:-$(find /usr/lib/jvm -maxdepth 1 -type d -name 'java-17-*' | sed -n '1p')}"
+if [[ "${target_branch}" == "master" ]]; then
+    select_doris_java 21 || exit 1
+else
+    select_doris_java 17 || exit 1
+fi
 bash "${teamcity_build_checkoutDir}"/regression-test/pipeline/common/get-or-set-tmp-env.sh 'set' "export JAVA_HOME=\"${JAVA_HOME}\""
 
 # shellcheck source=/dev/null

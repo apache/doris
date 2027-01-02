@@ -16,6 +16,12 @@
 // under the License.
 
 suite("test_round") {
+    testFoldConst("""
+        SELECT CAST(CEIL(CAST(20000000000000032 AS DOUBLE), -1) AS BIGINT),
+               CAST(FLOOR(CAST(20000000000000032 AS DOUBLE), -1) AS BIGINT),
+               CAST(ROUND(CAST(-15 AS DOUBLE), -1) AS BIGINT)
+    """)
+
     sql "set enable_fold_constant_by_be=false;"
     sql "SET enable_nereids_planner=true"
     sql "SET enable_fallback_to_original_planner=false"
