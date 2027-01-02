@@ -477,6 +477,37 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     order_qt_bkd_noindex_not_in """SELECT id FROM test_storage_format_snii_bkd WHERE score NOT IN (-100, 0, 100) ORDER BY id"""
     sql "SET enable_inverted_index_query = true"
 
+    // Makes a query read the BKD leaf: the index is used however many rows match, no cache answers, and
+    // one scanner reads the whole segment.
+    def readLeaf = "SET_VAR(inverted_index_skip_threshold = 0, enable_inverted_index_query_cache = false, " +
+            "enable_condition_cache = false, enable_sql_cache = false, enable_parallel_scan = false)"
+    // Runs a query that fails unless the index alone filters this many rows.
+    def withFilteredRows = { int rows, Closure query ->
+        try {
+            GetDebugPoint().enableDebugPointForAllBEs("segment_iterator.inverted_index.filtered_rows", [filtered_rows: rows])
+            query()
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs("segment_iterator.inverted_index.filtered_rows")
+        }
+    }
+
+    // The debug point flips a bit in the leaf after it is read, which turns row 5 of `score = 100` into
+    // row 7. The predicate is then evaluated row by row, and SEARCH, which needs the index, fails.
+    def scoreIs100 = "SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_bkd WHERE score = 100 ORDER BY id"
+    withFilteredRows(6) { order_qt_bkd_intact_leaf scoreIs100 }
+    try {
+        GetDebugPoint().enableDebugPointForAllBEs("BkdReader::read_leaves.flip_bit", [offset: 31])
+        withFilteredRows(0) { order_qt_bkd_damaged_leaf scoreIs100 }
+        test {
+            sql """
+                SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_bkd WHERE SEARCH('score:100')
+            """
+            exception "bkd_reader: leaf 0 does not match its checksum"
+        }
+    } finally {
+        GetDebugPoint().disableDebugPointForAllBEs("BkdReader::read_leaves.flip_bit")
+    }
+
     // ARRAY<numeric> on SNII: each element is indexed as its own point under the
     // row's id, so a row matches when ANY of its elements does.
     sql """
@@ -515,6 +546,14 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
         SELECT id FROM test_storage_format_snii_array_bkd
         WHERE array_contains(scores, 30) ORDER BY id
     """
+    // The index alone filters the 4 rows without a 30. Row 6, the last one, is a hit although the
+    // index holds more elements than the segment has rows.
+    withFilteredRows(4) {
+        order_qt_array_index_contains_30 """
+            SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_array_bkd
+            WHERE array_contains(scores, 30) ORDER BY id
+        """
+    }
     // Absent from every row.
     order_qt_array_contains_absent """
         SELECT id FROM test_storage_format_snii_array_bkd

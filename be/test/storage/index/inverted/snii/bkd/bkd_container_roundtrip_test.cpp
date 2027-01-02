@@ -35,11 +35,13 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "io/fs/local_file_system.h"
+#include "storage/index/index_file_reader.h"
 #include "storage/index/inverted/snii/bkd/bkd_builder.h"
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 #include "storage/index/inverted/snii/bkd/staged_blob_file.h"
@@ -47,11 +49,13 @@
 #include "storage/index/inverted/snii/format/metadata_directory.h"
 #include "storage/index/inverted/snii/io/local_file.h"
 #include "storage/index/inverted/snii/reader/snii_segment_reader.h"
+#include "storage/index/inverted/snii/snii_bkd_searcher.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/index/inverted/snii/writer/temp_dir.h"
 #include "storage/key_coder.h"
 #include "storage/olap_common.h"
+#include "storage/tablet/tablet_schema.h"
 
 namespace doris::snii::bkd {
 namespace {
@@ -185,6 +189,10 @@ public:
         return Status::OK();
     }
 
+    // The path as IndexFileReader takes it, without ".idx".
+    std::string path_prefix() const {
+        return std::filesystem::path(path_).replace_extension().string();
+    }
     const BkdStats& stats() const { return stats_; }
     const std::vector<uint8_t>& index_bytes() const { return index_bytes_; }
     uint64_t data_bytes() const { return data_->bytes_written(); }
@@ -248,6 +256,34 @@ TEST(BkdContainerRoundtripTest, NativeBkdSurvivesASealedContainer) {
             EXPECT_TRUE(hits == brute_force(points, low, high));
         }
     }
+}
+
+// IndexFileReader, which queries use, still opens a container without bkd_leaf_crc.
+TEST(BkdContainerRoundtripTest, IndexFileReaderOpensAContainerWithoutLeafChecksums) {
+    const std::vector<Point> points = sample_points(3000, 500);
+    BkdContainer container;
+    ASSERT_TRUE(container.build(points, /*points_per_leaf=*/128).ok());
+
+    segment_v2::IndexFileReader index_file_reader(doris::io::global_local_filesystem(),
+                                                  container.path_prefix(),
+                                                  InvertedIndexStorageFormatPB::SNII);
+    ASSERT_TRUE(index_file_reader.init().ok());
+    TabletIndexPB pb;
+    pb.set_index_type(IndexType::INVERTED);
+    pb.set_index_id(kIndexId);
+    TabletIndex index_meta;
+    index_meta.init_from_pb(pb);
+    auto searcher = index_file_reader.open_snii_bkd_index(&index_meta, /*io_ctx=*/nullptr,
+                                                          static_cast<uint32_t>(points.size()));
+    ASSERT_TRUE(searcher.has_value()) << searcher.error();
+
+    const std::string lower = encode(-100);
+    const std::string upper = encode(100);
+    roaring::Roaring hits;
+    ASSERT_TRUE(searcher.value()
+                        ->reader->range(slice_of(lower), true, slice_of(upper), true, &hits)
+                        .ok());
+    EXPECT_TRUE(hits == brute_force(points, -100, 100));
 }
 
 // The container preserves a zero-length bkd_data file for an empty index.

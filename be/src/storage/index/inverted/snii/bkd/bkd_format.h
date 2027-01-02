@@ -107,6 +107,8 @@ inline constexpr std::string_view kBkdIndexFileName = "bkd_index";
 inline constexpr std::string_view kBkdDataFileName = "bkd_data";
 // bkd_leaf_crc is HOT: the crc32c of every leaf block, in leaf order. Readers look sub-files up by
 // name, so one that does not know this file ignores it, and an index without it is read unchecked.
+// The writer puts it right after bkd_index, so one read opens the index. Any other place is valid
+// but takes a second read.
 inline constexpr std::string_view kBkdLeafCrcFileName = "bkd_leaf_crc";
 
 // ---- Build-time parameters (NOT format semantics) ----

@@ -221,7 +221,7 @@ Status SniiBkdIndexReader::read_null_bitmap(const IndexQueryContextPtr& context,
                                                                    &reader);
         }
         if (!status.ok()) {
-            return _name_index_file(std::move(status));
+            return _name_index_file(std::move(status.prepend("bkd_nulls: ")));
         }
         reader.copy_to(null_bitmap.get());
         null_bitmap->runOptimize();

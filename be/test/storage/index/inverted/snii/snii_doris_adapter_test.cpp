@@ -45,6 +45,7 @@
 #include "storage/index/index_file_reader.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/inverted_index_reader.h"
+#include "storage/index/inverted/snii/bkd/bkd_reader.h"
 #include "storage/index/inverted/snii/format/dict_entry.h"
 #include "storage/index/inverted/snii/io/file_reader.h"
 #include "storage/index/inverted/snii/reader/snii_segment_reader.h"
@@ -1163,6 +1164,37 @@ TEST(DorisSniiFileReaderInlineReadTest, RemoteReadsDoNotSlowTheLocalEstimate) {
     }
     io::FileCacheStatistics local_stats;
     EXPECT_EQ(reads_on_calling_thread(/*local_fs=*/true, 4, &local_stats), 4U);
+}
+
+// Opening a BKD index reads metadata once per segment. A slow open must not lower the text reads'
+// chance of being read inline.
+TEST(DorisSniiFileReaderInlineReadTest, BkdOpensDoNotSlowTheLocalEstimate) {
+    InlineReadConfigGuard config_guard(4);
+    NoSlowReadHandOffGuard no_hand_off;
+    auto recording_reader = std::make_shared<RecordingFileReader>(make_pattern(4096));
+    recording_reader->set_read_delay(std::chrono::microseconds(1000));
+    DorisSniiFileReader reader(recording_reader, nullptr, false, /*local_fs=*/true);
+
+    ::doris::snii::bkd::BkdSections without_checksums;
+    without_checksums.index_length = 1024;
+    ::doris::snii::bkd::BkdSections with_checksums = without_checksums;
+    with_checksums.has_leaf_crcs = true;
+    with_checksums.leaf_crc_offset = 1024;
+    with_checksums.leaf_crc_length = 256;
+    for (int i = 0; i < 6; ++i) {
+        for (const auto& sections : {without_checksums, with_checksums}) {
+            // The pattern is not an index, so the open fails, but only after its read.
+            std::unique_ptr<::doris::snii::bkd::BkdReader> bkd;
+            EXPECT_FALSE(
+                    ::doris::snii::bkd::BkdReader::open(&reader, sections, /*doc_id_end=*/1, &bkd)
+                            .ok());
+        }
+    }
+    // One read per open: the checksums lie right behind the index.
+    EXPECT_EQ(recording_reader->reads().size(), 12U);
+
+    io::FileCacheStatistics stats;
+    EXPECT_EQ(reads_on_calling_thread(/*local_fs=*/true, 4, &stats), 4U);
 }
 
 // A batch above the byte limit fans out even when reads are fast.
