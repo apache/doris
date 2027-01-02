@@ -19,11 +19,16 @@ package org.apache.doris.filesystem.s3;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProviderChain;
+import software.amazon.awssdk.auth.credentials.ContainerCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.InstanceProfileCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.SystemPropertyCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
 
 import java.lang.reflect.Field;
 import java.util.HashMap;
@@ -31,6 +36,12 @@ import java.util.List;
 import java.util.Map;
 
 class S3CredentialsProviderFactoryTest {
+
+    /** The variables that Amazon EKS sets in a Pod with IRSA and with EKS Pod Identity. */
+    private static final Map<String, String> POD_WITH_ITS_OWN_IDENTITY = Map.of(
+            "AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/MyRole",
+            "AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/eks.amazonaws.com/serviceaccount/token",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.23/v1/credentials");
 
     @Test
     void createClientProvider_staticCredentialsOverrideProviderType() {
@@ -88,6 +99,55 @@ class S3CredentialsProviderFactoryTest {
                 S3CredentialsProviderType.DEFAULT, true);
 
         Assertions.assertTrue(className.contains(ProfileCredentialsProvider.class.getName()));
+    }
+
+    @Test
+    void defaultProviderChainAsksForTheIdentityOfThePodBeforeTheRoleOfItsNode() {
+        AwsCredentialsProvider provider = S3CredentialsProviderFactory.create(
+                S3CredentialsProviderType.DEFAULT, true, POD_WITH_ITS_OWN_IDENTITY);
+
+        Assertions.assertEquals(List.of(
+                WebIdentityTokenFileCredentialsProvider.class,
+                ContainerCredentialsProvider.class,
+                InstanceProfileCredentialsProvider.class,
+                EnvironmentVariableCredentialsProvider.class,
+                SystemPropertyCredentialsProvider.class,
+                ProfileCredentialsProvider.class,
+                AnonymousCredentialsProvider.class), providerClasses((AwsCredentialsProviderChain) provider));
+    }
+
+    @Test
+    void hadoopClassNameDefaultAsksForTheIdentityOfThePodBeforeTheRoleOfItsNode() {
+        String classNames = S3CredentialsProviderFactory.hadoopClassName(
+                S3CredentialsProviderType.DEFAULT, true, POD_WITH_ITS_OWN_IDENTITY);
+
+        Assertions.assertEquals(String.join(",",
+                EnvironmentVariableCredentialsProvider.class.getName(),
+                SystemPropertyCredentialsProvider.class.getName(),
+                WebIdentityTokenFileCredentialsProvider.class.getName(),
+                ContainerCredentialsProvider.class.getName(),
+                InstanceProfileCredentialsProvider.class.getName(),
+                ProfileCredentialsProvider.class.getName(),
+                AnonymousCredentialsProvider.class.getName()), classNames);
+    }
+
+    @Test
+    void defaultsLeaveOutThePodIdentityWhenThePodHasNone() {
+        AwsCredentialsProvider provider = S3CredentialsProviderFactory.create(
+                S3CredentialsProviderType.DEFAULT, false, Map.of());
+        String classNames = S3CredentialsProviderFactory.hadoopClassName(
+                S3CredentialsProviderType.DEFAULT, false, Map.of());
+
+        Assertions.assertEquals(List.of(
+                InstanceProfileCredentialsProvider.class,
+                EnvironmentVariableCredentialsProvider.class,
+                SystemPropertyCredentialsProvider.class,
+                ProfileCredentialsProvider.class), providerClasses((AwsCredentialsProviderChain) provider));
+        Assertions.assertEquals(String.join(",",
+                EnvironmentVariableCredentialsProvider.class.getName(),
+                SystemPropertyCredentialsProvider.class.getName(),
+                InstanceProfileCredentialsProvider.class.getName(),
+                ProfileCredentialsProvider.class.getName()), classNames);
     }
 
     private static List<Class<?>> providerClasses(AwsCredentialsProviderChain provider) {
