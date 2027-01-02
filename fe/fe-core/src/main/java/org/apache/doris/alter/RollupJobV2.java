@@ -50,7 +50,6 @@ import org.apache.doris.common.util.DbUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
-import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
@@ -95,7 +94,7 @@ import java.util.stream.Collectors;
  * This is for replacing the old RollupJob
  * https://github.com/apache/doris/issues/1429
  */
-public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
+public class RollupJobV2 extends AlterJobV2 {
     private static final Logger LOG = LogManager.getLogger(RollupJobV2.class);
 
     // partition id -> (rollup tablet id -> base tablet id)
@@ -913,7 +912,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
     @Override
     public void gsonPostProcess() throws IOException {
-        showJobState = jobState;
+        super.gsonPostProcess();
 
         // analyze define stmt
         if (origStmt == null) {

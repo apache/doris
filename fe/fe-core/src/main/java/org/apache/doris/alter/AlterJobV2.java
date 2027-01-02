@@ -28,6 +28,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.CoordinatorContext;
@@ -38,12 +39,21 @@ import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
+import com.google.gson.JsonDeserializationContext;
+import com.google.gson.JsonDeserializer;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonSerializationContext;
+import com.google.gson.JsonSerializer;
+import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.annotations.SerializedName;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.DataInput;
 import java.io.IOException;
+import java.lang.reflect.Type;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -51,7 +61,7 @@ import java.util.Map;
  * Version 2 of AlterJob, for replacing the old version of AlterJob.
  * This base class of RollupJob and SchemaChangeJob
  */
-public abstract class AlterJobV2 implements Writable {
+public abstract class AlterJobV2 implements Writable, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(AlterJobV2.class);
 
 
@@ -117,7 +127,8 @@ public abstract class AlterJobV2 implements Writable {
     protected TQueryOptions queryOptions = new TQueryOptions();
 
     @SerializedName(value = "queryGlobals")
-    protected TQueryGlobals queryGlobals = new TQueryGlobals();
+    @JsonAdapter(QueryGlobalsAdapter.class)
+    protected TQueryGlobals queryGlobals;
 
     // for show alter table command, master fe change the job state to FINISHED before writing edit log.
     // We set showJobState to FINISHED after writing edit log. otherwise, query to non master fe may read
@@ -356,6 +367,51 @@ public abstract class AlterJobV2 implements Writable {
     protected void ensureCloudClusterExist(List<AgentTask> tasks) throws AlterCancelException {}
 
     public abstract void replay(AlterJobV2 replayedJob);
+
+    @Override
+    public void gsonPostProcess() throws IOException {
+        showJobState = jobState;
+        // Older edit logs have no queryGlobals or an empty object. Use the job creation time
+        // so another replay cannot move the time seen by the alter tasks.
+        if (queryGlobals == null) {
+            queryGlobals = CoordinatorContext.createQueryGlobalsWithoutSession(Instant.ofEpochMilli(createTimeMs));
+        }
+    }
+
+    // Doris persists only annotated fields. The generated Thrift class has none, and assigning
+    // its primitive fields directly would lose the presence bits needed by the backend.
+    private static class QueryGlobalsAdapter implements JsonSerializer<TQueryGlobals>, JsonDeserializer<TQueryGlobals> {
+        @Override
+        public JsonElement serialize(TQueryGlobals globals, Type type, JsonSerializationContext context) {
+            JsonObject json = new JsonObject();
+            json.addProperty("now_string", globals.getNowString());
+            json.addProperty("timestamp_ms", globals.getTimestampMs());
+            json.addProperty("time_zone", globals.getTimeZone());
+            json.addProperty("nano_seconds", globals.getNanoSeconds());
+            json.addProperty("load_zero_tolerance", globals.isLoadZeroTolerance());
+            if (globals.isSetLcTimeNames()) {
+                json.addProperty("lc_time_names", globals.getLcTimeNames());
+            }
+            return json;
+        }
+
+        @Override
+        public TQueryGlobals deserialize(JsonElement value, Type type, JsonDeserializationContext context) {
+            JsonObject json = value.getAsJsonObject();
+            if (json.size() == 0) {
+                return null;
+            }
+            TQueryGlobals globals = new TQueryGlobals(json.get("now_string").getAsString())
+                    .setTimestampMs(json.get("timestamp_ms").getAsLong())
+                    .setTimeZone(json.get("time_zone").getAsString())
+                    .setNanoSeconds(json.get("nano_seconds").getAsInt())
+                    .setLoadZeroTolerance(json.get("load_zero_tolerance").getAsBoolean());
+            if (json.has("lc_time_names")) {
+                globals.setLcTimeNames(json.get("lc_time_names").getAsString());
+            }
+            return globals;
+        }
+    }
 
     public static AlterJobV2 read(DataInput in) throws IOException {
         String json = Text.readString(in);

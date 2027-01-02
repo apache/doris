@@ -373,8 +373,12 @@ public class CoordinatorContext {
      * job of a daemon must not carry an empty one.
      */
     public static TQueryGlobals createQueryGlobalsWithoutSession() {
+        return createQueryGlobalsWithoutSession(Instant.now());
+    }
+
+    public static TQueryGlobals createQueryGlobalsWithoutSession(Instant time) {
         TQueryGlobals queryGlobals = new TQueryGlobals();
-        setQueryGlobalsCurrentTime(queryGlobals);
+        setQueryGlobalsCurrentTime(queryGlobals, time);
         queryGlobals.setTimeZone(
                 TimeUtils.getCanonicalTimeZone(VariableMgr.getDefaultSessionVariable().getTimeZone()));
         queryGlobals.setLoadZeroTolerance(false);

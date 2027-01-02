@@ -17,10 +17,19 @@
 
 package org.apache.doris.alter;
 
+import org.apache.doris.catalog.KeysType;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.util.Collections;
 
 /**
  * An alter job's tasks carry TQueryGlobals, whose now_string a backend requires when it decodes the
@@ -40,5 +49,42 @@ public class AlterJobV2QueryGlobalsTest {
         Assertions.assertTrue(job.queryGlobals.isSetTimestampMs());
         Assertions.assertTrue(job.queryGlobals.isSetTimeZone());
         Assertions.assertNotNull(job.queryOptions);
+    }
+
+    @Test
+    public void testQueryGlobalsSurviveJobReplay() throws Exception {
+        ConnectContext.remove();
+        assertReplay(new CloudSchemaChangeJobV2("", 1L, 2L, 3L, "date", 1000L));
+        assertReplay(new RollupJobV2("", 1L, 2L, 3L, "date", 1000L, 4L, 5L, "date", "r",
+                Collections.emptyList(), null, 6, 7, KeysType.DUP_KEYS, (short) 1, null, Collections.emptyMap()));
+    }
+
+    private void assertReplay(AlterJobV2 job) throws Exception {
+        job.queryGlobals.setNowString("2025-01-01 09:00:00").setTimestampMs(1735689600123L)
+                .setNanoSeconds(123456789).setTimeZone("Asia/Tokyo").setLcTimeNames("ja_JP");
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        job.write(new DataOutputStream(bytes));
+        AlterJobV2 replayed = AlterJobV2.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+        Assertions.assertEquals(job.queryGlobals, replayed.queryGlobals);
+        replayed.queryGlobals.validate();
+    }
+
+    @Test
+    public void testReplayLegacyQueryGlobals() throws Exception {
+        ConnectContext.remove();
+        AlterJobV2 job = new SchemaChangeJobV2("", 1L, 2L, 3L, "date", 1000L);
+        JsonObject json = GsonUtils.GSON.toJsonTree(job, AlterJobV2.class).getAsJsonObject();
+        // Previous versions persisted an empty object or did not write queryGlobals.
+        json.add("queryGlobals", new JsonObject());
+        assertLegacyReplay(json, job.createTimeMs);
+        json.remove("queryGlobals");
+        assertLegacyReplay(json, job.createTimeMs);
+    }
+
+    private void assertLegacyReplay(JsonObject json, long createTimeMs) throws Exception {
+        AlterJobV2 replayed = GsonUtils.GSON.fromJson(json.deepCopy(), AlterJobV2.class);
+        replayed.queryGlobals.validate();
+        Assertions.assertEquals(createTimeMs, replayed.queryGlobals.getTimestampMs());
+        Assertions.assertTrue(replayed.queryGlobals.isSetTimeZone());
     }
 }
