@@ -63,6 +63,7 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -1524,6 +1525,18 @@ public class TypeCoercionUtils {
         return Optional.empty();
     }
 
+    private static boolean needsExactDecimalZero(DataType type, Expression other, DataType commonType) {
+        if (!(type instanceof DecimalV3Type) || !(other instanceof IntegerLikeLiteral)
+                || !((IntegerLikeLiteral) other).isZero()) {
+            return false;
+        }
+        DecimalV3Type decimal = (DecimalV3Type) type;
+        // With no integer digits, reserving space for integer zero can round the smallest nonzero value to zero.
+        return decimal.getRange() == 0 && DecimalV3Type.narrowToDecimal128IfDisabled(decimal).equals(decimal)
+                && (commonType.isDoubleType() || commonType instanceof DecimalV3Type
+                && ((DecimalV3Type) commonType).getScale() < decimal.getScale());
+    }
+
     /**
      * process comparison predicate type coercion.
      */
@@ -1612,6 +1625,12 @@ public class TypeCoercionUtils {
             if (!supportCompare(commonType.get(), false)) {
                 throw new AnalysisException("data type " + commonType.get()
                         + " could not used in ComparisonPredicate " + comparisonPredicate.toSql());
+            }
+            if (needsExactDecimalZero(left.getDataType(), right, commonType.get())) {
+                return comparisonPredicate.withChildren(left, left.getDataType().zeroValue().get());
+            }
+            if (needsExactDecimalZero(right.getDataType(), left, commonType.get())) {
+                return comparisonPredicate.withChildren(right.getDataType().zeroValue().get(), right);
             }
             left = castForCommonType(left, commonType.get());
             right = castForCommonType(right, commonType.get());

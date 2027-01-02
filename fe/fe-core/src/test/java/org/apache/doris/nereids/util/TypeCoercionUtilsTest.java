@@ -1253,6 +1253,45 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
+    public void testDecimalMaxScaleComparedWithIntegerZero() {
+        DecimalV3Type type = DecimalV3Type.createDecimalV3Type(38, 38);
+        SlotReference column = new SlotReference("v", type);
+        IntegerLiteral zero = new IntegerLiteral(0);
+        boolean previous = GlobalVariable.enableNewTypeCoercionBehavior;
+        ConnectContext previousContext = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().enableDecimal256 = false;
+        context.setThreadLocalInfo();
+        try {
+            for (boolean newBehavior : ImmutableList.of(false, true)) {
+                GlobalVariable.enableNewTypeCoercionBehavior = newBehavior;
+                for (ComparisonPredicate predicate : ImmutableList.of(
+                        new EqualTo(column, zero), new LessThan(column, zero),
+                        new EqualTo(zero, column), new GreaterThan(zero, column))) {
+                    Expression result = TypeCoercionUtils.processComparisonPredicate(predicate);
+                    int columnIndex = predicate.left() == column ? 0 : 1;
+                    Assertions.assertSame(column, result.child(columnIndex));
+                    Assertions.assertEquals(type, result.child(1 - columnIndex).getDataType());
+                    Assertions.assertEquals(type.zeroValue().get(), result.child(1 - columnIndex));
+                }
+                Expression nonzero = TypeCoercionUtils.processComparisonPredicate(
+                        new LessThan(column, new IntegerLiteral(1)));
+                Assertions.assertNotEquals(type, nonzero.child(1).getDataType());
+                DecimalV3Type wide = DecimalV3Type.createDecimalV3TypeNotCheck256(76, 76);
+                Expression fallback = TypeCoercionUtils.processComparisonPredicate(
+                        new EqualTo(new SlotReference("wide", wide), zero));
+                Assertions.assertNotEquals(wide, fallback.child(1).getDataType());
+            }
+        } finally {
+            GlobalVariable.enableNewTypeCoercionBehavior = previous;
+            ConnectContext.remove();
+            if (previousContext != null) {
+                previousContext.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
     public void testProcessComparisonPredicateDowngrade() {
         // DecimalV2 slot vs DecimalV3 literal
         EqualTo decimalDowngrade = new EqualTo(

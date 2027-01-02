@@ -41,8 +41,10 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.WeeksAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.WeeksSub;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -115,6 +117,14 @@ public class SimplifyArithmeticComparisonRule implements ExpressionPatternRuleFa
 
     private static boolean couldRearrange(ComparisonPredicate cmp) {
         if (!REARRANGEMENT_MAP.containsKey(cmp.left().getClass()) || cmp.left().isConstant()) {
+            return false;
+        }
+
+        // Keeping the decimal scale exposes division here. Multiplying by the divisor would lose
+        // both a rounded zero quotient and the NULL result of division by zero.
+        if (cmp.left() instanceof Divide && cmp.right() instanceof DecimalV3Literal
+                && ((DecimalV3Type) cmp.right().getDataType()).getRange() == 0
+                && ((DecimalV3Literal) cmp.right()).getValue().signum() == 0) {
             return false;
         }
 
