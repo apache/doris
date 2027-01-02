@@ -49,6 +49,23 @@ suite("test_multi_string_position") {
     qt_table_select1 "select multi_search_all_positions(content, ['hello', '!', 'world', 'Hello', 'World']) from ${table_name} order by col1"
     qt_table_select2 "select multi_search_all_positions(content, mode) from ${table_name} order by col1"
 
+    qt_constant_haystack """
+        select col1, multi_search_all_positions('Hello, World!', mode)
+        from ${table_name} order by col1
+    """
+
+    // A filter can make IF return one of its constant branches for the entire block.
+    for (def shortCircuit in [false, true]) {
+        sql "set short_circuit_evaluation = ${shortCircuit}"
+        def query = """
+            select col1, multi_search_all_positions(if(col1 = 1, 'hello', 'World'), mode)
+            from ${table_name}
+        """
+        qt_both_rows "${query} where col1 in (1, 2) order by col1"
+        qt_true_branch "${query} where col1 = 1 order by col1"
+        qt_false_branch "${query} where col1 = 2 order by col1"
+    }
+
     qt_select1 "select multi_search_all_positions('jmdqwjbrxlbatqeixknricfk', ['qwjbrxlba', 'jmd', '', 'mdqwjbrxlbatqe', 'jbrxlbatqeixknric', 'jmdqwjbrxlbatqeixknri', '', 'fdtmnwtts', 'qwjbrxlba', '', 'qeixknricfk', 'hzjjgrnoilfkvzxaemzhf', 'lb', 'kamz', 'ixknr', 'jbrxlbatq'])"
     qt_select2 "select multi_search_all_positions('coxcctuehmzkbrsmodfvx', ['bkhnp', 'nlypjvriuk', 'rkslxwfqjjivcwdexrdtvjdtvuu', 'oxcctuehm', 'xcctuehmzkbrsm', 'kfrieuocovykjmkwxbdlkgwctwvcuh', 'coxc', 'lbwvetgxyndxjqqwthtkgasbafii', 'ctuehmzkbrsmodfvx', 'obzldxjldxowk', 'ngfikgigeyll', 'wdaejjukowgvzijnw', 'zkbr', 'mzkb', 'tuehm', 'ue'])"
     qt_select3 "select multi_search_all_positions('mpswgtljbbrmivkcglamemayfn', ['', 'm', 'saejhpnfgfq', 'rzanrkdssmmkanqjpfi', 'oputeneprgoowg', 'mp', '', '', 'wgtljbbrmivkcglamemay', 'cbpthtrgrmgfypizi', 'tl', 'tlj', 'xuhs', 'brmivkcglamemayfn', '', 'gtljb'])"
