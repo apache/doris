@@ -58,7 +58,7 @@ Browse the document, you can deepen your understanding of Doris, can also help y
 
 If you are interested in improving the quality of documents, whether it is revising the address of a page, correcting a link, and writing a better introductory document, we are very welcome!
 
-Most of our documents are written in Markdown format, and you can modify and submit document changes directly through `docs/` in [GitHub](https://github.com/apache/doris). If you submit code changes, you can refer to [Pull Request](https://doris.apache.org/community/how-to-contribute/pull-request/).
+Most of our documents are written in Markdown format and live in the [apache/doris-website](https://github.com/apache/doris-website) repository. To change the documentation, edit the files under `docs/` there and submit a Pull Request to that repository. If you submit code changes, you can refer to [Pull Request](https://doris.apache.org/community/how-to-contribute/pull-request/).
 
 ## If a Bug or problem is found
 

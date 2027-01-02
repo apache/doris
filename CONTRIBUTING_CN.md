@@ -58,7 +58,7 @@ under the License.
 
 如果您对改进文档的质量感兴趣，不论是修订一个页面的地址、更正一个链接、以及写一篇更优秀的入门文档，我们都非常欢迎！
 
-我们的文档大多数是使用 Markdown 格式编写的，您可以直接通过在 [GitHub](https://github.com/apache/doris) 中的 `docs/` 中修改并提交文档变更。如果提交代码变更，可以参阅 [Pull Request](https://doris.apache.org/zh-CN/community/how-to-contribute/pull-request/)。
+我们的文档大多数是使用 Markdown 格式编写的，存放在 [apache/doris-website](https://github.com/apache/doris-website) 仓库中。如需修改文档，请在该仓库的 `docs/`（中文文档位于 `i18n/zh-CN/`）目录下修改，并向该仓库提交 Pull Request。如果提交代码变更，可以参阅 [Pull Request](https://doris.apache.org/zh-CN/community/how-to-contribute/pull-request/)。
 
 ## 如果发现了一个 Bug 或问题
 
