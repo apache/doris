@@ -29,26 +29,24 @@ lexer grammar DorisLexer;
     }
   }
 
-  /**
-   * Verify whether current token is a valid decimal token (which contains dot).
-   * Returns true if the character that follows the token is not a digit or letter or underscore.
-   *
-   * For example:
-   * For char stream "2.3", "2." is not a valid decimal token, because it is followed by digit '3'.
-   * For char stream "2.3_", "2.3" is not a valid decimal token, because it is followed by '_'.
-   * For char stream "2.3W", "2.3" is not a valid decimal token, because it is followed by 'W'.
-   * For char stream "12.0D 34.E2+0.12 "  12.0D is a valid decimal token because it is followed
-   * by a space. 34.E2 is a valid decimal token because it is followed by symbol '+'
-   * which is not a digit or letter or underscore.
-   */
+  // A dotted number cannot end before an ASCII digit, letter or underscore (e.g. 2.3W).
   public boolean isValidDecimal() {
-    int nextChar = _input.LA(1);
-    if (nextChar >= 'A' && nextChar <= 'Z' || nextChar >= '0' && nextChar <= '9' ||
-      nextChar == '_') {
-      return false;
-    } else {
-      return true;
+    return isValidDecimalEnd(_input.LA(1));
+  }
+
+  private static boolean isValidDecimalEnd(int c) {
+    return !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_');
+  }
+
+  // A token cannot end partway through a run of digits. Look ahead to its boundary
+  // once so ANTLR can cache the transitions in the digit loop.
+  private boolean isValidDecimalTail() {
+    int offset = 1;
+    int c = _input.LA(offset);
+    while (c >= '0' && c <= '9') {
+      c = _input.LA(++offset);
     }
+    return isValidDecimalEnd(c);
   }
 }
 
@@ -722,11 +720,13 @@ INTEGER_VALUE
 
 EXPONENT_VALUE
     : DIGIT+ EXPONENT
-    | DECIMAL_DIGITS EXPONENT {isValidDecimal()}?
+    | DECIMAL_DIGITS 'E' [+-]? DIGIT {isValidDecimalTail()}? DIGIT*
     ;
 
+// Match the same forms as DECIMAL_DIGITS, but check the boundary before the
+// remaining digits. Requiring a digit first keeps dots in db.table predicate-free.
 DECIMAL_VALUE
-    : DECIMAL_DIGITS {isValidDecimal()}?
+    : (DIGIT+ '.' | '.' DIGIT) {isValidDecimalTail()}? DIGIT*
     ;
 
 BIGDECIMAL_LITERAL
