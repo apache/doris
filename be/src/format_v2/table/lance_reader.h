@@ -19,19 +19,17 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
-#include "core/custom_allocator.h"
+#include "format_v2/lance/lance_reader_helper.h"
+#include "format_v2/lance/lance_reader_profile.h"
 #include "format_v2/lance/lance_record_batch_converter.h"
-#include "format_v2/lance/lance_session_cache_profile.h"
+#include "format_v2/lance/lance_search_request.h"
 #include "format_v2/table_reader_runtime.h"
-#include "runtime/runtime_profile.h"
 
 struct LanceBatch;
 struct LanceDataset;
@@ -69,84 +67,37 @@ public:
     Status close() override;
 
 private:
-    struct DatasetKey {
-        std::string uri;
-        int64_t version = 0;
-        std::vector<std::string> storage_options;
-        bool operator==(const DatasetKey&) const = default;
-    };
-
-    Status _resolve_search_kind();
-    Status _init_blob_columns();
-    Status _validate_external_search_request() const;
-    Status _ensure_dataset_open(bool prepare_fts_context = true);
-    Status _open_dataset(const DatasetKey& key);
-    // Rejects FE fragment ids the opened snapshot lacks; lance-c would silently skip them.
-    Status _check_fragment_ids(const std::vector<uint64_t>& fragment_ids) const;
+    Status _resolve_dataset_key(const TFileRangeDesc& range);
+    Status _ensure_dataset_open();
     // Names the opened snapshot in execution errors, since several share one URI or version.
     std::string _snapshot_description() const;
     Status _prepare_fts_query_context();
-    Status _open_scanner(const TFileRangeDesc& range);
-    void _init_scanner_profile();
+    Status _open_scanner(const TFileRangeDesc& range, ShardedKVCache* runtime_filter_cache);
     Status _configure_scan_options(LanceScanner* scanner) const;
-    Status _configure_normal_scan(LanceScanner* scanner, const TLanceFileDesc& split_params) const;
-    Status _configure_vector_search(LanceScanner* scanner,
-                                    const TLanceFileDesc& split_params) const;
-    Status _configure_full_text_search(LanceScanner* scanner,
-                                       const TLanceFileDesc& split_params) const;
-    // Collect the cumulative statistics owned by this dataset handle once when closing it,
-    // accumulating into profile counters that may be shared by multiple LanceTableReader instances.
-    void _collect_data_cache_statistics();
-    // Keep lance-c's anonymous statistics typedef out of this header. _open_scanner installs the
-    // strongly typed C callback adapter before forwarding the borrowed value here.
-    static void _collect_scan_statistics(void* callback_ctx, const void* opaque_statistics);
+    Status _configure_split(LanceScanner* scanner, const TLanceFileDesc& split_params);
+    Status _configure_normal_scan(LanceScanner* scanner, const TLanceFileDesc& split_params,
+                                  const LanceSplit& split) const;
     void _close_scanner();
     void _close_dataset();
     Status _fill_block_from_lance_batch(LanceBatch* batch, Block* block, size_t* rows);
-    Status _convert_record_batch(const std::shared_ptr<arrow::RecordBatch>& batch, Block* block,
-                                 size_t* rows);
-    Status _dataset_key(DatasetKey* key) const;
 
-    // During BE-first upgrades, resolve old FE split parameters into a reader-owned copy. Never
-    // modify common scan parameters shared with other scanners in the query.
-    std::optional<TFileScanRangeParams> _legacy_scan_params;
-    LanceDataset* _dataset = nullptr;
-    std::unique_ptr<LanceSessionCacheProfile> _session_cache_profile;
-    std::shared_ptr<arrow::Schema> _dataset_schema;
-    LanceScanner* _scanner = nullptr;
-    ShardedKVCache* _runtime_filter_cache = nullptr;
-    std::optional<DatasetKey> _opened_dataset_key;
-    // Sorted fragment ids of the opened snapshot, listed on the first split that names any.
-    mutable std::optional<DorisVector<uint64_t>> _dataset_fragment_ids;
-    // The version the open dataset resolved to, which differs from the key's for version 0.
-    int64_t _opened_version = 0;
+    // Query-level state outlives native callbacks and all splits.
+    LanceReaderProfile _lance_profile;
+    LanceSearchRequest _search_request;
     LanceRecordBatchConverter _record_batch_converter;
+
+    // One snapshot per reader, shared by scanning and row-ID fetch.
+    LanceDatasetKey _dataset_key;
+    std::unique_ptr<LanceDataset, LanceDatasetDeleter> _dataset;
+    std::unique_ptr<LanceFtsQueryContext, LanceFtsQueryContextDeleter> _fts_query_context;
+    std::shared_ptr<arrow::Schema> _dataset_schema;
+    // A requested version of zero resolves to a concrete snapshot when the dataset opens.
+    int64_t _opened_version = 0;
+
+    // Only the scanner belongs to the current split.
+    std::unique_ptr<LanceScanner, LanceScannerDeleter> _scanner;
     size_t _scanner_batch_size = 0;
-    RuntimeProfile::Counter* _planned_index_segment_count = nullptr;
-    RuntimeProfile::Counter* _planned_indexed_fragment_count = nullptr;
-    RuntimeProfile::Counter* _planned_flat_search_fragment_count = nullptr;
-    RuntimeProfile::Counter* _dataset_open_time = nullptr;
-    RuntimeProfile::Counter* _scanner_configure_time = nullptr;
-    RuntimeProfile::Counter* _runtime_filter_sql_translation_time = nullptr;
-    RuntimeProfile::Counter* _scanner_next_time = nullptr;
-    RuntimeProfile::Counter* _arrow_to_doris_block_time = nullptr;
-    RuntimeProfile::Counter* _row_id_take_read_time = nullptr;
-    RuntimeProfile::Counter* _row_id_fetch_total_time = nullptr;
-    RuntimeProfile::Counter* _execution_iops = nullptr;
-    RuntimeProfile::Counter* _execution_requests = nullptr;
-    RuntimeProfile::Counter* _execution_bytes_read = nullptr;
-    // Pre-registered before installing Lance's callback so it only updates existing counters.
-    std::vector<RuntimeProfile::Counter*> _scan_metric_counters;
-    RuntimeProfile::Counter* _data_cache_bytes_read_from_cache = nullptr;
-    RuntimeProfile::Counter* _data_cache_bytes_read_from_remote = nullptr;
-    RuntimeProfile::Counter* _index_object_loads = nullptr;
-    RuntimeProfile::Counter* _index_components_loaded = nullptr;
-    RuntimeProfile::Counter* _index_comparisons = nullptr;
-    LanceFtsQueryContext* _fts_query_context = nullptr;
-    SearchKind _search_kind = SearchKind::NORMAL;
     bool _eof = false;
-    std::map<std::string, int32_t> _blob_read_source_ids;
-    RuntimeProfile::Counter* _blob_descriptor_build_time = nullptr;
 };
 
 } // namespace doris::format::lance

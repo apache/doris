@@ -22,8 +22,6 @@
 #include <arrow/c/abi.h>
 #include <lance/lance.h>
 
-#include <algorithm>
-#include <cctype>
 #include <limits>
 #include <string>
 #include <utility>
@@ -46,12 +44,7 @@ Status LanceBlobReader::validate_resource(const TLanceBlobResource& lance_resour
         lance_resource.column_name.find('\0') != std::string::npos) {
         return Status::InvalidArgument("Incomplete Lance FILE resource");
     }
-    const auto scheme_separator_pos = lance_resource.dataset_uri.find("://");
-    auto storage_scheme = lance_resource.dataset_uri.substr(0, scheme_separator_pos);
-    std::ranges::transform(storage_scheme, storage_scheme.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (scheme_separator_pos == std::string::npos || storage_scheme.empty() ||
-        storage_scheme == "file" || storage_scheme == "memory") {
+    if (lance_blob_storage_is_local(lance_resource.dataset_uri)) {
         return Status::NotSupported("Lance FILE resources require remote storage");
     }
     for (const auto& [option_name, option_value] : lance_resource.storage_options) {
@@ -76,11 +69,11 @@ Status LanceBlobReader::validate_payload_size(uint64_t blob_size) {
 Status LanceBlobReader::_get_or_open_dataset(RuntimeState* runtime_state,
                                              const TLanceBlobResource& lance_resource,
                                              std::shared_ptr<LanceDataset>* dataset_handle) {
-    DatasetKey dataset_key {.uri = lance_resource.dataset_uri,
-                            .version = lance_resource.version,
-                            .storage_options = lance_resource.storage_options};
+    LanceDatasetKey dataset_key {.uri = lance_resource.dataset_uri,
+                                 .version = lance_resource.version,
+                                 .storage_options = lance_resource.storage_options};
     {
-        std::lock_guard dataset_cache_lock(_dataset_cache_mutex);
+        std::scoped_lock dataset_cache_lock(_dataset_cache_mutex);
         const auto dataset_iterator = _datasets_by_open_spec.find(dataset_key);
         if (dataset_iterator != _datasets_by_open_spec.end()) {
             *dataset_handle = dataset_iterator->second;
@@ -88,21 +81,16 @@ Status LanceBlobReader::_get_or_open_dataset(RuntimeState* runtime_state,
         }
     }
     RETURN_IF_CANCELLED(runtime_state);
-    std::vector<std::string> storage_options;
-    RETURN_IF_ERROR(build_lance_storage_options(lance_resource.storage_options, &storage_options));
     std::vector<const char*> storage_option_pointers;
-    for (const auto& storage_option : storage_options) {
-        storage_option_pointers.push_back(storage_option.c_str());
-    }
-    storage_option_pointers.push_back(nullptr);
+    RETURN_IF_ERROR(dataset_key.storage_option_pointers(&storage_option_pointers));
     LanceDataset* raw_dataset = nullptr;
     RETURN_IF_ERROR(LanceSessionManager::instance().open_dataset(
             lance_resource.dataset_uri.c_str(),
-            storage_options.empty() ? nullptr : storage_option_pointers.data(),
+            dataset_key.storage_options.empty() ? nullptr : storage_option_pointers.data(),
             static_cast<uint64_t>(lance_resource.version), &raw_dataset));
     std::shared_ptr<LanceDataset> opened_dataset(raw_dataset, lance_dataset_close);
     // Concurrent expressions may open the same source; retain one and safely release the other.
-    std::lock_guard dataset_cache_lock(_dataset_cache_mutex);
+    std::scoped_lock dataset_cache_lock(_dataset_cache_mutex);
     *dataset_handle =
             _datasets_by_open_spec.try_emplace(std::move(dataset_key), std::move(opened_dataset))
                     .first->second;

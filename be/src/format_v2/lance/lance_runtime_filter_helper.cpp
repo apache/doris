@@ -28,6 +28,7 @@
 #include <set>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include "common/logging.h"
 #include "core/data_type/data_type_nullable.h"
@@ -155,20 +156,17 @@ bool integer_literal_fits_physical_type(std::string_view value,
     const auto literal = *parsed;
     switch (physical_type.id()) {
     case arrow::Type::INT8:
-        return literal >= std::numeric_limits<int8_t>::min() &&
-               literal <= std::numeric_limits<int8_t>::max();
+        return std::in_range<int8_t>(literal);
     case arrow::Type::UINT8:
-        return literal >= 0 && literal <= std::numeric_limits<uint8_t>::max();
+        return std::in_range<uint8_t>(literal);
     case arrow::Type::INT16:
-        return literal >= std::numeric_limits<int16_t>::min() &&
-               literal <= std::numeric_limits<int16_t>::max();
+        return std::in_range<int16_t>(literal);
     case arrow::Type::UINT16:
-        return literal >= 0 && literal <= std::numeric_limits<uint16_t>::max();
+        return std::in_range<uint16_t>(literal);
     case arrow::Type::INT32:
-        return literal >= std::numeric_limits<int32_t>::min() &&
-               literal <= std::numeric_limits<int32_t>::max();
+        return std::in_range<int32_t>(literal);
     case arrow::Type::UINT32:
-        return literal >= 0 && literal <= std::numeric_limits<uint32_t>::max();
+        return std::in_range<uint32_t>(literal);
     case arrow::Type::INT64:
         return true;
     case arrow::Type::UINT64:
@@ -462,9 +460,9 @@ std::optional<std::string> runtime_filter_to_lance_sql(const RuntimeFilterExpr& 
     return build_range_filter_sql(*impl, physical_schema);
 }
 
-std::shared_ptr<const LanceRuntimeFilterSql> build_runtime_filter_sql(
+std::shared_ptr<LanceRuntimeFilterSql> build_runtime_filter_sql(
         const VExprContextSPtrs& conjuncts, const arrow::Schema& physical_schema) {
-    auto result = std::make_shared<LanceRuntimeFilterSql>();
+    auto filter_sql = std::make_shared<LanceRuntimeFilterSql>();
     std::set<int> seen_filter_ids;
     std::set<int> pushed_filter_ids;
     for (const auto& conjunct : conjuncts) {
@@ -479,20 +477,20 @@ std::shared_ptr<const LanceRuntimeFilterSql> build_runtime_filter_sql(
         if (!expression.has_value()) {
             continue;
         }
-        if (!result->expression.empty()) {
-            result->expression.append(" AND ");
+        if (!filter_sql->expression.empty()) {
+            filter_sql->expression.append(" AND ");
         }
-        result->expression.append(*expression);
+        filter_sql->expression.append(*expression);
         pushed_filter_ids.emplace(filter_id);
     }
 
-    result->pushable_filter_ids.assign(pushed_filter_ids.begin(), pushed_filter_ids.end());
+    filter_sql->pushable_filter_ids.assign(pushed_filter_ids.begin(), pushed_filter_ids.end());
     for (const auto filter_id : seen_filter_ids) {
         if (!pushed_filter_ids.contains(filter_id)) {
-            result->skipped_filter_ids.emplace_back(filter_id);
+            filter_sql->skipped_filter_ids.emplace_back(filter_id);
         }
     }
-    return result;
+    return filter_sql;
 }
 
 std::optional<std::string> build_cache_key(const VExprContextSPtrs& conjuncts) {
@@ -509,11 +507,11 @@ std::optional<std::string> build_cache_key(const VExprContextSPtrs& conjuncts) {
         return std::nullopt;
     }
 
-    std::string key(LANCE_RUNTIME_FILTER_CACHE_KEY_PREFIX);
+    std::string cache_key(LANCE_RUNTIME_FILTER_CACHE_KEY_PREFIX);
     for (const auto filter_id : filter_ids) {
-        key.append(std::to_string(filter_id)).append(",");
+        cache_key.append(std::to_string(filter_id)).append(",");
     }
-    return key;
+    return cache_key;
 }
 
 } // namespace
@@ -535,11 +533,8 @@ std::shared_ptr<const LanceRuntimeFilterSql> get_or_create_lance_runtime_filter_
         return build_runtime_filter_sql(conjuncts, physical_schema);
     }
 
-    auto cached = cache->get<std::shared_ptr<const LanceRuntimeFilterSql>>(*cache_key, [&]() {
-        return std::make_shared<std::shared_ptr<const LanceRuntimeFilterSql>>(
-                build_runtime_filter_sql(conjuncts, physical_schema));
-    });
-    return cached == nullptr ? nullptr : *cached;
+    return cache->get<LanceRuntimeFilterSql>(
+            *cache_key, [&]() { return build_runtime_filter_sql(conjuncts, physical_schema); });
 }
 
 void record_lance_runtime_filter_pushdown(RuntimeProfile* profile,
