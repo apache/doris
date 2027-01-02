@@ -18,6 +18,7 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.storage.StorageAdapter;
@@ -53,6 +54,7 @@ public class S3TableValuedFunction extends ExternalFileTableValuedFunction {
         this.backendConnectProperties.putAll(storageAdapter.getBackendConfigProperties());
         String uri = storageAdapter.validateAndGetUri(props);
         filePath = storageAdapter.validateAndNormalizeUri(uri);
+        InternalBucketProtection.checkAccess(storageAdapter, filePath);
         this.backendConnectProperties.put(URI_KEY, filePath);
         if (isPluginFormat()) {
             // The data set at the uri is read as a whole; a streaming job's list of files has no meaning for it.

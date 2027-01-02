@@ -18,7 +18,9 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Type;
+import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.thrift.TFileCompressType;
@@ -58,6 +60,23 @@ class OutFileS3ResourceTest extends TestWithFeService {
         OutFileClause clause = new OutFileClause(path, format, properties);
         clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
         return clause;
+    }
+
+    @Test
+    void checksResolvedResourceDestination() throws Exception {
+        String cloudId = Config.cloud_unique_id;
+        var buckets = connectContext.getEnv().getStorageVaultMgr().getInternalBuckets();
+        try {
+            Config.cloud_unique_id = "test";
+            buckets.beginRefresh().accept(Cloud.InstanceInfoPB.newBuilder()
+                    .addObjInfo(Cloud.ObjectStoreInfoPB.newBuilder()
+                            .setEndpoint("s3.us-east-1.amazonaws.com").setBucket("example-bucket")).build());
+            assertRejected(DESTINATION, Map.of("s3.resource", "role_store"),
+                    "Direct access to an internal storage bucket");
+        } finally {
+            buckets.beginRefresh().accept(Cloud.InstanceInfoPB.getDefaultInstance());
+            Config.cloud_unique_id = cloudId;
+        }
     }
 
     @Test

@@ -17,6 +17,7 @@
 
 package org.apache.doris.job.offset.s3;
 
+import org.apache.doris.catalog.InternalBucketProtection;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
@@ -86,6 +87,7 @@ public class S3SourceOffsetProvider implements SourceOffsetProvider {
         try (FileSystem fileSystem = FileSystemFactory.getFileSystem(storageAdapter)) {
             String uri = storageAdapter.validateAndGetUri(copiedProps);
             filePath = storageAdapter.validateAndNormalizeUri(uri);
+            InternalBucketProtection.checkAccess(storageAdapter, filePath);
             GlobListing globListing = fileSystem.globListWithLimit(Location.of(filePath), startFile,
                     jobProps.getS3BatchBytes(), jobProps.getS3BatchFiles());
 
@@ -207,6 +209,7 @@ public class S3SourceOffsetProvider implements SourceOffsetProvider {
             if (DebugPointUtil.isEnable("S3SourceOffsetProvider.fetchRemoteMeta.error")) {
                 throw new java.io.IOException("debug point: simulated S3 auth error");
             }
+            InternalBucketProtection.checkAccess(storageAdapter, filePath);
             GlobListing globListing = fileSystem.globListWithLimit(Location.of(filePath), startFile, 1, 1);
             if (oneTimeMode) {
                 noMoreFilesAfterOffset = globListing.getFiles().isEmpty() ? offsetAtScan : null;
