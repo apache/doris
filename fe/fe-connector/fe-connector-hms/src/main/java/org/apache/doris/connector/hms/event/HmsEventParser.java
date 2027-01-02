@@ -76,6 +76,11 @@ public final class HmsEventParser {
         try {
             return doParse(event);
         } catch (Exception e) {
+            // A Hive 3 client may not decode a Hive 4 bulk payload. Do not advance past it as a no-op.
+            if ("ALTER_PARTITIONS".equals(event.getEventType())) {
+                return tableRefresh(lower(event.getDbName()), event.getTableName(),
+                        event.getEventId(), event.getEventTime() * 1000L);
+            }
             throw new RuntimeException("failed to parse HMS notification event " + event, e);
         }
     }
@@ -148,16 +153,26 @@ public final class HmsEventParser {
                 return one(MetastoreChangeDescriptor.forDatabase(
                         Op.RENAME_DATABASE, before.getName(), after.getName(), eventId, updateTime));
             }
+            case "ALTER_PARTITIONS":
             case "ADD_PARTITION": {
+                // Hive 4 bulk alters serialize the same tableObjJson and partitionListJson as ADD_PARTITION.
+                boolean bulkAlter = "ALTER_PARTITIONS".equals(type);
                 AddPartitionMessage message = JSON.getAddPartitionMessage(body);
                 Table table = message.getTableObj();
                 List<String> names = new ArrayList<>();
                 List<String> colNames = partitionColNames(table);
                 for (Partition partition : message.getPartitionObjs()) {
+                    if (bulkAlter && (colNames.isEmpty() || partition.getValues().size() != colNames.size())) {
+                        return tableRefresh(dbName, tblName, eventId, updateTime);
+                    }
                     names.add(FileUtils.makePartName(colNames, partition.getValues()));
                 }
+                if (bulkAlter && (names.isEmpty() || names.size() != message.getPartitions().size())) {
+                    return tableRefresh(dbName, tblName, eventId, updateTime);
+                }
                 return one(MetastoreChangeDescriptor.forPartitions(
-                        Op.ADD_PARTITIONS, dbName, table.getTableName(), names, eventId, updateTime));
+                        bulkAlter ? Op.REFRESH_PARTITIONS : Op.ADD_PARTITIONS,
+                        dbName, table.getTableName(), names, eventId, updateTime));
             }
             case "DROP_PARTITION": {
                 DropPartitionMessage message = JSON.getDropPartitionMessage(body);
@@ -193,12 +208,15 @@ public final class HmsEventParser {
             }
             case "INSERT":
                 // non-partitioned insert: no partition event fires, just drop the table's caches
-                return one(MetastoreChangeDescriptor.forTable(
-                        Op.REFRESH_TABLE, dbName, tblName, null, eventId, updateTime));
+                return tableRefresh(dbName, tblName, eventId, updateTime);
             default:
-                // ALTER_PARTITIONS / INSERT_PARTITIONS / ALLOC_WRITE_ID / COMMIT_TXN / ... => ignored
+                // INSERT_PARTITIONS / ALLOC_WRITE_ID / COMMIT_TXN / ... => ignored
                 return Collections.emptyList();
         }
+    }
+
+    private static List<MetastoreChangeDescriptor> tableRefresh(String db, String table, long id, long time) {
+        return one(MetastoreChangeDescriptor.forTable(Op.REFRESH_TABLE, db, table, null, id, time));
     }
 
     private static List<String> partitionColNames(Table table) {
@@ -239,6 +257,7 @@ public final class HmsEventParser {
             case "ALTER_TABLE":
             case "ALTER_DATABASE":
             case "ADD_PARTITION":
+            case "ALTER_PARTITIONS":
             case "DROP_PARTITION":
             case "ALTER_PARTITION":
                 return true;

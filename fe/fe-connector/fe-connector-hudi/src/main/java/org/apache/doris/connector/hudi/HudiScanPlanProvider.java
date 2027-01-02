@@ -48,7 +48,6 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils.HollowCommitHandling;
-import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.internal.schema.InternalSchema;
@@ -124,6 +123,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
     private final ConnectorContext context;
     // Every metaClient this provider builds is built inside this; see planScan.
     private final HudiMetaClientExecutor executor;
+    private final HudiFileSystemViewCache fsViewCache;
 
     /**
      * A provider whose planning runs on the calling thread as it is: for tests of the pure helpers, and
@@ -144,6 +144,12 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      */
     HudiScanPlanProvider(Map<String, String> properties, ConnectorContext context,
             HudiMetaClientExecutor executor) {
+        this(properties, context, executor, null);
+    }
+
+    HudiScanPlanProvider(Map<String, String> properties, ConnectorContext context,
+            HudiMetaClientExecutor executor, HudiFileSystemViewCache fsViewCache) {
+        this.fsViewCache = fsViewCache;
         this.properties = properties;
         this.context = context;
         this.executor = executor;
@@ -411,13 +417,9 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
             // latest-snapshot partition scan below (legacy HudiScanNode.getSplits:470), reading the latest instant.
         }
 
-        // Build file system view via FileSystemViewManager (Hudi 1.0.2 API)
-        HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
-                .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))
-                .build();
-        HoodieLocalEngineContext engineCtx = new HoodieLocalEngineContext(metaClient.getStorageConf());
-        try (HoodieTableFileSystemView fsView = FileSystemViewManager.createInMemoryFileSystemView(
-                engineCtx, metaClient, metadataConfig)) {
+        try (HudiFileSystemViewCache.Lease lease =
+                HudiFileSystemViewCache.acquire(fsViewCache, hudiHandle, metaClient)) {
+            HoodieTableFileSystemView fsView = lease.view;
             // Resolve partitions
             List<String> partitionPaths = resolvePartitions(hudiHandle, metaClient);
 
@@ -1044,12 +1046,8 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      */
     static List<String> listPartitionPathsAsOf(HoodieTableMetaClient metaClient, List<String> allPaths,
             String queryInstant) throws Exception {
-        HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
-                .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))
-                .build();
-        HoodieLocalEngineContext engineCtx = new HoodieLocalEngineContext(metaClient.getStorageConf());
-        try (HoodieTableFileSystemView fsView = FileSystemViewManager.createInMemoryFileSystemView(
-                engineCtx, metaClient, metadataConfig)) {
+        try (HoodieTableFileSystemView fsView = HudiFileSystemViewCache.createFullView(
+                metaClient, HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))) {
             List<String> asOf = new ArrayList<>(allPaths.size());
             int unresolved = 0;
             for (String partitionPath : allPaths) {

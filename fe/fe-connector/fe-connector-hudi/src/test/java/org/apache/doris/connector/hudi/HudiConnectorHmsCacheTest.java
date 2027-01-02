@@ -26,6 +26,11 @@ import org.apache.doris.connector.hms.HmsDatabaseInfo;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -171,6 +176,59 @@ public class HudiConnectorHmsCacheTest {
 
     // ── REFRESH flush wiring ───────────────────────────────────────────────────────────────────────────────
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void partitionEventPreservesTableMetadata(boolean retain) {
+        Map<String, String> props = HudiTestProperties.minimalMap();
+        props.put("hoodie.filesystem.view.incr.timeline.sync.enable", Boolean.toString(retain));
+        HudiConnector connector = connector(props, 1L);
+        FakeHmsClient delegate = new FakeHmsClient(ONE_PARTITION);
+        HmsClient cache = connector.wrapWithCache(delegate);
+        HmsTableInfo table = cache.getTable("db", "t");
+        cache.listPartitionNames("db", "t", -1);
+
+        connector.invalidatePartition("db", "t", ONE_PARTITION);
+        Assertions.assertTrue(cache.tableExists("db", "t"));
+        Assertions.assertSame(table, cache.getTable("db", "t"));
+        Assertions.assertEquals(0, delegate.existsCalls);
+        Assertions.assertEquals(1, delegate.tableCalls);
+        cache.listPartitionNames("db", "t", -1);
+        Assertions.assertEquals(2, delegate.cachedCalls);
+
+        connector.invalidateTable("db", "t");
+        cache.getTable("db", "t");
+        Assertions.assertEquals(2, delegate.tableCalls);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void partitionEventRefreshesEncodedLocationAlongWithNames(boolean retain) {
+        Map<String, String> properties = HudiTestProperties.minimalMap();
+        properties.put("hoodie.filesystem.view.incr.timeline.sync.enable", Boolean.toString(retain));
+        HudiConnector connector = connector(properties, 1L);
+        String name = "p=a%2Fb";
+        FakeHmsClient delegate = new FakeHmsClient(List.of(name));
+        delegate.location = "s3://b/t/a%2Fb";
+        HmsClient cache = connector.wrapWithCache(delegate);
+        HudiConnectorMetadata metadata = new HudiConnectorMetadata(cache,
+                HudiTestProperties.with(HudiCatalogProperties.USE_HIVE_SYNC_PARTITION, "true"), stub(true));
+        HudiTableHandle handle = new HudiTableHandle.Builder("db", "t", "s3://b/t", "COPY_ON_WRITE")
+                .partitionKeyNames(List.of("p")).build();
+        ConnectorType type = ConnectorType.of("STRING");
+        ConnectorFilterConstraint filter = new ConnectorFilterConstraint(new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, new ConnectorColumnRef("p", type), new ConnectorLiteral(type, "a/b")));
+        Assertions.assertTrue(metadata.applyFilter(null, handle, filter).isEmpty());
+        Assertions.assertEquals(1, delegate.partitionCalls);
+        delegate.location = "s3://b/t/p=a%2Fb";
+        delegate.names = List.of(name, "p=other");
+        connector.invalidatePartition("db", "t", List.of(name));
+        connector.invalidatePartition("db", "t", List.of("p=other"));
+        HudiTableHandle pruned = (HudiTableHandle) metadata.applyFilter(null, handle, filter)
+                .orElseThrow().getHandle();
+        Assertions.assertEquals(List.of(name), pruned.getPrunedPartitionPaths());
+        Assertions.assertEquals(2, delegate.partitionCalls);
+    }
+
     @Test
     public void invalidateTableFlushesCache() {
         FakeHmsClient delegate = new FakeHmsClient(ONE_PARTITION);
@@ -281,7 +339,11 @@ public class HudiConnectorHmsCacheTest {
     private static final class FakeHmsClient implements HmsClient {
         int cachedCalls;
         int freshCalls;
+        int tableCalls;
+        int existsCalls;
         private List<String> names;
+        private String location;
+        private int partitionCalls;
 
         FakeHmsClient(List<String> names) {
             this.names = names;
@@ -316,12 +378,14 @@ public class HudiConnectorHmsCacheTest {
 
         @Override
         public boolean tableExists(String dbName, String tableName) {
-            throw new UnsupportedOperationException();
+            existsCalls++;
+            return true;
         }
 
         @Override
         public HmsTableInfo getTable(String dbName, String tableName) {
-            throw new UnsupportedOperationException();
+            tableCalls++;
+            return HmsTableInfo.builder().dbName(dbName).tableName(tableName).build();
         }
 
         @Override
@@ -331,7 +395,9 @@ public class HudiConnectorHmsCacheTest {
 
         @Override
         public List<HmsPartitionInfo> getPartitions(String dbName, String tableName, List<String> partNames) {
-            throw new UnsupportedOperationException();
+            Assertions.assertEquals(List.of("p=a%2Fb"), partNames);
+            partitionCalls++;
+            return List.of(new HmsPartitionInfo(List.of("a/b"), location, null, null, null, null));
         }
 
         @Override

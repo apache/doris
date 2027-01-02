@@ -223,6 +223,20 @@ public final class HiveCatalogProperties {
         CacheSpec.checkWeightProperties(raw, submittedProperties, "iceberg",
                 "table", "partition", "manifest", "partition_view");
         CacheSpec.checkWeightProperties(raw, submittedProperties, "paimon", "partition_view");
+        // The Hudi sibling loads lazily. Reject invalid new values here, but allow users to repair
+        // values persisted before validation was added one ALTER at a time.
+        String sync = "hoodie.filesystem.view.incr.timeline.sync.enable";
+        CacheSpec.checkBooleanProperty(submittedProperties.get(sync), sync);
+        // A parent-only ALTER must compare the new limit with effective child weights. Runtime
+        // ignores a malformed persisted weight, but any newly submitted weight is always strict.
+        boolean submittedWeight = submittedProperties.keySet().stream()
+                .anyMatch(k -> k.startsWith("meta.cache.hudi.") && k.endsWith(".max-weight"));
+        if (submittedWeight || (submittedProperties.containsKey("meta.cache.max-weight")
+                && CacheSpec.fromProperties(raw, "hudi", "fs_view", CacheSpec.of(false, 0, 0)).isWeightBounded())) {
+            CacheSpec.checkWeightProperties(raw, submittedProperties, "hudi", "fs_view");
+        } else {
+            CacheSpec.checkSubmittedEngineProperties(submittedProperties, "hudi");
+        }
         // Restores the legacy HMSExternalCatalog.checkProperties fail-fast for the two meta-cache TTL
         // knobs: after the hms cutover an "hms" catalog is created via the SPI provider (not
         // HMSExternalCatalog), so the old per-property validation no longer ran and an invalid ttl (e.g.
