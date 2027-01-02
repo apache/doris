@@ -24,9 +24,8 @@ import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
-
-import org.apache.commons.text.StringSubstitutor;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -62,21 +61,21 @@ public class ExternalAnalysisTask extends BaseAnalysisTask {
 
     protected void doFull() throws Exception {
         Map<String, String> params = buildSqlParams();
-        params.put("dataSizeFunction", getDataSizeFunction(col, false));
+        params.put("dataSizeFunction", resolveSqlFragment(getDataSizeFunction(col, false), params));
         if (LOG.isDebugEnabled()) {
             LOG.debug("Will do full collection for column {}", col.getName());
         }
         String template;
         if (shouldCollectHotValue()) {
             params.put("hotValueCollectCount", String.valueOf(SessionVariable.getHotValueCollectCount()));
-            params.put("subStringColName", getStringTypeColName(col));
-            params.put("rowCount2", "(SELECT COUNT(1) FROM cte1 WHERE ${colName} IS NOT NULL)");
+            params.put("subStringColName", resolveSqlFragment(getStringTypeColName(col), params));
+            params.put("rowCount2",
+                    resolveSqlFragment("(SELECT COUNT(1) FROM cte1 WHERE ${colName} IS NOT NULL)", params));
             template = FULL_ANALYZE_TEMPLATE;
         } else {
             template = FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE;
         }
-        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-        String sql = stringSubstitutor.replace(template);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(template, params);
         runQuery(sql);
     }
 

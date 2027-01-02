@@ -20,6 +20,7 @@ package org.apache.doris.statistics.util;
 import org.apache.doris.common.InvalidFormatException;
 
 import com.google.common.collect.Sets;
+import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -195,6 +196,12 @@ public class InternalSqlTemplate {
             return processTemplate(PARTITION_NUM_NULLS_SQL, params);
         }
         return processTemplate(SAMPLE_PARTITION_NUM_NULLS_SQL, params);
+    }
+
+    public static String replaceSqlTemplate(String template, Map<String, String> params) {
+        return new StringSubstitutor(params)
+                .setDisableSubstitutionInValues(true)
+                .replace(template);
     }
 
     private static Set<String> getTemplateParams(String template) {

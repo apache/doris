@@ -32,12 +32,12 @@ import org.apache.doris.persist.TableStatsDeletionLog;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.text.StringSubstitutor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -280,16 +280,16 @@ public class StatisticsCleaner extends MasterDaemon {
         }
     }
 
-    private void doDelete(String colName, List<String> pred, String tblName) {
+    void doDelete(String colName, List<String> pred, String tblName) {
         String deleteTemplate = "DELETE FROM " + tblName + " WHERE ${left} IN (${right})";
         if (CollectionUtils.isEmpty(pred)) {
             return;
         }
-        String right = pred.stream().map(s -> "'" + s + "'").collect(Collectors.joining(","));
+        String right = pred.stream().map(s -> "'" + StatisticsUtil.escapeSQL(s) + "'").collect(Collectors.joining(","));
         Map<String, String> params = new HashMap<>();
         params.put("left", colName);
         params.put("right", right);
-        String sql = new StringSubstitutor(params).replace(deleteTemplate);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(deleteTemplate, params);
         try {
             StatisticsUtil.execUpdate(sql);
         } catch (Exception e) {

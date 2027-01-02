@@ -43,6 +43,7 @@ import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.statistics.repository.StatisticsRepository;
 import org.apache.doris.statistics.repository.StatsId;
+import org.apache.doris.statistics.util.InternalSqlTemplate;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -50,7 +51,6 @@ import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
-import org.apache.commons.text.StringSubstitutor;
 
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -137,7 +137,13 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
             params.put("hotValueCollectCount", String.valueOf(SessionVariable.getHotValueCollectCount()));
             template = DUJ1_ANALYZE_TEMPLATE;
         }
-        String sql = new StringSubstitutor(params).replace(template);
+        if (params.containsKey("subStringColName")) {
+            params.put("subStringColName", resolveSqlFragment(params.get("subStringColName"), params));
+        }
+        if (params.containsKey("ndvFunction")) {
+            params.put("ndvFunction", resolveSqlFragment(params.get("ndvFunction"), params));
+        }
+        String sql = InternalSqlTemplate.replaceSqlTemplate(template, params);
         LOG.info("Analyze param: algorithm {}, partitionColumnTooMany {}, keyColumnTooMany {}",
                 collectInfo.algorithm, partitionColumnSampleTooManyRows, keyColumnSampleTooManyRows);
         LOG.debug(sql);
@@ -147,8 +153,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
     protected ResultRow collectMinMax() {
         long startTime = System.currentTimeMillis();
         Map<String, String> params = buildSqlParams();
-        StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
-        String sql = stringSubstitutor.replace(BASIC_STATS_TEMPLATE);
+        String sql = InternalSqlTemplate.replaceSqlTemplate(BASIC_STATS_TEMPLATE, params);
         ResultRow resultRow;
         try (AutoCloseConnectContext r = StatisticsUtil.buildConnectContext(false)) {
             stmtExecutor = new StmtExecutor(r.connectContext, sql);
@@ -387,14 +392,14 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
             doPartitionTable();
         } else {
             Map<String, String> params = buildSqlParams();
-            StringSubstitutor stringSubstitutor = new StringSubstitutor(params);
             if (shouldCollectHotValue()) {
                 params.put("hotValueCollectCount", String.valueOf(SessionVariable.getHotValueCollectCount()));
-                params.put("subStringColName", getStringTypeColName(col));
-                params.put("rowCount2", "(SELECT COUNT(1) FROM cte1 WHERE ${colName} IS NOT NULL)");
-                runQuery(stringSubstitutor.replace(FULL_ANALYZE_TEMPLATE));
+                params.put("subStringColName", resolveSqlFragment(getStringTypeColName(col), params));
+                params.put("rowCount2",
+                        resolveSqlFragment("(SELECT COUNT(1) FROM cte1 WHERE ${colName} IS NOT NULL)", params));
+                runQuery(InternalSqlTemplate.replaceSqlTemplate(FULL_ANALYZE_TEMPLATE, params));
             } else {
-                runQuery(stringSubstitutor.replace(FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE));
+                runQuery(InternalSqlTemplate.replaceSqlTemplate(FULL_ANALYZE_WITHOUT_HOT_VALUE_TEMPLATE, params));
             }
         }
     }
@@ -419,7 +424,7 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
             return;
         }
         Set<Long> expiredPartition = Sets.newHashSet();
-        String columnCondition = "AND col_id = " + StatisticsUtil.quote(col.getName());
+        String columnCondition = "AND col_id = " + StatisticsUtil.quote(StatisticsUtil.escapeSQL(col.getName()));
         for (long partId : columnStats.partitionUpdateRows.keySet()) {
             Partition partition = table.getPartition(partId);
             if (partition == null) {
@@ -463,11 +468,11 @@ public class OlapAnalysisTask extends BaseAnalysisTask {
         params.put("tblId", String.valueOf(tbl.getId()));
         params.put("idxId", String.valueOf(info.indexId));
         params.put("colId", StatisticsUtil.escapeSQL(String.valueOf(info.colName)));
-        params.put("dataSizeFunction", getDataSizeFunction(col, false));
         params.put("catalogName", SqlUtils.getIdentSql(catalog.getName()));
         params.put("dbName", SqlUtils.getIdentSql(db.getFullName()));
         params.put("colName", SqlUtils.getIdentSql(String.valueOf(info.colName)));
         params.put("tblName", SqlUtils.getIdentSql(String.valueOf(tbl.getName())));
+        params.put("dataSizeFunction", resolveSqlFragment(getDataSizeFunction(col, false), params));
         params.put("index", getIndex());
         params.put("preAggHint", "");
         addLengthAssertParam(params);
