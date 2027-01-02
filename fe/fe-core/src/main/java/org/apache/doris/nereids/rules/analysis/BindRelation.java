@@ -585,6 +585,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
             TableSnapshot snapshot, UnboundRelation unboundRelation, List<String> qualifier,
             List<Long> partIds, List<Long> tabletIds, CascadesContext cascadesContext) {
         validateTimeTravel(olapTable);
+        // Time-travel queries must not prune empty partitions or read stale snapshots from an outdated
+        // FE CloudPartition version cache (e.g. a follower cached at v=1 while changelog reads MS).
+        cascadesContext.getStatementContext().markCloudBypassVersionCacheTable(olapTable.getId());
         long targetTso = resolveSnapshotTso(snapshot);
         if (olapTable.getKeysType() == KeysType.DUP_KEYS) {
             return addCommitTsoFilter(scan, targetTso, olapTable);

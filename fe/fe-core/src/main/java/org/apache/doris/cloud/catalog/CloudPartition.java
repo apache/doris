@@ -121,13 +121,26 @@ public class CloudPartition extends Partition {
         LOG.debug("setCachedVisibleVersion use CloudPartition {}, version: {}, old version: {}",
                 super.getId(), version, super.getVisibleVersion());
         lock.lock();
-        if (version > super.getVisibleVersion()) {
-            super.setVisibleVersionAndTime(version, versionUpdateTimeMs, tso);
+        try {
+            if (version > super.getVisibleVersion()
+                    || (version == super.getVisibleVersion() && super.getTso() <= 0 && tso > 0)) {
+                super.setVisibleVersionAndTime(version, versionUpdateTimeMs, tso);
+            }
+        } finally {
+            lock.unlock();
         }
-        lock.unlock();
 
         // versionUpdateTimeMs is the version mtime in MS, which is unlikely equal to lastVersionCachedTimeMs in FE
         lastVersionCachedTimeMs = System.currentTimeMillis();
+    }
+
+    public Pair<Long, Long> getCachedVisibleVersionAndTso() {
+        lock.lock();
+        try {
+            return Pair.of(super.getVisibleVersion(), super.getTso());
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override
@@ -315,6 +328,20 @@ public class CloudPartition extends Partition {
 
     public static List<Long> getSnapshotVisibleVersionFromMs(
             List<CloudPartition> partitions, boolean waitForPendingTxns, int maxAttempts) throws RpcException {
+        return getSnapshotVisibleVersionAndTsoFromMs(partitions, waitForPendingTxns, maxAttempts)
+                .stream()
+                .map(pair -> pair.first)
+                .collect(Collectors.toList());
+    }
+
+    public static List<Pair<Long, Long>> getSnapshotVisibleVersionAndTsoFromMs(
+            List<CloudPartition> partitions) throws RpcException {
+        return getSnapshotVisibleVersionAndTsoFromMs(
+                partitions, shouldWaitForPendingTxns(), Config.metaServiceRpcRetryTimes());
+    }
+
+    public static List<Pair<Long, Long>> getSnapshotVisibleVersionAndTsoFromMs(
+            List<CloudPartition> partitions, boolean waitForPendingTxns, int maxAttempts) throws RpcException {
         if (partitions.isEmpty()) {
             return new ArrayList<>();
         }
@@ -340,6 +367,7 @@ public class CloudPartition extends Partition {
         // Cache visible version, see hasData() for details.
         int size = versions.size();
         boolean hasCommitTsos = commitTsos.size() == size;
+        List<Pair<Long, Long>> result = new ArrayList<>(size);
         List<OlapTable> tables = getTables(partitions);
         for (OlapTable table : tables) {
             table.versionWriteLock();
@@ -353,9 +381,11 @@ public class CloudPartition extends Partition {
                     long tso = hasCommitTsos ? commitTsos.get(i) : -1;
                     partitions.get(i).cacheVisibleVersion(version, mTime, tso,
                             cacheEpochs.get(i), cacheableVersions.get(i));
+                    result.add(Pair.of(version, tso));
                 } else { // No data has been written to this partition
                     partitions.get(i).cacheVisibleVersion(Partition.PARTITION_INIT_VERSION,
                             System.currentTimeMillis(), -1, cacheEpochs.get(i), cacheableVersions.get(i));
+                    result.add(Pair.of(Partition.PARTITION_INIT_VERSION, -1L));
                 }
             }
         } finally {
@@ -364,7 +394,7 @@ public class CloudPartition extends Partition {
             }
         }
 
-        return versions;
+        return result;
     }
 
     private static List<OlapTable> getTables(List<CloudPartition> partitions) {
@@ -392,6 +422,17 @@ public class CloudPartition extends Partition {
     //
     // Return the visible version in order of the specified partition ids, -1 means version NOT FOUND.
     public static List<Long> getSnapshotVisibleVersion(List<CloudPartition> partitions) throws RpcException {
+        return getSnapshotVisibleVersionAndTso(partitions, false)
+                .stream()
+                .map(pair -> pair.first)
+                .collect(Collectors.toList());
+    }
+
+    // Get visible version and commit TSO from the specified partitions in order.
+    // When requireCommitTsoForNonEmpty is true, a cached non-empty partition missing a valid commit TSO
+    // is treated as expired so the paired (version, commit_tso) is refreshed from meta-service.
+    public static List<Pair<Long, Long>> getSnapshotVisibleVersionAndTso(
+            List<CloudPartition> partitions, boolean requireCommitTsoForNonEmpty) throws RpcException {
         if (partitions.isEmpty()) {
             return Collections.emptyList();
         }
@@ -401,10 +442,10 @@ public class CloudPartition extends Partition {
                 ? VariableMgr.getDefaultSessionVariable().cloudPartitionVersionCacheTtlMs
                 : ctx.getSessionVariable().cloudPartitionVersionCacheTtlMs;
         if (cloudPartitionVersionCacheTtlMs <= 0) { // No cached versions will be used
-            return getSnapshotVisibleVersionFromMs(partitions);
+            return getSnapshotVisibleVersionAndTsoFromMs(partitions);
         }
 
-        // partitionId -> cachedVersion
+        // null entry means to be fetched from meta-service
         List<Pair<Long, Long>> allVersions = new ArrayList<>(partitions.size());
         List<CloudPartition> expiredPartitions = new ArrayList<>(partitions.size());
         List<OlapTable> tables = getTables(partitions);
@@ -413,12 +454,16 @@ public class CloudPartition extends Partition {
         }
         try {
             for (CloudPartition partition : partitions) {
-                long ver = partition.getCachedVisibleVersion();
-                if (partition.isCachedVersionExpired()) {
+                Pair<Long, Long> verAndTso = partition.getCachedVisibleVersionAndTso();
+                boolean missingCommitTso = requireCommitTsoForNonEmpty
+                        && verAndTso.first > Partition.PARTITION_INIT_VERSION
+                        && verAndTso.second <= 0;
+                if (partition.isCachedVersionExpired() || verAndTso.first <= 0 || missingCommitTso) {
                     expiredPartitions.add(partition);
-                    ver = 0L; // 0 means to be get from meta-service
+                    allVersions.add(null);
+                } else {
+                    allVersions.add(verAndTso);
                 }
-                allVersions.add(Pair.of(partition.getId(), ver));
             }
         } finally {
             for (int i = tables.size() - 1; i >= 0; i--) {
@@ -430,22 +475,21 @@ public class CloudPartition extends Partition {
                     cloudPartitionVersionCacheTtlMs, partitions.size(), partitions.size() - expiredPartitions.size());
         }
 
-        List<Long> versions = null;
+        List<Pair<Long, Long>> msVersions = null;
         if (!expiredPartitions.isEmpty()) { // Not all partition versions are from cache
-            versions = getSnapshotVisibleVersionFromMs(expiredPartitions); // Get the rest versions from meta-service
+            msVersions = getSnapshotVisibleVersionAndTsoFromMs(expiredPartitions);
         }
         int verMsIdx = 0;
-        for (Pair<Long, Long> v : allVersions) { // ATTN: keep the assigning order!!!
-            if (v.second == 0L && versions != null) {
-                v.second = versions.get(verMsIdx++);
+        for (int i = 0; i < allVersions.size(); ++i) { // ATTN: keep the assigning order!!!
+            if (allVersions.get(i) == null && msVersions != null) {
+                allVersions.set(i, msVersions.get(verMsIdx++));
             }
         }
         if (!expiredPartitions.isEmpty()) { // Not all partition versions are from cache
-            assert verMsIdx == versions.size() : "size not match, idx=" + verMsIdx + " verSize=" + versions.size();
+            assert verMsIdx == msVersions.size()
+                    : "size not match, idx=" + verMsIdx + " verSize=" + msVersions.size();
         }
-        versions = allVersions.stream().map(i -> i.second).collect(Collectors.toList());
-
-        return versions;
+        return allVersions;
     }
 
     // Get visible versions for the specified partitions.
