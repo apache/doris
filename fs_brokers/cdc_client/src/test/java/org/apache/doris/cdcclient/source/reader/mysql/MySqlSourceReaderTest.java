@@ -58,42 +58,6 @@ public class MySqlSourceReaderTest {
     private static final String EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT =
             "doris.cdc.exclude.heartbeat.from.event.count";
 
-    @Test
-    void testNormalizeSslModeMapsAllLegalValues() {
-        assertEquals("disabled", MySqlSourceReader.normalizeSslModeForMysql("disable"));
-        assertEquals("required", MySqlSourceReader.normalizeSslModeForMysql("require"));
-        assertEquals("verify_ca", MySqlSourceReader.normalizeSslModeForMysql("verify-ca"));
-    }
-
-    @Test
-    void testNormalizeSslModeRejectsNull() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> MySqlSourceReader.normalizeSslModeForMysql(null));
-    }
-
-    @Test
-    void testNormalizeSslModeRejectsMysqlUnderscoreSpelling() {
-        // FE validator rejects this, but guard reader-side too.
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> MySqlSourceReader.normalizeSslModeForMysql("verify_ca"));
-    }
-
-    @Test
-    void testNormalizeSslModeRejectsVerifyFull() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> MySqlSourceReader.normalizeSslModeForMysql("verify-full"));
-    }
-
-    @Test
-    void testNormalizeSslModeRejectsUppercase() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> MySqlSourceReader.normalizeSslModeForMysql("DISABLE"));
-    }
-
     // A JSON resume offset carrying file/pos AND a multi-interval gtid set must keep the gtids
     // (and a non-null kind) through generateMySqlConfig, not just file/pos.
     @Test

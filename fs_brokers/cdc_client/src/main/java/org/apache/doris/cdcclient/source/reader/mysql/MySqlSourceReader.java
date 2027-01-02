@@ -25,7 +25,6 @@ import org.apache.doris.cdcclient.source.reader.SnapshotReaderContext;
 import org.apache.doris.cdcclient.source.reader.SplitReadResult;
 import org.apache.doris.cdcclient.source.reader.SplitRecords;
 import org.apache.doris.cdcclient.utils.ConfigUtil;
-import org.apache.doris.cdcclient.utils.SmallFileMgr;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.CompareOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchEndOffsetRequest;
@@ -39,6 +38,7 @@ import org.apache.doris.job.cdc.split.SnapshotSplit;
 
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections.MapUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.flink.api.connector.source.SourceSplit;
 import org.apache.flink.api.java.tuple.Tuple2;
 import org.apache.flink.cdc.common.utils.Preconditions;
@@ -107,7 +107,6 @@ import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.mysql.cj.conf.ConnectionUrl;
 import com.mysql.cj.conf.PropertyKey;
 import io.debezium.connector.mysql.MySqlConnection;
-import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.document.Array;
 import io.debezium.relational.Column;
@@ -997,9 +996,10 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
             throw new RuntimeException("Unknown offset " + startupMode);
         }
 
-        Properties jdbcProperteis = new Properties();
-        jdbcProperteis.putAll(cu.getOriginalProperties());
-        configFactory.jdbcProperties(jdbcProperteis);
+        Properties jdbcProperties = new Properties();
+        jdbcProperties.putAll(cu.getOriginalProperties());
+        ConfigUtil.applySslProperties(DataSource.MYSQL, cdcConfig, jdbcProperties);
+        configFactory.jdbcProperties(jdbcProperties);
 
         Properties dbzProps = ConfigUtil.getDefaultDebeziumProps();
         // Do not override KEEP_ALIVE_INTERVAL_MS: connection liveness is independent from CDC
@@ -1012,24 +1012,17 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                 Boolean.toString(Boolean.TRUE.equals(vectorMetadataUsesTag12)));
 
         if (cdcConfig.containsKey(DataSourceConfigKeys.SSL_MODE)) {
-            String normalized =
-                    normalizeSslModeForMysql(cdcConfig.get(DataSourceConfigKeys.SSL_MODE));
-            dbzProps.put("database.ssl.mode", normalized);
-            // Flink CDC's forked MySqlConnection drops Debezium SSL props from the snapshot
-            // JDBC URL, so mirror to Connector/J native names.
-            jdbcProperteis.put("sslMode", normalized);
+            dbzProps.put("database.ssl.mode", jdbcProperties.getProperty("sslMode"));
         }
         if (cdcConfig.containsKey(DataSourceConfigKeys.SSL_ROOTCERT)) {
-            String fileName = cdcConfig.get(DataSourceConfigKeys.SSL_ROOTCERT);
-            String truststorePath = SmallFileMgr.getPkcs12TruststorePath(fileName);
-            LOG.info("Using SSL truststore file path: {}", truststorePath);
-            dbzProps.put("database.ssl.truststore", truststorePath);
-            dbzProps.put("database.ssl.truststore.password", SmallFileMgr.TRUSTSTORE_PASSWORD);
-            jdbcProperteis.put("trustCertificateKeyStoreUrl", "file:" + truststorePath);
-            // Connector/J defaults keystore type to JKS; we generate PKCS12.
-            jdbcProperteis.put("trustCertificateKeyStoreType", "PKCS12");
-            jdbcProperteis.put(
-                    "trustCertificateKeyStorePassword", SmallFileMgr.TRUSTSTORE_PASSWORD);
+            // Debezium takes a path; Connector/J takes the file: URL produced by ConfigUtil.
+            dbzProps.put(
+                    "database.ssl.truststore",
+                    StringUtils.removeStart(
+                            jdbcProperties.getProperty("trustCertificateKeyStoreUrl"), "file:"));
+            dbzProps.put(
+                    "database.ssl.truststore.password",
+                    jdbcProperties.getProperty("trustCertificateKeyStorePassword"));
         }
 
         // Keep genuinely ancient (<100) DATE/DATETIME years; MySQL already completes 2-digit years.
@@ -1037,7 +1030,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         // The converter is valid only when snapshot JDBC exposes YEAR values as numbers.
         if ("false"
                 .equalsIgnoreCase(
-                        jdbcProperteis.getProperty(PropertyKey.yearIsDateType.getKeyName()))) {
+                        jdbcProperties.getProperty(PropertyKey.yearIsDateType.getKeyName()))) {
             dbzProps.setProperty("converters", "dorisYear");
             dbzProps.setProperty("dorisYear.type", MySqlYearConverter.class.getName());
         }
@@ -1368,31 +1361,6 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     public DeserializeResult deserialize(Map<String, String> config, SourceRecord element)
             throws IOException {
         return serializer.deserialize(config, element);
-    }
-
-    /** Map Doris ssl_mode (PG-style) to Debezium MySQL's underscore spelling. */
-    static String normalizeSslModeForMysql(String sslMode) {
-        if (sslMode == null) {
-            throw new IllegalArgumentException("ssl_mode must not be null");
-        }
-        switch (sslMode) {
-            case DataSourceConfigKeys.SSL_MODE_DISABLE:
-                return MySqlConnectorConfig.SecureConnectionMode.DISABLED.getValue();
-            case DataSourceConfigKeys.SSL_MODE_REQUIRE:
-                return MySqlConnectorConfig.SecureConnectionMode.REQUIRED.getValue();
-            case DataSourceConfigKeys.SSL_MODE_VERIFY_CA:
-                return MySqlConnectorConfig.SecureConnectionMode.VERIFY_CA.getValue();
-            default:
-                throw new IllegalArgumentException(
-                        "Unsupported ssl_mode for MySQL: '"
-                                + sslMode
-                                + "'. Allowed: "
-                                + String.join(
-                                        ", ",
-                                        DataSourceConfigKeys.SSL_MODE_DISABLE,
-                                        DataSourceConfigKeys.SSL_MODE_REQUIRE,
-                                        DataSourceConfigKeys.SSL_MODE_VERIFY_CA));
-        }
     }
 
     /**

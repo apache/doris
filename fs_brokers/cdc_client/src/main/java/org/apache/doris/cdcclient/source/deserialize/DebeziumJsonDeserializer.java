@@ -58,6 +58,7 @@ import static io.debezium.connector.AbstractSourceInfo.TABLE_NAME_KEY;
 import static org.apache.doris.cdcclient.common.Constants.DORIS_DELETE_SIGN;
 
 import com.esri.core.geometry.ogc.OGCGeometry;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -88,7 +89,9 @@ public class DebeziumJsonDeserializer
         implements SourceRecordDeserializer<SourceRecord, DeserializeResult> {
     private static final long serialVersionUID = 1L;
     private static final Logger LOG = LoggerFactory.getLogger(DebeziumJsonDeserializer.class);
-    private static ObjectMapper objectMapper = new ObjectMapper();
+    // Preserve plain decimal text for STRING targets while keeping JSON numbers unquoted.
+    private static final ObjectMapper objectMapper =
+            new ObjectMapper().enable(JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN);
     @Setter private ZoneId serverTimeZone = ZoneId.systemDefault();
     @Getter @Setter protected Map<TableId, TableChanges.TableChange> tableSchemas;
     // Parsed source->target table name mappings, populated once in init() from config
@@ -327,6 +330,7 @@ public class DebeziumJsonDeserializer
                 case ZonedTime.SCHEMA_NAME:
                     return convertZoneTime(dbzObj);
                 case Decimal.LOGICAL_NAME:
+                case VariableScaleDecimal.LOGICAL_NAME:
                     return convertDecimal(dbzObj, fieldSchema);
                 case Bits.LOGICAL_NAME:
                     return dbzObj;
@@ -459,11 +463,15 @@ public class DebeziumJsonDeserializer
         } else {
             if (VariableScaleDecimal.LOGICAL_NAME.equals(schema.name())) {
                 SpecialValueDecimal decimal = VariableScaleDecimal.toLogical((Struct) dbzObj);
-                bigDecimal = decimal.getDecimalValue().orElse(BigDecimal.ZERO);
+                return decimal.getDecimalValue().map(BigDecimal::toPlainString).orElse(null);
             } else {
                 // fallback to string
                 bigDecimal = new BigDecimal(dbzObj.toString());
             }
+        }
+        // STRING targets must receive plain decimal text rather than exponent notation.
+        if (bigDecimal != null && bigDecimal.scale() < 0) {
+            return bigDecimal.setScale(0);
         }
         return bigDecimal;
     }

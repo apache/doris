@@ -17,7 +17,8 @@
 
 package org.apache.doris.cdcclient.source.deserialize;
 
-import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
+import org.apache.doris.cdcclient.utils.SchemaChangeTestUtils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -60,6 +61,20 @@ class PostgresSchemaChangeDeserializeTest {
             Map.of(Constants.DORIS_TARGET_DB, "doris_db");
 
     @Test
+    void unknownAddedColumnRejectsTheEntireEventAndKeepsBaseline() throws Exception {
+        Table baseline = storedTable("id");
+        PostgresDebeziumJsonDeserializer deserializer = newDeserializer(baseline);
+        Table fresh = baseline.edit().addColumn(column("known", "int4", true, null))
+                .addColumn(column("unknown", "custom_type", true, null)).create();
+        DeserializeResult result = deserializer.deserialize(CONTEXT, schemaRecord(fresh));
+        assertNotNull(result.getUnsupportedReason());
+        assertTrue(result.getUnsupportedReason().contains("custom_type"));
+        assertTrue(result.getSchemaChanges().isEmpty());
+        assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
+        assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
+    }
+
+    @Test
     void noBaseline_dmlPassesThrough() throws Exception {
         // A DML with no stored baseline must still be emitted (the missing-baseline warn path).
         PostgresDebeziumJsonDeserializer deserializer = newDeserializer(null);
@@ -80,7 +95,7 @@ class PostgresSchemaChangeDeserializeTest {
                 deserializer.deserialize(CONTEXT, schemaRecord(storedTable("id", "name")));
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
-        assertTrue(result.getDdls().isEmpty(), "baseline registration must not emit DDL");
+        assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty(), "baseline registration must not emit DDL");
         assertTrue(result.getRecords().isEmpty());
         assertTrue(result.getUpdatedSchemas().containsKey(TABLE));
     }
@@ -123,7 +138,7 @@ class PostgresSchemaChangeDeserializeTest {
         assertTrue(result.getUnsupportedReason().contains("int4 to int8 (OID 23 -> 20)"));
         assertTrue(result.getUnsupportedReason().contains("Table: public.t1 -> doris_db.mapped_t1"));
         assertFalse(result.getUnsupportedReason().contains("Source DDL:"));
-        assertTrue(result.getDdls().isEmpty(), "type change must not emit DDL");
+        assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty(), "type change must not emit DDL");
         assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
     }
 
@@ -246,12 +261,14 @@ class PostgresSchemaChangeDeserializeTest {
                 deserializer.deserialize(CONTEXT, schemaRecord(storedTable("id", "name", "age")));
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
-        assertEquals(1, result.getDdls().size());
+        assertEquals(1, SchemaChangeTestUtils.describeChanges(result).size());
         assertEquals(
-                SchemaChangeOperation.Type.ADD,
-                result.getSchemaChanges().get(0).getType());
-        assertEquals("age", result.getSchemaChanges().get(0).getColumnName());
-        String ddl = result.getDdls().get(0).toUpperCase();
+                AlterTableRequest.Operation.ADD,
+                result.getSchemaChanges().get(0).getOperation());
+        assertEquals("age", result.getSchemaChanges().get(0).getOperation() == AlterTableRequest.Operation.ADD
+                        ? result.getSchemaChanges().get(0).getColumn().getName()
+                        : result.getSchemaChanges().get(0).getColumnName());
+        String ddl = SchemaChangeTestUtils.describeChanges(result).get(0).toUpperCase();
         assertTrue(ddl.contains("ADD COLUMN"), ddl);
         assertTrue(ddl.contains("AGE"), ddl);
         // The Relation event carries no DML record of its own.
@@ -267,12 +284,14 @@ class PostgresSchemaChangeDeserializeTest {
                 deserializer.deserialize(CONTEXT, schemaRecord(storedTable("id", "name")));
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
-        assertEquals(1, result.getDdls().size());
+        assertEquals(1, SchemaChangeTestUtils.describeChanges(result).size());
         assertEquals(
-                SchemaChangeOperation.Type.DROP,
-                result.getSchemaChanges().get(0).getType());
-        assertEquals("age", result.getSchemaChanges().get(0).getColumnName());
-        String ddl = result.getDdls().get(0).toUpperCase();
+                AlterTableRequest.Operation.DROP,
+                result.getSchemaChanges().get(0).getOperation());
+        assertEquals("age", result.getSchemaChanges().get(0).getOperation() == AlterTableRequest.Operation.ADD
+                        ? result.getSchemaChanges().get(0).getColumn().getName()
+                        : result.getSchemaChanges().get(0).getColumnName());
+        String ddl = SchemaChangeTestUtils.describeChanges(result).get(0).toUpperCase();
         assertTrue(ddl.contains("DROP COLUMN"), ddl);
         assertTrue(ddl.contains("AGE"), ddl);
     }
@@ -294,7 +313,7 @@ class PostgresSchemaChangeDeserializeTest {
         assertTrue(result.getUnsupportedReason().contains("columns added=[nick]; removed=[name]"));
         assertFalse(result.getUnsupportedReason().contains("Source DDL:"));
         assertFalse(result.getUnsupportedReason().contains("name -> nick"));
-        assertTrue(result.getDdls().isEmpty(), "rename must not emit DDL");
+        assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty(), "rename must not emit DDL");
         assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
         assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
     }
@@ -312,7 +331,7 @@ class PostgresSchemaChangeDeserializeTest {
             assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
             assertNotNull(result.getUnsupportedReason());
             assertTrue(result.getUnsupportedReason().contains("rename"));
-            assertTrue(result.getDdls().isEmpty(), "rename must not emit a partial ADD or DROP");
+            assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty(), "rename must not emit a partial ADD or DROP");
             assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
             assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
         }
@@ -329,7 +348,7 @@ class PostgresSchemaChangeDeserializeTest {
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
         assertNull(result.getUnsupportedReason());
-        assertTrue(result.getDdls().isEmpty());
+        assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty());
         assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
         assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
     }
@@ -345,7 +364,7 @@ class PostgresSchemaChangeDeserializeTest {
         DeserializeResult result = deserializer.deserialize(CONTEXT, schemaRecord(fresh));
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
-        String ddl = result.getDdls().get(0);
+        String ddl = SchemaChangeTestUtils.describeChanges(result).get(0);
         assertTrue(ddl.contains("ADD COLUMN"), ddl);
         // CDC records carry the value evaluated by PostgreSQL. Do not propagate the source DEFAULT
         // expression or NOT NULL constraint because existing Doris rows are not backfilled.
@@ -363,7 +382,7 @@ class PostgresSchemaChangeDeserializeTest {
 
         DeserializeResult result = deserializer.deserialize(CONTEXT, schemaRecord(fresh));
 
-        String ddl = result.getDdls().get(0).toUpperCase();
+        String ddl = SchemaChangeTestUtils.describeChanges(result).get(0).toUpperCase();
         assertTrue(ddl.contains("ADD COLUMN"), ddl);
         // PostgreSQL evaluates the expression for subsequent DML; Doris does not copy it.
         assertFalse(ddl.contains("DEFAULT"), ddl);
@@ -380,7 +399,7 @@ class PostgresSchemaChangeDeserializeTest {
 
         DeserializeResult result = deserializer.deserialize(CONTEXT, schemaRecord(fresh));
 
-        String ddl = result.getDdls().get(0).toUpperCase();
+        String ddl = SchemaChangeTestUtils.describeChanges(result).get(0).toUpperCase();
         assertFalse(ddl.contains("DEFAULT"), ddl);
         assertFalse(ddl.contains("NOT NULL"), ddl);
     }
@@ -395,7 +414,7 @@ class PostgresSchemaChangeDeserializeTest {
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
         assertNull(result.getUnsupportedReason());
-        assertTrue(result.getDdls().isEmpty(), "excluded ADD column must not emit DDL");
+        assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty(), "excluded ADD column must not emit DDL");
         // baseline still advances so the excluded column is not re-detected on every Relation
         assertTrue(result.getUpdatedSchemas().containsKey(TABLE));
     }
@@ -411,7 +430,7 @@ class PostgresSchemaChangeDeserializeTest {
 
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
         assertNull(result.getUnsupportedReason());
-        assertTrue(result.getDdls().isEmpty(), "excluded DROP column must not emit DDL");
+        assertTrue(SchemaChangeTestUtils.describeChanges(result).isEmpty(), "excluded DROP column must not emit DDL");
     }
 
     // ─── helpers ───────────────────────────────────────────────────────────────

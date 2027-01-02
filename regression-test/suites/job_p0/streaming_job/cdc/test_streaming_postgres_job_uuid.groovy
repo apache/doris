@@ -117,7 +117,7 @@ suite("test_streaming_postgres_job_uuid", "p0,external,pg,external_docker,extern
             throw ex
         }
 
-        // CDC target types are UUID and ARRAY<UUID>, while the JSON transport still uses text.
+        // CDC target types are STRING and ARRAY<STRING>; UUID text retains its canonical value.
         // Values retain the lower-case, 36-char hyphenated form, and arrays preserve order.
         qt_desc_uuid """desc ${currentDb}.${table1};"""
         qt_select_snapshot """select id, tag, uuid_col, uuid_arr from ${currentDb}.${table1} order by id;"""

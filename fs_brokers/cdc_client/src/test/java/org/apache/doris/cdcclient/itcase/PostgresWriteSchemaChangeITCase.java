@@ -105,8 +105,8 @@ class PostgresWriteSchemaChangeITCase {
 
             try (Connection conn = connect();
                     Statement st = conn.createStatement()) {
-                st.execute("ALTER TABLE t_user ADD COLUMN age INT");
-                st.execute("INSERT INTO t_user (id, name, age) VALUES (3, 'carol', 30)");
+                st.execute("ALTER TABLE t_user ADD COLUMN age INT, ADD COLUMN scores INT[]");
+                st.execute("INSERT INTO t_user (id, name, age, scores) VALUES (3, 'carol', 30, ARRAY[1,NULL,3])");
             }
 
             List<String> binlog = harness.continueBinlog(1, Duration.ofSeconds(90));
@@ -126,6 +126,69 @@ class PostgresWriteSchemaChangeITCase {
             JsonNode row = MAPPER.readTree(binlog.get(binlog.size() - 1));
             assertThat(row.get("id").asInt()).isEqualTo(3);
             assertThat(row.get("age").asInt()).isEqualTo(30);
+            assertThat(row.get("scores")).isEqualTo(MAPPER.readTree("[1,null,3]"));
+            assertThat(harness.executedDdls()).anyMatch(ddl -> ddl.endsWith("`scores` ARRAY<INT>"));
+
+            String offset = harness.committedOffset();
+            String baseline = harness.committedTableSchemas();
+            List<String> ddls = harness.executedDdls();
+            try (Connection conn = connect(); Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE t_user ADD COLUMN extra INT, ADD COLUMN matrix INT[][]");
+                // The declared dimension must be checked even if the new row has no array value.
+                st.execute("INSERT INTO t_user (id, name) VALUES (4, 'dave')");
+            }
+            assertThatThrownBy(() -> harness.continueBinlog(1, Duration.ofSeconds(90)))
+                    .hasMessageContaining(TaskFailureRequest.SCHEMA_CHANGE_UNSUPPORTED)
+                    .hasMessageContaining("matrix");
+            assertThat(harness.executedDdls()).isEqualTo(ddls);
+            assertThat(harness.committedOffset()).isEqualTo(offset);
+            assertThat(harness.committedTableSchemas()).isEqualTo(baseline);
+        }
+    }
+
+    @Test
+    void droppedArrayRequiresAcceptanceBeforeOffsetAdvances() throws Exception {
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness =
+                        CdcClientWriteHarness.postgres(
+                                jobId,
+                                POSTGRES.getHost(),
+                                POSTGRES.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT),
+                                POSTGRES.getUsername(),
+                                POSTGRES.getPassword(),
+                                POSTGRES.getDatabaseName(),
+                                "public",
+                                "t_user",
+                                "initial",
+                                "doris_target_db",
+                                mock)) {
+
+            List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
+            harness.writeSnapshot(splits);
+            harness.enterBinlog(splits);
+            String offset = harness.committedOffset();
+            String baseline = harness.committedTableSchemas();
+
+            // Replay the ADD after the column has already disappeared from pg_attribute.
+            try (Connection conn = connect(); Statement st = conn.createStatement()) {
+                st.execute("ALTER TABLE t_user ADD COLUMN items INT[]");
+                st.execute("INSERT INTO t_user (id, name) VALUES (3, 'carol')");
+                st.execute("ALTER TABLE t_user DROP COLUMN items");
+            }
+            harness.rebuildReaderOnNextWrite();
+            assertThatThrownBy(() -> harness.continueBinlog(1, Duration.ofSeconds(90)))
+                    .hasMessageContaining(TaskFailureRequest.SCHEMA_CHANGE_UNSUPPORTED)
+                    .hasMessageContaining("public.t_user.items");
+            assertThat(harness.executedDdls()).isEmpty();
+            assertThat(harness.committedOffset()).isEqualTo(offset);
+            assertThat(harness.committedTableSchemas()).isEqualTo(baseline);
+
+            mock.setSchemaColumns("id", "name", "items");
+            harness.acceptUnsupportedSchemaChanges();
+            List<String> rows = harness.continueBinlog(1, Duration.ofSeconds(90));
+            assertThat(MAPPER.readTree(rows.get(0)).get("id").asInt()).isEqualTo(3);
+            assertThat(harness.committedOffset()).isNotEqualTo(offset);
+            assertThat(harness.executedDdls()).isEmpty();
         }
     }
 

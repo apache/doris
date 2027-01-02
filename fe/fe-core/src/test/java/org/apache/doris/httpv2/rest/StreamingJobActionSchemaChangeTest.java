@@ -21,6 +21,10 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.httpv2.entity.ResponseBody;
+import org.apache.doris.httpv2.exception.BadRequestException;
+import org.apache.doris.httpv2.exception.UnauthorizedException;
+import org.apache.doris.job.cdc.CdcColumn;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
@@ -50,12 +54,15 @@ public class StreamingJobActionSchemaChangeTest extends TestWithFeService {
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabase(DB_NAME);
-        createTable("CREATE TABLE " + DB_NAME + "." + TABLE_NAME + " (k1 INT) "
-                + "DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        createTable("CREATE TABLE " + DB_NAME + "." + TABLE_NAME + " (k1 INT, drop_col INT) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
         StreamingInsertJob job = Mockito.mock(StreamingInsertJob.class);
         Mockito.when(job.getJobId()).thenReturn(123L);
         Mockito.when(job.getCreateUser()).thenReturn(connectContext.getCurrentUserIdentity());
         Mockito.when(job.getCurrentDbName()).thenReturn(DB_NAME);
+        Mockito.when(job.getTargetDb()).thenReturn(DB_NAME);
+        Mockito.when(job.getSyncTables()).thenReturn(Collections.singletonList(TABLE_NAME));
+        Mockito.when(job.getSourceProperties()).thenReturn(Collections.emptyMap());
         Env.getCurrentEnv().getJobManager().createJobInternal(job, true);
 
         addUser(LOAD_ONLY_USER, false);
@@ -65,52 +72,119 @@ public class StreamingJobActionSchemaChangeTest extends TestWithFeService {
         Mockito.when(loadOnlyJob.getCreateUser())
                 .thenReturn(UserIdentity.createAnalyzedUserIdentWithIp(LOAD_ONLY_USER, "%"));
         Mockito.when(loadOnlyJob.getCurrentDbName()).thenReturn(DB_NAME);
+        Mockito.when(loadOnlyJob.getTargetDb()).thenReturn(DB_NAME);
+        Mockito.when(loadOnlyJob.getSyncTables()).thenReturn(Collections.singletonList(TABLE_NAME));
+        Mockito.when(loadOnlyJob.getSourceProperties()).thenReturn(Collections.emptyMap());
         Env.getCurrentEnv().getJobManager().createJobInternal(loadOnlyJob, true);
     }
 
     @Test
     public void testExecuteSchemaChangeWithToken() throws Exception {
-        HttpServletRequest request = tokenRequest();
-        Map<String, String> body = Collections.singletonMap(
-                "stmt", "ALTER TABLE " + DB_NAME + "." + TABLE_NAME + " ADD COLUMN added_col INT");
-
-        ResponseEntity<?> result = (ResponseEntity<?>) action.executeSchemaChange(body, request);
-
-        ResponseBody<?> responseBody = (ResponseBody<?>) result.getBody();
-        Assertions.assertEquals(RestApiStatusCode.OK.code, responseBody.getCode());
+        ResponseBody<?> result = execute(addColumn("added_col", "INT"), tokenRequest());
+        Assertions.assertEquals(RestApiStatusCode.OK.code, result.getCode(), String.valueOf(result.getData()));
+        Assertions.assertNotNull(Env.getCurrentEnv().getInternalCatalog()
+                .getDbOrMetaException(DB_NAME).getTableOrMetaException(TABLE_NAME).getColumn("added_col"));
     }
 
     @Test
-    public void testExecuteSchemaChangeRejectsDropTable() throws Exception {
-        Map<String, String> body = Collections.singletonMap(
-                "stmt", "DROP TABLE " + DB_NAME + "." + TABLE_NAME);
+    public void testStructuredDrop() throws Exception {
+        ResponseBody<?> result = execute(AlterTableRequest.dropColumn(TABLE_NAME, "drop_col"), tokenRequest());
+        Assertions.assertEquals(RestApiStatusCode.OK.code, result.getCode(), String.valueOf(result.getData()));
+    }
 
-        ResponseEntity<?> result = (ResponseEntity<?>) action.executeSchemaChange(body, tokenRequest());
+    @Test
+    public void testRejectsTableOutsideJobScope() throws Exception {
+        ResponseBody<?> result = execute(AlterTableRequest.dropColumn("outside_job", "col"), tokenRequest());
+        Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code, result.getCode());
+    }
 
-        ResponseBody<?> responseBody = (ResponseBody<?>) result.getBody();
-        Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code, responseBody.getCode());
+    @Test
+    public void testMappedTargetIsAcceptedAndSourceNameIsRejectedBeforeDdl() throws Exception {
+        StreamingInsertJob job = Mockito.mock(StreamingInsertJob.class);
+        Mockito.when(job.getJobId()).thenReturn(125L);
+        Mockito.when(job.getCreateUser()).thenReturn(connectContext.getCurrentUserIdentity());
+        Mockito.when(job.getCurrentDbName()).thenReturn(DB_NAME);
+        Mockito.when(job.getTargetDb()).thenReturn(DB_NAME);
+        Mockito.when(job.getSyncTables()).thenReturn(Collections.singletonList("remote_source"));
+        Mockito.when(job.getSourceProperties())
+                .thenReturn(Map.of("table.remote_source.target_table", TABLE_NAME));
+        Env.getCurrentEnv().getJobManager().createJobInternal(job, true);
+        Assertions.assertEquals(RestApiStatusCode.OK.code,
+                execute(addColumn("mapped_col", "INT"), tokenRequest(125L)).getCode());
+        Assertions.assertNotNull(Env.getCurrentEnv().getInternalCatalog()
+                .getDbOrMetaException(DB_NAME).getTableOrMetaException(TABLE_NAME).getColumn("mapped_col"));
+        try (MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class)) {
+            Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code,
+                    execute(AlterTableRequest.dropColumn("remote_source", "mapped_col"), tokenRequest(125L))
+                            .getCode());
+            Assertions.assertTrue(executors.constructed().isEmpty());
+        }
+    }
+
+    @Test
+    public void testRejectsInvalidProtocolBeforeDdl() throws Exception {
+        Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code,
+                execute(new AlterTableRequest(), tokenRequest()).getCode());
+        Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code,
+                execute(addColumn("bad_type", "TYPE_NOT_SUPPORTED"), tokenRequest()).getCode());
+        Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code,
+                execute(AlterTableRequest.addColumn(TABLE_NAME, null), tokenRequest()).getCode());
+        Assertions.assertEquals(RestApiStatusCode.BAD_REQUEST.code,
+                execute(AlterTableRequest.dropColumn(TABLE_NAME, ""), tokenRequest()).getCode());
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        Assertions.assertThrows(Exception.class, () -> mapper.readValue(
+                "{\"stmt\":\"DROP TABLE token_auth_tbl\"}", AlterTableRequest.class));
+        Assertions.assertThrows(Exception.class, () -> mapper.readValue(
+                "{\"operation\":\"CREATE\"}", AlterTableRequest.class));
+    }
+
+    @Test
+    public void testIgnoresFieldsUnusedByOperation() throws Exception {
+        AlterTableRequest add = addColumn("unused_field_col", "INT");
+        add.setColumnName("ignored");
+        Assertions.assertEquals(RestApiStatusCode.OK.code, execute(add, tokenRequest()).getCode());
+        AlterTableRequest drop = AlterTableRequest.dropColumn(TABLE_NAME, "unused_field_col");
+        drop.setColumn(new CdcColumn());
+        Assertions.assertEquals(RestApiStatusCode.OK.code, execute(drop, tokenRequest()).getCode());
+    }
+
+    @Test
+    public void testPreservesNormalAlterPrivileges() throws Exception {
+        ResponseBody<?> result = execute(addColumn("forbidden_col", "INT"), tokenRequest(124L));
+        Assertions.assertEquals(RestApiStatusCode.COMMON_ERROR.code, result.getCode());
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(result);
+        Assertions.assertTrue(json.path("sql").asText().contains("ALTER TABLE"));
+        Assertions.assertTrue(json.path("sql").asText().contains("forbidden_col"));
+        Assertions.assertEquals("Error", result.getMsg());
+        Assertions.assertFalse(json.path("data").asText().isEmpty());
+        Assertions.assertNull(Env.getCurrentEnv().getInternalCatalog()
+                .getDbOrMetaException(DB_NAME).getTableOrMetaException(TABLE_NAME).getColumn("forbidden_col"));
+    }
+
+    @Test
+    public void testRejectsMissingOrInvalidTokenAndJob() throws Exception {
+        HttpServletRequest request = tokenRequest();
+        Mockito.when(request.getHeader("token")).thenReturn(null);
+        Assertions.assertThrows(UnauthorizedException.class,
+                () -> action.executeSchemaChange(addColumn("x", "INT"), request));
+        Mockito.when(request.getHeader("token")).thenReturn("invalid");
+        Assertions.assertThrows(UnauthorizedException.class,
+                () -> action.executeSchemaChange(addColumn("x", "INT"), request));
+        Assertions.assertThrows(BadRequestException.class,
+                () -> action.executeSchemaChange(addColumn("x", "INT"), tokenRequest(999L)));
+    }
+
+    @Test
+    public void testSpecialIdentifierCannotExecuteAdditionalStatements() throws Exception {
+        AlterTableRequest body = addColumn("x`; DROP TABLE token_auth_tbl; --", "INT");
+        execute(body, tokenRequest());
         Assertions.assertNotNull(Env.getCurrentEnv().getInternalCatalog()
                 .getDbOrMetaException(DB_NAME).getTableOrMetaException(TABLE_NAME));
     }
 
     @Test
-    public void testExecuteSchemaChangeRejectsMultipleStatements() throws Exception {
-        Map<String, String> body = Collections.singletonMap("stmt",
-                "ALTER TABLE " + DB_NAME + "." + TABLE_NAME + " ADD COLUMN rejected_col INT; "
-                        + "DROP TABLE " + DB_NAME + "." + TABLE_NAME);
-
-        ResponseEntity<?> result = (ResponseEntity<?>) action.executeSchemaChange(body, tokenRequest());
-
-        ResponseBody<?> responseBody = (ResponseBody<?>) result.getBody();
-        Assertions.assertEquals(RestApiStatusCode.COMMON_ERROR.code, responseBody.getCode());
-        Assertions.assertNull(Env.getCurrentEnv().getInternalCatalog()
-                .getDbOrMetaException(DB_NAME).getTableOrMetaException(TABLE_NAME).getColumn("rejected_col"));
-    }
-
-    @Test
     public void testExecuteSchemaChangeRejectsNonMaster() throws Exception {
         HttpServletRequest request = tokenRequest();
-        Map<String, String> body = Collections.singletonMap("stmt", "ALTER TABLE forwarded_tbl ADD COLUMN k2 INT");
         Env follower = Mockito.mock(Env.class);
         TokenManager tokenManager = Mockito.mock(TokenManager.class);
         Mockito.when(follower.isMaster()).thenReturn(false);
@@ -119,13 +193,18 @@ public class StreamingJobActionSchemaChangeTest extends TestWithFeService {
         try (MockedStatic<Env> env = Mockito.mockStatic(Env.class);
                 MockedConstruction<StmtExecutor> executors = Mockito.mockConstruction(StmtExecutor.class)) {
             env.when(Env::getCurrentEnv).thenReturn(follower);
-            ResponseEntity<?> result = (ResponseEntity<?>) action.executeSchemaChange(body, request);
-
-            ResponseBody<?> responseBody = (ResponseBody<?>) result.getBody();
-            Assertions.assertEquals(RestApiStatusCode.COMMON_ERROR.code, responseBody.getCode());
-            Assertions.assertEquals("Schema change must be executed on the master FE", responseBody.getData());
+            ResponseBody<?> result = execute(addColumn("x", "INT"), request);
+            Assertions.assertEquals(RestApiStatusCode.COMMON_ERROR.code, result.getCode());
             Assertions.assertTrue(executors.constructed().isEmpty());
         }
+    }
+
+    private AlterTableRequest addColumn(String name, String type) {
+        return AlterTableRequest.addColumn(TABLE_NAME, new CdcColumn(name, "diagnostic", type, true, "comment"));
+    }
+
+    private ResponseBody<?> execute(AlterTableRequest body, HttpServletRequest request) {
+        return (ResponseBody<?>) ((ResponseEntity<?>) action.executeSchemaChange(body, request)).getBody();
     }
 
     @Test

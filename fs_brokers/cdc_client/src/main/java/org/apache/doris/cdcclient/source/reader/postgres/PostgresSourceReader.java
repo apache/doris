@@ -23,7 +23,6 @@ import org.apache.doris.cdcclient.source.deserialize.PostgresDebeziumJsonDeseria
 import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.cdcclient.source.reader.JdbcIncrementalSourceReader;
 import org.apache.doris.cdcclient.utils.ConfigUtil;
-import org.apache.doris.cdcclient.utils.SmallFileMgr;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.CompareOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchEndOffsetRequest;
@@ -87,7 +86,6 @@ import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
 import io.debezium.time.Conversions;
 import lombok.Data;
-import org.postgresql.Driver;
 import org.postgresql.core.BaseConnection;
 import org.postgresql.core.ServerVersion;
 import org.slf4j.Logger;
@@ -235,14 +233,10 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
             Map<String, String> cdcConfig, String jobId, int subtaskId) {
         PostgresSourceConfigFactory configFactory = new PostgresSourceConfigFactory();
 
-        // Parse JDBC URL to extract connection info
-        String jdbcUrl = cdcConfig.get(DataSourceConfigKeys.JDBC_URL);
-        Preconditions.checkNotNull(jdbcUrl, "jdbc_url is required");
-
-        // PostgreSQL JDBC URL format: jdbc:postgresql://host:port/database
-        Properties props = Driver.parseURL(jdbcUrl, null);
-        Preconditions.checkNotNull(props, "Invalid JDBC URL: " + jdbcUrl);
-
+        Properties props =
+                org.postgresql.Driver.parseURL(cdcConfig.get(DataSourceConfigKeys.JDBC_URL), null);
+        Preconditions.checkArgument(props != null, "Invalid PostgreSQL JDBC URL");
+        ConfigUtil.applySslProperties(DataSource.POSTGRES, cdcConfig, props);
         String hostname = props.getProperty("PGHOST");
         String port = props.getProperty("PGPORT");
         String databaseFromUrl = props.getProperty("PGDBNAME");
@@ -309,6 +303,8 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
 
         Properties dbzProps = ConfigUtil.getDefaultDebeziumProps();
         dbzProps.put("interval.handling.mode", "string");
+        dbzProps.setProperty("converters", "dorisNumeric");
+        dbzProps.setProperty("dorisNumeric.type", PostgresNumericConverter.class.getName());
 
         // Always DISABLED; the publication always pre-exists: Doris creates it for all
         // include_tables
@@ -326,14 +322,11 @@ public class PostgresSourceReader extends JdbcIncrementalSourceReader {
 
         // setting ssl
         if (cdcConfig.containsKey(DataSourceConfigKeys.SSL_MODE)) {
-            dbzProps.put("database.sslmode", cdcConfig.get(DataSourceConfigKeys.SSL_MODE));
+            dbzProps.put("database.sslmode", props.getProperty("sslmode"));
         }
 
         if (cdcConfig.containsKey(DataSourceConfigKeys.SSL_ROOTCERT)) {
-            String fileName = cdcConfig.get(DataSourceConfigKeys.SSL_ROOTCERT);
-            String filePath = SmallFileMgr.getFilePath(fileName);
-            LOG.info("Using SSL root cert file path: {}", filePath);
-            dbzProps.put("database.sslrootcert", filePath);
+            dbzProps.put("database.sslrootcert", props.getProperty("sslrootcert"));
         }
 
         configFactory.serverTimeZone(

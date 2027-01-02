@@ -17,6 +17,14 @@
 
 package org.apache.doris.cdcclient.itcase;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import io.debezium.relational.Table;
+import io.debezium.relational.TableId;
+import io.debezium.relational.history.TableChanges;
+
 import org.apache.doris.cdcclient.common.Env;
 import org.apache.doris.cdcclient.service.PipelineCoordinator;
 import org.apache.doris.cdcclient.source.reader.AbstractCdcSourceReader;
@@ -31,10 +39,6 @@ import org.apache.doris.job.cdc.split.AbstractSourceSplit;
 import org.apache.doris.job.cdc.split.BinlogSplit;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -42,10 +46,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
-
-import io.debezium.relational.Table;
-import io.debezium.relational.TableId;
-import io.debezium.relational.history.TableChanges;
 
 /**
  * Test driver for the from-to {@code writeRecords} path: drives the read + deserialize + streamload
@@ -84,6 +84,7 @@ final class CdcClientWriteHarness implements AutoCloseable {
         this.config = config;
         this.targetDb = targetDb;
         this.mock = mock;
+        mock.setTargetDb(targetDb);
     }
 
     static CdcClientWriteHarness mysql(
@@ -206,13 +207,22 @@ final class CdcClientWriteHarness implements AutoCloseable {
 
     /**
      * Override the MySQL JDBC url's {@code serverTimezone}, which both the driver and Debezium use
-     * to interpret TIMESTAMP columns. MySQL only — the url is rebuilt from the original host/port/db.
+     * to interpret TIMESTAMP columns. MySQL only — the url is rebuilt from the original
+     * host/port/db.
      */
     CdcClientWriteHarness withServerTimezone(String zoneId) {
         String url = config.get(DataSourceConfigKeys.JDBC_URL);
         int q = url.indexOf('?');
         String base = q < 0 ? url : url.substring(0, q);
         config.put(DataSourceConfigKeys.JDBC_URL, base + "?serverTimezone=" + zoneId);
+        return this;
+    }
+
+    /** Exercise the actual CDC config URL rather than only a separate JDBC metadata connection. */
+    CdcClientWriteHarness withTinyInt1isBit(boolean enabled) {
+        config.compute(
+                DataSourceConfigKeys.JDBC_URL,
+                (key, value) -> value + "&tinyInt1isBit=" + enabled + "&yearIsDateType=false");
         return this;
     }
 
@@ -223,8 +233,8 @@ final class CdcClientWriteHarness implements AutoCloseable {
     /**
      * Open the job's reader the way FE's CREATE JOB does via {@code /api/initReader}:
      * createResources=true so the PG slot/publication are pre-created on first open. Idempotent —
-     * later opens reuse the cached reader. Must run before any coordinator write, whose numeric jobId
-     * would otherwise open the reader with createResources=false and never provision them.
+     * later opens reuse the cached reader. Must run before any coordinator write, whose numeric
+     * jobId would otherwise open the reader with createResources=false and never provision them.
      */
     private SourceReader openReader() {
         return Env.getCurrentEnv().getReader(baseConfig(), true);
@@ -295,7 +305,8 @@ final class CdcClientWriteHarness implements AutoCloseable {
                                     if ("id".equals(method.getName())) {
                                         return tableId;
                                     }
-                                    throw new IllegalStateException("injected schema serialization failure");
+                                    throw new IllegalStateException(
+                                            "injected schema serialization failure");
                                 });
         reader.getTableSchemas()
                 .put(
@@ -318,9 +329,9 @@ final class CdcClientWriteHarness implements AutoCloseable {
     /**
      * Enter the binlog phase straight from the configured non-snapshot startup mode
      * (latest/earliest/specific-offset/timestamp) with no preceding snapshot. The reader resolves
-     * the configured OFFSET on this first window and commits a concrete position; later reads resume
-     * via {@link #continueBinlog}. Mirrors FE's binlog-only meta: {@code {splitId: binlog-split}}
-     * with neither startingOffset nor finishedSplits.
+     * the configured OFFSET on this first window and commits a concrete position; later reads
+     * resume via {@link #continueBinlog}. Mirrors FE's binlog-only meta: {@code {splitId:
+     * binlog-split}} with neither startingOffset nor finishedSplits.
      */
     void enterBinlogFromStartupMode() throws Exception {
         Map<String, Object> meta = new HashMap<>();
@@ -329,11 +340,11 @@ final class CdcClientWriteHarness implements AutoCloseable {
     }
 
     /**
-     * Read the binlog phase straight from the configured startup mode, polling until
-     * {@code expectedRecords} rows are stream-loaded or the timeout elapses. The first window
-     * resolves the configured OFFSET (so for specific-offset/earliest it replays pre-existing
-     * changes from that point forward); later windows resume from the committed offset. Returns only
-     * the rows loaded during this call.
+     * Read the binlog phase straight from the configured startup mode, polling until {@code
+     * expectedRecords} rows are stream-loaded or the timeout elapses. The first window resolves the
+     * configured OFFSET (so for specific-offset/earliest it replays pre-existing changes from that
+     * point forward); later windows resume from the committed offset. Returns only the rows loaded
+     * during this call.
      */
     List<String> readBinlogFromStartupMode(int expectedRecords, Duration timeout) throws Exception {
         int before = mock.loadedRecords().size();
@@ -462,8 +473,7 @@ final class CdcClientWriteHarness implements AutoCloseable {
         req.setTaskTimeoutMs(60_000);
         req.setRebuildReader(rebuildReaderOnNextWrite);
         req.setTolerateSchemaChange(tolerateSchemaChange);
-        req.setReuseReader(
-                BinlogSplit.BINLOG_SPLIT_ID.equals(String.valueOf(meta.get("splitId"))));
+        req.setReuseReader(BinlogSplit.BINLOG_SPLIT_ID.equals(String.valueOf(meta.get("splitId"))));
         rebuildReaderOnNextWrite = false;
         req.setStreamLoadProps(new HashMap<>());
         return req;

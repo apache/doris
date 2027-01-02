@@ -20,10 +20,14 @@ package org.apache.doris.cdcclient.source.deserialize;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import io.debezium.data.VariableScaleDecimal;
 import io.debezium.time.MicroTime;
 import io.debezium.time.MicroTimestamp;
 import io.debezium.time.NanoTime;
@@ -37,6 +41,32 @@ class DebeziumJsonDeserializerTest {
     private final DebeziumJsonDeserializer deserializer = new DebeziumJsonDeserializer();
 
     // ─── convertTimestamp ─────────────────────────────────────────────────────
+
+    @Test
+    void jsonArrayPreservesElementTextAndDistinguishesJsonNullFromSqlNull() throws Exception {
+        Schema arraySchema = SchemaBuilder.array(io.debezium.data.Json.schema()).build();
+        String object = "{\"amount\":123456789012345678901234567890.123456789}";
+        var values = java.util.Arrays.asList(object, "null", null, "[]");
+        Method convert = DebeziumJsonDeserializer.class.getDeclaredMethod(
+                "convertInternal", Schema.class, Object.class);
+        convert.setAccessible(true);
+        assertEquals(values, convert.invoke(deserializer, arraySchema, values));
+        assertEquals(java.util.List.of(), convert.invoke(deserializer, arraySchema, java.util.List.of()));
+        assertEquals(null, convert.invoke(deserializer, arraySchema, null));
+    }
+
+    @Test
+    void variableScaleDecimalPreservesFiniteValueAndArrayPosition() throws Exception {
+        Schema schema = VariableScaleDecimal.schema();
+        Schema array = SchemaBuilder.array(schema).build();
+        Method method = DebeziumJsonDeserializer.class.getDeclaredMethod("convertInternal", Schema.class, Object.class);
+        method.setAccessible(true);
+        for (String text : List.of("123456789012345678901234567890123456789.123456789", "0.0000001", "-0.0000001")) {
+            var logical = VariableScaleDecimal.fromLogical(schema, new BigDecimal(text));
+            assertEquals(text, method.invoke(deserializer, schema, logical));
+            assertEquals(Arrays.asList(text, null), method.invoke(deserializer, array, Arrays.asList(logical, null)));
+        }
+    }
 
     @Test
     void microTimestamp_negativeSubMillisecond_doesNotThrow() {

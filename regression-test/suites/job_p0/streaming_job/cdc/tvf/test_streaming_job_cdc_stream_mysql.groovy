@@ -51,9 +51,6 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String mysql_port = context.config.otherConfigs.get("mysql_57_port")
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
         // prepare source table with pre-existing snapshot data
         connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
@@ -72,8 +69,6 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
             SELECT name, age FROM cdc_stream(
                 "type"         = "mysql",
                 "jdbc_url"     = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url"   = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user"         = "root",
                 "password"     = "123456",
                 "database"          = "${mysqlDb}",
@@ -94,13 +89,8 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
             sql """GRANT USAGE_PRIV ON CLUSTER `${cluster}` TO '${driverUser}'"""
         }
         connectToDoris(driverUser, "123456", driverUserUrl) {
-            test {
-                sql """CREATE JOB ${jobName} ON STREAMING DO ${insertSql}"""
-                exception "HTTP/HTTPS CDC driver URLs require ADMIN privilege"
-            }
+            sql """CREATE JOB ${jobName} ON STREAMING DO ${insertSql}"""
         }
-        // The administrator can create the same job with the remote driver.
-        sql """CREATE JOB ${jobName} ON STREAMING DO ${insertSql}"""
 
         // wait for at least one snapshot task to succeed
         try {
@@ -147,32 +137,13 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
             s.size() == 1 && s.get(0).get(0) == "PAUSED"
         })
 
-        String driverResource = "test_streaming_cdc_mysql_driver_resource"
-        try_sql """DROP RESOURCE '${driverResource}'"""
-        try {
-            sql """CREATE RESOURCE '${driverResource}' PROPERTIES (
-                "type" = "jdbc",
-                "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "user" = "root", "password" = "123456",
-                "driver_url" = "${driver_url}", "driver_class" = "com.mysql.cj.jdbc.Driver"
-            )"""
-            // ALTER does not read the local jar; the conflicting SQL must be rejected first.
-            sql """ALTER RESOURCE '${driverResource}' PROPERTIES ("driver_url" = "file:///trusted/mysql.jar")"""
-            sql """GRANT USAGE_PRIV ON RESOURCE '${driverResource}' TO '${driverUser}'"""
-            String inheritedDriverSql = insertSql.replace('"driver_url"',
-                    '"resource" = "' + driverResource + '", "Driver_url"')
-                    .replace(driver_url, 'https://example.invalid/driver.jar')
-                    .replace('com.mysql.cj.jdbc.Driver', 'example.InvalidDriver')
-            connectToDoris(driverUser, "123456", driverUserUrl) {
-                test {
-                    sql """ALTER JOB ${jobName} ${inheritedDriverSql}"""
-                    exception "HTTP/HTTPS CDC driver URLs require ADMIN privilege"
-                }
-            }
-        } finally {
-            sql """DROP RESOURCE '${driverResource}'"""
+        // Ignored legacy driver properties also remain compatible with ALTER JOB.
+        String legacyDriverSql = insertSql.replace('"type"',
+                '"driver_url" = "https://unused.invalid/driver.jar", '
+                + '"driver_class" = "unused.Driver", "type"')
+        connectToDoris(driverUser, "123456", driverUserUrl) {
+            sql """ALTER JOB ${jobName} ${legacyDriverSql}"""
         }
-        sql """DROP USER '${driverUser}'"""
 
         test {
             sql """
@@ -181,8 +152,6 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
                 SELECT name, age FROM cdc_stream(
                     "type"               = "mysql",
                     "jdbc_url"           = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                    "driver_url"         = "${driver_url}",
-                    "driver_class"       = "com.mysql.cj.jdbc.Driver",
                     "user"               = "root",
                     "password"           = "123456",
                     "database"           = "${mysqlDb}",
@@ -209,8 +178,6 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
                     SELECT name, age FROM cdc_stream(
                         "type" = "mysql",
                         "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                        "driver_url" = "${driver_url}",
-                        "driver_class" = "com.mysql.cj.jdbc.Driver",
                         "user" = "root",
                         "password" = "123456",
                         "database" = "${mysqlDb}",
@@ -233,8 +200,6 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
             SELECT name, age FROM cdc_stream(
                 "type"                 = "mysql",
                 "jdbc_url"             = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url"           = "${driver_url}",
-                "driver_class"         = "com.mysql.cj.jdbc.Driver",
                 "user"                 = "root",
                 "password"             = "123456",
                 "database"             = "${mysqlDb}",
@@ -262,6 +227,6 @@ suite("test_streaming_job_cdc_stream_mysql", "p0,external,mysql,external_docker,
         })
 
         sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""
-        sql """drop table if exists ${currentDb}.${dorisTable} force"""
+        sql """DROP USER '${driverUser}'"""
     }
 }

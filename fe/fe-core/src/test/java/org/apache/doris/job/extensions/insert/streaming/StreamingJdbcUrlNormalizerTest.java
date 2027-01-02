@@ -85,4 +85,51 @@ public class StreamingJdbcUrlNormalizerTest {
         Assertions.assertEquals(jdbcUrl,
                 StreamingJdbcUrlNormalizer.normalize(DataSourceType.POSTGRES, jdbcUrl));
     }
+
+    @Test
+    public void testRejectsProhibitedMysqlPropertiesByPresence() {
+        String[] names = {"allowLoadLocalInfile", "allowLoadLocalInfileInPath", "allowUrlInLocalInfile",
+                "autoDeserialize", "queryInterceptors", "exceptionInterceptors",
+                "connectionLifecycleInterceptors", "propertiesTransform", "socketFactory"};
+        for (String name : names) {
+            for (String value : new String[] {"", "=", "=false", "=true", "=secret"}) {
+                for (DataSourceType source : new DataSourceType[] {DataSourceType.MYSQL, DataSourceType.OCEANBASE}) {
+                    String url = "jdbc:mysql://host/db?" + name.toUpperCase(java.util.Locale.ROOT) + value;
+                    IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                            () -> StreamingJdbcUrlNormalizer.validate(source, url));
+                    Assertions.assertFalse(error.getMessage().contains("secret"));
+                    Assertions.assertFalse(error.getMessage().contains("jdbc:"));
+                }
+            }
+        }
+        Assertions.assertThrows(IllegalArgumentException.class, () -> StreamingJdbcUrlNormalizer.validate(
+                DataSourceType.MYSQL, "jdbc:mysql://host/db?%61utoDeserialize=false&autoDeserialize=true"));
+        String pg = "jdbc:postgresql://host/db?socketFactory=allowed";
+        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.validate(DataSourceType.POSTGRES, pg));
+        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.validate(DataSourceType.MYSQL,
+                "jdbc:mysql://host/db?custom=autoDeserialize&customSocketFactory=false"));
+        Assertions.assertDoesNotThrow(() -> StreamingJdbcUrlNormalizer.validate(DataSourceType.MYSQL,
+                "jdbc:mysql://host/db?note=(socketFactory=demo)"));
+    }
+
+    @Test
+    public void testExistingMysqlUrlKeepsLegacyPropertiesDuringNormalization() {
+        String url = "jdbc:mysql://host/db?allowLoadLocalInfile=false";
+        String normalized = StreamingJdbcUrlNormalizer.normalize(DataSourceType.MYSQL, url);
+        Assertions.assertTrue(normalized.startsWith(url + "&"));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> StreamingJdbcUrlNormalizer.validate(DataSourceType.MYSQL, normalized));
+    }
+
+    @Test
+    public void testEncodedDefaultPropertyNamesFollowConnectorDriverDecoding() {
+        String url = "jdbc:mysql://host/db?%79earIsDateType=true&%74inyInt1isBit=true";
+        Assertions.assertEquals(url + "&useUnicode=true&characterEncoding=utf-8",
+                StreamingJdbcUrlNormalizer.normalize(DataSourceType.MYSQL, url));
+        String host = "jdbc:mysql://address=(host=localhost)(yearIsDateType=true)/db";
+        Assertions.assertEquals(host + "?yearIsDateType=false&tinyInt1isBit=false"
+                        + "&useUnicode=true&characterEncoding=utf-8",
+                StreamingJdbcUrlNormalizer.normalize(DataSourceType.MYSQL, host));
+    }
+
 }

@@ -23,6 +23,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.SmallFileMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
@@ -39,6 +40,7 @@ import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
 import org.apache.doris.transaction.TxnStateCallbackFactory;
 
@@ -114,6 +116,67 @@ public class StreamingInsertJobSchemaPersistenceTest {
     public void tearDown() {
         Config.enable_batch_editlog = oldBatchLog;
         envMock.close();
+    }
+
+    @Test
+    public void testProviderNormalizesPersistedSourceAndTvfTables() {
+        StreamingInsertJob job = newJob();
+        Map<String, String> properties = Map.of(
+                DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db",
+                DataSourceConfigKeys.TABLE, " Orders ",
+                DataSourceConfigKeys.INCLUDE_TABLES, " Orders , Order Items ",
+                DataSourceConfigKeys.EXCLUDE_TABLES, " old , archived ");
+        Deencapsulation.setField(job, "sourceProperties", properties);
+        Map<String, String> converted = Deencapsulation.invoke(job, "buildProviderProperties");
+        Assertions.assertEquals("Orders", converted.get(DataSourceConfigKeys.TABLE));
+        Assertions.assertEquals("Orders,Order Items", converted.get(DataSourceConfigKeys.INCLUDE_TABLES));
+        Assertions.assertEquals("old,archived", converted.get(DataSourceConfigKeys.EXCLUDE_TABLES));
+        Deencapsulation.setField(job, "tvfType", "cdc_stream");
+        Deencapsulation.setField(job, "originTvfProps", properties);
+        Map<String, String> tvf = Deencapsulation.invoke(job, "buildProviderProperties");
+        Assertions.assertEquals("Orders", tvf.get(DataSourceConfigKeys.TABLE));
+        Assertions.assertEquals("Orders,Order Items", tvf.get(DataSourceConfigKeys.INCLUDE_TABLES));
+        Assertions.assertEquals(" Orders ", properties.get(DataSourceConfigKeys.TABLE));
+    }
+
+    @Test
+    public void testRestoredProviderPreservesLegacyMysqlUrl() {
+        StreamingInsertJob job = newJob();
+        Deencapsulation.setField(job, "dataSourceType", DataSourceType.MYSQL);
+        Deencapsulation.setField(job, "sourceProperties", Map.of(DataSourceConfigKeys.JDBC_URL,
+                "jdbc:mysql://localhost/source_db?socketFactory=custom"));
+        Map<String, String> converted = Deencapsulation.invoke(job, "buildProviderProperties");
+        Assertions.assertTrue(converted.get(DataSourceConfigKeys.JDBC_URL).contains("socketFactory=custom"));
+        Assertions.assertEquals("jdbc:mysql://localhost/source_db?socketFactory=custom",
+                job.getSourceProperties().get(DataSourceConfigKeys.JDBC_URL));
+    }
+
+    @Test
+    public void testProviderCertificateUsesJobDatabaseWithoutAnAnalysisContext() throws Exception {
+        SmallFileMgr files = Mockito.mock(SmallFileMgr.class);
+        Mockito.when(Env.getCurrentEnv().getSmallFileMgr()).thenReturn(files);
+        SmallFileMgr.SmallFile file = new SmallFileMgr.SmallFile(9002L, StreamingInsertJob.JOB_FILE_CATALOG,
+                "ca.pem", 8L, "", 0L, "def", true);
+        Mockito.when(files.getSmallFile(9002L, StreamingInsertJob.JOB_FILE_CATALOG, "ca.pem", true))
+                .thenReturn(file);
+        Map<String, String> properties = Map.of(
+                DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://localhost/source_db",
+                DataSourceConfigKeys.SSL_ROOTCERT, "FILE:ca.pem");
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            for (boolean tvf : List.of(false, true)) {
+                StreamingInsertJob job = newJob();
+                Deencapsulation.setField(job, "sourceProperties", properties);
+                if (tvf) {
+                    Deencapsulation.setField(job, "tvfType", "cdc_stream");
+                    Deencapsulation.setField(job, "originTvfProps", properties);
+                }
+                Map<String, String> converted = Deencapsulation.invoke(job, "buildProviderProperties");
+                Assertions.assertEquals("FILE:8:def", converted.get(DataSourceConfigKeys.SSL_ROOTCERT));
+                Assertions.assertEquals("FILE:ca.pem", properties.get(DataSourceConfigKeys.SSL_ROOTCERT));
+            }
+        }
+        Mockito.verify(files, Mockito.times(2))
+                .getSmallFile(9002L, StreamingInsertJob.JOB_FILE_CATALOG, "ca.pem", true);
     }
 
     @Test

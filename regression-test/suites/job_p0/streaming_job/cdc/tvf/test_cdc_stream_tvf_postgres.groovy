@@ -36,6 +36,7 @@ suite("test_cdc_stream_tvf_postgres", "p0,external,pg,external_docker,external_d
             sql """select * from cdc_stream(
                 "type" = "postgres",
                 "jdbc_url" = "jdbc:postgresql://localhost:5432/db",
+                "database" = "db",
                 "table" = "t1",
                 "offset" = "latest")"""
             exception "schema is required for PostgreSQL"
@@ -45,6 +46,7 @@ suite("test_cdc_stream_tvf_postgres", "p0,external,pg,external_docker,external_d
             sql """select * from cdc_stream(
                 "type" = "postgres",
                 "jdbc_url" = "jdbc:postgresql://localhost:5432/db",
+                "database" = "db",
                 "schema" = "public",
                 "table" = "t1",
                 "offset" = "latest",
@@ -56,6 +58,7 @@ suite("test_cdc_stream_tvf_postgres", "p0,external,pg,external_docker,external_d
             sql """select * from cdc_stream(
                 "type" = "postgres",
                 "jdbc_url" = "jdbc:postgresql://localhost:5432/db",
+                "database" = "db",
                 "schema" = "public",
                 "table" = "t1",
                 "offset" = "latest",
