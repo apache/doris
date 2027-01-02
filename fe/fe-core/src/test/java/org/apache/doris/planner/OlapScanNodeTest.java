@@ -317,15 +317,24 @@ public class OlapScanNodeTest {
         livePartitions.put(replacementPartitionId, mockPartition("p_target"));
 
         scanNode.snapshotPartitionBoundariesForRuntimeFilter();
+        OlapScanNode freshScan = new OlapScanNode(
+                new PlanNodeId(2), tupleDescriptor, "freshScan", ScanContext.EMPTY);
+        freshScan.setSelectedPartitionIds(Lists.newArrayList(replacementPartitionId, afterPartitionId));
+        freshScan.snapshotPartitionBoundariesForRuntimeFilter();
+
+        Assertions.assertEquals(Lists.newArrayList(oldTargetPartitionId, afterPartitionId),
+                serializedPartitionIds(scanNode));
+        Assertions.assertEquals(Lists.newArrayList(replacementPartitionId, afterPartitionId),
+                serializedPartitionIds(freshScan));
+        Assertions.assertEquals("p_target,p_after", scanNode.getSelectedPartitionNamesForExplain());
+    }
+
+    private List<Long> serializedPartitionIds(OlapScanNode scanNode) {
         TOlapScanNode thriftScanNode = new TOlapScanNode();
         scanNode.setPartitionBoundariesForRuntimeFilter(thriftScanNode);
-        List<Long> serializedPartitionIds = thriftScanNode.getPartitionBoundaries().stream()
+        return thriftScanNode.getPartitionBoundaries().stream()
                 .map(TPartitionBoundary::getPartitionId)
                 .collect(Collectors.toList());
-
-        Assertions.assertEquals(Lists.newArrayList(oldTargetPartitionId, afterPartitionId), serializedPartitionIds);
-
-        Assertions.assertEquals("p_target,p_after", scanNode.getSelectedPartitionNamesForExplain());
     }
 
     @Test
