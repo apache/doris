@@ -36,7 +36,10 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
@@ -371,8 +374,10 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
                 for (int j = 0; j < constantExprs.size(); j++) {
                     inputNullable.set(j, inputNullable.get(j) || constantExprs.get(j).nullable());
                     if (typeCompatible[j]) {
-                        DataType merged = mergeCompositeNullability(
-                                mergedTypes.get(j), constantExprs.get(j).getDataType());
+                        NamedExpression constExpr = constantExprs.get(j);
+                        DataType merged = exprInvolvesStruct(constExpr, replaceMap)
+                                ? mergeCompositeNullability(mergedTypes.get(j), constExpr.getDataType())
+                                : null;
                         if (merged == null) {
                             typeCompatible[j] = false;
                             mergedTypes.set(j, null);
@@ -577,8 +582,56 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
     private <T extends Expression> Optional<T> updateExpression(T input,
             Map<ExprId, Slot> replaceMap, boolean debugCheck) {
         AtomicBoolean changed = new AtomicBoolean(false);
-        Expression replaced = doUpdateExpression(changed, input, replaceMap, !isAnalyzedPhase && debugCheck);
+        boolean check = !isAnalyzedPhase && debugCheck;
+        Expression replaced = exprInvolvesStruct(input, replaceMap)
+                ? doUpdateExpression(changed, input, replaceMap, check)
+                : input.rewriteDownShortCircuit(e -> e instanceof SlotReference
+                        ? updateSlotReference(changed, (SlotReference) e, replaceMap, check) : e);
         return changed.get() ? Optional.of((T) replaced) : Optional.empty();
+    }
+
+    /**
+     * Checks whether {@code expr} can produce or reference any {@link StructType} without calling
+     * {@link Expression#getDataType()} on arbitrary expressions (which can fail on unbound or
+     * test-constructed nodes, or prematurely cache lazy function signatures).
+     */
+    private static boolean exprInvolvesStruct(Expression expr, Map<ExprId, Slot> replaceMap) {
+        if (expr instanceof SlotReference) {
+            SlotReference slot = (SlotReference) expr;
+            if (containsStructType(slot.getDataType())) {
+                return true;
+            }
+            Slot replaced = replaceMap.get(slot.getExprId());
+            return replaced != null && containsStructType(replaced.getDataType());
+        }
+        if (expr instanceof Literal) {
+            return containsStructType(expr.getDataType());
+        }
+        if (expr instanceof Cast) {
+            return containsStructType(expr.getDataType()) || exprInvolvesStruct(expr.child(0), replaceMap);
+        }
+        if (expr instanceof CreateNamedStruct || expr instanceof CreateStruct) {
+            return true;
+        }
+        if (expr instanceof ArrayItemReference) {
+            return containsStructType(expr.getDataType())
+                    || exprInvolvesStruct(((ArrayItemReference) expr).getArrayExpression(), replaceMap);
+        }
+        for (Expression child : expr.children()) {
+            if (exprInvolvesStruct(child, replaceMap)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean anyExprInvolvesStruct(List<Expression> exprs, Map<ExprId, Slot> replaceMap) {
+        for (Expression expr : exprs) {
+            if (exprInvolvesStruct(expr, replaceMap)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // !isAnalyzedPhase && debugCheck
@@ -606,6 +659,9 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
         if (input instanceof Cast) {
             Cast cast = (Cast) input;
             Expression newChild = newChildren.get(0);
+            if (!containsStructType(cast.getDataType())) {
+                return childrenChanged ? cast.withChildren(ImmutableList.of(newChild)) : input;
+            }
             DataType relaxedTarget = relaxCompositeNullability(newChild.getDataType(), cast.getDataType());
             if (!childrenChanged && relaxedTarget.equals(cast.getDataType())) {
                 return input;
@@ -616,7 +672,7 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
         }
         if (input instanceof CaseWhen) {
             CaseWhen rebuilt = childrenChanged ? (CaseWhen) input.withChildren(newChildren) : (CaseWhen) input;
-            CaseWhen aligned = alignCaseWhenComposite(rebuilt);
+            CaseWhen aligned = alignCaseWhenComposite(rebuilt, replaceMap);
             if (aligned != rebuilt) {
                 changed.set(true);
             }
@@ -624,6 +680,9 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
         }
         if (input instanceof ComparisonPredicate || input instanceof InPredicate) {
             Expression rebuilt = childrenChanged ? input.withChildren(newChildren) : input;
+            if (!anyExprInvolvesStruct(newChildren, replaceMap)) {
+                return rebuilt;
+            }
             Expression aligned = alignCompositeChildren(rebuilt);
             if (aligned != rebuilt) {
                 changed.set(true);
@@ -632,7 +691,8 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
         }
         if (input instanceof BoundFunction) {
             BoundFunction fn = (BoundFunction) input;
-            boolean hasStruct = containsStructType(fn.getDataType()) || anyBoundFunctionChildHasStruct(newChildren);
+            boolean hasStruct = fn instanceof CreateNamedStruct || fn instanceof CreateStruct
+                    || anyExprInvolvesStruct(newChildren, replaceMap);
             if (!hasStruct) {
                 return childrenChanged ? fn.withChildren(newChildren) : fn;
             }
@@ -749,19 +809,6 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
         return expr;
     }
 
-    private static boolean anyBoundFunctionChildHasStruct(List<Expression> children) {
-        for (Expression child : children) {
-            if (child instanceof OrderExpression || child instanceof SubqueryExpr) {
-                continue;
-            }
-            DataType type = child instanceof Lambda ? ((Lambda) child).getRetType() : child.getDataType();
-            if (containsStructType(type)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static Expression alignBoundFunctionComposite(BoundFunction fn) {
         for (Expression child : fn.children()) {
             if (child instanceof OrderExpression || child instanceof Lambda || child instanceof SubqueryExpr) {
@@ -789,26 +836,52 @@ public class AdjustNullable extends DefaultPlanRewriter<Map<ExprId, Slot>> imple
         });
     }
 
-    private static CaseWhen alignCaseWhenComposite(CaseWhen cw) {
-        DataType mergedResult = null;
+    private static CaseWhen alignCaseWhenComposite(CaseWhen cw, Map<ExprId, Slot> replaceMap) {
+        boolean anyResultStruct = false;
         for (WhenClause whenClause : cw.getWhenClauses()) {
-            mergedResult = mergeCompositeNullability(mergedResult, whenClause.getResult().getDataType());
-            if (mergedResult == null) {
+            if (exprInvolvesStruct(whenClause.getResult(), replaceMap)) {
+                anyResultStruct = true;
                 break;
             }
         }
-        if (mergedResult != null && cw.getDefaultValue().isPresent()) {
-            mergedResult = mergeCompositeNullability(mergedResult, cw.getDefaultValue().get().getDataType());
+        if (!anyResultStruct && cw.getDefaultValue().isPresent()) {
+            anyResultStruct = exprInvolvesStruct(cw.getDefaultValue().get(), replaceMap);
         }
-        DataType mergedOperand = null;
-        if (cw.getValue().isPresent()) {
-            mergedOperand = cw.getValue().get().getDataType();
+        DataType mergedResult = null;
+        if (anyResultStruct) {
             for (WhenClause whenClause : cw.getWhenClauses()) {
-                mergedOperand = mergeCompositeNullability(mergedOperand, whenClause.getOperand().getDataType());
-                if (mergedOperand == null) {
+                mergedResult = mergeCompositeNullability(mergedResult, whenClause.getResult().getDataType());
+                if (mergedResult == null) {
                     break;
                 }
             }
+            if (mergedResult != null && cw.getDefaultValue().isPresent()) {
+                mergedResult = mergeCompositeNullability(mergedResult, cw.getDefaultValue().get().getDataType());
+            }
+        }
+        DataType mergedOperand = null;
+        if (cw.getValue().isPresent()) {
+            boolean anyOperandStruct = exprInvolvesStruct(cw.getValue().get(), replaceMap);
+            if (!anyOperandStruct) {
+                for (WhenClause whenClause : cw.getWhenClauses()) {
+                    if (exprInvolvesStruct(whenClause.getOperand(), replaceMap)) {
+                        anyOperandStruct = true;
+                        break;
+                    }
+                }
+            }
+            if (anyOperandStruct) {
+                mergedOperand = cw.getValue().get().getDataType();
+                for (WhenClause whenClause : cw.getWhenClauses()) {
+                    mergedOperand = mergeCompositeNullability(mergedOperand, whenClause.getOperand().getDataType());
+                    if (mergedOperand == null) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (mergedResult == null && mergedOperand == null) {
+            return cw;
         }
         boolean changed = false;
         Expression newValue = cw.getValue().orElse(null);
