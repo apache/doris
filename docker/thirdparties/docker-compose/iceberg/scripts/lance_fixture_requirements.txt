@@ -30,4 +30,4 @@
 # Arrow buffers handed to Lance, and the self-checks compare every stored value.
 pylance==7.0.0
 lance-namespace==0.7.7
-pyarrow==25.0.0
+pyarrow==26.0.1
