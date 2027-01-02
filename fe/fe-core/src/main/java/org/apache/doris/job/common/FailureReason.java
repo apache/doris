@@ -50,6 +50,9 @@ public class FailureReason implements Writable {
         } else if (isReplicationSlotInvalidatedErr(msg)) {
             // A lost/recreated replication slot cannot be resumed without data loss; stop auto-resume.
             this.code = InternalErrorCode.CANNOT_RESUME_ERR;
+        } else if (msg.contains(TaskFailureRequest.SOURCE_VALUE_UNAVAILABLE)) {
+            // The WAL record itself lacks the value, so every retry fails on it.
+            this.code = InternalErrorCode.CANNOT_RESUME_ERR;
         } else if (isTooManyFailureRowsErr(msg)) {
             this.code = InternalErrorCode.TOO_MANY_FAILURE_ROWS_ERR;
         } else {

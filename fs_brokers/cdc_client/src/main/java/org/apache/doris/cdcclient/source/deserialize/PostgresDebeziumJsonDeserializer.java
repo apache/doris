@@ -18,15 +18,21 @@
 package org.apache.doris.cdcclient.source.deserialize;
 
 import org.apache.doris.cdcclient.common.Constants;
+import org.apache.doris.cdcclient.exception.CdcClientException;
 import org.apache.doris.cdcclient.utils.SchemaChangeHelper;
 import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
+import org.apache.doris.job.cdc.request.TaskFailureRequest;
 
 import org.apache.flink.cdc.connectors.base.utils.SourceRecordUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import org.apache.flink.cdc.connectors.postgres.source.schema.PostgresSchemaRecord;
+import org.apache.kafka.connect.data.Field;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -35,7 +41,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import io.debezium.connector.AbstractSourceInfo;
+import io.debezium.data.Envelope;
 import io.debezium.relational.Column;
+import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
@@ -70,6 +79,10 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
     private static final long serialVersionUID = 1L;
     private static final Logger LOG =
             LoggerFactory.getLogger(PostgresDebeziumJsonDeserializer.class);
+    private static final String UNAVAILABLE_VALUE =
+            RelationalDatabaseConnectorConfig.DEFAULT_UNAVAILABLE_VALUE_PLACEHOLDER;
+    private static final ByteBuffer UNAVAILABLE_VALUE_BYTES =
+            ByteBuffer.wrap(UNAVAILABLE_VALUE.getBytes(StandardCharsets.UTF_8));
 
     @Override
     public DeserializeResult deserialize(Map<String, String> context, SourceRecord record)
@@ -86,7 +99,50 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
         if (!RecordUtils.isDataChangeRecord(record)) {
             return DeserializeResult.empty();
         }
+        checkAfterRowComplete(record);
         return super.deserialize(context, record);
+    }
+
+    /**
+     * Without REPLICA IDENTITY FULL, WAL omits TOASTed values that an UPDATE did not change and
+     * Debezium substitutes a placeholder. Fail instead of overwriting the Doris value with it.
+     */
+    private void checkAfterRowComplete(SourceRecord record) {
+        Struct value = (Struct) record.value();
+        Struct after = value.getStruct(Envelope.FieldName.AFTER);
+        if (after == null) {
+            return;
+        }
+        Struct source = value.getStruct(Envelope.FieldName.SOURCE);
+        String table = source.getString(AbstractSourceInfo.TABLE_NAME_KEY);
+        Set<String> excludedCols = excludeColumnsCache.getOrDefault(table, Collections.emptySet());
+        for (Field field : after.schema().fields()) {
+            if (!excludedCols.contains(field.name())
+                    && isUnavailableValue(after.getWithoutDefault(field.name()))) {
+                String qualifiedTable =
+                        source.getString(AbstractSourceInfo.SCHEMA_NAME_KEY) + "." + table;
+                throw new CdcClientException(
+                        String.format(
+                                "%s PostgreSQL did not send the unchanged TOAST value of column"
+                                        + " '%s' in table %s. Run ALTER TABLE %s REPLICA IDENTITY"
+                                        + " FULL, then recreate the job with a new snapshot",
+                                TaskFailureRequest.SOURCE_VALUE_UNAVAILABLE,
+                                field.name(),
+                                qualifiedTable,
+                                qualifiedTable));
+            }
+        }
+    }
+
+    private static boolean isUnavailableValue(Object value) {
+        if (value instanceof String) {
+            return UNAVAILABLE_VALUE.equals(value);
+        }
+        if (value instanceof ByteBuffer) {
+            return UNAVAILABLE_VALUE_BYTES.equals(value);
+        }
+        return value instanceof byte[]
+                && UNAVAILABLE_VALUE_BYTES.equals(ByteBuffer.wrap((byte[]) value));
     }
 
     /**

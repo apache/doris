@@ -32,6 +32,7 @@ import lombok.Setter;
 @Builder
 public class TaskFailureRequest {
     public static final String SCHEMA_CHANGE_UNSUPPORTED = "[SCHEMA_CHANGE_UNSUPPORTED]";
+    public static final String SOURCE_VALUE_UNAVAILABLE = "[SOURCE_VALUE_UNAVAILABLE]";
 
     public long jobId;
     public long taskId;
