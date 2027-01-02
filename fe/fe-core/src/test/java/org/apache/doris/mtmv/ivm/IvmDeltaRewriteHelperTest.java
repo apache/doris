@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PrimitiveType;
@@ -30,31 +31,46 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
@@ -140,16 +156,154 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
     void testRootNonDetGuardKeepsSequenceSlot() {
         Slot dmlFactor = new SlotReference(Column.IVM_DML_FACTOR_COL, IntegerType.INSTANCE, false);
         Slot sequence = new SlotReference(Column.SEQUENCE_COL, IntegerType.INSTANCE, false);
+        Slot fallbackSlot = new SlotReference("__doris_ivm_old_mv_mx", IntegerType.INSTANCE, true);
         LogicalEmptyRelation source = new LogicalEmptyRelation(new RelationId(100),
-                ImmutableList.of(dmlFactor, sequence));
+                ImmutableList.of(fallbackSlot, dmlFactor, sequence));
+        Map<String, Slot> fallbacks = ImmutableMap.of("mx", fallbackSlot);
         IvmDeltaRewriteResult guarded = helper.wrapDmlFactorWithRootNonDetGuard(
-                new IvmDeltaRewriteResult(source, dmlFactor, sequence, 3));
+                new IvmDeltaRewriteResult(source, dmlFactor, sequence, 3,
+                        ImmutableSet.of("__doris_ivm_agg_0_max_col__"), fallbacks));
 
         Assertions.assertNotEquals(dmlFactor, guarded.dmlFactorSlot);
         Assertions.assertEquals(sequence, guarded.sequenceSlot);
         Assertions.assertEquals(3, guarded.maxDeltaIndex);
+        Assertions.assertEquals(ImmutableSet.of("__doris_ivm_agg_0_max_col__"), guarded.ownedHiddenStateNames);
+        Assertions.assertEquals(fallbacks, guarded.oldMvDeleteFallbackSlots);
         Assertions.assertTrue(guarded.plan.toString().contains(
                 IvmFailureClassifier.NON_DETERMINISTIC_ROW_ID_MSG_PREFIX));
+    }
+
+    @Test
+    void testCoerceToSinkColumnTypeRelaxesStructFieldNullability() {
+        StructType nullableStruct = new StructType(ImmutableList.of(
+                new StructField("lo", IntegerType.INSTANCE, true, "")));
+        StructType requiredStruct = new StructType(ImmutableList.of(
+                new StructField("lo", IntegerType.INSTANCE, false, "")));
+        Slot deltaStruct = new SlotReference("s", nullableStruct, false);
+
+        Expression coerced = helper.coerceToSinkColumnType(deltaStruct, requiredStruct);
+        Assertions.assertSame(deltaStruct, coerced,
+                "dry-run coercion must not emit illegal Cast(STRUCT<nullable>, STRUCT<not-null>)");
+
+        StructType nullableVarchar32 = new StructType(ImmutableList.of(
+                new StructField("mn", VarcharType.createVarcharType(32), true, "")));
+        StructType requiredVarchar65533 = new StructType(ImmutableList.of(
+                new StructField("mn", VarcharType.createVarcharType(65533), false, "")));
+        Slot deltaVarcharStruct = new SlotReference("st", nullableVarchar32, false);
+
+        Expression widened = helper.coerceToSinkColumnType(deltaVarcharStruct, requiredVarchar65533);
+        Cast cast = Assertions.assertInstanceOf(Cast.class, widened);
+        StructType castTarget = Assertions.assertInstanceOf(StructType.class, cast.getDataType());
+        Assertions.assertTrue(castTarget.getField("mn").isNullable(),
+                "widening cast target must keep nullable struct field");
+        Assertions.assertEquals(VarcharType.createVarcharType(65533), castTarget.getField("mn").getDataType());
+
+        // ARRAY<STRUCT>, MAP<INT, STRUCT>, and nested STRUCT<inner: STRUCT>.
+        Slot deltaArray = new SlotReference("arr", ArrayType.of(nullableStruct), false);
+        Assertions.assertSame(deltaArray, helper.coerceToSinkColumnType(deltaArray, ArrayType.of(requiredStruct)));
+
+        Slot deltaMap = new SlotReference("mp", MapType.of(IntegerType.INSTANCE, nullableVarchar32), false);
+        Cast mapCast = Assertions.assertInstanceOf(Cast.class,
+                helper.coerceToSinkColumnType(deltaMap, MapType.of(IntegerType.INSTANCE, requiredVarchar65533)));
+        MapType mapTarget = Assertions.assertInstanceOf(MapType.class, mapCast.getDataType());
+        Assertions.assertTrue(((StructType) mapTarget.getValueType()).getField("mn").isNullable());
+
+        StructType nestedIn = new StructType(ImmutableList.of(new StructField("inner", nullableStruct, false, "")));
+        StructType nestedTgt = new StructType(ImmutableList.of(new StructField("inner", requiredStruct, false, "")));
+        Slot deltaNested = new SlotReference("ns", nestedIn, false);
+        Assertions.assertSame(deltaNested, helper.coerceToSinkColumnType(deltaNested, nestedTgt));
+    }
+
+    @Test
+    void testFinalizeQueryUnwrapsAliasRelaxesBindSinkStructCastAndWidensOldMvFallback() {
+        StructType nullableVarchar32 = new StructType(ImmutableList.of(
+                new StructField("mn", VarcharType.createVarcharType(32), true, "")));
+        StructType requiredVarchar65533 = new StructType(ImmutableList.of(
+                new StructField("mn", VarcharType.createVarcharType(65533), false, "")));
+        StructType nullableVarchar65533 = new StructType(ImmutableList.of(
+                new StructField("mn", VarcharType.createVarcharType(65533), true, "")));
+
+        Slot kSlot = new SlotReference("k", IntegerType.INSTANCE, false);
+        Slot rootStructSlot = new SlotReference("st", nullableVarchar32, false);
+        Slot oldMvStructSlot = new SlotReference("__doris_ivm_old_mv_st", requiredVarchar65533, true);
+        Slot dmlFactor = new SlotReference(Column.IVM_DML_FACTOR_COL, IntegerType.INSTANCE, false);
+        Slot sequence = new SlotReference(Column.SEQUENCE_COL, BigIntType.INSTANCE, false);
+
+        LogicalEmptyRelation rootPlan = new LogicalEmptyRelation(new RelationId(201),
+                ImmutableList.of(kSlot, rootStructSlot));
+        LogicalEmptyRelation deltaPlan = new LogicalEmptyRelation(new RelationId(202),
+                ImmutableList.of(kSlot, rootStructSlot, oldMvStructSlot, dmlFactor, sequence));
+
+        // Simulate BindSink adapter project wrapping CTAS-widened STRUCT cast with NOT NULL field.
+        LogicalProject<?> adapterProject = new LogicalProject<>(ImmutableList.of(
+                new Alias(kSlot, "k"),
+                new Alias(new Cast(rootStructSlot, requiredVarchar65533), "st"),
+                new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL),
+                new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN)), rootPlan);
+
+        MTMV mtmv = buildMtmvFromPlan(ImmutableList.of(
+                kSlot, new SlotReference("st", requiredVarchar65533, false)));
+        IvmIncrRefreshContext ctx = new IvmIncrRefreshContext(
+                mtmv, new ConnectContext(), new IvmRewriteResult(), false);
+        IvmDeltaRewriteResult rewriteResult = new IvmDeltaRewriteResult(
+                deltaPlan, dmlFactor, sequence, 0,
+                ImmutableSet.of(), ImmutableMap.of("st", oldMvStructSlot));
+
+        Plan finalized = helper.finalizeQuery(
+                Pair.of(rootPlan, ImmutableList.of(adapterProject)), rewriteResult, ctx, Collections.emptyMap());
+        LogicalProject<?> attachedAdapter = Assertions.assertInstanceOf(LogicalProject.class, finalized);
+        LogicalProject<?> deleteSignProject = Assertions.assertInstanceOf(LogicalProject.class, attachedAdapter.child());
+        NamedExpression stExpr = deleteSignProject.getProjects().stream()
+                .filter(e -> "st".equals(e.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing st projection"));
+        Alias stAlias = Assertions.assertInstanceOf(Alias.class, stExpr);
+        If ifExpr = Assertions.assertInstanceOf(If.class, stAlias.child());
+        Assertions.assertInstanceOf(LessThan.class, ifExpr.child(0));
+        Assertions.assertEquals(nullableVarchar65533, ifExpr.getDataType());
+        Assertions.assertEquals(nullableVarchar65533, ifExpr.child(1).getDataType());
+        Assertions.assertEquals(nullableVarchar65533, ifExpr.child(2).getDataType());
+        Cast deleteCast = Assertions.assertInstanceOf(Cast.class, ifExpr.child(1));
+        Assertions.assertEquals(oldMvStructSlot, deleteCast.child());
+        Cast liveCast = Assertions.assertInstanceOf(Cast.class, ifExpr.child(2));
+        Assertions.assertEquals(rootStructSlot, liveCast.child());
+
+        // Same-type BindSink Cast whose only difference is required vs nullable struct field is eliminated.
+        StructType nullableInt = new StructType(ImmutableList.of(
+                new StructField("lo", IntegerType.INSTANCE, true, "")));
+        StructType requiredInt = new StructType(ImmutableList.of(
+                new StructField("lo", IntegerType.INSTANCE, false, "")));
+        Slot rootIntStruct = new SlotReference("st", nullableInt, false);
+        Slot oldMvIntStruct = new SlotReference("__doris_ivm_old_mv_st", requiredInt, true);
+        LogicalEmptyRelation sameTypeRoot = new LogicalEmptyRelation(
+                new RelationId(203), ImmutableList.of(kSlot, rootIntStruct));
+        LogicalEmptyRelation sameTypeDelta = new LogicalEmptyRelation(
+                new RelationId(204), ImmutableList.of(kSlot, rootIntStruct, oldMvIntStruct, dmlFactor, sequence));
+        LogicalProject<?> sameTypeAdapter = new LogicalProject<>(ImmutableList.of(
+                new Alias(kSlot, "k"),
+                new Alias(new Cast(rootIntStruct, requiredInt), "st"),
+                new Alias(new BigIntLiteral(0L), Column.SEQUENCE_COL),
+                new Alias(new TinyIntLiteral((byte) 0), Column.DELETE_SIGN)), sameTypeRoot);
+        MTMV sameTypeMtmv = buildMtmvFromPlan(ImmutableList.of(
+                kSlot, new SlotReference("st", requiredInt, false)));
+        IvmIncrRefreshContext sameTypeCtx = new IvmIncrRefreshContext(
+                sameTypeMtmv, new ConnectContext(), new IvmRewriteResult(), false);
+        Plan sameTypeFinalized = helper.finalizeQuery(
+                Pair.of(sameTypeRoot, ImmutableList.of(sameTypeAdapter)),
+                new IvmDeltaRewriteResult(sameTypeDelta, dmlFactor, sequence, 0,
+                        ImmutableSet.of(), ImmutableMap.of("st", oldMvIntStruct)),
+                sameTypeCtx, Collections.emptyMap());
+        LogicalProject<?> sameTypeDeleteProj = Assertions.assertInstanceOf(
+                LogicalProject.class, ((LogicalProject<?>) sameTypeFinalized).child());
+        NamedExpression sameTypeSt = sameTypeDeleteProj.getProjects().stream()
+                .filter(e -> "st".equals(e.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing st projection"));
+        If sameTypeIf = Assertions.assertInstanceOf(If.class, ((Alias) sameTypeSt).child());
+        Assertions.assertEquals(nullableInt, sameTypeIf.getDataType());
+        Assertions.assertInstanceOf(Cast.class, sameTypeIf.child(1));
+        Assertions.assertEquals(rootIntStruct, sameTypeIf.child(2),
+                "redundant Cast(STRUCT<nullable>, STRUCT<not-null>) must be stripped");
     }
 
     @Test

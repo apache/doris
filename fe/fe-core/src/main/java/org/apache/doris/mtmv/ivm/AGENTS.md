@@ -153,6 +153,16 @@ accepted one, and a mark join can stop matching a row the MV already holds.
 
 ## Recursive Delta Rewrite
 
+- **Aggregate top-level invariant**: In an IVM aggregate MV, the original normalized plan allows **only
+  `LogicalProject` and sink nodes above `LogicalAggregate`** — never
+  `LogicalFilter` (`HAVING`), `LogicalJoin`, `LogicalUnion`, or another `LogicalAggregate`
+  (enforced in `IvmNormalizeUniqKeysMTMV#visitLogicalAggregate`). Grouped aggregate delta rewrite
+  (`IvmAggDeltaHandler#buildApplyPlan`) relies on this invariant and on `buildNetZeroFilter`
+  (which guarantees every `dml_factor < 0` delete row matches an existing `old_mv` row) to pass
+  through the matched `old_mv` values of non-key `NOT NULL` columns (decided from catalog
+  `Column#isAllowNull()`, never from pre-`AdjustNullable` `Slot#nullable()`) through the project
+  chain above the aggregate and reuse them in `makeDeleteSignProject` via
+  `if(dml_factor < 0, old_mv_col, live_col)`.
 - `IvmNormalizeUniqKeysMTMV` rejects an input `LogicalOlapTableStreamScan`; normalized MV queries start
   from ordinary `LogicalOlapScan` nodes.
 - `IvmDeltaRewriteVisitor` returns `Optional<IvmDeltaRewriteResult>`. An empty result means the

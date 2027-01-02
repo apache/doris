@@ -129,7 +129,8 @@ public class IvmDeltaRewriter {
         IvmDeltaRewriteResult result = deltaResult.get();
         IvmDeltaRewriteResult mergedResult = new IvmDeltaRewriteResult(deltaPlan,
                 helper.findSlotByName(deltaPlan.getOutput(), Column.IVM_DML_FACTOR_COL),
-                helper.findSlotByName(deltaPlan.getOutput(), Column.SEQUENCE_COL), result.maxDeltaIndex);
+                helper.findSlotByName(deltaPlan.getOutput(), Column.SEQUENCE_COL), result.maxDeltaIndex,
+                result.ownedHiddenStateNames, result.oldMvDeleteFallbackSlots);
         Slot rootRowId = IvmUtil.findRowIdSlot(rootPlan.getOutput(), "normalized plan root");
         if (!refreshContext.getRewriteResult().isDeterministic(rootRowId)) {
             mergedResult = helper.wrapDmlFactorWithRootNonDetGuard(mergedResult);

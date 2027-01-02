@@ -44,6 +44,7 @@ import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -113,7 +114,7 @@ class IvmLinearDeltaHandler {
         }
         IvmDeltaRewriteResult child = childResult.get();
         ImmutableList.Builder<NamedExpression> newOutputs = ImmutableList.builderWithExpectedSize(
-                project.getProjects().size() + 2);
+                project.getProjects().size() + child.oldMvDeleteFallbackSlots.size() + 2);
         Map<Slot, Slot> childOutputMapping = new HashMap<>();
         for (int i = 0; i < project.child().getOutput().size(); i++) {
             childOutputMapping.put(project.child().getOutput().get(i), child.plan.getOutput().get(i));
@@ -140,13 +141,14 @@ class IvmLinearDeltaHandler {
             }
             newOutputs.add((NamedExpression) ExpressionUtils.replace(output, childOutputMapping));
         }
+        newOutputs.addAll(child.oldMvDeleteFallbackSlots.values());
         newOutputs.add(child.dmlFactorSlot);
         newOutputs.add(child.sequenceSlot);
         LogicalProject<?> newProject = project.withProjectsAndChild(newOutputs.build(), child.plan);
         Slot newDmlFactor = helper.findSlotByName(newProject.getOutput(), Column.IVM_DML_FACTOR_COL);
         Slot newSequence = helper.findSlotByName(newProject.getOutput(), Column.SEQUENCE_COL);
         return Optional.of(new IvmDeltaRewriteResult(newProject, newDmlFactor, newSequence,
-                child.maxDeltaIndex, child.ownedHiddenStateNames));
+                child.maxDeltaIndex, child.ownedHiddenStateNames, child.oldMvDeleteFallbackSlots));
     }
 
     Optional<IvmDeltaRewriteResult> rewriteFilter(LogicalFilter<? extends Plan> filter,
@@ -171,12 +173,18 @@ class IvmLinearDeltaHandler {
         if (!remapHiddenSlotsFromOutput) {
             return Optional.of(new IvmDeltaRewriteResult(newPlan,
                     deltaChild.dmlFactorSlot, deltaChild.sequenceSlot, deltaChild.maxDeltaIndex,
-                    deltaChild.ownedHiddenStateNames));
+                    deltaChild.ownedHiddenStateNames, deltaChild.oldMvDeleteFallbackSlots));
         } else {
             Slot newDmlFactorSlot = helper.findSlotByName(newPlan.getOutput(), Column.IVM_DML_FACTOR_COL);
             Slot newSequenceSlot = helper.findSlotByName(newPlan.getOutput(), Column.SEQUENCE_COL);
+            Map<String, Slot> remappedFallbacks = new LinkedHashMap<>(deltaChild.oldMvDeleteFallbackSlots.size());
+            for (Map.Entry<String, Slot> entry : deltaChild.oldMvDeleteFallbackSlots.entrySet()) {
+                remappedFallbacks.put(entry.getKey(),
+                        helper.findSlotByName(newPlan.getOutput(), entry.getValue().getName()));
+            }
             return Optional.of(new IvmDeltaRewriteResult(newPlan, newDmlFactorSlot,
-                    newSequenceSlot, deltaChild.maxDeltaIndex, deltaChild.ownedHiddenStateNames));
+                    newSequenceSlot, deltaChild.maxDeltaIndex, deltaChild.ownedHiddenStateNames,
+                    remappedFallbacks));
         }
     }
 

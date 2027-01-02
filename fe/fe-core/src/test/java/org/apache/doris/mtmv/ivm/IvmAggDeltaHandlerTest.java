@@ -43,6 +43,7 @@ import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.rules.analysis.CheckAfterRewrite;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -52,6 +53,7 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
@@ -67,6 +69,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -77,6 +80,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -1350,6 +1354,142 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testGroupedAggPreservesOldMvFallbackSlotsAcrossCteAnchoring() {
+        LogicalOlapScan leftScan = buildScanForTable(11L, "cte_agg_l");
+        LogicalOlapScan rightScan1 = buildScanForTable(12L, "cte_agg_r1");
+        LogicalOlapScan rightScan2 = buildScanForTable(13L, "cte_agg_r2");
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> complexNullSide = new LogicalJoin<>(
+                JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(rightScan1.getOutput().get(0), rightScan2.getOutput().get(0))),
+                rightScan1, rightScan2, JoinReorderContext.EMPTY);
+        LogicalJoin<LogicalOlapScan, LogicalJoin<LogicalOlapScan, LogicalOlapScan>> outerJoin = new LogicalJoin<>(
+                JoinType.LEFT_OUTER_JOIN,
+                ImmutableList.of(new EqualTo(leftScan.getOutput().get(0), rightScan1.getOutput().get(0))),
+                leftScan, complexNullSide, JoinReorderContext.EMPTY);
+        Slot groupKey = leftScan.getOutput().get(0);
+        Slot leftVal = leftScan.getOutput().get(1);
+        Slot nullableRightVal = outerJoin.getOutput().stream()
+                .filter(s -> s.getExprId().equals(rightScan1.getOutput().get(1).getExprId()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing right join output"));
+        Assertions.assertTrue(nullableRightVal.nullable(),
+                "right-side slot after LEFT OUTER JOIN must be nullable");
+        LogicalAggregate<?> agg = new LogicalAggregate<>(
+                ImmutableList.of(groupKey),
+                ImmutableList.of(groupKey, new Alias(new Count(), "cnt"),
+                        new Alias(new Max(leftVal), "mx_nn"),
+                        new Alias(new Max(nullableRightVal), "mx_nullable")),
+                true, Optional.empty(), outerJoin);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, null, "id");
+        Assertions.assertTrue(result.finalProject.anyMatch(LogicalCTEAnchor.class::isInstance),
+                "outer join over complex null-side delta must anchor root CTE producers");
+        Assertions.assertFalse(result.mtmv.getColumn("mx_nn").isAllowNull());
+        Assertions.assertTrue(result.mtmv.getColumn("mx_nullable").isAllowNull());
+        List<Slot> childOutputs = result.finalProject.child().getOutput();
+        Slot dmlFactorSlot = childOutputs.stream()
+                .filter(s -> Column.IVM_DML_FACTOR_COL.equals(s.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing dml_factor slot"));
+        int checkedNotNull = 0;
+        int checkedNullable = 0;
+        for (String colName : result.mtmv.getInsertedColumnNames()) {
+            Column col = result.mtmv.getColumn(colName);
+            NamedExpression projExpr = result.finalProject.getProjects().stream()
+                    .filter(e -> colName.equals(e.getName()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("missing final project output: " + colName));
+            if (!col.isKey() && !col.isAllowNull()) {
+                checkedNotNull++;
+                Assertions.assertInstanceOf(Alias.class, projExpr,
+                        "non-key NOT NULL column must retain old_mv fallback across CTE anchoring: " + colName);
+                Expression expr = ((Alias) projExpr).child();
+                Assertions.assertInstanceOf(If.class, expr);
+                If ifExpr = (If) expr;
+                Assertions.assertEquals(new LessThan(dmlFactorSlot, new TinyIntLiteral((byte) 0)), ifExpr.child(0));
+                Assertions.assertInstanceOf(Slot.class, ifExpr.child(1));
+                Assertions.assertEquals("__doris_ivm_old_mv_" + colName, ((Slot) ifExpr.child(1)).getName());
+                Assertions.assertInstanceOf(Slot.class, ifExpr.child(2));
+                Assertions.assertEquals(colName, ((Slot) ifExpr.child(2)).getName());
+                Assertions.assertTrue(childOutputs.contains(ifExpr.child(2)));
+            } else {
+                if (!col.isKey() && col.isAllowNull()) {
+                    checkedNullable++;
+                }
+                Assertions.assertInstanceOf(Slot.class, projExpr,
+                        "key or nullable column should stay unwrapped: " + colName);
+            }
+        }
+        Assertions.assertTrue(checkedNotNull > 0, "expected at least one non-key NOT NULL column");
+        Assertions.assertTrue(checkedNullable > 0, "expected at least one visible nullable column");
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
+    }
+
+    @Test
+    void testGroupedAggNonKeyGroupKeyStructWidensOldMvSlot() {
+        // Non-key NOT NULL group key k becomes nullable on stream scan. A NOT NULL STRUCT column
+        // named_struct('k', k) must widen its old_mv fallback slot to STRUCT<k:INT NULLABLE> so
+        // both branches of If(dml_factor < 0, deleteExpr, liveExpr) match the post-AdjustNullable type.
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("k", Type.INT, false, AggregateType.NONE, false, null, ""));
+        OlapTable table = new OlapTable(51L, "t_nn_gk_struct", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5101L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 51010L, 51010L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot kSlot = scan.getOutput().get(1);
+        Assertions.assertFalse(kSlot.nullable());
+
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(kSlot),
+                ImmutableList.of(kSlot, new Alias(new Count(), "cnt")),
+                true, Optional.empty(), scan);
+        Alias structAlias = new Alias(new CreateNamedStruct(new StringLiteral("k"), kSlot), "st");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(kSlot, structAlias), agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "k");
+        NamedExpression stProj = result.finalProject.getProjects().stream()
+                .filter(e -> "st".equals(e.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing st output"));
+        Assertions.assertInstanceOf(Alias.class, stProj);
+        If ifExpr = Assertions.assertInstanceOf(If.class, ((Alias) stProj).child());
+        StructType ifType = Assertions.assertInstanceOf(StructType.class, ifExpr.getDataType());
+        Assertions.assertTrue(ifType.getField("k").isNullable(),
+                "If return type must widen nested struct field to nullable: " + ifType);
+        Assertions.assertInstanceOf(Cast.class, ifExpr.child(1),
+                "old_mv STRUCT<k:INT NOT NULL> must be cast to match widened live STRUCT<k:INT NULLABLE>");
+        Assertions.assertEquals(ifType, ifExpr.child(1).getDataType());
+        Assertions.assertEquals(ifType, ifExpr.child(2).getDataType());
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) result.finalProject
+                .collectFirst(LogicalAggregate.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing deltaAgg"));
+        Assertions.assertTrue(deltaAgg.getGroupByExpressions().get(0).nullable(),
+                "deltaAgg groupBy slot must be refreshed from stream scan child");
+        LogicalJoin<?, ?> applyJoin = getJoin(result);
+        Assertions.assertEquals(2, applyJoin.getHashJoinConjuncts().size());
+        Assertions.assertTrue(applyJoin.getHashJoinConjuncts().stream()
+                        .filter(c -> !c.toSql().contains(Column.IVM_ROW_ID_COL))
+                        .anyMatch(c -> c instanceof NullSafeEqual),
+                "apply RIGHT OUTER JOIN must use NullSafeEqual once buildDeltaSubPlan widens group key k");
+        Assertions.assertTrue(applyJoin.getHashJoinConjuncts().stream().noneMatch(EqualTo.class::isInstance));
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
+    }
+
+    @Test
     void testArrayAggDeltaPacksElementAsNullableStructField() {
         // Non-key NOT NULL column (nn) becomes nullable=true on incremental stream scan, while key
         // NOT NULL column (id) stays nullable=false. The packed struct(dml_factor, elem) field of
@@ -1605,6 +1745,96 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
                 "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
         Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testGroupedAggReusesOldMvForNotNullNonKeyColumnsOnDeleteRows() {
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("nn_val", Type.INT, false, AggregateType.NONE, false, null, ""),
+                new Column("null_val", Type.INT, false, AggregateType.NONE, true, null, ""));
+        OlapTable table = new OlapTable(52L, "t_nn_and_null", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5201L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 52010L, 52010L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot idSlot = scan.getOutput().get(0);
+        Slot nnValSlot = scan.getOutput().get(1);
+        Slot nullValSlot = scan.getOutput().get(2);
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(
+                        idSlot,
+                        new Alias(new Count(), "cnt"),
+                        new Alias(new Max(nnValSlot), "mx_nn"),
+                        new Alias(new Max(nullValSlot), "mx_null")),
+                true, Optional.empty(), scan);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, null, "id");
+        Assertions.assertTrue(result.mtmv.getColumn("id").isKey());
+        Assertions.assertFalse(result.mtmv.getColumn("mx_nn").isAllowNull());
+        Assertions.assertTrue(result.mtmv.getColumn("mx_null").isAllowNull());
+
+        List<Slot> childOutputs = result.finalProject.child().getOutput();
+        Slot dmlFactorSlot = childOutputs.stream()
+                .filter(s -> Column.IVM_DML_FACTOR_COL.equals(s.getName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("missing dml_factor slot"));
+
+        // Grouped agg must pass through __doris_ivm_old_mv_* for every non-key NOT NULL column,
+        // and finalProject must guard them with If(dml_factor < 0, oldMvSlot, liveExpr) while
+        // leaving key and nullable columns unwrapped and dropping all transient fallback columns.
+        int checkedNotNull = 0;
+        int checkedNullable = 0;
+        for (String colName : result.mtmv.getInsertedColumnNames()) {
+            Column col = result.mtmv.getColumn(colName);
+            NamedExpression projExpr = result.finalProject.getProjects().stream()
+                    .filter(e -> colName.equals(e.getName()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("missing final project output: " + colName));
+            if (!col.isKey() && !col.isAllowNull()) {
+                checkedNotNull++;
+                Assertions.assertInstanceOf(Alias.class, projExpr,
+                        "non-key NOT NULL column must be wrapped with old_mv delete fallback: " + colName);
+                Expression expr = ((Alias) projExpr).child();
+                Assertions.assertInstanceOf(If.class, expr);
+                If ifExpr = (If) expr;
+                Assertions.assertEquals(new LessThan(dmlFactorSlot, new TinyIntLiteral((byte) 0)), ifExpr.child(0));
+                Assertions.assertInstanceOf(Slot.class, ifExpr.child(1));
+                Assertions.assertEquals("__doris_ivm_old_mv_" + colName, ((Slot) ifExpr.child(1)).getName());
+                Assertions.assertInstanceOf(Slot.class, ifExpr.child(2));
+                Assertions.assertEquals(colName, ((Slot) ifExpr.child(2)).getName());
+                Assertions.assertTrue(childOutputs.contains(ifExpr.child(2)));
+            } else {
+                if (!col.isKey() && col.isAllowNull()) {
+                    checkedNullable++;
+                }
+                Assertions.assertInstanceOf(Slot.class, projExpr,
+                        "key or nullable column should stay unwrapped: " + colName);
+            }
+        }
+        Assertions.assertTrue(checkedNotNull > 0, "expected at least one non-key NOT NULL column");
+        Assertions.assertTrue(checkedNullable > 0, "expected at least one visible nullable column");
+        Assertions.assertTrue(result.finalProject.getOutput().stream()
+                .noneMatch(s -> s.getName().startsWith("__doris_ivm_old_mv_")),
+                "transient old_mv fallback slots must not leak into finalProject output");
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
+
+        // Scalar agg never emits delete rows and must not pass through old_mv fallback slots.
+        AggRewriteResult scalarResult = rewriteAgg(buildScalarAgg(buildScan()));
+        Assertions.assertTrue(getApplyProject(scalarResult).getOutput().stream()
+                .noneMatch(s -> s.getName().startsWith("__doris_ivm_old_mv_")));
     }
 
     private static final class AggRewriteResult {
