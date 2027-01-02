@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include <map>
+#include <memory>
 #include <set>
 
 #include "exec/operator/operator.h"
@@ -35,6 +36,7 @@ class Block;
 namespace doris {
 
 class ExchangeSourceOperatorX;
+class RuntimeFilterConsumerHelper;
 class ExchangeLocalState : public PipelineXLocalState<> {
     ENABLE_FACTORY_CREATOR(ExchangeLocalState);
 
@@ -73,6 +75,13 @@ public:
         return dep_vec;
     }
 
+    bool waits_for_runtime_filters() const;
+    Status init_runtime_filters(RuntimeState* state,
+                                const std::vector<std::weak_ptr<Dependency>>& prerequisites);
+    const std::vector<DependencySPtr>& runtime_filter_dependencies() const {
+        return _filter_dependencies;
+    }
+
     MOCK_FUNCTION void create_stream_recvr(RuntimeState* state);
     std::shared_ptr<doris::VDataStreamRecvr> stream_recvr;
     doris::VExprContextSPtrs ordering_expr_ctxs;
@@ -88,6 +97,12 @@ public:
     RuntimeProfile::Counter* get_data_from_recvr_timer = nullptr;
     RuntimeProfile::Counter* filter_timer = nullptr;
     RuntimeProfile::Counter* create_merger_timer = nullptr;
+
+private:
+    friend class ExchangeSourceOperatorX;
+    std::unique_ptr<RuntimeFilterConsumerHelper> _runtime_filter_consumer_helper;
+    VExprContextSPtrs _runtime_filter_conjuncts;
+    std::vector<DependencySPtr> _filter_dependencies;
 };
 
 class ExchangeSourceOperatorX final : public OperatorX<ExchangeLocalState> {
@@ -115,6 +130,10 @@ public:
 
     [[nodiscard]] int num_senders() const { return _num_senders; }
     [[nodiscard]] bool is_merging() const { return _is_merging; }
+
+    const std::vector<TRuntimeFilterDesc>& runtime_filter_descs() override {
+        return _runtime_filter_descs;
+    }
 
     // Instances that bucket-routed senders can address: values of the fragment's
     // bucket_seq_to_instance_idx map. Senders open one channel per destination entry
@@ -168,6 +187,7 @@ private:
     doris::VExprContextSPtrs _ordering_expr_ctxs;
     std::vector<bool> _is_asc_order;
     std::vector<bool> _nulls_first;
+    std::vector<TRuntimeFilterDesc> _runtime_filter_descs;
 };
 
 } // namespace doris

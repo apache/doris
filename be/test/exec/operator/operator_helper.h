@@ -44,6 +44,12 @@ struct OperatorHelper {
         EXPECT_TRUE(op.setup_local_state(&ctx.state, info).ok());
     }
 
+    // Check RF0 on an integer key from an operator's output with a real Exchange consumer.
+    static void check_exchange_filter(const Block& input, size_t key_index,
+                                      const std::vector<int64_t>& accepted_keys,
+                                      size_t expected_rows, int64_t expected_skipped,
+                                      Block* result = nullptr);
+
     static bool is_block(std::vector<Dependency*> deps) {
         for (auto* dep : deps) {
             if (!dep->ready()) {

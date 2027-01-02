@@ -143,7 +143,8 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     private static final Logger LOG = LogManager.getLogger(ExpressionTranslator.class);
 
     /**
-     * The entry function of ExpressionTranslator.
+     * Default entry point for external callers only. Never call this method recursively inside a translator.
+     * Use {@code child.accept(this, context)} to preserve overrides such as Exchange input slot binding.
      *
      * @param expression nereids expression
      * @param context translator context
@@ -304,7 +305,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         if (not.child() instanceof InPredicate) {
             InPredicate inPredicate = (InPredicate) not.child();
             List<Expr> inList = inPredicate.getOptions().stream()
-                    .map(e -> translate(e, context))
+                    .map(e -> e.accept(this, context))
                     .collect(Collectors.toList());
             boolean allConstant = inPredicate.getOptions().stream().allMatch(Expression::isConstant);
             org.apache.doris.analysis.InPredicate in = new org.apache.doris.analysis.InPredicate(

@@ -20,12 +20,14 @@
 #include <fmt/core.h>
 #include <gen_cpp/Partitions_types.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/exchange/vdata_stream_recvr.h"
 #include "exec/operator/operator.h"
+#include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/exec_env.h"
@@ -144,7 +146,38 @@ Status ExchangeLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     create_merger_timer = ADD_TIMER(custom_profile(), "CreateMergerTime");
     custom_profile()->add_info_string("InstanceID", print_id(state->fragment_instance_id()));
 
+    auto& p = _parent->cast<ExchangeSourceOperatorX>();
+    if (!p.runtime_filter_descs().empty()) {
+        _runtime_filter_consumer_helper =
+                std::make_unique<RuntimeFilterConsumerHelper>(p.runtime_filter_descs());
+        if (!waits_for_runtime_filters()) {
+            RETURN_IF_ERROR(_runtime_filter_consumer_helper->register_consumers(
+                    state, p.is_serial_operator(), p.node_id()));
+        }
+    }
+
     return Status::OK();
+}
+
+bool ExchangeLocalState::waits_for_runtime_filters() const {
+    auto& p = _parent->cast<ExchangeSourceOperatorX>();
+    // Unassigned receivers finish immediately. An explicit zero budget also disables waiting
+    // for that filter even when the session allows it. An unset budget inherits the default.
+    return _runtime_filter_consumer_helper && _state->runtime_filter_wait_time_ms() > 0 &&
+           !p.is_bucket_shuffle_orphan_instance(local_task_idx) &&
+           std::ranges::any_of(p.runtime_filter_descs(), [](const auto& desc) {
+               return !desc.__isset.wait_time_ms || desc.wait_time_ms > 0;
+           });
+}
+
+Status ExchangeLocalState::init_runtime_filters(
+        RuntimeState* state, const std::vector<std::weak_ptr<Dependency>>& prerequisites) {
+    DCHECK(waits_for_runtime_filters());
+    custom_profile()->add_info_string("RuntimeFilterWaitEnabled", "true");
+    return _runtime_filter_consumer_helper->init(
+            state, _parent->is_serial_operator(), _parent->node_id(), _parent->operator_id(),
+            _filter_dependencies, _parent->get_name() + "_FILTER_DEPENDENCY", prerequisites,
+            state->runtime_filter_wait_time_ms());
 }
 
 Status ExchangeLocalState::open(RuntimeState* state) {
@@ -152,6 +185,10 @@ Status ExchangeLocalState::open(RuntimeState* state) {
     SCOPED_TIMER(_open_timer);
     RETURN_IF_ERROR(Base::open(state));
     auto& p = _parent->cast<ExchangeSourceOperatorX>();
+    if (_runtime_filter_consumer_helper) {
+        RETURN_IF_ERROR(_runtime_filter_consumer_helper->acquire_runtime_filter(
+                state, _runtime_filter_conjuncts, p.operator_row_desc_before_projection()));
+    }
     if (p.is_merging()) {
         ordering_expr_ctxs.resize(p._ordering_expr_ctxs.size());
         for (size_t i = 0; i < p._ordering_expr_ctxs.size(); i++) {
@@ -170,7 +207,8 @@ ExchangeSourceOperatorX::ExchangeSourceOperatorX(ObjectPool* pool, const TPlanNo
           _partition_type(tnode.exchange_node.__isset.partition_type
                                   ? tnode.exchange_node.partition_type
                                   : TPartitionType::UNPARTITIONED),
-          _offset(tnode.exchange_node.__isset.offset ? tnode.exchange_node.offset : 0) {}
+          _offset(tnode.exchange_node.__isset.offset ? tnode.exchange_node.offset : 0),
+          _runtime_filter_descs(tnode.runtime_filters) {}
 
 Status ExchangeSourceOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {
     RETURN_IF_ERROR(OperatorX<ExchangeLocalState>::init(tnode, state));
@@ -247,6 +285,20 @@ Status ExchangeSourceOperatorX::get_block_impl(RuntimeState* state, Block* block
             local_state.set_num_rows_returned(_limit);
         }
     }
+    if (local_state._runtime_filter_consumer_helper) {
+        SCOPED_TIMER(local_state.filter_timer);
+        int arrived_rf_num = 0;
+        RETURN_IF_ERROR(
+                local_state._runtime_filter_consumer_helper->try_append_late_arrival_runtime_filter(
+                        state, operator_row_desc_before_projection(), arrived_rf_num,
+                        local_state._runtime_filter_conjuncts));
+        // Keep RFs separate from static conjuncts: LIMIT/OFFSET select the receiver's rows
+        // before RF pruning. For example, LIMIT 2 on [1, 2, 3] with RF {3} must not return 3.
+        // get_block_after_projects() projects only after this function returns, so these
+        // expressions still see the receiver's input slots, including on a final nonempty block.
+        return VExprContext::filter_block_by_runtime_filters(local_state._runtime_filter_conjuncts,
+                                                             block);
+    }
     return Status::OK();
 }
 
@@ -255,6 +307,18 @@ Status ExchangeLocalState::close(RuntimeState* state) {
     SCOPED_TIMER(_close_timer);
     if (_closed) {
         return Status::OK();
+    }
+    if (_runtime_filter_consumer_helper) {
+        _runtime_filter_consumer_helper->collect_realtime_profile(custom_profile());
+    }
+    // A dependency can time out before publication updates the per-filter WaitTime.
+    if (!_filter_dependencies.empty()) {
+        int64_t rf_time = 0;
+        for (const auto& dep : _filter_dependencies) {
+            rf_time += dep->watcher_elapse_time();
+        }
+        auto* wait_for_rf = ADD_TIMER(common_profile(), "WaitForRuntimeFilter");
+        COUNTER_SET(wait_for_rf, rf_time);
     }
     const auto& queues = stream_recvr->sender_queues();
     for (size_t i = 0; i < deps.size(); i++) {

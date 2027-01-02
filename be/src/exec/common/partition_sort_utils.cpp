@@ -30,6 +30,10 @@ Status PartitionBlocks::append_block_by_selector(const Block* input_block, bool 
             _blocks.push_back(Block::create_unique(
                     VectorizedUtils::create_empty_block(_partition_sort_info->_row_desc)));
         }
+        auto filters = input_block->applied_runtime_filters();
+        if (!_blocks.back()->empty()) {
+            filters &= _blocks.back()->applied_runtime_filters();
+        }
         {
             auto columns = input_block->get_columns();
             auto mutable_columns_guard = _blocks.back()->mutate_columns_scoped();
@@ -39,6 +43,7 @@ Status PartitionBlocks::append_block_by_selector(const Block* input_block, bool 
                 columns[i]->append_data_by_selector(mutable_columns[i], _selector);
             }
         }
+        _blocks.back()->set_applied_runtime_filters(filters);
         _init_rows = _init_rows - selector_rows;
         _current_input_rows = _current_input_rows + selector_rows;
         _selector.clear();

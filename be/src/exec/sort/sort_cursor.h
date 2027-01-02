@@ -70,7 +70,10 @@ struct MergeSortCursorImpl {
         for (auto& column : columns) {
             columns_reversed.push_back(column->permute(reverse_perm, rows - pos));
         }
+        // Reversing the remaining rows only permutes a subset of the original run.
+        const auto filters = block->applied_runtime_filters();
         block->set_columns(std::move(columns_reversed));
+        block->set_applied_runtime_filters(filters);
         for (auto& column_desc : desc) {
             column_desc.direction *= -1;
         }

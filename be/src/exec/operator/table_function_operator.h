@@ -139,7 +139,12 @@ public:
 
     Status pull(RuntimeState* state, Block* output_block, bool* eos) const override {
         auto& local_state = get_local_state(state);
+        // Expansion can clear the child on the last batch. Every copy retains its input keys.
+        const auto filters = local_state._child_block->applied_runtime_filters();
         RETURN_IF_ERROR(local_state.get_expanded_block(state, output_block, eos));
+        if (!output_block->empty()) {
+            output_block->add_applied_runtime_filters(filters);
+        }
         local_state.reached_limit(output_block, eos);
         return Status::OK();
     }

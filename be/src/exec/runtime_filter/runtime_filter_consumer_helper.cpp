@@ -25,40 +25,47 @@ RuntimeFilterConsumerHelper::RuntimeFilterConsumerHelper(
         const std::vector<TRuntimeFilterDesc>& runtime_filters)
         : _runtime_filter_descs(runtime_filters) {}
 
-Status RuntimeFilterConsumerHelper::init(RuntimeState* state, bool need_local_merge,
-                                         int32_t node_id, int32_t operator_id,
-                                         std::vector<std::shared_ptr<Dependency>>& dependencies,
-                                         const std::string& name) {
-    for (const auto& desc : _runtime_filter_descs) {
-        std::shared_ptr<RuntimeFilterConsumer> filter;
-        RETURN_IF_ERROR(
-                state->register_consumer_runtime_filter(desc, need_local_merge, node_id, &filter));
-        _consumers.emplace_back(filter);
-    }
+Status RuntimeFilterConsumerHelper::init(
+        RuntimeState* state, bool need_local_merge, int32_t node_id, int32_t operator_id,
+        std::vector<std::shared_ptr<Dependency>>& dependencies, const std::string& name,
+        const std::vector<std::weak_ptr<Dependency>>& prerequisites,
+        std::optional<int32_t> max_wait_time_ms) {
+    RETURN_IF_ERROR(register_consumers(state, need_local_merge, node_id));
 
     dependencies.resize(_runtime_filter_descs.size());
     std::vector<std::shared_ptr<RuntimeFilterTimer>> runtime_filter_timers(
             _runtime_filter_descs.size());
-    std::vector<std::shared_ptr<Dependency>> local_dependencies;
+    auto global_prerequisites = prerequisites;
     for (size_t i = 0; i < _consumers.size(); ++i) {
         dependencies[i] = std::make_shared<Dependency>(operator_id, node_id, name);
-        runtime_filter_timers[i] = _consumers[i]->create_filter_timer(dependencies[i]);
-        if (!_consumers[i]->has_remote_target()) {
-            local_dependencies.emplace_back(dependencies[i]);
+        runtime_filter_timers[i] =
+                _consumers[i]->create_filter_timer(dependencies[i], max_wait_time_ms);
+        if (!max_wait_time_ms && !_consumers[i]->has_remote_target()) {
+            global_prerequisites.emplace_back(dependencies[i]);
         }
     }
 
-    // The gloabl runtime filter timer need set local runtime filter dependencies.
-    // start to wait before the local runtime filter ready
+    // Scan gives Global filters a fresh budget after Local filters. Exchange applies the same
+    // pipeline prerequisites to both so it can drain data after one bounded wait.
     for (size_t i = 0; i < _consumers.size(); ++i) {
-        if (_consumers[i]->has_remote_target()) {
-            runtime_filter_timers[i]->set_local_runtime_filter_dependencies(local_dependencies);
-        }
+        runtime_filter_timers[i]->set_wait_dependencies(
+                _consumers[i]->has_remote_target() ? global_prerequisites : prerequisites);
     }
 
     if (!runtime_filter_timers.empty()) {
         ExecEnv::GetInstance()->runtime_filter_timer_queue()->push_filter_timer(
                 std::move(runtime_filter_timers));
+    }
+    return Status::OK();
+}
+
+Status RuntimeFilterConsumerHelper::register_consumers(RuntimeState* state, bool need_local_merge,
+                                                       int32_t node_id) {
+    for (const auto& desc : _runtime_filter_descs) {
+        std::shared_ptr<RuntimeFilterConsumer> filter;
+        RETURN_IF_ERROR(
+                state->register_consumer_runtime_filter(desc, need_local_merge, node_id, &filter));
+        _consumers.emplace_back(filter);
     }
     return Status::OK();
 }

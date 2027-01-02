@@ -37,6 +37,7 @@
 #include "exec/operator/partitioned_hash_join_test_helper.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "exec/spill/spill_file_manager.h"
+#include "exec/spill/spill_file_reader.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
@@ -57,6 +58,34 @@ public:
     void TearDown() override { _helper.TearDown(); }
 
 protected:
+    void check_spilled_build_filters(PartitionedHashJoinSinkLocalState& sink) {
+        auto* state = _helper.runtime_state.get();
+        ASSERT_TRUE(sink._finish_spilling(state).ok());
+        size_t marked_rows = 0;
+        size_t unmarked_rows = 0;
+        for (size_t i = 0; i < sink._build_writers.size(); ++i) {
+            if (!sink._build_writers[i]) {
+                continue;
+            }
+            auto reader = sink._shared_state->_spilled_build_groups[i]->create_reader(
+                    state, _helper.operator_profile.get());
+            ASSERT_TRUE(reader->open().ok());
+            bool eos = false;
+            while (!eos) {
+                Block block;
+                ASSERT_TRUE(reader->read(&block, &eos).ok());
+                if (block.applied_runtime_filters().bits == 5) {
+                    marked_rows += block.rows();
+                } else {
+                    EXPECT_EQ(block.applied_runtime_filters().bits, 0);
+                    unmarked_rows += block.rows();
+                }
+            }
+        }
+        EXPECT_EQ(marked_rows, 2);
+        EXPECT_EQ(unmarked_rows, 5);
+    }
+
     PartitionedHashJoinTestHelper _helper;
 };
 
@@ -294,6 +323,10 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, SinkEosAndSpill) {
     ASSERT_TRUE(st.ok()) << "Sink failed: " << st.to_string();
 
     ASSERT_EQ(read_dependency->_ready.load(), false);
+    // Once partitioned, the inner table no longer represents all build rows.
+    auto filter = Dependency::create_shared(1, 1, "Exchange RF");
+    shared_state->probe_rf_dependencies.front().emplace_back(filter);
+    shared_state->_inner_shared_state->short_circuit_for_probe = true;
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "Sink failed: " << st.to_string();
 
@@ -302,6 +335,7 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, SinkEosAndSpill) {
     }
 
     ASSERT_TRUE(sink_local_state->_dependency->_ready.load());
+    EXPECT_FALSE(filter->ready());
 }
 
 TEST_F(PartitionedHashJoinSinkOperatorTest, RevokeMemoryEmpty) {
@@ -444,7 +478,8 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, RevokeMemoryMultipleCycles) {
             Dependency::create_shared(sink_operator->operator_id(), sink_operator->node_id(),
                                       "HashJoinBuildFinishDependency", true);
 
-    // Round 1: small data
+    // Only the two real rows after the sentinel carry the common build filters.
+    shared_state->_inner_shared_state->build_filters = {5};
     auto block1 = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
     inner_sink_local_state->_build_side_mutable_block = std::move(block1);
     sink_state->_shared_state->_inner_runtime_state->emplace_sink_local_state(
@@ -469,6 +504,7 @@ TEST_F(PartitionedHashJoinSinkOperatorTest, RevokeMemoryMultipleCycles) {
 
     ASSERT_GT(written_rows_counter->value(), round1_rows)
             << "Rows counter should have increased after round 2";
+    check_spilled_build_filters(*sink_state);
 }
 
 // Test that revocable_mem_size returns 0 immediately after revoke.

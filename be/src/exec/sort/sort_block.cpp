@@ -97,6 +97,7 @@ void sort_block(Block& src_block, Block& dest_block, const SortDescription& desc
                     i, src_block.get_by_position(i).column->permute(perm, limit));
         }
     }
+    dest_block.set_applied_runtime_filters(src_block.applied_runtime_filters());
 }
 
 } // namespace doris

@@ -163,6 +163,7 @@ private:
                 RETURN_IF_ERROR(
                         materialize_block(local_state._child_expr, input_block, &res, false));
             }
+            res.set_applied_runtime_filters(input_block->applied_runtime_filters());
             RETURN_IF_ERROR(mblock.merge(res));
         }
         return Status::OK();

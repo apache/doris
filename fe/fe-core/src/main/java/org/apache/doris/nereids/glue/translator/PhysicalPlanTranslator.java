@@ -276,6 +276,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private static final Logger LOG = LogManager.getLogger(PhysicalPlanTranslator.class);
     private final StatsErrorEstimator statsErrorEstimator;
     private final PlanTranslatorContext context;
+    private boolean inRecursiveTerm;
 
     public PhysicalPlanTranslator() {
         this(null, null);
@@ -452,6 +453,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             upstreamFragment.setSink(streamSink);
         }
 
+        // Recursive fragments rebuild each round. Rebuilding the scan can remove an Exchange
+        // consumer that just registered under the same filter ID. Keep the scan target only.
+        if (!inRecursiveTerm) {
+            context.getRuntimeTranslator().ifPresent(translator ->
+                    translator.registerExchangeNode(distribute, exchangeNode));
+        }
         context.addPlanFragment(downstreamFragment);
         return downstreamFragment;
     }
@@ -2436,11 +2443,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // without an exchange boundary, so bucketed fusion must not delete the exchange that
         // keeps an olap scan in a fragment of its own.
         context.enterFragmentMergeChild();
+        boolean previousRecursiveTerm = inRecursiveTerm;
         try {
-            for (Plan plan : recursiveCte.children()) {
-                childrenFragments.add(plan.accept(this, context));
-            }
+            childrenFragments.add(recursiveCte.left().accept(this, context));
+            inRecursiveTerm = true;
+            childrenFragments.add(recursiveCte.right().accept(this, context));
         } finally {
+            inRecursiveTerm = previousRecursiveTerm;
             context.exitFragmentMergeChild();
         }
         List<List<Expr>> distributeExprLists = getDistributeExprs(recursiveCte.children().toArray(new Plan[0]));

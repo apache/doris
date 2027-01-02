@@ -337,6 +337,9 @@ Status SpillFileWriter::_write_internal(const Block& block,
                     &compressed_bytes, &compressed_time,
                     segment_v2::CompressionTypePB::ZSTD); // ZSTD for better compression ratio
             RETURN_IF_ERROR(status);
+            if (auto filters = block.applied_runtime_filters().bits; filters != 0) {
+                pblock.set_applied_runtime_filters(filters);
+            }
             int64_t pblock_mem = pblock.ByteSizeLong();
             COUNTER_UPDATE(_memory_used_counter, pblock_mem);
             Defer defer {[&]() { COUNTER_UPDATE(_memory_used_counter, -pblock_mem); }};

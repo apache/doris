@@ -71,6 +71,7 @@ std::shared_ptr<BroadcastPBlockHolder> make_holder(char value = 'a') {
     block->set_compression_type(segment_v2::LZ4);
     block->set_uncompressed_size(128 * 1024);
     block->set_be_exec_version(7);
+    block->set_applied_runtime_filters(uint64_t {1} << 63);
     return holder;
 }
 
@@ -113,6 +114,7 @@ void expect_broadcast_packet(const PTransmitDataParams& packet, const RpcInstanc
     ASSERT_EQ(packet.blocks_size(), multi ? 2 : 0);
     const auto& block = multi ? packet.blocks(0) : packet.block();
     EXPECT_EQ(block.column_values(), std::string(64 * 1024, multi ? 'a' : 'a' + sent - 1));
+    EXPECT_EQ(block.applied_runtime_filters(), uint64_t {1} << 63);
     EXPECT_FALSE(instance.request->has_block());
     EXPECT_EQ(instance.request->blocks_size(), 0);
 }
