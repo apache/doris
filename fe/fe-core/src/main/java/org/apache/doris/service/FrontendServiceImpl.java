@@ -18,7 +18,9 @@
 package org.apache.doris.service;
 
 import org.apache.doris.analysis.PartitionExprUtil;
+import org.apache.doris.analysis.PartitionKeyDesc;
 import org.apache.doris.analysis.SetType;
+import org.apache.doris.analysis.SinglePartitionDesc;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
 import org.apache.doris.auth.certificate.CertificateAuthDecision;
@@ -44,7 +46,10 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
+import org.apache.doris.catalog.RangePartitionInfo;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
@@ -345,6 +350,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.google.common.primitives.Ints;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -363,6 +369,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -4865,15 +4873,51 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return result;
         }
 
+        Map<String, AddPartitionOp> createPartitionOps = new LinkedHashMap<>();
+        Map<String, String> generatedToResolved = new LinkedHashMap<>();
         olapTable.readLock();
         try {
             int partitionNum = olapTable.getPartitionNum();
-            int newPartitionNum = 0;
-            for (String partitionName : addPartitionClauseMap.keySet()) {
-                if (!olapTable.checkPartitionNameExist(partitionName)) {
-                    newPartitionNum++;
+            Map<Range<PartitionKey>, String> plannedRanges = new HashMap<>();
+            boolean rangePartition = partitionInfo.getType() == PartitionType.RANGE;
+            for (Map.Entry<String, AddPartitionOp> entry : addPartitionClauseMap.entrySet()) {
+                String generatedName = entry.getKey();
+                AddPartitionOp addPartitionOp = entry.getValue();
+                Range<PartitionKey> desiredRange = rangePartition
+                        ? getFixedRangeFromAddPartitionOp(partitionInfo, addPartitionOp) : null;
+                if (desiredRange != null) {
+                    String resolvedName = findRangePartitionName(olapTable, partitionInfo, desiredRange);
+                    if (resolvedName == null) {
+                        resolvedName = plannedRanges.get(desiredRange);
+                    }
+                    if (resolvedName != null) {
+                        generatedToResolved.put(generatedName, resolvedName);
+                        continue;
+                    }
+                    String targetName = generatedName;
+                    if (olapTable.checkPartitionNameExist(targetName)) {
+                        targetName = allocateAutoPartitionName(olapTable, generatedName);
+                        if (targetName == null) {
+                            String errorMessage = "failed to allocate a free partition name for " + generatedName;
+                            LOG.warn(errorMessage);
+                            errorStatus.setErrorMsgs(Lists.newArrayList(errorMessage));
+                            result.setStatus(errorStatus);
+                            LOG.warn("send create partition error status: {}", result);
+                            return result;
+                        }
+                    }
+                    createPartitionOps.put(targetName, targetName.equals(generatedName)
+                            ? addPartitionOp : addPartitionOp.withPartitionName(targetName));
+                    plannedRanges.put(desiredRange, targetName);
+                    generatedToResolved.put(generatedName, targetName);
+                } else if (olapTable.checkPartitionNameExist(generatedName)) {
+                    generatedToResolved.put(generatedName, generatedName);
+                } else {
+                    createPartitionOps.put(generatedName, addPartitionOp);
+                    generatedToResolved.put(generatedName, generatedName);
                 }
             }
+            int newPartitionNum = createPartitionOps.size();
             long expectedPartitionNum = (long) partitionNum + newPartitionNum;
             int autoPartitionLimit = Config.max_auto_partition_num;
             if (expectedPartitionNum > autoPartitionLimit) {
@@ -4890,9 +4934,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             olapTable.readUnlock();
         }
 
-        for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
+        for (Map.Entry<String, AddPartitionOp> entry : new ArrayList<>(createPartitionOps.entrySet())) {
             try {
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
+                createAutoPartition(db, olapTable, entry.getKey(), entry.getValue(), generatedToResolved);
             } catch (DdlException e) {
                 LOG.warn(e);
                 errorStatus.setErrorMsgs(
@@ -4936,7 +4980,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
 
             try {
-                partitionSnapshots.addAll(snapshotPartitionResultsByName(olapTable, addPartitionClauseMap.keySet(),
+                partitionSnapshots.addAll(snapshotPartitionResultsByName(olapTable,
+                        new LinkedHashSet<>(generatedToResolved.values()),
                         loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
             } catch (UserException ex) {
                 errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
@@ -5451,6 +5496,119 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 location.setBaseTabletId(changelogBaseTablet.getId());
             }
             return location;
+        }
+    }
+
+    private static final int MAX_AUTO_PARTITION_CREATE_RETRY = 5;
+
+    private static void createAutoPartition(Database db, OlapTable olapTable, String initialName,
+            AddPartitionOp addPartitionOp, Map<String, String> generatedToResolved) throws DdlException {
+        String targetName = initialName;
+        AddPartitionOp op = addPartitionOp;
+        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
+        Range<PartitionKey> desiredRange = partitionInfo.getType() == PartitionType.RANGE
+                ? getFixedRangeFromAddPartitionOp(partitionInfo, op) : null;
+        for (int attempt = 0; attempt < MAX_AUTO_PARTITION_CREATE_RETRY; attempt++) {
+            try {
+                Env.getCurrentEnv().addPartition(db, olapTable.getName(), op, false, 0, true, null, true);
+            } catch (DdlException e) {
+                if (desiredRange != null) {
+                    olapTable.readLock();
+                    try {
+                        String concurrentName = findRangePartitionName(olapTable,
+                                olapTable.getPartitionInfo(), desiredRange);
+                        if (concurrentName != null) {
+                            remapResolvedPartitionName(generatedToResolved, targetName, concurrentName);
+                            return;
+                        }
+                    } finally {
+                        olapTable.readUnlock();
+                    }
+                }
+                throw e;
+            }
+            if (desiredRange == null) {
+                return;
+            }
+            olapTable.readLock();
+            try {
+                String rangeName = findRangePartitionName(olapTable,
+                        olapTable.getPartitionInfo(), desiredRange);
+                if (rangeName != null) {
+                    if (!rangeName.equals(targetName)) {
+                        remapResolvedPartitionName(generatedToResolved, targetName, rangeName);
+                    }
+                    return;
+                }
+                String nextName = allocateAutoPartitionName(olapTable, targetName);
+                if (nextName == null) {
+                    throw new DdlException("failed to allocate a free partition name for " + targetName);
+                }
+                remapResolvedPartitionName(generatedToResolved, targetName, nextName);
+                targetName = nextName;
+                op = op.withPartitionName(targetName);
+            } finally {
+                olapTable.readUnlock();
+            }
+        }
+        throw new DdlException("failed to create auto partition " + initialName + " after retries");
+    }
+
+    private static Range<PartitionKey> getFixedRangeFromAddPartitionOp(PartitionInfo partitionInfo,
+            AddPartitionOp addPartitionOp) {
+        SinglePartitionDesc desc = addPartitionOp.getSingeRangePartitionDesc();
+        PartitionKeyDesc keyDesc = desc.getPartitionKeyDesc();
+        if (keyDesc == null || keyDesc.getPartitionType() != PartitionKeyDesc.PartitionKeyValueType.FIXED) {
+            return null;
+        }
+        try {
+            List<Column> partitionColumns = partitionInfo.getPartitionColumns();
+            PartitionKey lower = PartitionKey.createPartitionKey(keyDesc.getLowerValues(), partitionColumns);
+            PartitionKey upper = PartitionKey.createPartitionKey(keyDesc.getUpperValues(), partitionColumns);
+            if (lower.compareTo(upper) >= 0) {
+                return null;
+            }
+            return Range.closedOpen(lower, upper);
+        } catch (AnalysisException | IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static String findRangePartitionName(OlapTable olapTable, PartitionInfo partitionInfo,
+            Range<PartitionKey> desiredRange) {
+        if (!(partitionInfo instanceof RangePartitionInfo)) {
+            return null;
+        }
+        RangePartitionInfo rangePartitionInfo = (RangePartitionInfo) partitionInfo;
+        for (Map.Entry<Long, PartitionItem> entry : rangePartitionInfo.getPartitionItemEntryList(false, false)) {
+            PartitionItem item = entry.getValue();
+            if (item instanceof RangePartitionItem
+                    && desiredRange.equals(((RangePartitionItem) item).getItems())) {
+                Partition partition = olapTable.getPartition(entry.getKey());
+                if (partition != null) {
+                    return partition.getName();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String allocateAutoPartitionName(OlapTable olapTable, String baseName) {
+        for (int i = 1; i <= 1000; i++) {
+            String candidate = baseName + "_" + i;
+            if (!olapTable.checkPartitionNameExist(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static void remapResolvedPartitionName(Map<String, String> generatedToResolved,
+            String oldName, String newName) {
+        for (Map.Entry<String, String> entry : generatedToResolved.entrySet()) {
+            if (entry.getValue().equals(oldName)) {
+                entry.setValue(newName);
+            }
         }
     }
 
