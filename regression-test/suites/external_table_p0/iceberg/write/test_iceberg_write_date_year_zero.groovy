@@ -31,7 +31,8 @@ suite("test_iceberg_write_date_year_zero",
         "uri" = "http://${env.get('externalEnvIp')}:${env.get('iceberg_rest_uri_port')}",
         "s3.access_key" = "admin", "s3.secret_key" = "password",
         "s3.endpoint" = "http://${env.get('externalEnvIp')}:${env.get('iceberg_minio_port')}",
-        "s3.region" = "us-east-1", "meta.cache.iceberg.table.ttl-second" = "0",
+        "s3.region" = "us-east-1", "use_path_style" = "true",
+        "meta.cache.iceberg.table.ttl-second" = "0",
         "meta.cache.iceberg.schema.ttl-second" = "0")"""
     sql "switch ${catalog}"
     sql "drop database if exists ${database} force"
@@ -71,6 +72,23 @@ suite("test_iceberg_write_date_year_zero",
                 from demo.${database}.${name}.partitions order by 1, 2""")
         }
         assertEquals(partitionQuery('spark_dates').toString(), partitionQuery('doris_dates').toString())
+
+        // Spark writes Iceberg timestamps with no time zone as Gregorian epoch microseconds.
+        sql """create table spark_timestamps (id int, ts datetime(6))
+            properties ("format-version" = "2", "write.format.default" = "parquet")"""
+        spark_iceberg """insert into demo.${database}.spark_timestamps values
+            (1, TIMESTAMP_NTZ '0000-01-01 00:00:00'),
+            (2, TIMESTAMP_NTZ '0000-02-28 12:34:56.123456'),
+            (3, TIMESTAMP_NTZ '0000-03-01 00:00:00'),
+            (4, TIMESTAMP_NTZ '2024-01-01 00:00:00'),
+            (5, NULL)"""
+        sql "refresh table spark_timestamps"
+        assertEquals([[1, '0000-01-01 00:00:00.000000'],
+                      [2, '0000-02-28 12:34:56.123456'],
+                      [3, '0000-03-01 00:00:00.000000'],
+                      [4, '2024-01-01 00:00:00.000000'],
+                      [5, null]],
+                sql("select id, cast(ts as string) from spark_timestamps order by id"))
     } finally {
         sql "switch internal"
         sql "drop catalog if exists ${catalog}"
