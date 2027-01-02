@@ -33,6 +33,7 @@ import com.google.common.collect.Sets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -155,6 +156,37 @@ public class DataSourceConfigValidator {
             DataSourceType sourceType, Map<String, String> sourceProperties) throws JobException {
         if (sourceType == DataSourceType.OCEANBASE) {
             validateOceanBaseCompatibilityMode(sourceProperties);
+        } else if (sourceType == DataSourceType.MYSQL) {
+            validateMySqlSourceVersion(sourceProperties);
+        }
+    }
+
+    private static void validateMySqlSourceVersion(Map<String, String> sourceProperties)
+            throws JobException {
+        JdbcClient jdbcClient = StreamingJobUtils.getJdbcClient(
+                DataSourceType.MYSQL, sourceProperties);
+        try (Connection connection = jdbcClient.getConnection();
+                Statement statement = connection.createStatement();
+                ResultSet resultSet = statement.executeQuery("SELECT VERSION()")) {
+            if (!resultSet.next()) {
+                return;
+            }
+            String version = resultSet.getString(1);
+            if (version != null && version.toLowerCase(Locale.ROOT).contains("mariadb")) {
+                throw new JobException(
+                        "MariaDB is not supported as a MySQL streaming job source (detected version: "
+                                + version + ")");
+            }
+        } catch (JobException e) {
+            throw e;
+        } catch (Exception e) {
+            JdbcClientException diagnostic = JdbcClientException.diagnostic(e,
+                    "Failed to validate MySQL source server version",
+                    sourceProperties.get(DataSourceConfigKeys.PASSWORD),
+                    sourceProperties.get(DataSourceConfigKeys.JDBC_URL));
+            throw new JobException(diagnostic.getMessage(), diagnostic);
+        } finally {
+            jdbcClient.closeClient();
         }
     }
 
