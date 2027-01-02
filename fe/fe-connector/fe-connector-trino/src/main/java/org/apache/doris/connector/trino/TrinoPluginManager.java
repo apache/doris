@@ -19,6 +19,7 @@ package org.apache.doris.connector.trino;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.errorprone.annotations.ThreadSafe;
 import io.trino.connector.ConnectorName;
 import io.trino.metadata.HandleResolver;
 import io.trino.metadata.TypeRegistry;
@@ -39,7 +40,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
-import javax.annotation.concurrent.ThreadSafe;
 
 /**
  * Manages Trino plugin discovery and connector factory registration.

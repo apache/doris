@@ -36,7 +36,8 @@ under the License.
 
     <dependencies>
         <!-- Trino engine: these classes wrap Trino's plugin/connector bootstrap APIs.
-             Transitively provides guava, jackson-annotations and jsr305, which the classes also use. -->
+             Transitively provides guava, jackson-annotations and error_prone_annotations, which the classes
+             also use. -->
         <dependency>
             <groupId>io.trino</groupId>
             <artifactId>trino-main</artifactId>

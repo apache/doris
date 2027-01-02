@@ -216,15 +216,19 @@ CLOSURE_ALLOWLIST = {
 }
 
 
-# gcs-connector 3.1.18 is a shaded uber-jar. Making its Hadoop filesystem a root
+# gcs-connector 3.1.24 is a shaded uber-jar. Making its Hadoop filesystem a root
 # also scans optional transports, test helpers and native-image substitutions.
 # Match BOTH ends of these edges: a missing library referenced by Doris or the
 # GCS filesystem/authentication implementation must still fail the check.
 _GCS = "com.google.cloud.hadoop.repackaged.gcs."
 _GCS_NETTY = _GCS + "io.grpc.netty.shaded.io.netty."
-_GCS_CODECS = ("Optional Netty codecs bundled in the GCS jar. GCS uses HTTP/gRPC, not "
-               "SPDY, JBoss marshalling or protobuf-nano. Its gzip/deflate path uses "
-               "JDK zlib; Brotli and Zstd HTTP handlers probe isAvailable() before use.")
+_GCS_CODECS = ("Optional Netty codecs bundled in the GCS jar. GCS uses HTTP/gRPC, not SPDY. "
+               "Its gzip/deflate path uses JDK zlib; Brotli and Zstd HTTP handlers probe "
+               "isAvailable() before use.")
+_GCS_CEL = _GCS + "io.grpc.xds.shaded.dev.cel."
+_GCS_CEL_REASON = ("The CEL expression engine of gRPC xDS: only the xDS matchers use it, to "
+                   "evaluate expressions that an xDS control plane sends. The connector's "
+                   "default HTTP client never loads it.")
 _GCS_ANNOTATIONS = ("Compile-time annotations in the shaded GCS jar; the generated "
                     "AutoValue implementations are already bundled.")
 # Each tuple is (referencing class prefix, missing class prefix, reason).
@@ -242,10 +246,11 @@ GCS_CLOSURE_ALLOWLIST = [
     (_GCS_NETTY + "handler.ssl.", "org.bouncycastle.",
      "Optional PEM/self-signed certificate helpers. GCS uses trust-store TLS; "
      "BouncyCastlePemReader checks availability and JDK PEM parsing is the fallback."),
-    (_GCS_NETTY + "handler.ssl.JettyAlpnSslEngine", "org.eclipse.jetty.alpn.",
-     "Legacy Jetty ALPN for old JDKs; BE requires JDK 17 and uses JDK ALPN."),
-    (_GCS_NETTY + "handler.ssl.JettyNpnSslEngine", "org.eclipse.jetty.npn.",
-     "Legacy NPN transport; GCS uses HTTP/2 ALPN on JDK 17."),
+    (_GCS_NETTY + "handler.ssl.util.CertificateBuilderCertGenerator", _GCS_NETTY + "pkitesting.",
+     "Self-signed certificates for tests: isAvailable() catches the missing class, and "
+     "nothing in the GCS jar uses SelfSignedCertificate."),
+    (_GCS_CEL, _GCS + "com.google.protobuf.GeneratorNames", _GCS_CEL_REASON),
+    (_GCS_CEL, _GCS + "org.threeten.extra.AmountFormats", _GCS_CEL_REASON),
     (_GCS + "io.grpc.testing.", "org.junit.",
      "Upstream GrpcCleanupRule/GrpcServerRule test helpers bundled in the shaded runtime jar."),
     (_GCS + "io.opentelemetry.sdk.", _GCS + "io.opentelemetry.api.incubator.",
@@ -253,12 +258,11 @@ GCS_CLOSURE_ALLOWLIST = [
      "with Class.forName and use the stable implementation when it is absent."),
     ("com.google.cloud.hadoop.fs.gcs.auth.GcsDtFetcher",
      "com.google.cloud.hadoop.gcsio.GoogleCloudStorageFileSystem",
-     "Unused pre-shading constant-pool entry in 3.1.18: javap shows no instruction "
+     "Unused pre-shading constant-pool entry in 3.1.24: javap shows no instruction "
      "or signature using it. The actual filesystem implementation is relocated."),
 ] + [(_GCS_NETTY + "handler.codec.", target, _GCS_CODECS) for target in (
     "com.aayushatharva.brotli4j.", "com.github.luben.zstd.", "com.jcraft.jzlib.",
     "com.ning.compress.", "lzma.sdk.", "net.jpountz.lz4.", "net.jpountz.xxhash.",
-    "org.jboss.marshalling.", _GCS + "com.google.protobuf.nano.",
 )]
 
 

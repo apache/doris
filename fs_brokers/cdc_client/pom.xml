@@ -74,7 +74,7 @@ under the License.
         <lz4.version>1.17.1</lz4.version>
         <snappy.version>1.1.10.13</snappy.version>
         <protobuf.version>3.25.9</protobuf.version>
-        <guava.version>33.7.2-jre</guava.version>
+        <guava.version>33.8.0-jre</guava.version>
         <commons-compress.version>1.26.0</commons-compress.version>
         <doris.version>1.2-SNAPSHOT</doris.version>
         <spotless.version>2.43.0</spotless.version>
