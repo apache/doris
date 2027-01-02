@@ -17,9 +17,11 @@
 
 #include "exec/operator/dict_sink_operator.h"
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
+#include "core/value/quantile_state.h"
 #include "exprs/function/complex_hash_map_dictionary.h"
 #include "exprs/function/dictionary_factory.h"
 #include "exprs/function/dictionary_util.h"
@@ -180,7 +182,10 @@ Status DictSinkOperatorX::sink_impl(RuntimeState* state, Block* in_block, bool e
     }
 
     if (in_block->rows() != 0) {
+        const auto first_row = local_state._dict_input_block.rows();
         RETURN_IF_ERROR(local_state._dict_input_block.merge_ignore_overflow(std::move(*in_block)));
+        RETURN_IF_CATCH_EXCEPTION(
+                QuantileState::own_batch_digests(local_state._dict_input_block, first_row));
     }
 
     if (eos) {

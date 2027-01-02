@@ -39,6 +39,7 @@
 #include "io/fs/file_system.h"
 #include "io/fs/path.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_policy.h"
 #include "runtime/memory/lru_cache_policy.h"
 #include "runtime/memory/mem_tracker.h"
 #include "util/lru_cache.h"
@@ -110,6 +111,10 @@ class QueryCache : public LRUCachePolicy {
 public:
     using LRUCachePolicy::insert;
 
+#ifdef BE_TEST
+    static size_t digest_holder_bytes();
+#endif
+
     struct CacheValue : public LRUCacheValueBase {
         int64_t version;
         CacheResult result;
@@ -122,6 +127,17 @@ public:
         // limits (a merged entry can only be larger than the cached one).
         int64_t total_bytes;
         int64_t total_rows;
+        // Only entries with native digests need a count shared with their readers.
+        std::shared_ptr<std::atomic<size_t>> digest_bytes;
+
+        size_t release_for_prune() override {
+            if (!digest_bytes) {
+                return 0;
+            }
+            // Drop all aliases in this entry before counting surviving buffers.
+            result.clear();
+            return digest_bytes->load(std::memory_order_relaxed);
+        }
 
         CacheValue(int64_t v, CacheResult&& r, const std::vector<int>& so, int64_t dc = 0,
                    int64_t bytes = 0)
@@ -244,6 +260,12 @@ public:
         return LRUCachePolicy::reset_initial_capacity(adjust_weighted);
     }
 
+    // A replaced value can remain pinned but no longer resident. Conversely,
+    // resident digest allocations are not included in the manual tracker.
+    bool exceed_prune_limit() override {
+        return LRUCachePolicy::exceed_prune_limit() || get_usage() > CACHE_MIN_PRUNE_SIZE;
+    }
+
     void prune_all(bool force) override {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(ExecEnv::GetInstance()->query_cache_mem_tracker());
         LRUCachePolicy::prune_all(force);
@@ -263,7 +285,8 @@ public:
     bool lookup_any_version(const CacheKey& key, QueryCacheHandle* handle);
 
     Status insert(const CacheKey& key, int64_t version, CacheResult& result,
-                  const std::vector<int>& slot_orders, int64_t cache_size, int64_t delta_count = 0);
+                  const std::vector<int>& slot_orders, int64_t cache_size, int64_t delta_count = 0,
+                  int64_t entry_max_bytes = INT64_MAX);
 };
 
 // The per-fragment-instance decision of how the query cache participates in the

@@ -29,6 +29,7 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "runtime/cluster_info.h"
@@ -82,6 +83,14 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                       << ", load_id=" << load_id.to_string() << ", waited_ms=" << waited_ms;
         }
     });
+    const bool wait_replay = config::group_commit_wait_replay_wal_finish;
+    const bool need_wal = write_wal || wait_replay;
+    // A checked allocation can wait for the consumer to release an earlier block.
+    // Keep WAL append and queue publication ordered under the same lock.
+    Status prepared;
+    if (need_wal && block->rows() > 0) {
+        prepared = QuantileState::prepare_for_serialization(*block);
+    }
     std::unique_lock l(mutex);
     RETURN_IF_ERROR(status);
     if (_wal_closing) {
@@ -90,12 +99,18 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
     if (UNLIKELY(runtime_state->is_cancelled())) {
         return runtime_state->cancel_reason();
     }
-    RETURN_IF_ERROR(status);
+    if (!prepared.ok()) {
+        WakeupDeps wakeups;
+        _cancel_without_lock(prepared, wakeups);
+        l.unlock();
+        _notify_wal_waiters(wakeups);
+        return prepared;
+    }
     LOG(INFO) << "query_id: " << print_id(runtime_state->query_id())
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block", DBUG_BLOCK);
     if (block->rows() > 0) {
-        if (!config::group_commit_wait_replay_wal_finish) {
+        if (!wait_replay) {
             _block_queue.emplace_back(block);
             _data_bytes += block->bytes();
             size_t before_block_queues_bytes = _all_block_queues_bytes->load();
@@ -107,7 +122,7 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                        << ". txn_id=" << txn_id << ", label=" << label
                        << ", instance_id=" << load_instance_id << ", load_ids=" << _get_load_ids();
         }
-        if (write_wal || config::group_commit_wait_replay_wal_finish) {
+        if (need_wal) {
             auto st = _v_wal_writer->write_wal(block.get());
             if (!st.ok()) {
                 WakeupDeps wakeups;
