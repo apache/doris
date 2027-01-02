@@ -58,6 +58,7 @@ import org.apache.doris.catalog.info.TagOptions;
 import org.apache.doris.cloud.OnTablesFilter.TableFilterRule;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
@@ -545,6 +546,7 @@ import org.apache.doris.nereids.trees.expressions.DereferenceExpression;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Exists;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
@@ -4000,7 +4002,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Literal visitIntegerLiteral(IntegerLiteralContext ctx) {
-        BigInteger bigInt = new BigInteger(ctx.getText());
+        return integerLiteral(ctx.getText());
+    }
+
+    private static Literal integerLiteral(String text) {
+        BigInteger bigInt = new BigInteger(text);
         if (BigInteger.valueOf(bigInt.byteValue()).equals(bigInt)) {
             return new TinyIntLiteral(bigInt.byteValue());
         } else if (BigInteger.valueOf(bigInt.shortValue()).equals(bigInt)) {
@@ -4016,7 +4022,10 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Literal visitStringLiteral(StringLiteralContext ctx) {
-        String s = decodeStringLiteral(ctx);
+        return stringLiteral(decodeStringLiteral(ctx));
+    }
+
+    private static Literal stringLiteral(String s) {
         int strLength = Utils.containChinese(s) ? s.length() * StringLikeLiteral.CHINESE_CHAR_BYTE_LENGTH : s.length();
         if (strLength > ScalarType.MAX_VARCHAR_LENGTH) {
             return new StringLiteral(s);
@@ -4111,6 +4120,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public List<NamedExpression> visitRowConstructor(RowConstructorContext ctx) {
+        if (ctx.literalTokens != null) {
+            int first = ctx.start.getTokenIndex() + 1;
+            int end = ctx.stop.getTokenIndex();
+            ImmutableList.Builder<NamedExpression> columns
+                    = ImmutableList.builderWithExpectedSize((end - first + 1) / 2);
+            IdGenerator<ExprId> ids = StatementScopeIdGenerator.getExprIdGenerator();
+            for (int i = first; i < end; i += 2) {
+                Literal value = rowLiteral(ctx.literalTokens.get(i));
+                columns.add(new Alias(ids.getNextId(), value));
+            }
+            return columns.build();
+        }
         List<RowConstructorItemContext> rowConstructorItemContexts = ctx.rowConstructorItem();
         ImmutableList.Builder<NamedExpression> columns
                 = ImmutableList.builderWithExpectedSize(rowConstructorItemContexts.size());
@@ -4118,6 +4139,25 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             columns.add(visitRowConstructorItem(rowConstructorItemContext));
         }
         return columns.build();
+    }
+
+    private static Literal rowLiteral(Token token) {
+        switch (token.getType()) {
+            case DorisParser.STRING_LITERAL:
+                return stringLiteral(SqlLiteralUtils.parseStringLiteral(token.getText()));
+            case DorisParser.INTEGER_VALUE:
+                return integerLiteral(token.getText());
+            case DorisParser.DECIMAL_VALUE:
+            case DorisParser.EXPONENT_VALUE:
+                return decimalLiteral(token.getText());
+            case DorisParser.NULL:
+                return new NullLiteral();
+            case DorisParser.TRUE:
+            case DorisParser.FALSE:
+                return BooleanLiteral.of(token.getType() == DorisParser.TRUE);
+            default:
+                throw new IllegalStateException("Unexpected compact row token: " + token.getType());
+        }
     }
 
     @Override
@@ -5476,14 +5516,18 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Literal visitDecimalLiteral(DecimalLiteralContext ctx) {
+        return decimalLiteral(ctx.getText());
+    }
+
+    private static Literal decimalLiteral(String text) {
         try {
             if (Config.enable_decimal_conversion) {
-                return DecimalV3Literal.createWithCheck256(new BigDecimal(ctx.getText()));
+                return DecimalV3Literal.createWithCheck256(new BigDecimal(text));
             } else {
-                return new DecimalLiteral(new BigDecimal(ctx.getText()));
+                return new DecimalLiteral(new BigDecimal(text));
             }
         } catch (Exception e) {
-            return new DoubleLiteral(Double.parseDouble(ctx.getText()));
+            return new DoubleLiteral(Double.parseDouble(text));
         }
     }
 

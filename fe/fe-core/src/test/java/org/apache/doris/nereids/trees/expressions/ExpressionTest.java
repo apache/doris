@@ -32,7 +32,27 @@ import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Set;
+
 public class ExpressionTest {
+    @Test
+    public void testInputSlotsAfterReplacingAliasChild() {
+        IntegerLiteral literal = new IntegerLiteral(1);
+        Alias alias = new Alias(literal);
+        Assertions.assertTrue(alias.getInputSlots().isEmpty());
+        Assertions.assertTrue(alias.getInputSlotExprIds().isEmpty());
+
+        SlotReference slot = new SlotReference("a", IntegerType.INSTANCE);
+        Alias withInput = alias.withChildren(ImmutableList.of(new Add(slot, literal)));
+        Assertions.assertEquals(alias.getExprId(), withInput.getExprId());
+        Assertions.assertEquals(Set.of(slot), withInput.getInputSlots());
+        Assertions.assertEquals(Set.of(slot.getExprId()), withInput.getInputSlotExprIds());
+
+        Alias withoutInput = withInput.withChildren(ImmutableList.of(new Add(literal, literal)));
+        Assertions.assertTrue(withoutInput.getInputSlots().isEmpty());
+        Assertions.assertTrue(withoutInput.getInputSlotExprIds().isEmpty());
+    }
+
     @Test
     public void testConstantExpression() {
         // literal is constant
