@@ -45,10 +45,23 @@
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "service/internal_service.h"
+#include "storage/data_dir.h"
 #include "storage/id_manager.h"
+#include "storage/options.h"
 #include "storage/rowset/beta_rowset.h"
+#include "storage/rowset/rowset_factory.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset_id.h"
+#include "storage/segment/column_reader.h"
+#include "storage/segment/segment.h"
+#include "storage/segment/segment_loader.h"
+#include "storage/storage_engine.h"
+#include "storage/tablet/tablet.h"
+#include "storage/tablet/tablet_manager.h"
+#include "testutil/creators.h"
 #include "testutil/test_config.h"
+#include "util/uid_util.h"
 #include "util/async_io.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
@@ -719,6 +732,212 @@ TEST_F(RowIdFetchRequestValidationTest, RejectsInternalRowIdBeyondUint32) {
     EXPECT_NE(st.to_string().find("internal row id exceeds uint32 range: 4294967296"),
               std::string::npos)
             << st;
+}
+
+class RowIdStorageReaderCommitTsoTest : public testing::Test {
+protected:
+    void SetUp() override {
+        char buffer[1024];
+        ASSERT_NE(getcwd(buffer, sizeof(buffer)), nullptr);
+        _root = std::string(buffer) + "/ut_dir/rowid_fetcher_commit_tso_test";
+        test::set_config(config::storage_root_path, _root);
+
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->delete_directory(_root).ok());
+        ASSERT_TRUE(fs->create_directory(_root).ok());
+
+        std::vector<StorePath> paths;
+        paths.emplace_back(_root, -1);
+        EngineOptions options;
+        options.store_paths = paths;
+        auto engine = std::make_unique<StorageEngine>(options);
+        ASSERT_TRUE(engine->open().ok());
+        _engine = engine.get();
+        ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
+
+        _saved_id_manager = ExecEnv::GetInstance()->get_id_manager();
+        ExecEnv::GetInstance()->set_id_manager(&_id_manager);
+    }
+
+    void TearDown() override {
+        ExecEnv::GetInstance()->set_id_manager(_saved_id_manager);
+        _engine = nullptr;
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        static_cast<void>(io::global_local_filesystem()->delete_directory(_root));
+    }
+
+    std::string _root;
+    StorageEngine* _engine = nullptr;
+    IdManager _id_manager;
+    IdManager* _saved_id_manager = nullptr;
+};
+
+// Pure DUPLICATE KEY two-phase read (RowIdStorageReader::read_doris_format_row) must propagate
+// rowset version and commit_tso into StorageReadOptions so __DORIS_COMMIT_TSO_COL__ returns the
+// real commit_tso instead of the on-disk 0 placeholder and does not poison ColumnReaderCache.
+TEST_F(RowIdStorageReaderCommitTsoTest, ReadDorisFormatRowPropagatesCommitTsoWithoutPoisoning) {
+    constexpr int64_t kTabletId = 765684;
+    constexpr int64_t kCommitTso = 471447373127090177L;
+
+    auto req = testutil::create_tablet_request(kTabletId, /*schema_hash=*/1, /*partition_id=*/10,
+                                               /*short_key_column_count=*/1, TKeysType::DUP_KEYS,
+                                               {{"k", TPrimitiveType::INT, true},
+                                                {"v", TPrimitiveType::INT, false}});
+    testutil::enable_changelog(&req);
+    {
+        TColumn tso_col;
+        tso_col.__set_column_name(COMMIT_TSO_COL);
+        tso_col.__set_col_unique_id(static_cast<int32_t>(req.tablet_schema.columns.size()));
+        tso_col.__set_is_key(false);
+        tso_col.__set_is_allow_null(false);
+        tso_col.__set_default_value("0");
+        tso_col.__set_aggregation_type(TAggregationType::NONE);
+        tso_col.column_type.__set_type(TPrimitiveType::BIGINT);
+        req.tablet_schema.columns.push_back(std::move(tso_col));
+    }
+    RuntimeProfile profile("rowid_commit_tso_ut");
+    ASSERT_TRUE(_engine->create_tablet(req, &profile).ok());
+
+    auto tablet = _engine->tablet_manager()->get_tablet(kTabletId);
+    ASSERT_NE(tablet, nullptr);
+    auto schema = tablet->tablet_schema();
+    const int32_t commit_tso_idx = schema->field_index(COMMIT_TSO_COL);
+    ASSERT_GE(commit_tso_idx, 0);
+
+    RowsetWriterContext ctx;
+    UniqueId ns = UniqueId::gen_uid();
+    ctx.rowset_id.init(2, 1, ns.hi, ns.lo);
+    ctx.tablet_id = kTabletId;
+    ctx.tablet_schema_hash = 1;
+    ctx.partition_id = 10;
+    ctx.rowset_type = BETA_ROWSET;
+    ctx.tablet_path = tablet->tablet_path();
+    ctx.rowset_state = VISIBLE;
+    ctx.tablet_schema = schema;
+    ctx.version = Version(2, 2);
+    ctx.tablet = tablet;
+    ctx.data_dir = tablet->data_dir();
+    ctx.write_type = DataWriteType::TYPE_DIRECT;
+
+    auto rw = RowsetFactory::create_rowset_writer(*_engine, ctx, false);
+    ASSERT_TRUE(rw.has_value()) << rw.error();
+    auto writer = std::move(rw).value();
+
+    Block write_block = schema->create_storage_block();
+    auto* k_col = write_block.get_by_position(0).column->assert_mutable().get();
+    auto* v_col = write_block.get_by_position(1).column->assert_mutable().get();
+    for (int32_t i = 1; i <= 3; ++i) {
+        int32_t val = i * 10;
+        k_col->insert_data(reinterpret_cast<const char*>(&i), sizeof(int32_t));
+        v_col->insert_data(reinterpret_cast<const char*>(&val), sizeof(int32_t));
+    }
+    for (size_t cid = 2; cid < write_block.columns(); ++cid) {
+        write_block.get_by_position(cid).column->assert_mutable()->insert_many_defaults(3);
+    }
+    ASSERT_TRUE(writer->add_block(&write_block).ok());
+    ASSERT_TRUE(writer->flush().ok());
+    RowsetSharedPtr rowset;
+    ASSERT_TRUE(writer->build(rowset).ok());
+    ASSERT_NE(rowset, nullptr);
+    rowset->make_visible(Version(2, 2), kCommitTso);
+
+    PUniqueId query_id;
+    query_id.set_hi(65684);
+    query_id.set_lo(1);
+    auto id_file_map = _id_manager.add_id_file_map(query_id, 1024);
+    id_file_map->add_temp_rowset(rowset);
+    const uint32_t file_id = id_file_map->get_file_mapping_id(
+            std::make_shared<FileMapping>(kTabletId, rowset->rowset_id(), /*segment_id=*/0));
+
+    const auto& k_col_meta = schema->column(0);
+    const auto& tso_col_meta = schema->column(commit_tso_idx);
+
+    TSlotDescriptor k_tdesc = TSlotDescriptorBuilder()
+                                      .type(TYPE_INT)
+                                      .nullable(false)
+                                      .column_name("k")
+                                      .column_pos(0)
+                                      .build();
+    k_tdesc.__set_id(0);
+    k_tdesc.__set_col_unique_id(k_col_meta.unique_id());
+
+    TSlotDescriptor tso_tdesc = TSlotDescriptorBuilder()
+                                        .type(TYPE_BIGINT)
+                                        .nullable(false)
+                                        .column_name(COMMIT_TSO_COL)
+                                        .column_pos(commit_tso_idx)
+                                        .build();
+    tso_tdesc.__set_id(1);
+    tso_tdesc.__set_col_unique_id(tso_col_meta.unique_id());
+
+    std::vector<SlotDescriptor> slots;
+    slots.emplace_back(k_tdesc);
+    slots.emplace_back(tso_tdesc);
+
+    PRequestBlockDesc block_desc;
+    slots[0].to_protobuf(block_desc.add_slots());
+    slots[1].to_protobuf(block_desc.add_slots());
+    k_col_meta.to_schema_pb(block_desc.add_column_descs());
+    tso_col_meta.to_schema_pb(block_desc.add_column_descs());
+    block_desc.add_file_id(file_id);
+    block_desc.add_row_id(0);
+
+    Block result_block;
+    OlapReaderStatistics stats;
+    int64_t acquire_tablet_ms = 0;
+    int64_t acquire_rowsets_ms = 0;
+    int64_t acquire_segments_ms = 0;
+    int64_t lookup_row_data_ms = 0;
+    TUniqueId t_query_id;
+    t_query_id.__set_hi(65684);
+    t_query_id.__set_lo(1);
+
+    auto st = RowIdStorageReader::read_batch_doris_format_row(
+            block_desc, id_file_map, slots, t_query_id, result_block, stats, &acquire_tablet_ms,
+            &acquire_rowsets_ms, &acquire_segments_ms, &lookup_row_data_ms,
+            io::FileCacheMissPolicy::READ_THROUGH_AND_WRITE_BACK);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_EQ(result_block.rows(), 1);
+    const auto out_k_col = remove_nullable(result_block.get_by_position(0).column);
+    const auto out_tso_col = remove_nullable(result_block.get_by_position(1).column);
+    const auto& out_k = assert_cast<const ColumnInt32&>(*out_k_col);
+    const auto& out_tso = assert_cast<const ColumnInt64&>(*out_tso_col);
+    EXPECT_EQ(out_k.get_element(0), 1);
+    EXPECT_EQ(out_tso.get_element(0), kCommitTso);
+
+    // Subsequent scan of the same cached segment (e.g. FOR VERSION AS OF) must still observe
+    // kCommitTso for all rows rather than a poisoned 0 placeholder.
+    SegmentCacheHandle cache_handle;
+    auto beta_rowset = std::static_pointer_cast<BetaRowset>(rowset);
+    ASSERT_TRUE(SegmentLoader::instance()
+                        ->load_segments(beta_rowset, &cache_handle, /*use_cache=*/true)
+                        .ok());
+    ASSERT_EQ(cache_handle.get_segments().size(), 1);
+    const auto& segment = cache_handle.get_segments()[0];
+
+    StorageReadOptions scan_opts(stats);
+    scan_opts.version = Version(2, 2);
+    scan_opts.commit_tso = TsoRange(kCommitTso, kCommitTso);
+    scan_opts.io_ctx.reader_type = ReaderType::READER_QUERY;
+
+    segment_v2::ColumnIteratorUPtr iter;
+    ASSERT_TRUE(segment->new_column_iterator(tso_col_meta, &iter, &scan_opts).ok());
+    segment_v2::ColumnIteratorOptions iter_opts;
+    iter_opts.stats = &stats;
+    iter_opts.file_reader = segment->file_reader().get();
+    iter_opts.io_ctx = scan_opts.io_ctx;
+    ASSERT_TRUE(iter->init(iter_opts).ok());
+    ASSERT_TRUE(iter->seek_to_ordinal(0).ok());
+
+    MutableColumnPtr scanned_tso = ColumnInt64::create();
+    size_t n = 3;
+    bool has_null = false;
+    ASSERT_TRUE(iter->next_batch(&n, scanned_tso, &has_null).ok());
+    ASSERT_EQ(n, 3);
+    const auto& scanned_vals = assert_cast<const ColumnInt64&>(*scanned_tso);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(scanned_vals.get_element(i), kCommitTso) << "row " << i;
+    }
 }
 
 } // namespace doris
