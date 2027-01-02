@@ -4000,18 +4000,30 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public Literal visitIntegerLiteral(IntegerLiteralContext ctx) {
-        BigInteger bigInt = new BigInteger(ctx.getText());
-        if (BigInteger.valueOf(bigInt.byteValue()).equals(bigInt)) {
-            return new TinyIntLiteral(bigInt.byteValue());
-        } else if (BigInteger.valueOf(bigInt.shortValue()).equals(bigInt)) {
-            return new SmallIntLiteral(bigInt.shortValue());
-        } else if (BigInteger.valueOf(bigInt.intValue()).equals(bigInt)) {
-            return new IntegerLiteral(bigInt.intValue());
-        } else if (BigInteger.valueOf(bigInt.longValue()).equals(bigInt)) {
-            return new BigIntLiteral(bigInt.longValueExact());
+        return integerLiteral(ctx.getText());
+    }
+
+    private static Literal integerLiteral(String text) {
+        long value;
+        // Every signed decimal integer with at most 18 characters fits in a long.
+        if (text.length() <= 18) {
+            value = Long.parseLong(text);
         } else {
-            return new LargeIntLiteral(bigInt);
+            BigInteger bigInt = new BigInteger(text);
+            // bitLength excludes the sign bit, including for Long.MIN_VALUE.
+            if (bigInt.bitLength() >= Long.SIZE) {
+                return new LargeIntLiteral(bigInt);
+            }
+            value = bigInt.longValue();
         }
+        if ((byte) value == value) {
+            return new TinyIntLiteral((byte) value);
+        } else if ((short) value == value) {
+            return new SmallIntLiteral((short) value);
+        } else if ((int) value == value) {
+            return new IntegerLiteral((int) value);
+        }
+        return new BigIntLiteral(value);
     }
 
     @Override
