@@ -1107,19 +1107,33 @@ class Config {
     void fetchCloudMode() {
         if (runMode == RunMode.UNKNOWN) {
             try {
-                def result = getRootConnection().withCloseable { conn ->
-                    JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                runMode = getConnection().withCloseable { conn ->
+                    if (jdbcUser == 'root') {
+                        def result = JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'cloud_unique_id'")
+                        return result[0].Value.toString().isEmpty() ? RunMode.NOT_CLOUD : RunMode.CLOUD
+                    }
+
+                    // ShowClustersCommand selects the schema by deployment mode, even when
+                    // the current user cannot see any groups or read the admin-only FE config.
+                    def meta = JdbcUtils.executeToList(conn, "SHOW CLUSTERS").second
+                    String column = meta.getColumnName(2)
+                    if (column.equalsIgnoreCase("is_current")) {
+                        return RunMode.CLOUD
+                    }
+                    if (column.equalsIgnoreCase("backend_num")) {
+                        return RunMode.NOT_CLOUD
+                    }
+                    throw new IllegalStateException("Unexpected SHOW CLUSTERS column: ${column}")
                 }
-                runMode = result[0].Value.toString().isEmpty() ? RunMode.NOT_CLOUD : RunMode.CLOUD
             } catch (Throwable t) {
-                throw new IllegalStateException("Fetch server config 'cloud_unique_id' failed, jdbcUrl: ${jdbcUrl}", t)
+                throw new IllegalStateException("Fetch server run mode failed", t)
             }
         }
     }
 
     boolean isClusterKeyEnabled() {
         try {
-            def result = getRootConnection().withCloseable { conn ->
+            def result = getConnection().withCloseable { conn ->
                 JdbcUtils.executeToMapArray(conn, "SHOW FRONTEND CONFIG LIKE 'random_add_order_by_keys_for_mow'")
             }
             log.info("show random_add_order_by_keys_for_mow config: ${result}".toString())

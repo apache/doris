@@ -88,6 +88,7 @@ suite("test_cloud_cluster") {
     sql "use @regression_cluster_name1"
     sql "create database if not exists test_jdbc_url_db"
     sql "use test_jdbc_url_db"
+    sql "drop table if exists test_table"
     sql """
         CREATE TABLE test_table (
             class INT,
@@ -189,8 +190,5 @@ suite("test_cloud_cluster") {
 
     executeMySQLCommand("test_jdbc_url_db@regression_cluster_name0", "select * from test_table")
     executeMySQLCommand("@regression_cluster_name0", "use test_jdbc_url_db; select * from test_table")
-    sql """
-        drop table if exists test_table
-    """
     }
 }
