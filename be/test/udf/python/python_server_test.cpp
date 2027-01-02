@@ -17,12 +17,16 @@
 
 #include "udf/python/python_server.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <minizip/zip.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <boost/process.hpp>
 #include <chrono>
 #include <filesystem>
@@ -122,6 +126,38 @@ protected:
         std::vector<std::shared_ptr<SyncGate>> _gates;
         std::vector<std::string> _points;
         std::vector<std::function<void()>> _joins;
+    };
+
+    // While alive, children forked by this process keep the descriptors they inherit open across
+    // exec. That is the state of a worker forked by another thread between the pipe() and the
+    // separate fcntl(FD_CLOEXEC) that Boost.Process makes for a launch.
+    class ScopedKeepDescriptorsAcrossExec {
+    public:
+        ScopedKeepDescriptorsAcrossExec() {
+            // A handler cannot be unregistered; this one does nothing once the scope has ended.
+            static const int atfork_error =
+                    ::pthread_atfork(nullptr, nullptr, clear_cloexec_in_child);
+            EXPECT_EQ(0, atfork_error);
+            _enabled = true;
+        }
+
+        ~ScopedKeepDescriptorsAcrossExec() { _enabled = false; }
+
+    private:
+        static void clear_cloexec_in_child() {
+            if (!_enabled) {
+                return;
+            }
+            const int limit = std::min(::getdtablesize(), 65536);
+            for (int fd = STDERR_FILENO + 1; fd < limit; ++fd) {
+                const int flags = ::fcntl(fd, F_GETFD);
+                if (flags != -1) {
+                    ::fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC);
+                }
+            }
+        }
+
+        static inline std::atomic<bool> _enabled {false};
     };
 
     std::string test_dir_;
@@ -414,17 +450,19 @@ TEST_F(PythonServerTest, SingletonAndForkFailureCases) {
     EXPECT_EQ(&PythonServerManager::instance(), &PythonServerManager::instance());
 
     ProcessPtr process;
-    EXPECT_FALSE(PythonUDFProcess::create(
-                         PythonVersion("3.9.16", "/non/existent/path", "/non/existent/python"),
-                         ProcessPermit {}, &process)
-                         .ok());
+    Status status = PythonUDFProcess::create(
+            PythonVersion("3.9.16", "/non/existent/path", "/non/existent/python"), ProcessPermit {},
+            &process);
+    EXPECT_FALSE(status.ok());
     EXPECT_EQ(process, nullptr);
+    EXPECT_NE(status.to_string().find("No such file or directory"), std::string::npos)
+            << status.to_string();
 
     setup_doris_home();
     std::string python_path = install_fake_python();
     fs::remove(test_dir_ + "/plugins/python_udf/python_server.py");
     PythonVersion version("3.9.16", test_dir_, python_path);
-    Status status = PythonUDFProcess::create(version, ProcessPermit {}, &process);
+    status = PythonUDFProcess::create(version, ProcessPermit {}, &process);
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(process, nullptr);
     EXPECT_NE(status.to_string().find("socket file not found"), std::string::npos);
@@ -488,6 +526,34 @@ TEST_F(PythonServerTest, ForkSuccessWithFakePython) {
     EXPECT_NE(process->get_uri().find("grpc+unix://"), std::string::npos);
     process->shutdown();
     EXPECT_TRUE(process->is_shutdown());
+}
+
+// The worker starts normally but holds every descriptor it inherited, so creating it must not wait
+// for an inherited descriptor to close: that happens only when the worker exits.
+TEST_F(PythonServerTest, CreateReturnsWhileWorkerHoldsInheritedDescriptors) {
+    setup_doris_home();
+    write_fake_server(
+            "SOCKET_FILE=\"${1#grpc+unix://}_$$.sock\"\n"
+            ": > \"$SOCKET_FILE\"\n"
+            "while [ ! -e \"$DORIS_HOME/release\" ]; do sleep 0.1; done\n"
+            "rm -f \"$SOCKET_FILE\"\n");
+    PythonVersion version("3.9.16", test_dir_, install_fake_python());
+
+    ScopedKeepDescriptorsAcrossExec keep_descriptors;
+    ProcessPtr process;
+    auto created = std::async(std::launch::async, [&]() {
+        return PythonUDFProcess::create(version, ProcessPermit {}, &process);
+    });
+    const bool returned = created.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    if (!returned) {
+        // Let the worker exit, so that the blocked create() returns and the test fails, not hangs.
+        std::ofstream(test_dir_ + "/release").close();
+    }
+    EXPECT_TRUE(returned) << "create() did not return while the worker was running";
+    Status status = created.get();
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_TRUE(process->is_alive());
+    process->shutdown();
 }
 
 // ============================================================================
