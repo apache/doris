@@ -18,13 +18,52 @@
 
 #include <vector>
 
+#include "common/exception.h"
 #include "core/column/column_array.h"
+#include "core/column/column_decimal.h"
+#include "core/column/column_map.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_number.h"
 #include "testutil/column_helper.h"
 
 namespace doris {
+
+TEST(ColumnBaseTest, InsertZeroCopies) {
+    auto check = [](MutableColumnPtr src) {
+        auto dst = src->clone_empty();
+        dst->insert_many_from(*src, 0, 0);
+        EXPECT_TRUE(dst->empty());
+
+        src->insert_default();
+        dst->insert_many_from(*src, 0, 1);
+        dst->insert_many_from(*src, src->size(), 0);
+        ASSERT_EQ(dst->size(), 1);
+        EXPECT_EQ(dst->compare_at(0, 0, *src, 1), 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(check(ColumnInt32::create()));
+    ASSERT_NO_FATAL_FAILURE(check(ColumnDecimal32::create(0, 2)));
+}
+
+static void check_empty_collection_insert(MutableColumnPtr src) {
+    auto dst = src->clone_empty();
+    dst->insert_range_from_ignore_overflow(*src, 0, 0);
+    EXPECT_TRUE(dst->empty());
+    EXPECT_THROW(dst->insert_range_from_ignore_overflow(*src, 1, 0), Exception);
+
+    src->insert_default();
+    dst->insert_range_from_ignore_overflow(*src, 0, 1);
+    dst->insert_range_from_ignore_overflow(*src, src->size(), 0);
+    ASSERT_EQ(dst->size(), 1);
+    EXPECT_EQ(dst->compare_at(0, 0, *src, 1), 0);
+}
+
+TEST(ColumnBaseTest, InsertEmptyRangeAndEmptyCollection) {
+    ASSERT_NO_FATAL_FAILURE(
+            check_empty_collection_insert(ColumnArray::create(ColumnInt32::create())));
+    ASSERT_NO_FATAL_FAILURE(check_empty_collection_insert(ColumnMap::create(
+            ColumnInt32::create(), ColumnInt32::create(), ColumnMap::COffsets::create())));
+}
 
 TEST(ColumnBaseTest, TestCompare_internal) {
     auto column_data1 = ColumnHelper::create_nullable_column<DataTypeInt64>(
