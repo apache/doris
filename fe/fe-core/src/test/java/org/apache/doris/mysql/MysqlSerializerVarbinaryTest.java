@@ -125,12 +125,70 @@ public class MysqlSerializerVarbinaryTest {
         Assertions.assertEquals(33, charset); // utf8_general_ci
         off += 2;
         long displayLen = leUInt4(out, off);
-        // current implementation defaults to 255 for non numeric/time types if not special-cased
-        Assertions.assertEquals(255L, displayLen);
-        off += 4; // type
+        // VARCHAR(10) with utf8_general_ci (mbmaxlen = 3) => 10 * 3 = 30 bytes
+        Assertions.assertEquals(30L, displayLen);
+        off += 4;
+        int colType = out[off] & 0xFF;
+        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_VARSTRING.getCode(), colType);
         off += 1;
         int flags = leUInt2(out, off);
         Assertions.assertEquals(0, flags); // not BINARY
+    }
+
+    @Test
+    public void testStringTypeDisplayLengths() {
+        MysqlSerializer ser = MysqlSerializer.newInstance();
+
+        Assertions.assertEquals(0, ser.getMysqlTypeLength(ScalarType.createChar(0)));
+        Assertions.assertEquals(30, ser.getMysqlTypeLength(ScalarType.createChar(10)));
+        Assertions.assertEquals(ScalarType.MAX_CHAR_LENGTH * 3,
+                ser.getMysqlTypeLength(ScalarType.createChar(-1)));
+        Assertions.assertEquals(ScalarType.MAX_CHAR_LENGTH * 3,
+                ser.getMysqlTypeLength(ScalarType.createChar(300)));
+
+        Assertions.assertEquals(0, ser.getMysqlTypeLength(ScalarType.createVarchar(0)));
+        Assertions.assertEquals(300, ser.getMysqlTypeLength(ScalarType.createVarchar(100)));
+        Assertions.assertEquals(12000, ser.getMysqlTypeLength(ScalarType.createVarchar(4000)));
+        Assertions.assertEquals(ScalarType.MAX_VARCHAR_LENGTH * 3,
+                ser.getMysqlTypeLength(ScalarType.createVarchar(ScalarType.MAX_VARCHAR_LENGTH)));
+        Assertions.assertEquals(ScalarType.MAX_STRING_LENGTH,
+                ser.getMysqlTypeLength(ScalarType.createVarchar(-1)));
+        Assertions.assertEquals(ScalarType.MAX_STRING_LENGTH,
+                ser.getMysqlTypeLength(ScalarType.createVarchar(70_000)));
+
+        Assertions.assertEquals(ScalarType.MAX_STRING_LENGTH,
+                ser.getMysqlTypeLength(ScalarType.createStringType()));
+
+        ser.writeField("c", ScalarType.createChar(10));
+        byte[] charPacket = ser.toArray();
+        int charOff = skipFieldHeaderStrings(charPacket);
+        Assertions.assertEquals(33, leUInt2(charPacket, charOff));
+        Assertions.assertEquals(30L, leUInt4(charPacket, charOff + 2));
+        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_STRING.getCode(), charPacket[charOff + 6] & 0xFF);
+
+        MysqlSerializer varcharSer = MysqlSerializer.newInstance();
+        varcharSer.writeField("s", ScalarType.createVarchar(4000));
+        byte[] varcharPacket = varcharSer.toArray();
+        int off = skipFieldHeaderStrings(varcharPacket);
+        Assertions.assertEquals(33, leUInt2(varcharPacket, off));
+        Assertions.assertEquals(12000L, leUInt4(varcharPacket, off + 2));
+        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_VARSTRING.getCode(), varcharPacket[off + 6] & 0xFF);
+
+        MysqlSerializer unboundedSer = MysqlSerializer.newInstance();
+        unboundedSer.writeField("dyn", ScalarType.createVarchar(-1));
+        byte[] unboundedPacket = unboundedSer.toArray();
+        int unboundedOff = skipFieldHeaderStrings(unboundedPacket);
+        Assertions.assertEquals(33, leUInt2(unboundedPacket, unboundedOff));
+        Assertions.assertEquals((long) ScalarType.MAX_STRING_LENGTH, leUInt4(unboundedPacket, unboundedOff + 2));
+        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_BLOB.getCode(), unboundedPacket[unboundedOff + 6] & 0xFF);
+
+        MysqlSerializer strSer = MysqlSerializer.newInstance();
+        strSer.writeField("txt", ScalarType.createStringType());
+        byte[] strPacket = strSer.toArray();
+        int strOff = skipFieldHeaderStrings(strPacket);
+        Assertions.assertEquals(33, leUInt2(strPacket, strOff));
+        Assertions.assertEquals((long) ScalarType.MAX_STRING_LENGTH, leUInt4(strPacket, strOff + 2));
+        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_BLOB.getCode(), strPacket[strOff + 6] & 0xFF);
     }
 
     @Test

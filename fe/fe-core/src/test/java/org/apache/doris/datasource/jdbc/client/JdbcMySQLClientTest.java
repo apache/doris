@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.jdbc.client;
 
 import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.jdbc.util.JdbcFieldSchema;
 
@@ -30,6 +31,16 @@ import java.sql.Types;
 import java.util.Optional;
 
 public class JdbcMySQLClientTest {
+
+    @Test
+    public void testDorisTextTypesMapToString() throws Exception {
+        JdbcMySQLClient client = Mockito.mock(JdbcMySQLClient.class, Mockito.CALLS_REAL_METHODS);
+        for (String typeName : new String[] {"STRING", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"}) {
+            JdbcFieldSchema field = new JdbcFieldSchema(Mockito.mock(ResultSet.class));
+            field.setDataTypeName(Optional.of(typeName));
+            Assertions.assertEquals(ScalarType.createStringType(), client.dorisTypeToDoris(field));
+        }
+    }
 
     @Test
     public void testVectorTypeMappingUsesNativeTypeName() throws Exception {

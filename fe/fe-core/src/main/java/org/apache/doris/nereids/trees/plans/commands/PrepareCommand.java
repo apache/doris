@@ -19,6 +19,9 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.analysis.StmtType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.mysql.MysqlCommand;
@@ -50,6 +53,10 @@ import java.util.List;
  */
 public class PrepareCommand extends Command {
     private static final Logger LOG = LogManager.getLogger(PrepareCommand.class);
+    // Cap synthetic Command VARCHAR widening at 65532 so bundled mariadb-java-client 3.0.9
+    // (which reports "VARCHAR" for displaySize <= 65532 and "TEXT" for 65533..65535) agrees
+    // with execute-time ShowResultSet metadata.
+    private static final int PREPARED_COMMAND_VARCHAR_LENGTH = 65532;
 
     private final List<Placeholder> placeholders = new ArrayList<>();
     private final LogicalPlan logicalPlan;
@@ -132,7 +139,13 @@ public class PrepareCommand extends Command {
             ResultSetMetaData md = ((Command) logicalPlan).getResultSetMetaData();
             slots = Lists.newArrayList();
             for (Column c : md.getColumns()) {
-                slots.add(new SlotReference(c.getName(), DataType.fromCatalogType(c.getType())));
+                Type colType = c.getType();
+                if (colType.getPrimitiveType() == PrimitiveType.VARCHAR
+                        && !(colType instanceof ScalarType && ((ScalarType) colType).isUnboundedVarchar())
+                        && colType.getLength() < PREPARED_COMMAND_VARCHAR_LENGTH) {
+                    colType = ScalarType.createVarcharType(PREPARED_COMMAND_VARCHAR_LENGTH);
+                }
+                slots.add(new SlotReference(c.getName(), DataType.fromCatalogType(colType)));
             }
         } else {
             slots = executor.planPrepareStatementSlots();

@@ -419,7 +419,7 @@ public class JdbcMySQLClient extends JdbcClient {
         return fieldToType;
     }
 
-    private Type dorisTypeToDoris(JdbcFieldSchema fieldSchema) {
+    Type dorisTypeToDoris(JdbcFieldSchema fieldSchema) {
         String type = fieldSchema.getDataTypeName().orElse("unknown").toUpperCase();
         if (type == null || type.isEmpty()) {
             return Type.UNSUPPORTED;
@@ -481,7 +481,10 @@ public class JdbcMySQLClient extends JdbcClient {
             case "VARCHAR":
                 return ScalarType.createVarcharType(fieldSchema.requiredColumnSize());
             case "STRING":
+            case "TINYTEXT":
             case "TEXT":
+            case "MEDIUMTEXT":
+            case "LONGTEXT":
             case "JSON":
             case "JSONB":
                 return ScalarType.createStringType();

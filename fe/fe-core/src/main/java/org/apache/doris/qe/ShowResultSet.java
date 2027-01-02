@@ -43,10 +43,17 @@ public class ShowResultSet extends AbstractResultSet {
         List<Column> columns = Lists.newArrayList();
         for (int i = 0; i < resultSet.getMetaData().getColumnsSize(); i++) {
             TColumnDefinition definition = (TColumnDefinition) resultSet.getMetaData().getColumns().get(i);
-            columns.add(new Column(
-                            definition.getColumnName(),
-                            ScalarType.createType(PrimitiveType.fromThrift(definition.getColumnType().getType())))
-            );
+            PrimitiveType primitiveType = PrimitiveType.fromThrift(definition.getColumnType().getType());
+            ScalarType scalarType;
+            if (definition.getColumnType().isSetLen()
+                    && (primitiveType == PrimitiveType.VARCHAR || primitiveType == PrimitiveType.CHAR)) {
+                scalarType = primitiveType == PrimitiveType.VARCHAR
+                        ? ScalarType.createVarcharType(definition.getColumnType().getLen())
+                        : ScalarType.createCharType(definition.getColumnType().getLen());
+            } else {
+                scalarType = ScalarType.createType(primitiveType);
+            }
+            columns.add(new Column(definition.getColumnName(), scalarType));
         }
         this.metaData = new ShowResultSetMetaData(columns);
         this.resultRows = resultSet.getResultRows();

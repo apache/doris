@@ -59,7 +59,7 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
         sql """sync"""
 
         String[] columnNames = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11"]
-        String[] columnTypeNames = ["TINYINT", "SMALLINT", "INT", "BIGINT", "DECIMAL", "CHAR", "DATE", "DATETIME", "FLOAT", "DATETIME", "DATE"]
+        String[] columnTypeNames = ["TINYINT", "SMALLINT", "INT", "BIGINT", "DECIMAL", "VARCHAR", "DATE", "DATETIME", "FLOAT", "DATETIME", "DATE"]
         qt_sql """select * from  ${tableName} order by 1, 2, 3"""
 
         def stmt_read = prepareStatement "select * from ${tableName} WHERE `k1` IN (?, ?, ?, ?, ?) order by 1"
@@ -72,6 +72,7 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
             assertEquals(columnNames[i-1], columnName)
             assertEquals(columnTypeNames[i-1], columnTypeName)
         }
+        assertEquals(30, md.getColumnDisplaySize(6))
         stmt_read.setByte(1, (byte) 1)
         stmt_read.setByte(2, (byte) 2)
         stmt_read.setByte(3, (byte) 3)
@@ -125,7 +126,7 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
         //        qe_stmt_read1_3 stmt_read
 
         columnNames = ["job_id", "catalog_name", "db_name", "tbl_name", "col_name", "job_type", "analysis_type", "message", "last_exec_time_in_ms", "state", "progress", "schedule_type", "start_time", "end_time", "priority", "enable_partition"]
-        columnTypeNames = ["CHAR", "TINYTEXT", "TINYTEXT", "TINYTEXT", "TINYTEXT", "CHAR", "CHAR", "TINYTEXT", "TINYTEXT", "CHAR", "TINYTEXT", "TINYTEXT", "TINYTEXT", "TINYTEXT", "TINYTEXT", "CHAR"]
+        columnTypeNames = ["VARCHAR", "LONGTEXT", "LONGTEXT", "LONGTEXT", "LONGTEXT", "VARCHAR", "VARCHAR", "LONGTEXT", "LONGTEXT", "VARCHAR", "LONGTEXT", "LONGTEXT", "LONGTEXT", "LONGTEXT", "LONGTEXT", "VARCHAR"]
         stmt_read = prepareStatement "show analyze"
         md = stmt_read.getMetaData()
         columnCount = md.getColumnCount()
@@ -137,5 +138,105 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
             assertEquals(columnNames[i-1], columnName)
             assertEquals(columnTypeNames[i-1], columnTypeName)
         }
+
+        // Verify string column display sizes cover actual values instead of being capped at 255 / 3 = 85.
+        def stmt_str = prepareStatement "select repeat('A', 100), repeat('中', 100), cast(repeat('A', 500) as varchar(4000)), cast(repeat('A', 500) as string)"
+        def strMd = stmt_str.getMetaData()
+        assertEquals(4, strMd.getColumnCount())
+        assertTrue(strMd.getColumnDisplaySize(1) >= 100)
+        assertTrue(strMd.getColumnDisplaySize(2) >= 100)
+        assertEquals(4000, strMd.getColumnDisplaySize(3))
+        assertTrue(strMd.getColumnDisplaySize(4) >= 500)
+        // Before constant folding at prepare time, Repeat returns unbounded VARCHAR -> LONGTEXT.
+        assertEquals("LONGTEXT", strMd.getColumnTypeName(1))
+        assertEquals("LONGTEXT", strMd.getColumnTypeName(2))
+        assertEquals("VARCHAR", strMd.getColumnTypeName(3))
+        assertEquals("LONGTEXT", strMd.getColumnTypeName(4))
+        def strRs = stmt_str.executeQuery()
+        def strExecMd = strRs.getMetaData()
+        assertTrue(strRs.next())
+        assertEquals("A" * 100, strRs.getString(1))
+        assertEquals("中" * 100, strRs.getString(2))
+        assertEquals("A" * 500, strRs.getString(3))
+        assertEquals("A" * 500, strRs.getString(4))
+        assertTrue(strExecMd.getColumnDisplaySize(1) >= 100)
+        assertTrue(strExecMd.getColumnDisplaySize(2) >= 100)
+        assertTrue(strExecMd.getColumnDisplaySize(3) >= 500)
+        assertTrue(strExecMd.getColumnDisplaySize(4) >= 500)
+        strRs.close()
+        stmt_str.close()
+
+        // Synthetic SHOW / DESC metadata must stay wide enough for emitted values.
+        def showVarStmt = prepareStatement "SHOW GLOBAL VARIABLES LIKE 'max_prepared_stmt_count'"
+        def showVarPrepMd = showVarStmt.getMetaData()
+        assertTrue(showVarPrepMd.getColumnDisplaySize(1) >= "max_prepared_stmt_count".length())
+        def showVarRs = showVarStmt.executeQuery()
+        def showVarMd = showVarRs.getMetaData()
+        assertTrue(showVarRs.next())
+        String varName = showVarRs.getString(1)
+        assertEquals("max_prepared_stmt_count", varName)
+        assertTrue(showVarMd.getColumnDisplaySize(1) >= varName.length())
+        assertTrue(showVarMd.getPrecision(1) >= varName.length())
+        showVarRs.close()
+        showVarStmt.close()
+
+        def longColTbl = "tbl_prepared_stmt_string_meta_bounds"
+        def longColName = "col_with_a_very_long_name_exceeding_thirty_chars"
+        sql """DROP TABLE IF EXISTS ${longColTbl}"""
+        sql """
+            CREATE TABLE ${longColTbl} (
+                `id` int NOT NULL,
+                `${longColName}` varchar(4000) NULL,
+                `v_max` varchar(65533) NULL
+            ) ENGINE=OLAP
+            DUPLICATE KEY(`id`)
+            DISTRIBUTED BY HASH(`id`) BUCKETS 1
+            PROPERTIES ("replication_allocation" = "tag.location.default: 1")
+        """
+        String short100 = "A" * 100
+        sql """INSERT INTO ${longColTbl} VALUES (1, '${short100}', 'A')"""
+
+        def descStmt = prepareStatement "DESC ${longColTbl}"
+        def descRs = descStmt.executeQuery()
+        def descMd = descRs.getMetaData()
+        boolean foundLongCol = false
+        while (descRs.next()) {
+            String descColName = descRs.getString(1)
+            assertTrue(descMd.getColumnDisplaySize(1) >= descColName.length())
+            assertTrue(descMd.getPrecision(1) >= descColName.length())
+            if (descColName == longColName) {
+                foundLongCol = true
+            }
+        }
+        assertTrue(foundLongCol)
+        descRs.close()
+        descStmt.close()
+
+        // Unrestricted dynamic VARCHAR expression (REPEAT exceeding 65533) must advertise sufficient width.
+        def dynStmt = prepareStatement "SELECT REPEAT(v_max, 70000) FROM ${longColTbl}"
+        def dynRs = dynStmt.executeQuery()
+        def dynMd = dynRs.getMetaData()
+        assertTrue(dynRs.next())
+        String dynVal = dynRs.getString(1)
+        assertEquals(70000, dynVal.length())
+        assertTrue(dynMd.getColumnDisplaySize(1) >= dynVal.length())
+        assertTrue(dynMd.getPrecision(1) >= dynVal.length())
+        dynRs.close()
+        dynStmt.close()
+
+        // VARCHAR wider than 255 with a shorter stored value must not be treated as CHAR under padCharsWithSpace=true.
+        String padUrl = url + "&padCharsWithSpace=true"
+        connect(user, password, padUrl) {
+            def padStmt = prepareStatement "SELECT `${longColName}` FROM ${longColTbl}"
+            def padRs = padStmt.executeQuery()
+            def padMd = padRs.getMetaData()
+            assertEquals("VARCHAR", padMd.getColumnTypeName(1))
+            assertEquals(4000, padMd.getColumnDisplaySize(1))
+            assertTrue(padRs.next())
+            assertEquals(short100, padRs.getString(1))
+            padRs.close()
+            padStmt.close()
+        }
+        sql """DROP TABLE IF EXISTS ${longColTbl}"""
     }
 }
