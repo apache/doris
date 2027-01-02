@@ -30,8 +30,11 @@
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_jsonb.h"
+#include "core/value/jsonb_value.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exprs/function/ai/ai_adapter.h"
 #include "exprs/function/ai/ai_classify.h"
@@ -40,12 +43,16 @@
 #include "exprs/function/ai/ai_fix_grammar.h"
 #include "exprs/function/ai/ai_generate.h"
 #include "exprs/function/ai/ai_mask.h"
+#include "exprs/function/ai/ai_rerank.h"
 #include "exprs/function/ai/ai_sentiment.h"
 #include "exprs/function/ai/ai_similarity.h"
 #include "exprs/function/ai/ai_summarize.h"
 #include "exprs/function/ai/ai_translate.h"
 #include "exprs/function/ai/embed.h"
 #include "exprs/function/simple_function_factory.h"
+#include "exprs/vexpr.h"
+#include "exprs/vexpr_context.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_query_context.h"
@@ -64,7 +71,7 @@ public:
 
     static constexpr auto name = "ai_filter";
     static constexpr auto system_prompt = FunctionAIFilter::system_prompt;
-    static constexpr size_t number_of_arguments = FunctionAIFilter::number_of_arguments;
+    static constexpr size_t base_arguments = FunctionAIFilter::base_arguments;
 
     using AIFunction<FunctionAIFilterBatchTestHelper>::execute_batch_request;
 
@@ -119,6 +126,7 @@ public:
 
     ~OneShotHttpServer() {
         if (_thread.joinable()) {
+            shutdown(_listen_fd, SHUT_RDWR);
             _thread.join();
         }
         if (_listen_fd >= 0) {
@@ -138,7 +146,9 @@ public:
 private:
     void _serve_once() {
         int client_fd = accept(_listen_fd, nullptr, nullptr);
-        DCHECK_GE(client_fd, 0);
+        if (client_fd < 0) {
+            return;
+        }
 
         char buffer[4096];
         while (true) {
@@ -1244,6 +1254,12 @@ TEST(AIFunctionTest, AIStringFunctionBatchExecuteTest) {
     unsetenv("AI_TEST_RESULT");
 }
 
+static ColumnWithTypeAndName constant_resource(size_t rows) {
+    auto name = ColumnHelper::create_column<DataTypeString>({"mock_resource"});
+    return {ColumnConst::create(std::move(name), rows), std::make_shared<DataTypeString>(),
+            "resource"};
+}
+
 TEST(AIFunctionTest, NullableStringResultThroughPreparedFunction) {
     auto runtime_state = std::make_unique<MockRuntimeState>();
     auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
@@ -1253,9 +1269,7 @@ TEST(AIFunctionTest, NullableStringResultThroughPreparedFunction) {
                                       "unused-null"};
     std::vector<UInt8> null_map = {1, 0, 1, 0, 1};
     Block block;
-    block.insert({ColumnHelper::create_column<DataTypeString>(
-                          std::vector<std::string>(texts.size(), "mock_resource")),
-                  std::make_shared<DataTypeString>(), "resource"});
+    block.insert(constant_resource(texts.size()));
     block.insert({ColumnHelper::create_nullable_column<DataTypeString>(texts, null_map),
                   make_nullable(std::make_shared<DataTypeString>()), "text"});
 
@@ -1286,9 +1300,7 @@ TEST(AIFunctionTest, NullableInputWithoutNullsThroughPreparedFunction) {
 
     std::vector<std::string> texts = {"text-a", "text-b", "text-c"};
     Block block;
-    block.insert({ColumnHelper::create_column<DataTypeString>(
-                          std::vector<std::string>(texts.size(), "mock_resource")),
-                  std::make_shared<DataTypeString>(), "resource"});
+    block.insert(constant_resource(texts.size()));
     block.insert({ColumnHelper::create_nullable_column<DataTypeString>(
                           texts, std::vector<UInt8>(texts.size(), 0)),
                   make_nullable(std::make_shared<DataTypeString>()), "text"});
@@ -1321,9 +1333,7 @@ TEST(AIFunctionTest, NullableBoolResultThroughPreparedFunction) {
     std::vector<std::string> texts = {"unused-null", "valid", "unused-null", "invalid"};
     std::vector<UInt8> null_map = {1, 0, 1, 0};
     Block block;
-    block.insert({ColumnHelper::create_column<DataTypeString>(
-                          std::vector<std::string>(texts.size(), "mock_resource")),
-                  std::make_shared<DataTypeString>(), "resource"});
+    block.insert(constant_resource(texts.size()));
     block.insert({ColumnHelper::create_nullable_column<DataTypeString>(texts, null_map),
                   make_nullable(std::make_shared<DataTypeString>()), "text"});
 
@@ -1356,9 +1366,7 @@ TEST(AIFunctionTest, NullableFloatResultMergesArgumentNullMaps) {
     std::vector<UInt8> null_map1 = {0, 1, 0, 0};
     std::vector<UInt8> null_map2 = {0, 0, 1, 0};
     Block block;
-    block.insert({ColumnHelper::create_column<DataTypeString>(
-                          std::vector<std::string>(text1.size(), "mock_resource")),
-                  std::make_shared<DataTypeString>(), "resource"});
+    block.insert(constant_resource(text1.size()));
     block.insert({ColumnHelper::create_nullable_column<DataTypeString>(text1, null_map1),
                   make_nullable(std::make_shared<DataTypeString>()), "text1"});
     block.insert({ColumnHelper::create_nullable_column<DataTypeString>(text2, null_map2),
@@ -1399,9 +1407,7 @@ TEST(AIFunctionTest, NullableArrayArgumentThroughPreparedFunction) {
     std::vector<UInt8> labels_null_map = {1, 0, 1};
     auto labels = create_string_array_column({{}, {"positive", "negative"}, {}});
     Block block;
-    block.insert({ColumnHelper::create_column<DataTypeString>(
-                          std::vector<std::string>(texts.size(), "mock_resource")),
-                  std::make_shared<DataTypeString>(), "resource"});
+    block.insert(constant_resource(texts.size()));
     block.insert({ColumnHelper::create_column<DataTypeString>(texts),
                   std::make_shared<DataTypeString>(), "text"});
     block.insert(
@@ -1435,8 +1441,7 @@ TEST(AIFunctionTest, NullableLabelElementsThroughPreparedFunction) {
     auto labels = create_string_array_column({{"positive", "unused-null", "negative"}},
                                              std::vector<UInt8> {0, 1, 0});
     Block block;
-    block.insert({ColumnHelper::create_column<DataTypeString>({"mock_resource"}),
-                  std::make_shared<DataTypeString>(), "resource"});
+    block.insert(constant_resource(1));
     block.insert({ColumnHelper::create_column<DataTypeString>({"good product"}),
                   std::make_shared<DataTypeString>(), "text"});
     block.insert({std::move(labels),
@@ -1489,8 +1494,8 @@ TEST(AIFunctionTest, AllNullConstArgumentReturnsConstNull) {
     auto statistics =
             runtime_state->get_query_ctx()->find_ai_statistics(runtime_state->fragment_id());
     ASSERT_NE(statistics, nullptr);
-    EXPECT_EQ(statistics->profile()->get_counter("AIFunctionInputRows")->value(), 1);
-    EXPECT_EQ(statistics->profile()->get_counter("AIFunctionSkippedNullRows")->value(), 1);
+    EXPECT_EQ(statistics->profile()->get_counter("AIFunctionInputRows")->value(), row_count);
+    EXPECT_EQ(statistics->profile()->get_counter("AIFunctionSkippedNullRows")->value(), row_count);
     EXPECT_EQ(statistics->profile()->get_counter("AIFunctionRequestCount")->value(), 0);
 }
 
@@ -1692,6 +1697,215 @@ TEST(AIFunctionTest, NormalizeGeminiEmbedLegacySingleEndpointToBatchEndpoint) {
     ASSERT_EQ(resource.endpoint,
               "https://generativelanguage.googleapis.com/v1beta/models/"
               "gemini-embedding-2-preview:batchEmbedContents");
+}
+
+TEST(AIFunctionTest, HttpServerStopsWithoutRequest) {
+    OneShotHttpServer server(200, "{}");
+}
+
+TEST(AIFunctionTest, ConstantGenerateReusesOneRequestAcrossBlocks) {
+    OneShotHttpServer server(200,
+                             R"({"choices":[{"message":{"content":"{\"results\":[\"ok\"]}"}}]})");
+    TAIResource resource;
+    resource.provider_type = "OPENAI";
+    resource.endpoint = server.endpoint();
+    resource.model_name = "model";
+    resource.max_retries = 0;
+    TQueryOptions options;
+    options.__set_execution_timeout(5);
+    options.__set_ai_context_window_size(4096);
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9020;
+    auto query = QueryContext::create({}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                      QuerySource::INTERNAL_FRONTEND);
+    query->set_ai_resources({{"r", resource}});
+    options.__set_enable_profile(true);
+    TQueryGlobals globals;
+    RuntimeState state(TUniqueId(), 0, options, globals, nullptr, query.get());
+
+    TExpr expression;
+    DataTypePtr text = std::make_shared<DataTypeString>();
+    TExprNode call;
+    call.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    call.__set_type(text->to_thrift());
+    call.__set_is_nullable(false);
+    call.__set_num_children(2);
+    TFunction function;
+    function.name.function_name = "ai_generate";
+    function.binary_type = TFunctionBinaryType::BUILTIN;
+    call.__set_fn(function);
+    expression.nodes.push_back(call);
+    for (const auto* value : {"r", "hello"}) {
+        TExprNode literal;
+        literal.__set_node_type(TExprNodeType::STRING_LITERAL);
+        literal.__set_type(call.type);
+        literal.__set_is_nullable(false);
+        TStringLiteral str;
+        str.value = value;
+        literal.__set_string_literal(str);
+        expression.nodes.push_back(literal);
+    }
+
+    VExprContextSPtr context;
+    ASSERT_TRUE(VExpr::create_expr_tree(expression, context).ok());
+    ASSERT_TRUE(context->prepare(&state, RowDescriptor()).ok());
+    auto status = context->open(&state);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    for (int i = 0; i < 2; ++i) {
+        Block block;
+        block.insert({ColumnHelper::create_column<DataTypeString>({"a", "b", "c"}), text, "id"});
+        ColumnPtr result;
+        ASSERT_TRUE(context->execute(&block, result).ok());
+        ASSERT_TRUE(is_column_const(*result));
+        ASSERT_EQ(3, result->size());
+        for (size_t row = 0; row < result->size(); ++row) {
+            EXPECT_EQ("ok", result->get_data_at(row).to_string());
+        }
+    }
+    auto* profile = query->get_ai_statistics(state.fragment_id())->profile();
+    EXPECT_EQ(1, profile->get_counter("AIFunctionRequestCount")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionInputRows")->value());
+}
+
+TEST(AIFunctionTest, ConstantJsonOptionAndNullStatistics) {
+    TQueryOptions options;
+    options.__set_execution_timeout(5);
+    options.__set_ai_context_window_size(4096);
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9020;
+    auto query = QueryContext::create({}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                      QuerySource::INTERNAL_FRONTEND);
+    options.__set_enable_profile(true);
+    TQueryGlobals globals;
+    RuntimeState state(TUniqueId(), 0, options, globals, nullptr, query.get());
+    auto ctx = FunctionContext::create_context(&state, {}, {});
+    TAIResource resource;
+    resource.provider_type = "OPENAI";
+    resource.endpoint = "http://127.0.0.1:1/v1/chat/completions";
+    resource.max_retries = 0;
+    query->set_ai_resources({{"r", resource}});
+    auto text = std::make_shared<DataTypeString>();
+    auto json = make_nullable(std::make_shared<DataTypeJsonb>());
+    auto output = make_nullable(text);
+    Block block;
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"r"}), 3), text,
+                  "resource"});
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"hi"}), 3), text,
+                  "text"});
+    block.insert({json->create_column_const(3, Field()), json, "option"});
+    auto function = get_ai_function("ai_generate", block, output);
+    ASSERT_NE(nullptr, function);
+    ASSERT_TRUE(function->is_use_default_implementation_for_constants());
+    block.insert({nullptr, output, "result"});
+    ASSERT_TRUE(function->execute(ctx.get(), block, {0, 1, 2}, 3, 3).ok());
+    EXPECT_TRUE(block.get_by_position(3).column->only_null());
+    auto* profile = query->get_ai_statistics(state.fragment_id())->profile();
+    EXPECT_EQ(3, profile->get_counter("AIFunctionSkippedNullRows")->value());
+    for (auto value : {"1", "[]"}) {
+        JsonBinaryValue binary;
+        ASSERT_TRUE(binary.from_json_string(value).ok());
+        auto column = ColumnString::create();
+        column->insert_data(binary.value(), binary.size());
+        block.get_by_position(2).column = ColumnConst::create(make_nullable(std::move(column)), 3);
+        auto status = function->execute(ctx.get(), block, {0, 1, 2}, 3, 3);
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+        EXPECT_NE(std::string::npos, status.to_string().find("option"));
+    }
+    EXPECT_EQ(0, profile->get_counter("AIFunctionRequestCount")->value());
+}
+
+TEST(AI_RERANK_TEST, ExecuteWithConstantOptionAndPartialNullDocuments) {
+    TQueryOptions options;
+    options.__set_execution_timeout(5);
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9020;
+    auto query = QueryContext::create({}, ExecEnv::GetInstance(), options, fe, true, fe,
+                                      QuerySource::INTERNAL_FRONTEND);
+    options.__set_enable_profile(true);
+    TQueryGlobals globals;
+    RuntimeState state(TUniqueId(), 0, options, globals, nullptr, query.get());
+    auto ctx = FunctionContext::create_context(&state, {}, {});
+    auto text = std::make_shared<DataTypeString>();
+    auto docs = std::make_shared<DataTypeArray>(make_nullable(text));
+    auto json = std::make_shared<DataTypeJsonb>();
+    JsonBinaryValue option;
+    ASSERT_TRUE(
+            option.from_json_string(R"({"top_n":1,"top_n":2,"extra":{"flag":false,"flag":true}})")
+                    .ok());
+    auto parameters = ColumnString::create();
+    parameters->insert_data(option.value(), option.size());
+    Block block;
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"r"}), 2), text,
+                  "resource"});
+    block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"q"}), 2), text,
+                  "query"});
+    block.insert({create_string_array_column({{}, {"", "a", "", "b"}}, {1, 0, 1, 0}), docs,
+                  "documents"});
+    block.insert({ColumnConst::create(std::move(parameters), 2), json, "option"});
+    auto output = FunctionAIRerank().get_nested_return_type_impl({});
+    auto function = get_ai_function("ai_rerank", block, output);
+    ASSERT_NE(function, nullptr);
+    block.insert({nullptr, output, "result"});
+
+    OneShotHttpServer server(200, R"({
+        "model": "BAAI/bge-reranker-v2-m3",
+        "usage": {"total_tokens": 84, "prompt_tokens": 84},
+        "results": [
+            {"index": 1, "document": {"text": "b"}, "relevance_score": 0.9334521178273196},
+            {"index": 0, "document": {"text": "a"}, "relevance_score": 0.34100082626411193}
+        ]
+    })");
+    TAIResource resource;
+    resource.provider_type = "LOCAL";
+    resource.endpoint = server.endpoint() + "/v1/rerank";
+    resource.model_name = "BAAI/bge-reranker-v2-m3";
+    resource.api_key = "secret";
+    resource.max_retries = 0;
+    query->set_ai_resources({{"r", resource}});
+    auto status = function->execute(ctx.get(), block, {0, 1, 2, 3}, 4, 2);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    auto request = server.join_and_get_request();
+    EXPECT_NE(request.find("Authorization: Bearer secret"), std::string::npos);
+    EXPECT_NE(request.find(R"("documents":["a","b"])"), std::string::npos);
+    EXPECT_NE(request.find(R"("extra":{"flag":true})"), std::string::npos);
+    EXPECT_NE(request.find(R"("top_n":2)"), std::string::npos);
+    EXPECT_EQ(request.find(R"("top_n")"), request.rfind(R"("top_n")"));
+    const auto& arrays = assert_cast<const ColumnArray&>(*block.get_by_position(4).column);
+    EXPECT_EQ(0, arrays.size_at(0));
+    ASSERT_EQ(2, arrays.size_at(1));
+    const auto& entries = assert_cast<const ColumnStruct&>(*remove_nullable(arrays.get_data_ptr()));
+    auto indices = remove_nullable(entries.get_column_ptr(0));
+    auto scores = remove_nullable(entries.get_column_ptr(1));
+    EXPECT_EQ(3, indices->get_int(0));
+    EXPECT_EQ(1, indices->get_int(1));
+    EXPECT_DOUBLE_EQ(0.9334521178273196, assert_cast<const ColumnFloat64&>(*scores).get_data()[0]);
+    EXPECT_DOUBLE_EQ(0.34100082626411193, assert_cast<const ColumnFloat64&>(*scores).get_data()[1]);
+    auto* profile = query->get_ai_statistics(state.fragment_id())->profile();
+    EXPECT_EQ(2, profile->get_counter("AIFunctionInputRows")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionRequestCount")->value());
+    EXPECT_EQ(84, profile->get_counter("AIFunctionPromptTokens")->value());
+    EXPECT_EQ(84, profile->get_counter("AIFunctionTotalTokens")->value());
+    EXPECT_EQ(0, profile->get_counter("AIFunctionParseErrorCount")->value());
+
+    OneShotHttpServer invalid(200, R"({
+        "model": "BAAI/bge-reranker-v2-m3",
+        "usage": {"total_tokens": 84, "prompt_tokens": 84},
+        "results": [{"index": 2, "document": {"text": "b"}, "relevance_score": 0.9334521178273196}]
+    })");
+    resource.endpoint = invalid.endpoint() + "/v1/rerank?tenant=a";
+    resource.api_key.clear();
+    query->set_ai_resources({{"r", resource}});
+    status = function->execute(ctx.get(), block, {0, 1, 2, 3}, 4, 2);
+    EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+    request = invalid.join_and_get_request();
+    EXPECT_NE(request.find("POST /v1/rerank?tenant=a "), std::string::npos);
+    EXPECT_EQ(request.find("Authorization:"), std::string::npos);
+    EXPECT_EQ(2, profile->get_counter("AIFunctionRequestCount")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionParseErrorCount")->value());
+    EXPECT_EQ(1, profile->get_counter("AIFunctionErrorCount")->value());
 }
 
 TEST(AIFunctionTest, ExecuteBatchRequestSuccess) {

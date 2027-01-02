@@ -19,11 +19,12 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -35,19 +36,17 @@ import java.util.List;
  */
 public class AIFilter extends AIFunction {
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(BooleanType.INSTANCE).args(StringType.INSTANCE),
-            FunctionSignature.ret(BooleanType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT),
             FunctionSignature.ret(BooleanType.INSTANCE)
                     .args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(BooleanType.INSTANCE)
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
+                    .args(StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE)
     );
 
     /**
      * constructor with 1 argument.
      */
     public AIFilter(Expression arg) {
-        this(new StringLiteral(getResourceName()), arg);
+        super("ai_filter", new StringLiteral(getResourceName()), arg);
     }
 
     /**
@@ -57,20 +56,23 @@ public class AIFilter extends AIFunction {
         super("ai_filter", arg0, arg1);
     }
 
-    @Override
-    public AIFilter withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
-                "AI_FILTER only accepts 1 or 2 arguments");
-        if (children.size() == 1) {
-            return new AIFilter(new StringLiteral(getResourceName()),
-                    children.get(0));
-        }
-        return new AIFilter(children.get(0), children.get(1));
+    public AIFilter(Expression resource, Expression text, Expression option) {
+        super("ai_filter", resource, text, option);
+    }
+
+    private AIFilter(ScalarFunctionParams params) {
+        super(params);
     }
 
     @Override
-    public int getMaxArgsNum() {
-        return 2;
+    public AIFilter withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == arity());
+        return new AIFilter(getFunctionParams(children));
+    }
+
+    @Override
+    public int getCoreArgsNum() {
+        return 1;
     }
 
     @Override

@@ -33,7 +33,7 @@ public:
             "Each output element must contain only the generated response for the corresponding "
             "item. Do not output any explanation, markdown, or extra text.";
 
-    static constexpr size_t number_of_arguments = 2;
+    static constexpr size_t base_arguments = 2;
 
     DataTypePtr get_nested_return_type_impl(const DataTypes& /*arguments*/) const {
         return std::make_shared<DataTypeString>();

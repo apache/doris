@@ -22,6 +22,7 @@
 #include "exprs/function/ai/ai_fix_grammar.h"
 #include "exprs/function/ai/ai_generate.h"
 #include "exprs/function/ai/ai_mask.h"
+#include "exprs/function/ai/ai_rerank.h"
 #include "exprs/function/ai/ai_sentiment.h"
 #include "exprs/function/ai/ai_similarity.h"
 #include "exprs/function/ai/ai_summarize.h"
@@ -147,6 +148,7 @@ void register_function_ai(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionAIFixGrammar>();
     factory.register_function<FunctionAIGenerate>();
     factory.register_function<FunctionAIMask>();
+    factory.register_function<FunctionAIRerank>();
     factory.register_function<FunctionAISentiment>();
     factory.register_function<FunctionAISimilarity>();
     factory.register_function<FunctionAISummarize>();

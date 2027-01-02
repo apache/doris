@@ -46,14 +46,23 @@ suite("test_ai_profile", "p0") {
             int status = 200
             def response
             if (path == "/embed") {
+                if (request.dimensions != 2) {
+                    status = 400
+                }
                 response = [data: request.input.collect { [embedding: [0.25, 0.75]] },
                             usage: [prompt_tokens: 5, total_tokens: 5]]
             } else if (path == "/multimodal") {
+                if (request.parameters?.dimension != 2) {
+                    status = 400
+                }
                 response = [output: [embeddings: request.input.contents.collect {
                                 [embedding: [0.25, 0.75]]
                             }], usage: [input_tokens: 4, output_tokens: 0, total_tokens: 4]]
             } else {
                 String content = "summary"
+                if (path == "/aggregate" && request.temperature != 0.25) {
+                    status = 400
+                }
                 if (path != "/aggregate") {
                     // String functions send a JSON array of inputs in the user message.
                     // Return one result per input even when several rows share a request.
@@ -180,14 +189,14 @@ suite("test_ai_profile", "p0") {
             assertTrue(scalar.detail.contains("${it}:"), "Missing detail ${it}: ${scalar.detail}")
         }
 
-        def embedding = runProfile("EMBED('${resource}', prompt)", "")
+        def embedding = runProfile("""EMBED('${resource}', prompt, '{"dimensions":2}')""", "")
         expectCounts(embedding, [AIFunctionInputRows: 3, AIFunctionSkippedNullRows: 1, AIFunctionRequestCount: 2,
                 AIFunctionFirstAttemptCount: 2, AIFunctionRetryCount: 0, AIFunctionPromptTokens: 10,
                 AIFunctionCompletionTokens: 0, AIFunctionTotalTokens: 10,
                 AIFunctionPromptUsageCount: 2, AIFunctionCompletionUsageCount: 0, AIFunctionTotalUsageCount: 2])
         assertEquals(2, requests.get("/embed").get())
 
-        def multimodal = runProfile("EMBED('${resource}', media)", "WHERE id = 1")
+        def multimodal = runProfile("""EMBED('${resource}', media, '{"dimension":2}')""", "WHERE id = 1")
         expectCounts(multimodal, [AIFunctionInputRows: 1, AIFunctionRequestCount: 1, AIFunctionPromptTokens: 4,
                 AIFunctionCompletionTokens: 0, AIFunctionTotalTokens: 4,
                 AIFunctionPromptUsageCount: 1, AIFunctionCompletionUsageCount: 1, AIFunctionTotalUsageCount: 1])
@@ -197,7 +206,7 @@ suite("test_ai_profile", "p0") {
         expectCounts(missing, [AIFunctionRequestCount: 1, AIFunctionPromptTokens: 0, AIFunctionCompletionTokens: 0,
                 AIFunctionTotalTokens: 0, AIFunctionPromptUsageCount: 0, AIFunctionCompletionUsageCount: 0, AIFunctionTotalUsageCount: 0])
 
-        ["AI_GENERATE('${resource}', prompt)", "EMBED('${resource}', prompt)"].each { expression ->
+        ["AI_GENERATE('${resource}', prompt)", """EMBED('${resource}', prompt, '{"dimensions":2}')"""].each { expression ->
             def nulls = runProfile(expression, "WHERE id = 3")
             expectCounts(nulls, [AIFunctionInputRows: 1, AIFunctionSkippedNullRows: 1,
                     AIFunctionLogicalRequestCount: 0, AIFunctionRequestCount: 0, AIFunctionFirstAttemptCount: 0, AIFunctionRetryCount: 0,
@@ -205,6 +214,10 @@ suite("test_ai_profile", "p0") {
         }
         assertEquals(3, requests.get("/scalar").get())
         assertEquals(2, requests.get("/embed").get())
+
+        def constantEmbedding = runProfile("""EMBED('${resource}', 'fixed', '{"dimensions":2}')""", "")
+        expectCounts(constantEmbedding, [AIFunctionInputRows: 1, AIFunctionRequestCount: 1])
+        assertEquals(3, requests.get("/embed").get())
 
         // Level 1 must retain the query totals too.
         sql "SET profile_level = 1"
@@ -230,7 +243,8 @@ suite("test_ai_profile", "p0") {
         // Aggregation can issue requests in several fragments; compare the sum with
         // the actual local requests rather than assuming a particular aggregate plan.
         sql "SET ai_context_window_size = 4096"
-        def aggregate = runProfile("AI_AGG('${aggregateResource}', prompt, 'summarize')", "WHERE id < 3")
+        def aggregate = runProfile("""AI_AGG('${aggregateResource}', prompt, concat('summ', 'arize'),
+                '{"temperature":0.25}')""", "WHERE id < 3")
         long aggregateRequests = requests.get("/aggregate").get()
         assertTrue(aggregateRequests > 0)
         expectCounts(aggregate, [AIFunctionRequestCount: aggregateRequests,
@@ -241,8 +255,9 @@ suite("test_ai_profile", "p0") {
         // Exercise scalar and aggregate initialization without a statistics owner.
         sql "SET enable_profile = false"
         sql "SELECT AI_GENERATE('${resource}', prompt) FROM test_ai_profile_input ORDER BY id"
-        sql "SELECT EMBED('${resource}', prompt) FROM test_ai_profile_input ORDER BY id"
-        sql "SELECT AI_AGG('${aggregateResource}', prompt, 'summarize') FROM test_ai_profile_input"
+        sql """SELECT EMBED('${resource}', prompt, '{"dimensions":2}') FROM test_ai_profile_input ORDER BY id"""
+        sql """SELECT AI_AGG('${aggregateResource}', prompt, 'summarize',
+                CAST('{"temperature":0.25}' AS JSON)) FROM test_ai_profile_input"""
     } finally {
         server.stop(0)
         resources.each { try_sql("DROP RESOURCE IF EXISTS '${it}'") }

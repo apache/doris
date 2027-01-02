@@ -27,6 +27,10 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
+import org.apache.doris.nereids.trees.expressions.literal.JsonLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -48,7 +52,20 @@ public abstract class AIFunction extends ScalarFunction
         }
     }
 
-    public abstract int getMaxArgsNum();
+    protected AIFunction(ScalarFunctionParams functionParams) {
+        super(functionParams);
+    }
+
+    public abstract int getCoreArgsNum();
+
+    /** Option is only accepted when resource_name is explicitly specified, so argument zero is always the resource. */
+    public boolean hasOption() {
+        return arity() == getCoreArgsNum() + 2;
+    }
+
+    public Expression getOptionArgument() {
+        return getArgument(arity() - 1);
+    }
 
     @Override
     public boolean isDeterministic() {
@@ -57,32 +74,67 @@ public abstract class AIFunction extends ScalarFunction
 
     @Override
     public void checkLegalityAfterRewrite() {
-        // The rewrite has folded a constant resource name, unless constant folding is skipped
-        // (debug_skip_fold_constant). The name FE can evaluate is resolved like the literal, and BE reads the name
-        // it evaluates from the first row.
-        if (arity() == getMaxArgsNum()) {
-            checkResource(ExpressionUtils.foldConstantArgument(getArgument(0)));
+        checkArguments(true);
+    }
+
+    private void checkArguments(boolean afterRewrite) {
+        if (hasOption()) {
+            checkOption(getName(), getOptionArgument(), afterRewrite);
+        }
+        if (arity() >= getCoreArgsNum() + 1) {
+            AIResource resource = checkResourceArgument(getName(), getArgument(0));
+            if (resource != null) {
+                validateAIResource(resource);
+                Resource.registerUsedAIResourceName(resource.getName());
+            }
         }
     }
 
-    private void checkResource(Expression resourceNameArgument) {
-        //The resource must be literal
-        if (!resourceNameArgument.isLiteral()) {
-            throw new AnalysisException("AI Function must accept literal for the resource name.");
+    /** Check constancy before coercion and validate folded JSON objects after rewriting. */
+    public static void checkOption(String functionName, Expression option, boolean afterRewrite) {
+        if (!option.isConstant()) {
+            throw new AnalysisException(functionName + " option must be constant");
         }
+        if (!afterRewrite || !(option instanceof JsonLiteral)) {
+            return;
+        }
+        // JsonLiteral stores the compact serialization of an already parsed JSON value.
+        if (!((JsonLiteral) option).getStringValue().startsWith("{")) {
+            throw new AnalysisException(functionName + " option must be a JSON object");
+        }
+    }
 
-        //Check if the resource is valid
-        String resourceName = resourceNameArgument.toString().replaceAll("^['\"]|['\"]$", "");
+    /** Resolve a constant resource name and check the caller's usage privilege. */
+    public static AIResource checkResourceArgument(String functionName, Expression arg) {
+        Expression value = ExpressionUtils.foldConstantArgument(arg);
+        if (value instanceof NullLiteral) {
+            return null;
+        }
+        if (!value.isLiteral()) {
+            String label = functionName.equals("ai_agg") ? "AI_AGG" : "AI Function";
+            throw new AnalysisException(label + " must accept literal for the resource name.");
+        }
+        if (!(value instanceof StringLikeLiteral)) {
+            throw new AnalysisException(functionName + " resource name must be a STRING literal");
+        }
+        String resourceName = ((StringLikeLiteral) value).getStringValue();
         checkResourceUsagePrivilege(resourceName);
         Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(resourceName);
         if (!(resource instanceof AIResource)) {
             throw new AnalysisException("AI resource '" + resourceName + "' does not exist");
         }
-        if (!((AIResource) resource).hasCompleteGeneralProperties()) {
-            throw new AnalysisException("AI resource '" + resourceName
+        return (AIResource) resource;
+    }
+
+    protected void validateAIResource(AIResource aiResource) {
+        validateGeneralProperties(aiResource);
+    }
+
+    public static void validateGeneralProperties(AIResource aiResource) {
+        if (!aiResource.hasCompleteGeneralProperties()) {
+            throw new AnalysisException("AI resource '" + aiResource.getName()
                     + "' does not contain complete general AI properties");
         }
-        Resource.registerUsedAIResourceName(resourceName);
     }
 
     public static void checkResourceUsagePrivilege(String resourceName) {
@@ -111,12 +163,7 @@ public abstract class AIFunction extends ScalarFunction
 
     @Override
     public void checkLegalityBeforeTypeCoercion() {
-        // The rewrite folds a constant resource name before checkLegalityAfterRewrite resolves it. Resolve the
-        // name FE can evaluate here too, because constant folding, e.g. of a NULL argument, may remove this
-        // function before that check.
-        if (arity() == getMaxArgsNum()) {
-            checkResource(ExpressionUtils.foldConstantArgument(getArgument(0)));
-        }
+        checkArguments(false);
     }
 
     @Override

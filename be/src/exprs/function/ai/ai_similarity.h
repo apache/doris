@@ -38,7 +38,7 @@ public:
             "Each output element must be a plain decimal string representing a floating-point "
             "score between 0 and 10. Do not output any explanation, markdown, or extra text.";
 
-    static constexpr size_t number_of_arguments = 3;
+    static constexpr size_t base_arguments = 3;
 
     DataTypePtr get_nested_return_type_impl(const DataTypes& /*arguments*/) const {
         return std::make_shared<DataTypeFloat32>();

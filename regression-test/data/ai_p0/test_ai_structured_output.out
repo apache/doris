@@ -4,6 +4,24 @@
 2	second row
 3	\N
 
+-- !generate_option --
+1	1	hello
+
+-- !generate_be_cast --
+1
+
+-- !classify_option --
+1	1
+
+-- !string_options --
+1	true	1.0
+
+-- !null_options --
+\N	\N	\N
+
+-- !null_agg_option --
+\N
+
 -- !prompt_only_rows --
 1	first row
 2	second row
@@ -34,4 +52,7 @@
 1	first row
 2	second row
 3	\N
+
+-- !anthropic_max_tokens --
+2048	4096
 

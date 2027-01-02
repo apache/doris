@@ -45,8 +45,6 @@ suite("test_ddl_ai_resource_auth","p0,auth_call") {
                         'ai.endpoint' = 'https://api.deepseek.com/chat/completions',
                         'ai.model_name' = 'deepseek-chat',
                         'ai.api_key' = 'sk-xxx',
-                        'ai.temperature' = '0.7',
-                        'ai.max_token' = '1024',
                         'ai.max_retries' = '3',
                         'ai.retry_delay_second' = '1',
                         'ai.timeout_ms' = '30000'
@@ -54,7 +52,7 @@ suite("test_ddl_ai_resource_auth","p0,auth_call") {
             exception "denied"
         }
         test {
-            sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.temperature' = '0.8');"""
+            sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.max_retries' = '4');"""
             exception "denied"
         }
 
@@ -75,15 +73,13 @@ suite("test_ddl_ai_resource_auth","p0,auth_call") {
                     'ai.endpoint' = 'https://api.deepseek.com/chat/completions',
                     'ai.model_name' = 'deepseek-chat',
                     'ai.api_key' = 'sk-xxx',
-                    'ai.temperature' = '0.7',
-                    'ai.max_token' = '1024',
                     'ai.max_retries' = '3',
                     'ai.retry_delay_second' = '1',
                     'ai.validity_check' = 'false'
                 );"""
         def res = sql """SHOW RESOURCES WHERE NAME = '${resourceName}'"""
         assertTrue(res.size() > 0)
-        sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.temperature' = '0.8');"""
+        sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.max_retries' = '4');"""
         sql """DROP RESOURCE '${resourceName}'"""
         res = sql """SHOW RESOURCES WHERE NAME = '${resourceName}'"""
         assertTrue(res.size() == 0)
@@ -96,15 +92,13 @@ suite("test_ddl_ai_resource_auth","p0,auth_call") {
                 'ai.endpoint' = 'https://api.deepseek.com/chat/completions',
                 'ai.model_name' = 'deepseek-chat',
                 'ai.api_key' = 'sk-xxx',
-                'ai.temperature' = '0.7',
-                'ai.max_token' = '1024',
                 'ai.max_retries' = '3',
                 'ai.retry_delay_second' = '1',
                 'ai.validity_check' = 'false'
             );"""
     connect(user, "${pwd}", context.config.jdbcUrl) {
         test {
-            sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.temperature' = '0.8');"""
+            sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.max_retries' = '4');"""
             exception "Only root user can modify root-created AI resource"
         }
         test {
@@ -112,7 +106,7 @@ suite("test_ddl_ai_resource_auth","p0,auth_call") {
             exception "Only root user can modify root-created AI resource"
         }
     }
-    sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.temperature' = '0.8');"""
+    sql """ALTER RESOURCE '${resourceName}' PROPERTIES ('ai.max_retries' = '4');"""
     sql """DROP RESOURCE '${resourceName}'"""
 
     try_sql("""DROP RESOURCE '${resourceName}'""")

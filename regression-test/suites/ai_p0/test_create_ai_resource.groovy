@@ -76,7 +76,7 @@ suite("test_create_ai_resource") {
         exception "Missing [ai.api_key] in properties for provider: DEEPSEEK"
     }
 
-    for (String key : ['ai.api_key', 'ai.max_retries', 'ai.anthropic_version', 'ai.effort']) {
+    for (String key : ['ai.api_key', 'ai.max_retries', 'ai.anthropic_version']) {
         for (String value : ['', '   ']) {
             test {
                 sql """CREATE RESOURCE "${resourceName}" PROPERTIES(
@@ -92,21 +92,10 @@ suite("test_create_ai_resource") {
     }
 
     def invalidNumericProperties = [
-        ['ai.temperature', 'NaN'],
-        ['ai.temperature', 'Infinity'],
-        ['ai.temperature', '-Infinity'],
-        ['ai.temperature', '-0.1'],
-        ['ai.temperature', '1.1'],
-        ['ai.max_token', '0'],
-        ['ai.max_token', '-2'],
-        ['ai.max_token', '9223372036854775808'],
         ['ai.max_retries', '-1'],
         ['ai.max_retries', '2147483648'],
         ['ai.retry_delay_second', '-1'],
-        ['ai.retry_delay_second', '2147483648'],
-        ['ai.dimensions', '0'],
-        ['ai.dimensions', '-2'],
-        ['ai.dimensions', '2147483648']
+        ['ai.retry_delay_second', '2147483648']
     ]
     for (def entry : invalidNumericProperties) {
         test {
@@ -128,13 +117,9 @@ suite("test_create_ai_resource") {
                 'ai.endpoint' = ' https://api.deepseek.com/chat/completions ',
                 'ai.model_name' = ' deepseek-chat ',
                 'ai.api_key' = ' sk-xxx ',
-                'ai.temperature' = ' 0.7 ',
-                'ai.max_token' = ' 1024 ',
                 'ai.max_retries' = ' 3 ',
                 'ai.retry_delay_second' = ' 1 ',
-                'ai.dimensions' = ' 768 ',
                 'ai.anthropic_version' = ' 2023-06-01 ',
-                'ai.effort' = ' high ',
                 'ai.enable_structured_output' = ' true ',
                 'ai.validity_check' = 'false'
             );"""
@@ -147,7 +132,7 @@ suite("test_create_ai_resource") {
     }
     checkStoredProperties("normalized_create")
 
-    for (String key : ['ai.model_name', 'ai.api_key', 'ai.max_retries', 'ai.anthropic_version', 'ai.effort']) {
+    for (String key : ['ai.model_name', 'ai.api_key', 'ai.max_retries', 'ai.anthropic_version']) {
         for (String value : ['', '   ']) {
             test {
                 sql """ALTER RESOURCE "${resourceName}" PROPERTIES('${key}' = '${value}');"""
@@ -164,21 +149,14 @@ suite("test_create_ai_resource") {
     }
 
     sql """ALTER RESOURCE "${resourceName}" PROPERTIES(
-        'ai.temperature' = '1', 'ai.max_token' = '9223372036854775807',
-        'ai.max_retries' = '2147483647', 'ai.retry_delay_second' = '2147483647',
-        'ai.dimensions' = '2147483647'
+        'ai.max_retries' = '2147483647', 'ai.retry_delay_second' = '2147483647'
     );"""
     sql """ALTER RESOURCE "${resourceName}" PROPERTIES(
-        'ai.temperature' = '0', 'ai.max_token' = '1',
-        'ai.max_retries' = '0', 'ai.retry_delay_second' = '0', 'ai.dimensions' = '1'
+        'ai.max_retries' = '0', 'ai.retry_delay_second' = '0'
     );"""
     sql """ALTER RESOURCE "${resourceName}" PROPERTIES(
-        'ai.temperature' = '-1', 'ai.max_token' = '-1', 'ai.dimensions' = '-1'
-    );"""
-    sql """ALTER RESOURCE "${resourceName}" PROPERTIES(
-        'ai.temperature' = ' 0.5 ', 'ai.max_token' = ' 2048 ',
         'ai.max_retries' = ' 4 ', 'ai.retry_delay_second' = ' 2 ',
-        'ai.dimensions' = ' 1024 ', 'ai.model_name' = ' updated-model ',
+        'ai.model_name' = ' updated-model ',
         'ai.enable_structured_output' = ' false '
     );"""
     checkStoredProperties("normalized_alter")

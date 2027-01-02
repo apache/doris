@@ -19,10 +19,11 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
-import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -34,19 +35,17 @@ import java.util.List;
  */
 public class AIFixGrammar extends AIFunction {
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(StringType.INSTANCE).args(StringType.INSTANCE),
-            FunctionSignature.ret(StringType.INSTANCE).args(VarcharType.SYSTEM_DEFAULT),
             FunctionSignature.ret(StringType.INSTANCE)
                     .args(StringType.INSTANCE, StringType.INSTANCE),
             FunctionSignature.ret(StringType.INSTANCE)
-                    .args(VarcharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT)
+                    .args(StringType.INSTANCE, StringType.INSTANCE, JsonType.INSTANCE)
     );
 
     /**
      * constructor with 1 argument.
      */
     public AIFixGrammar(Expression arg) {
-        this(new StringLiteral(getResourceName()), arg);
+        super("ai_fixgrammar", new StringLiteral(getResourceName()), arg);
     }
 
     /**
@@ -56,19 +55,23 @@ public class AIFixGrammar extends AIFunction {
         super("ai_fixgrammar", arg0, arg1);
     }
 
-    @Override
-    public AIFixGrammar withChildren(List<Expression> children) {
-        Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
-                "AI_FIXGRAMMAR only accepts 1 or 2 arguments");
-        if (children.size() == 1) {
-            return new AIFixGrammar(new StringLiteral(getResourceName()), children.get(0));
-        }
-        return new AIFixGrammar(children.get(0), children.get(1));
+    public AIFixGrammar(Expression resource, Expression text, Expression option) {
+        super("ai_fixgrammar", resource, text, option);
+    }
+
+    private AIFixGrammar(ScalarFunctionParams params) {
+        super(params);
     }
 
     @Override
-    public int getMaxArgsNum() {
-        return 2;
+    public AIFixGrammar withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == arity());
+        return new AIFixGrammar(getFunctionParams(children));
+    }
+
+    @Override
+    public int getCoreArgsNum() {
+        return 1;
     }
 
     @Override

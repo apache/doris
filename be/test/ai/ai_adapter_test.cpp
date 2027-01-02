@@ -33,6 +33,527 @@
 
 namespace doris {
 
+static void check_unique_members(const rapidjson::Value& value) {
+    if (value.IsObject()) {
+        for (auto it = value.MemberBegin(); it != value.MemberEnd(); ++it) {
+            EXPECT_TRUE(value.FindMember(it->name) == it) << it->name.GetString();
+            check_unique_members(it->value);
+        }
+    } else if (value.IsArray()) {
+        for (const auto& element : value.GetArray()) {
+            check_unique_members(element);
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, IgnoreLegacyGenerationParameters) {
+    TAIResource config;
+    config.__set_temperature(0.5);
+    config.__set_max_tokens(256);
+    config.__set_dimensions(768);
+    config.__set_effort("high");
+
+    OpenAIAdapter adapter;
+    adapter.init(config);
+    std::string body;
+    rapidjson::Document request;
+    ASSERT_TRUE(adapter.build_request_payload({"hi"}, "sys", body).ok());
+    ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+    EXPECT_FALSE(request.HasMember("temperature"));
+    EXPECT_FALSE(request.HasMember("max_tokens"));
+    EXPECT_FALSE(request.HasMember("reasoning_effort"));
+
+    ASSERT_TRUE(adapter.build_embedding_request({"hi"}, body).ok());
+    ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+    EXPECT_EQ(768, request["dimensions"].GetInt());
+}
+
+TEST(AI_ADAPTER_TEST, LegacyEmbeddingDimensions) {
+    struct Case {
+        const char* provider;
+        const char* key;
+        const char* unsupported_model;
+    };
+    const Case cases[] = {{"OPENAI", "dimensions", "text-embedding-ada-002"},
+                          {"LOCAL", "dimensions", nullptr},
+                          {"ZHIPU", "dimensions", "embedding-2"},
+                          {"VOYAGEAI", "output_dimension", "voyage-2"},
+                          {"JINA", "dimensions", nullptr},
+                          {"QWEN", "dimension", "text-embedding-v2"},
+                          {"GEMINI", "outputDimensionality", "models/embedding-001"}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.provider);
+        auto adapter = AIAdapterFactory::create_adapter(test.provider);
+        TAIResource config;
+        config.model_name = "model";
+        config.__set_dimensions(768);
+        adapter->init(config);
+        rapidjson::Document option, request;
+        option.SetObject().AddMember(rapidjson::StringRef(test.key), 256, option.GetAllocator());
+        std::string body;
+        for (bool override_dimension : {false, true}) {
+            auto status = adapter->build_embedding_request({"a", "b"}, body,
+                                                           override_dimension ? &option : nullptr);
+            ASSERT_TRUE(status.ok()) << status.to_string();
+            ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+            check_unique_members(request);
+            if (request.HasMember("requests")) {
+                ASSERT_EQ(2, request["requests"].Size());
+                for (const auto& item : request["requests"].GetArray()) {
+                    EXPECT_EQ(override_dimension ? 256 : 768, item[test.key].GetInt());
+                }
+            } else {
+                EXPECT_EQ(override_dimension ? 256 : 768, request[test.key].GetInt());
+            }
+        }
+        if (test.unsupported_model) {
+            config.model_name = test.unsupported_model;
+            adapter->init(config);
+            ASSERT_TRUE(adapter->build_embedding_request({"a"}, body).ok());
+            ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+            const rapidjson::Value& item =
+                    request.HasMember("requests") ? request["requests"][0] : request;
+            EXPECT_FALSE(item.HasMember(test.key));
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, TextOptions) {
+    for (std::string provider :
+         {"OPENAI", "DEEPSEEK", "MOONSHOT", "ZHIPU", "BAICHUAN", "QWEN", "MINIMAX", "LOCAL"}) {
+        SCOPED_TRACE(provider);
+        TAIResource config;
+        config.provider_type = provider;
+        config.endpoint = "/v1/chat/completions";
+        auto adapter = AIAdapterFactory::create_adapter(provider);
+        adapter->init(config);
+        rapidjson::Document option, request;
+        option.Parse(R"({"temperature":0.1,"temperature":0.9,"stop":["a"],"stop":["b"],
+                         "extra":{"a":1},"extra":{"b":2,"b":3},"items":[{"x":1,"x":2}]})");
+        std::string body;
+        ASSERT_TRUE(adapter->build_request_payload({"hi"}, "sys", body, true, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        EXPECT_DOUBLE_EQ(0.9, request["temperature"].GetDouble());
+        EXPECT_FALSE(request.HasMember("max_tokens"));
+        EXPECT_STREQ("b", request["stop"][0].GetString());
+        EXPECT_EQ(1, request["extra"].MemberCount());
+        EXPECT_EQ(3, request["extra"]["b"].GetInt());
+        EXPECT_EQ(2, request["items"][0]["x"].GetInt());
+        bool schema = provider != "MINIMAX" && provider != "LOCAL";
+        EXPECT_EQ(schema, request.HasMember("response_format"));
+        for (auto key : {"model", "messages"}) {
+            option.SetObject().AddMember(rapidjson::StringRef(key), true, option.GetAllocator());
+            auto status = adapter->build_request_payload({"hi"}, "sys", body, true, &option);
+            EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+            EXPECT_NE(std::string::npos, status.to_string().find(key));
+        }
+        option.Parse(R"({"stream":true,"response_format":{"type":"text"}})");
+        ASSERT_TRUE(adapter->build_request_payload({"hi"}, "sys", body, true, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        for (const auto& member : option.GetObject()) {
+            EXPECT_EQ(member.value, request[member.name]);
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, NestedGenerationOptions) {
+    struct Case {
+        const char* provider;
+        const char* parent;
+        const char* format;
+        const char* json;
+    };
+    const Case cases[] = {
+            {"OPENAI", "text", "format", R"({"text":{"verbosity":"low"},"reasoning":{"x":1}})"},
+            {"ANTHROPIC", "output_config", "format", R"({"output_config":{"verbosity":"low"}})"},
+            {"GEMINI", "generationConfig", "responseFormat",
+             R"({"generationConfig":{"verbosity":"low","temperature":0.2,"thinkingConfig":{"x":1}}})"}};
+    for (auto& test : cases) {
+        SCOPED_TRACE(test.provider);
+        TAIResource config;
+        config.endpoint = "/v1/responses";
+        auto adapter = AIAdapterFactory::create_adapter(test.provider);
+        adapter->init(config);
+        rapidjson::Document option, request;
+        option.Parse(test.json);
+        std::string body;
+        ASSERT_TRUE(adapter->build_request_payload({"hi"}, "sys", body, true, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        const auto& parent = request[test.parent];
+        EXPECT_TRUE(parent[test.format].IsObject());
+        EXPECT_STREQ("low", parent["verbosity"].GetString());
+        if (request.HasMember("reasoning")) {
+            EXPECT_EQ(1, request["reasoning"]["x"].GetInt());
+        } else if (request.HasMember("generationConfig")) {
+            EXPECT_DOUBLE_EQ(0.2, parent["temperature"].GetDouble());
+            EXPECT_EQ(1, parent["thinkingConfig"]["x"].GetInt());
+        }
+        option[test.parent].AddMember(rapidjson::StringRef(test.format), 1, option.GetAllocator());
+        ASSERT_TRUE(adapter->build_request_payload({"hi"}, "sys", body, true, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        EXPECT_EQ(option[test.parent], request[test.parent]);
+        option[test.parent].SetNull();
+        ASSERT_TRUE(adapter->build_request_payload({"hi"}, "sys", body, true, &option).ok());
+        EXPECT_TRUE(request.Parse(body.c_str())[test.parent].IsNull());
+    }
+    for (auto endpoint : {"/api/chat", "/api/generate"}) {
+        LocalAdapter adapter;
+        TAIResource config;
+        config.endpoint = endpoint;
+        adapter.init(config);
+        rapidjson::Document option, request;
+        option.Parse(R"({"options":{"temperature":0.3,"seed":4}})");
+        std::string body;
+        ASSERT_TRUE(adapter.build_request_payload({"hi"}, "sys", body, false, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        EXPECT_DOUBLE_EQ(0.3, request["options"]["temperature"].GetDouble());
+        EXPECT_FALSE(request["options"].HasMember("max_token"));
+        EXPECT_EQ(4, request["options"]["seed"].GetInt());
+    }
+}
+
+TEST(AI_ADAPTER_TEST, EmbeddingOptions) {
+    for (std::string provider :
+         {"OPENAI", "MINIMAX", "LOCAL", "VOYAGEAI", "JINA", "QWEN", "GEMINI"}) {
+        SCOPED_TRACE(provider);
+        auto adapter = AIAdapterFactory::create_adapter(provider);
+        TAIResource config;
+        config.model_name = "test-model";
+        adapter->init(config);
+        rapidjson::Document option, request;
+        std::string body;
+        for (bool media : {false, true}) {
+            if (media && (provider == "MINIMAX" || provider == "OPENAI" || provider == "LOCAL")) {
+                continue;
+            }
+            auto build = [&]() {
+                if (!media) {
+                    return adapter->build_embedding_request({"a", "b"}, body, &option);
+                }
+                return adapter->build_multimodal_embedding_request(
+                        {MultimodalType::IMAGE, MultimodalType::IMAGE}, {"a", "b"},
+                        {"image/png", "image/png"}, body, &option);
+            };
+            option.Parse(
+                    R"({"extra":"test","extra":"search","dimension":128,"outputDimensionality":64})");
+            ASSERT_TRUE(build().ok());
+            ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+            check_unique_members(request);
+            if (provider == "GEMINI") {
+                ASSERT_EQ(2, request["requests"].Size());
+                for (const auto& item : request["requests"].GetArray()) {
+                    EXPECT_EQ(64, item["outputDimensionality"].GetInt());
+                    EXPECT_STREQ("search", item["extra"].GetString());
+                }
+                for (auto key : {"model", "content"}) {
+                    option.SetObject().AddMember(rapidjson::StringRef(key), 1,
+                                                 option.GetAllocator());
+                    EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, build().code());
+                }
+            } else if (media && provider == "QWEN") {
+                EXPECT_FALSE(request.HasMember("extra"));
+                EXPECT_EQ(128, request["parameters"]["dimension"].GetInt());
+                EXPECT_STREQ("search", request["parameters"]["extra"].GetString());
+            } else {
+                EXPECT_STREQ("search", request["extra"].GetString());
+            }
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankProviderPayloads) {
+    constexpr auto text = R"("train")";
+    constexpr auto docs = R"(["boat","train","bridge"])";
+    constexpr auto image = R"({"image":"https://example.com/train.jpg"})";
+    constexpr auto mixed =
+            R"([{"text":"bridge"},{"image":"https://example.com/train.jpg"},"boat"])";
+    constexpr auto content =
+            R"([{"content":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,YQ=="}},{"type":"text","text":"bridge"}]},{"content":[{"type":"text","text":"train"}]}])";
+    constexpr auto top_n = R"({"top_n":1})";
+    constexpr auto dashscope = R"({
+        "output": {"results": [
+            {"index": 0, "relevance_score": 0.9334521178273196},
+            {"index": 2, "relevance_score": 0.34100082626411193}
+        ]},
+        "usage": {"prompt_tokens": 79, "total_tokens": 79},
+        "request_id": "85ba5752-1900-47d2-8896-23f99b13f6e1"
+    })";
+    constexpr auto compatible = R"({
+        "id": "85ba5752-1900-47d2-8896-23f99b13f6e1",
+        "model": "qwen3-rerank",
+        "results": [{"index": 1, "relevance_score": 0.9334521178273196}],
+        "usage": {"prompt_tokens": 79, "total_tokens": 79}
+    })";
+    constexpr auto zhipu = R"({
+        "id": "85ba5752-1900-47d2-8896-23f99b13f6e1",
+        "model": "rerank",
+        "results": [{"index": 1, "relevance_score": 0.9334521178273196}],
+        "usage": {"prompt_tokens": 84, "total_tokens": 84}
+    })";
+    constexpr auto voyage = R"({
+        "object": "list",
+        "data": [{"index": 1, "relevance_score": 0.9334521178273196, "document": "train"}],
+        "model": "rerank-3",
+        "usage": {"total_tokens": 63}
+    })";
+    auto standard = [](const std::string& model, const std::string& document) {
+        return R"({"model": ")" + model + R"(",
+            "usage": {"total_tokens": 84, "prompt_tokens": 84},
+            "results": [{"index": 1, "relevance_score": 0.9334521178273196, "document": )" +
+               document + R"(}]})";
+    };
+    constexpr auto train = R"({"text":"train"})";
+    struct Case {
+        const char* provider;
+        const char* path;
+        const char* model;
+        const char* query;
+        const char* documents;
+        const char* option;
+        std::string response;
+    };
+    const Case cases[] = {
+            {"QWEN", "/api/v1/services/rerank/text-rerank/text-rerank", "qwen3.7-text-rerank", text,
+             R"(["train","boat","railway"])",
+             R"({"top_n":2,"instruct":"Retrieve relevant passages."})", dashscope},
+            {"QWEN", "/text-rerank", "qwen3-vl-rerank", image,
+             R"([{"text":"train"},{"image":"https://example.com/boat.jpg"},{"video":"https://example.com/train.mp4"}])",
+             R"({"top_n":2,"fps":1.0})", dashscope},
+            {"QWEN", "/compatible-api/v1/reranks", "qwen3-rerank", text, docs, top_n, compatible},
+            {"QWEN", "/v1/reranks", "qwen3-rerank", text, docs, top_n, compatible},
+            {"QWEN", "/v1/reranks?key=abc#section", "qwen3-rerank", text, docs, top_n, compatible},
+            {"QWEN", "/v1/reranks#section", "qwen3-rerank", text, docs, top_n, compatible},
+            {"QWEN", "/text-rerank?next=/compatible-api/v1/reranks", "qwen3-rerank", text, docs,
+             top_n, dashscope},
+            {"JINA", "/v1/rerank", "jina-reranker-v3.5", text, docs, top_n,
+             standard("jina-reranker-v3.5", train)},
+            {"JINA", "/v1/rerank", "jina-reranker-m0", image, mixed, top_n,
+             standard("jina-reranker-m0", image)},
+            {"ZHIPU", "/api/paas/v4/rerank", "rerank", text, docs, top_n, zhipu},
+            {"VOYAGEAI", "/v1/rerank", "rerank-3", text, docs,
+             R"({"top_k":1,"return_documents":true})", voyage},
+            {"LOCAL", "/v1/rerank", "BAAI/bge-reranker-v2-m3", text, docs, top_n,
+             standard("BAAI/bge-reranker-v2-m3", train)},
+            {"LOCAL", "/v1/rerank", "TomoroAI/tomoro-colqwen3-embed-4b", text, content, top_n,
+             standard("TomoroAI/tomoro-colqwen3-embed-4b",
+                      R"({"content":[{"type":"text","text":"train"}]})")},
+            {"LOCAL", "/rerank", "BAAI/bge-reranker-v2-m3", text, docs, top_n,
+             standard("BAAI/bge-reranker-v2-m3", train)},
+            {"LOCAL", "/rerank", "Qwen/Qwen3-VL-Reranker-2B", image, mixed, top_n,
+             standard("Qwen/Qwen3-VL-Reranker-2B", image)}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.path);
+        SCOPED_TRACE(test.model);
+        TAIResource resource;
+        resource.provider_type = test.provider;
+        resource.endpoint = std::string("https://example.com") + test.path;
+        resource.model_name = test.model;
+        auto adapter = AIAdapterFactory::create_adapter(test.provider);
+        adapter->init(resource);
+        rapidjson::Document query, documents, option, request;
+        ASSERT_FALSE(query.Parse(test.query).HasParseError());
+        ASSERT_TRUE(documents.Parse(test.documents).IsArray());
+        ASSERT_TRUE(option.Parse(test.option).IsObject());
+        std::string body;
+        ASSERT_TRUE(adapter->build_rerank_request(query, documents, body, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        ASSERT_TRUE(request.HasMember("model"));
+        EXPECT_EQ(resource.model_name, request["model"].GetString());
+        const std::string_view response = test.response;
+        if (response == dashscope) {
+            ASSERT_TRUE(request.HasMember("input"));
+            EXPECT_EQ(query, request["input"]["query"]);
+            EXPECT_EQ(documents, request["input"]["documents"]);
+            EXPECT_EQ(option, request["parameters"]);
+            EXPECT_EQ(3, request.MemberCount());
+        } else {
+            EXPECT_EQ(query, request["query"]);
+            EXPECT_EQ(documents, request["documents"]);
+            auto limit = resource.provider_type == "VOYAGEAI" ? "top_k" : "top_n";
+            EXPECT_EQ(1, request[limit].GetInt());
+            if (response == voyage) {
+                EXPECT_TRUE(request["return_documents"].GetBool());
+            }
+            EXPECT_EQ(3 + option.MemberCount(), request.MemberCount());
+        }
+        std::vector<std::pair<int32_t, double>> results;
+        ASSERT_TRUE(adapter->parse_rerank_response(test.response, documents.Size(), results).ok());
+        ASSERT_EQ(response == dashscope ? 2 : 1, results.size());
+        EXPECT_EQ(response == dashscope ? 0 : 1, results[0].first);
+        EXPECT_DOUBLE_EQ(0.9334521178273196, results[0].second);
+        if (response == dashscope) {
+            EXPECT_EQ(2, results[1].first);
+            EXPECT_DOUBLE_EQ(0.34100082626411193, results[1].second);
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, LocalRerankAuthentication) {
+    for (const std::string key : {"", "test-key"}) {
+        TAIResource resource;
+        resource.endpoint = "http://127.0.0.1/v1/rerank";
+        resource.api_key = key;
+        LocalAdapter adapter;
+        adapter.init(resource);
+        HttpClient client;
+        ASSERT_TRUE(client.init(resource.endpoint, false, HttpClient::AuthTokenMode::NONE).ok());
+        ASSERT_TRUE(adapter.set_authentication(&client).ok());
+        std::vector<std::string> auth;
+        for (auto* header = client._header_list; header; header = header->next) {
+            if (std::string_view(header->data).starts_with("Authorization:")) {
+                auth.emplace_back(header->data);
+            }
+        }
+        if (key.empty()) {
+            EXPECT_TRUE(auth.empty());
+        } else {
+            EXPECT_THAT(auth, testing::ElementsAre("Authorization: Bearer test-key"));
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankJsonPassthrough) {
+    constexpr auto standard = R"({"results":[{"index":1,"relevance_score":0.75}]})";
+    struct Case {
+        const char* provider;
+        const char* endpoint;
+        const char* response;
+    };
+    const Case cases[] = {
+            {"QWEN", "/text-rerank",
+             R"({"output":{"results":[{"index":1,"relevance_score":0.75}]}})"},
+            {"QWEN", "/compatible-api/v1/rerank", standard},
+            {"QWEN", "/v1/reranks", standard},
+            {"JINA", "/rerank", standard},
+            {"ZHIPU", "/rerank", standard},
+            {"VOYAGEAI", "/rerank", R"({"data":[{"index":1,"relevance_score":0.75}]})"},
+            {"LOCAL", "/rerank", standard}};
+    rapidjson::Document query, docs, option;
+    query.Parse(R"({"image":"image.jpg"})");
+    docs.Parse(R"([{"text":"a"},{"content":[{"type":"text","text":"b"}]}])");
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.endpoint);
+        SCOPED_TRACE(test.provider);
+        TAIResource resource;
+        resource.provider_type = test.provider;
+        resource.endpoint = test.endpoint;
+        resource.model_name = resource.endpoint == "/text-rerank" ? "test-model" : "";
+        auto adapter = AIAdapterFactory::create_adapter(resource.provider_type);
+        adapter->init(resource);
+        option.Parse(resource.provider_type == "VOYAGEAI" ? R"({"top_k":2,"top_k":1})"
+                                                          : R"({"top_n":2,"top_n":1})");
+        std::string body;
+        ASSERT_TRUE(adapter->build_rerank_request(query, docs, body, &option).ok());
+        rapidjson::Document request;
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        EXPECT_EQ(!resource.model_name.empty(), request.HasMember("model"));
+        if (!resource.model_name.empty()) {
+            EXPECT_EQ(resource.model_name, request["model"].GetString());
+        }
+        bool native = resource.endpoint == "/text-rerank";
+        const rapidjson::Value& input = native ? request["input"] : request;
+        EXPECT_EQ(query, input["query"]);
+        EXPECT_EQ(docs, input["documents"]);
+        if (native) {
+            EXPECT_EQ(1, request["parameters"]["top_n"].GetInt());
+            option.SetObject();
+            ASSERT_TRUE(adapter->build_rerank_request(query, docs, body, &option).ok());
+            EXPECT_FALSE(request.Parse(body.c_str()).HasMember("parameters"));
+        } else {
+            EXPECT_EQ(1,
+                      request[resource.provider_type == "VOYAGEAI" ? "top_k" : "top_n"].GetInt());
+        }
+        std::vector<std::pair<int32_t, double>> results;
+        ASSERT_TRUE(adapter->parse_rerank_response(test.response, 2, results).ok());
+        ASSERT_EQ(1, results.size());
+        EXPECT_EQ(1, results.front().first);
+        EXPECT_EQ(0.75, results.front().second);
+        option.Parse(R"({"query":"custom"})");
+        auto status = adapter->build_rerank_request(query, docs, body, &option);
+        if (native) {
+            ASSERT_TRUE(status.ok());
+            ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+            EXPECT_EQ(query, request["input"]["query"]);
+            EXPECT_EQ(option["query"], request["parameters"]["query"]);
+        } else {
+            EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+        }
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankResponseShape) {
+    constexpr auto standard = R"({"results":[{"index":0,"relevance_score":0.9}]})";
+    struct Case {
+        const char* provider;
+        const char* endpoint;
+        const char* response;
+    };
+    const Case cases[] = {
+            {"LOCAL", "/rerank", standard},
+            {"QWEN", "/text-rerank", standard},
+            {"QWEN", "/v1/reranks",
+             R"({"output":{"results":[{"index":0,"relevance_score":0.9}]},"results":[]})"}};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.response);
+        TAIResource resource;
+        resource.provider_type = test.provider;
+        resource.endpoint = test.endpoint;
+        auto adapter = AIAdapterFactory::create_adapter(test.provider);
+        adapter->init(resource);
+        std::vector<std::pair<int32_t, double>> results;
+        ASSERT_TRUE(adapter->parse_rerank_response(test.response, 1, results).ok());
+        EXPECT_THAT(results, testing::ElementsAre(testing::Pair(0, 0.9)));
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankUnsupportedProviders) {
+    rapidjson::Value query("q"), docs(rapidjson::kArrayType);
+    for (auto provider :
+         {"OPENAI", "DEEPSEEK", "ANTHROPIC", "GEMINI", "MOONSHOT", "MINIMAX", "BAICHUAN"}) {
+        SCOPED_TRACE(provider);
+        auto adapter = AIAdapterFactory::create_adapter(provider);
+        std::string body;
+        std::vector<std::pair<int32_t, double>> results;
+        EXPECT_EQ(ErrorCode::NOT_IMPLEMENTED_ERROR,
+                  adapter->build_rerank_request(query, docs, body).code());
+        EXPECT_EQ(ErrorCode::NOT_IMPLEMENTED_ERROR,
+                  adapter->parse_rerank_response(R"({"data":[]})", 1, results).code());
+    }
+}
+
+TEST(AI_ADAPTER_TEST, RerankInvalidResponses) {
+    JinaAdapter adapter;
+    std::vector<std::pair<int32_t, double>> results;
+    for (auto body :
+         {"{", "[]", "{}", R"({"results":{}})", R"({"results":[null]})",
+          R"({"results":[{"index":1,"relevance_score":1}]})",
+          R"({"results":[{"index":-1,"relevance_score":1}]})",
+          R"({"results":[{"index":0.5,"relevance_score":1}]})",
+          R"({"results":[{"index":"0","relevance_score":1}]})",
+          R"({"results":[{"index":0,"relevance_score":1e999}]})",
+          R"({"results":[{"index":0,"relevance_score":"1"}]})", R"({"results":[{"index":0}]})",
+          R"({"results":[{"relevance_score":1}]})",
+          R"({"results":[{"index":0,"relevance_score":1},{"index":0,"relevance_score":2}]})"}) {
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  adapter.parse_rerank_response(body, 1, results).code())
+                << body;
+    }
+    ASSERT_TRUE(adapter.parse_rerank_response(R"({"results":[]})", 1, results).ok());
+    EXPECT_TRUE(results.empty());
+    for (auto body : {"{", "null", "[]", R"({"results":{}})", R"({"output":{"results":null}})"}) {
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  LocalAdapter().parse_rerank_response(body, 1, results).code());
+        EXPECT_EQ(ErrorCode::INVALID_ARGUMENT,
+                  QwenAdapter().parse_rerank_response(body, 1, results).code());
+    }
+}
+
 TEST(AI_ADAPTER_TEST, parses_only_reported_usage_fields) {
     struct UsageCase {
         const char* provider;
@@ -185,8 +706,8 @@ TEST(AI_ADAPTER_TEST, local_adapter_request_chat_endpoint) {
     LocalAdapter adapter;
     TAIResource config;
     config.model_name = "ollama";
-    config.temperature = 0.7;
-    config.max_tokens = 128;
+    rapidjson::Document option;
+    option.Parse(R"({"options":{"temperature":0.7,"max_token":128}})");
     config.endpoint = "http://localhost:11434/api/chat";
     adapter.init(config);
 
@@ -198,8 +719,8 @@ TEST(AI_ADAPTER_TEST, local_adapter_request_chat_endpoint) {
 
     std::vector<std::string> inputs = {"hello world"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAISummarize::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAISummarize::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok());
 
     // body test
@@ -257,15 +778,15 @@ TEST(AI_ADAPTER_TEST, local_adapter_request_generate_endpoint) {
     LocalAdapter adapter;
     TAIResource config;
     config.model_name = "ollama";
-    config.temperature = 0.8;
-    config.max_tokens = 64;
+    rapidjson::Document option;
+    option.Parse(R"({"options":{"temperature":0.8,"max_token":64}})");
     config.endpoint = "http://localhost:11434/api/generate";
     adapter.init(config);
 
     std::vector<std::string> inputs = {"hello world"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAISummarize::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAISummarize::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok());
 
     rapidjson::Document doc;
@@ -339,15 +860,15 @@ TEST(AI_ADAPTER_TEST, local_adapter_request_default_endpoint) {
     LocalAdapter adapter;
     TAIResource config;
     config.model_name = "local-default";
-    config.temperature = 0.3;
-    config.max_tokens = 42;
+    rapidjson::Document option;
+    option.Parse(R"({"temperature":0.3,"max_tokens":42})");
     config.endpoint = "http://localhost:8000/v1/completions";
     adapter.init(config);
 
     std::vector<std::string> inputs = {"default prompt"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAISummarize::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAISummarize::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     rapidjson::Document doc;
@@ -385,10 +906,9 @@ TEST(AI_ADAPTER_TEST, openai_adapter_completions_request) {
     OpenAIAdapter adapter;
     TAIResource config;
     config.model_name = "gpt-3.5-turbo";
-    config.temperature = 0.5;
-    config.max_tokens = 64;
+    rapidjson::Document option;
+    option.Parse(R"({"temperature":0.5,"max_tokens":64,"reasoning_effort":"low"})");
     config.api_key = "test_openai_key";
-    config.effort = "low";
     adapter.init(config);
 
     // header
@@ -401,8 +921,8 @@ TEST(AI_ADAPTER_TEST, openai_adapter_completions_request) {
 
     std::vector<std::string> inputs = {"hi openai"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAISentiment::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAISentiment::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok());
 
     // body
@@ -460,11 +980,10 @@ TEST(AI_ADAPTER_TEST, openai_adatper_responses_request) {
     OpenAIAdapter adapter;
     TAIResource config;
     config.model_name = "gpt-5";
-    config.temperature = 0.5;
-    config.max_tokens = 64;
+    rapidjson::Document option;
+    option.Parse(R"({"temperature":0.5,"max_output_tokens":64,"reasoning":{"effort":"max"}})");
     config.api_key = "test_openai_key";
     config.endpoint = "https://api.openai.com/v1/responses";
-    config.effort = "max";
     adapter.init(config);
 
     // header
@@ -477,8 +996,8 @@ TEST(AI_ADAPTER_TEST, openai_adatper_responses_request) {
 
     std::vector<std::string> inputs = {"hi openai"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAISentiment::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAISentiment::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok());
 
     // body
@@ -815,10 +1334,10 @@ TEST(AI_ADAPTER_TEST, openai_adapter_parse_response_keeps_mask_literals) {
 TEST(AI_ADAPTER_TEST, gemini_adapter_request) {
     GeminiAdapter adapter;
     TAIResource config;
-    config.temperature = 0.2;
-    config.max_tokens = 32;
+    rapidjson::Document option;
+    option.Parse(R"({"generationConfig":{"temperature":0.2,"maxOutputTokens":32,
+                    "thinkingConfig":{"thinkingLevel":"high"}}})");
     config.api_key = "test_gemini_key";
-    config.effort = "high";
     adapter.init(config);
 
     // header test
@@ -831,8 +1350,8 @@ TEST(AI_ADAPTER_TEST, gemini_adapter_request) {
 
     std::vector<std::string> inputs = {"hello gemini"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAIExtract::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAIExtract::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok());
 
     // body test
@@ -886,6 +1405,25 @@ TEST(AI_ADAPTER_TEST, gemini_adapter_request) {
     ASSERT_STREQ(part["text"].GetString(), "hello gemini");
 }
 
+TEST(AI_ADAPTER_TEST, GeminiSkipsThoughtsAndJoinsTextParts) {
+    GeminiAdapter adapter;
+    std::vector<std::string> results;
+    auto status = adapter.parse_response(
+            R"({"candidates":[{"content":{"parts":[{"thought":true,"text":"summary"},
+              {"text":"hello "},{"inlineData":{}},{"thought":false,"text":"world"}]}}]})",
+            results, false);
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    EXPECT_THAT(results, testing::ElementsAre("hello world"));
+    results.clear();
+    status = adapter.parse_response(
+            R"({"candidates":[{"content":{"parts":[{"thought":true,"text":"summary"}]}}]})",
+            results, false);
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, status.code());
+    EXPECT_TRUE(results.empty());
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR,
+              adapter.parse_response(R"({"candidates":[]})", results).code());
+}
+
 TEST(AI_ADAPTER_TEST, gemini_adapter_parse_response) {
     GeminiAdapter adapter;
     std::string resp = R"({"candidates":[{"content":{"parts":[{"text":"gemini result"}]}}]})";
@@ -896,15 +1434,32 @@ TEST(AI_ADAPTER_TEST, gemini_adapter_parse_response) {
     ASSERT_EQ(results[0], "gemini result");
 }
 
+TEST(AI_ADAPTER_TEST, AnthropicMaxTokensOption) {
+    AnthropicAdapter adapter;
+    adapter.init(TAIResource {});
+    rapidjson::Document option, request;
+    option.Parse(R"({"max_tokens":4096})");
+    std::string body;
+    for (bool structured : {false, true}) {
+        ASSERT_TRUE(adapter.build_request_payload({"hello"}, "sys", body, structured).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        EXPECT_EQ(2048, request["max_tokens"].GetInt());
+        ASSERT_TRUE(
+                adapter.build_request_payload({"hello"}, "sys", body, structured, &option).ok());
+        ASSERT_TRUE(request.Parse(body.c_str()).IsObject());
+        check_unique_members(request);
+        EXPECT_EQ(4096, request["max_tokens"].GetInt());
+    }
+}
+
 TEST(AI_ADAPTER_TEST, anthropic_adapter_request) {
     AnthropicAdapter adapter;
     TAIResource config;
     config.model_name = "claude-3";
-    config.temperature = 1.0;
-    config.max_tokens = 256;
+    rapidjson::Document option;
+    option.Parse(R"({"temperature":1.0,"max_tokens":256,"output_config":{"effort":"medium"}})");
     config.api_key = "test_anthropic_key";
     config.anthropic_version = "2023-06-01";
-    config.effort = "medium";
     adapter.init(config);
 
     // header
@@ -918,8 +1473,8 @@ TEST(AI_ADAPTER_TEST, anthropic_adapter_request) {
 
     std::vector<std::string> inputs = {"hi anthropic"};
     std::string request_body;
-    Status st =
-            adapter.build_request_payload(inputs, FunctionAIClassify::system_prompt, request_body);
+    Status st = adapter.build_request_payload(inputs, FunctionAIClassify::system_prompt,
+                                              request_body, false, &option);
     ASSERT_TRUE(st.ok());
 
     // body
@@ -1177,12 +1732,14 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_image) {
     QwenAdapter adapter;
     TAIResource config;
     config.model_name = "tongyi-embedding-vision-plus";
-    config.dimensions = 1024;
+    config.__set_dimensions(512);
+    rapidjson::Document option;
+    option.Parse(R"({"dimension":1024})");
     adapter.init(config);
 
     std::string request_body;
-    Status st = adapter.build_multimodal_embedding_request({MultimodalType::IMAGE},
-                                                           {"https://a/b/c.png"}, {}, request_body);
+    Status st = adapter.build_multimodal_embedding_request(
+            {MultimodalType::IMAGE}, {"https://a/b/c.png"}, {}, request_body, &option);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     rapidjson::Document doc;
@@ -1208,12 +1765,13 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_video) {
     QwenAdapter adapter;
     TAIResource config;
     config.model_name = "tongyi-embedding-vision-plus";
-    config.dimensions = 1024;
+    rapidjson::Document option;
+    option.Parse(R"({"dimension":1024})");
     adapter.init(config);
 
     std::string request_body;
-    Status st = adapter.build_multimodal_embedding_request({MultimodalType::VIDEO},
-                                                           {"https://a/b/c.mp4"}, {}, request_body);
+    Status st = adapter.build_multimodal_embedding_request(
+            {MultimodalType::VIDEO}, {"https://a/b/c.mp4"}, {}, request_body, &option);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     rapidjson::Document doc;
@@ -1239,7 +1797,6 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_batch_request) {
     QwenAdapter adapter;
     TAIResource config;
     config.model_name = "tongyi-embedding-vision-plus";
-    config.dimensions = 1024;
     adapter.init(config);
 
     std::vector<MultimodalType> media_types = {MultimodalType::IMAGE, MultimodalType::VIDEO};
@@ -1268,7 +1825,6 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_text_and_mixed) {
     QwenAdapter adapter;
     TAIResource config;
     config.model_name = "tongyi-embedding-vision-plus";
-    config.dimensions = 1024;
     adapter.init(config);
 
     std::vector<MultimodalType> media_types = {MultimodalType::TEXT, MultimodalType::IMAGE,
@@ -1333,7 +1889,6 @@ TEST(AI_ADAPTER_TEST, voyage_jina_gemini_multimodal_embedding_request_text) {
         GeminiAdapter adapter;
         TAIResource config;
         config.model_name = "gemini-embedding-2-preview";
-        config.dimensions = 768;
         adapter.init(config);
 
         std::string request_body;
@@ -1355,7 +1910,7 @@ TEST(AI_ADAPTER_TEST, qwen_fused_multimodal_embedding_request) {
     QwenAdapter adapter;
     TAIResource config;
     config.model_name = "qwen3-vl-embedding";
-    config.dimensions = 1024;
+    config.__set_dimensions(768);
     adapter.init(config);
 
     std::vector<std::vector<MultimodalInputItem>> fused_inputs = {
@@ -1370,7 +1925,14 @@ TEST(AI_ADAPTER_TEST, qwen_fused_multimodal_embedding_request) {
               "O1CN01rdstgY1uiZWt8gqSL_!!6000000006071-0-tps-1970-356.jpg",
               "image/jpeg"}}};
     std::string request_body;
-    Status st = adapter.build_fused_multimodal_embedding_request(fused_inputs, request_body);
+    rapidjson::Document option;
+    ASSERT_TRUE(adapter.build_fused_multimodal_embedding_request(fused_inputs, request_body).ok());
+    rapidjson::Document legacy;
+    ASSERT_TRUE(legacy.Parse(request_body.c_str()).IsObject());
+    EXPECT_EQ(768, legacy["parameters"]["dimension"].GetInt());
+    option.Parse(R"({"dimension":1024})");
+    Status st =
+            adapter.build_fused_multimodal_embedding_request(fused_inputs, request_body, &option);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     rapidjson::Document doc;
@@ -1378,6 +1940,7 @@ TEST(AI_ADAPTER_TEST, qwen_fused_multimodal_embedding_request) {
     ASSERT_FALSE(doc.HasParseError()) << request_body;
     ASSERT_TRUE(doc.IsObject());
     ASSERT_STREQ(doc["model"].GetString(), "qwen3-vl-embedding");
+    check_unique_members(doc);
     ASSERT_EQ(doc["parameters"]["dimension"].GetInt(), 1024);
     const auto& contents = doc["input"]["contents"];
     ASSERT_TRUE(contents.IsArray());
@@ -1533,7 +2096,6 @@ TEST(AI_ADAPTER_TEST, voyage_multimodal_embedding_request) {
     VoyageAIAdapter adapter;
     TAIResource config;
     config.model_name = "voyage-multimodal-3.5";
-    config.dimensions = 2048;
     adapter.init(config);
 
     std::string request_body;
@@ -1594,12 +2156,14 @@ TEST(AI_ADAPTER_TEST, jina_multimodal_embedding_request) {
     JinaAdapter adapter;
     TAIResource config;
     config.model_name = "jina-embeddings-v4";
-    config.dimensions = 512;
+    rapidjson::Document option;
+    config.__set_dimensions(768);
+    option.Parse(R"({"dimensions":512,"task":"retrieval.passage"})");
     adapter.init(config);
 
     std::string request_body;
-    Status st = adapter.build_multimodal_embedding_request({MultimodalType::IMAGE},
-                                                           {"https://a/b/c.jpg"}, {}, request_body);
+    Status st = adapter.build_multimodal_embedding_request(
+            {MultimodalType::IMAGE}, {"https://a/b/c.jpg"}, {}, request_body, &option);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     rapidjson::Document doc;
@@ -1607,7 +2171,7 @@ TEST(AI_ADAPTER_TEST, jina_multimodal_embedding_request) {
     ASSERT_FALSE(doc.HasParseError()) << request_body;
     ASSERT_TRUE(doc.IsObject());
     ASSERT_TRUE(doc.HasMember("task"));
-    ASSERT_STREQ(doc["task"].GetString(), "text-matching");
+    ASSERT_STREQ(doc["task"].GetString(), "retrieval.passage");
     ASSERT_TRUE(doc.HasMember("input"));
     const auto& input = doc["input"];
     ASSERT_TRUE(input.IsArray());
@@ -1616,13 +2180,19 @@ TEST(AI_ADAPTER_TEST, jina_multimodal_embedding_request) {
     ASSERT_STREQ(input[0]["image"].GetString(), "https://a/b/c.jpg");
     ASSERT_TRUE(doc.HasMember("dimensions"));
     ASSERT_EQ(doc["dimensions"].GetInt(), 512);
+    check_unique_members(doc);
+    ASSERT_TRUE(adapter.build_multimodal_embedding_request({MultimodalType::IMAGE},
+                                                           {"https://a/b/c.jpg"}, {}, request_body)
+                        .ok());
+    ASSERT_TRUE(doc.Parse(request_body.c_str()).IsObject());
+    EXPECT_FALSE(doc.HasMember("task"));
+    EXPECT_EQ(768, doc["dimensions"].GetInt());
 }
 
 TEST(AI_ADAPTER_TEST, jina_multimodal_embedding_batch_request) {
     JinaAdapter adapter;
     TAIResource config;
     config.model_name = "jina-embeddings-v4";
-    config.dimensions = 512;
     adapter.init(config);
 
     std::vector<MultimodalType> media_types = {MultimodalType::IMAGE, MultimodalType::VIDEO};
@@ -1664,8 +2234,19 @@ TEST(AI_ADAPTER_TEST, gemini_multimodal_embedding_request) {
     TAIResource gemini_config;
     gemini_config.provider_type = "GEMINI";
     gemini_config.model_name = "gemini-embedding-2-preview";
-    gemini_config.dimensions = 768;
+    gemini_config.__set_dimensions(512);
+    rapidjson::Document option;
+    option.Parse(R"({"outputDimensionality":768})");
     gemini_adapter.init(gemini_config);
+
+    std::string body;
+    ASSERT_TRUE(gemini_adapter
+                        .build_multimodal_embedding_request({MultimodalType::TEXT}, {"hello"},
+                                                            {"text/plain"}, body)
+                        .ok());
+    rapidjson::Document legacy;
+    ASSERT_TRUE(legacy.Parse(body.c_str()).IsObject());
+    EXPECT_EQ(512, legacy["requests"][0]["outputDimensionality"].GetInt());
 
     struct GeminiMultimodalCase {
         MultimodalType media_type;
@@ -1682,7 +2263,8 @@ TEST(AI_ADAPTER_TEST, gemini_multimodal_embedding_request) {
     for (const auto& test_case : test_cases) {
         std::string request_body;
         Status st = gemini_adapter.build_multimodal_embedding_request(
-                {test_case.media_type}, {test_case.media_url}, {test_case.mime_type}, request_body);
+                {test_case.media_type}, {test_case.media_url}, {test_case.mime_type}, request_body,
+                &option);
         ASSERT_TRUE(st.ok()) << st.to_string();
 
         rapidjson::Document doc;
@@ -1715,7 +2297,8 @@ TEST(AI_ADAPTER_TEST, gemini_multimodal_embedding_batch_request) {
     TAIResource config;
     config.provider_type = "GEMINI";
     config.model_name = "gemini-embedding-2-preview";
-    config.dimensions = 768;
+    rapidjson::Document option;
+    option.Parse(R"({"outputDimensionality":768})");
     adapter.init(config);
 
     std::vector<MultimodalType> media_types = {MultimodalType::IMAGE, MultimodalType::AUDIO,
@@ -1724,8 +2307,8 @@ TEST(AI_ADAPTER_TEST, gemini_multimodal_embedding_batch_request) {
                                            "https://a/b/c.webm"};
     std::vector<std::string> media_content_types = {"image/jpeg", "audio/wav", "video/webm"};
     std::string request_body;
-    Status st = adapter.build_multimodal_embedding_request(media_types, media_urls,
-                                                           media_content_types, request_body);
+    Status st = adapter.build_multimodal_embedding_request(
+            media_types, media_urls, media_content_types, request_body, &option);
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     rapidjson::Document doc;
@@ -1879,14 +2462,19 @@ TEST(AI_ADAPTER_TEST, structured_batch_requests) {
         config.endpoint = api == 1 ? "https://example.com/v1/responses"
                                    : "https://example.com/v1/chat/completions";
         config.model_name = "test-model";
-        config.effort = "high";
+        constexpr const char* options[] = {
+                R"({"reasoning_effort":"high"})", R"({"reasoning":{"effort":"high"}})",
+                R"({"generationConfig":{"thinkingConfig":{"thinkingLevel":"high"}}})",
+                R"({"output_config":{"effort":"high"}})"};
+        rapidjson::Document option;
+        option.Parse(options[api]);
         adapter->init(config);
         // Repeated requests must not consume or mutate the shared format template.
         for (int request = 0; request < 2; ++request) {
             std::string body;
             ASSERT_TRUE(adapter->build_request_payload(
                                        inputs, FunctionAISummarize::batch_system_prompt(true), body,
-                                       true)
+                                       true, &option)
                                 .ok());
             rapidjson::Document doc;
             doc.Parse(body.c_str());
@@ -1930,8 +2518,6 @@ TEST(AI_ADAPTER_TEST, structured_batch_requests) {
         }
         if (api == 3) {
             // Without effort, the serializer must create output_config for the format itself.
-            config.effort.clear();
-            adapter->init(config);
             std::string body;
             ASSERT_TRUE(adapter->build_request_payload(
                                        inputs, FunctionAISummarize::batch_system_prompt(true), body,

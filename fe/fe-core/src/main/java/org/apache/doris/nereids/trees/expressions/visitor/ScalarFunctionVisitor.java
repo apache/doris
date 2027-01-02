@@ -26,6 +26,7 @@ import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFixGrammar;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIMask;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIRerank;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISentiment;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISimilarity;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISummarize;
@@ -3102,6 +3103,10 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitAIMask(AIMask aiMask, C context) {
         return visitScalarFunction(aiMask, context);
+    }
+
+    default R visitAIRerank(AIRerank aiRerank, C context) {
+        return visitScalarFunction(aiRerank, context);
     }
 
     default R visitAISummarize(AISummarize aiSummarize, C context) {

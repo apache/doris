@@ -39,7 +39,7 @@ class FunctionEmbed : public AIFunction<FunctionEmbed> {
 public:
     static constexpr auto name = "embed";
 
-    static constexpr size_t number_of_arguments = 2;
+    static constexpr size_t base_arguments = 2;
 
     static constexpr auto system_prompt = "";
 
@@ -65,14 +65,12 @@ public:
     }
 
     Status execute(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                   uint32_t result, size_t input_rows_count, const AIResource& config,
-                   std::shared_ptr<AIAdapter>& adapter) const {
-        if (arguments.size() != 2) {
-            return Status::InvalidArgument("Function EMBED expects 2 arguments, but got {}",
-                                           arguments.size());
-        }
-
+                   uint32_t result, size_t logical_rows, const AIResource& config,
+                   std::shared_ptr<AIAdapter>& adapter,
+                   const rapidjson::Value* option = nullptr) const {
         const auto& input = block.get_by_position(arguments[1]);
+        // For an all-constant call the framework unwraps one input row but keeps the resource constant.
+        const size_t input_rows_count = input.column->size();
         ColumnUInt8::MutablePtr result_null_map;
         if (input.type->is_nullable()) {
             const auto& [column, is_const] = unpack_if_const(input.column);
@@ -83,7 +81,7 @@ public:
                                              nullable.get_null_map_data(), is_const);
         }
 
-        record_input(context, input_rows_count, result_null_map);
+        record_input(context, logical_rows, result_null_map);
 
         if (result_null_map &&
             !simd::contain_zero(result_null_map->get_data().data(), input_rows_count)) {
@@ -102,7 +100,7 @@ public:
         if (input_type == PrimitiveType::TYPE_JSONB) {
             return _execute_multimodal_embed(context, block, result, input_rows_count, config,
                                              adapter, input_column, std::move(result_null_map),
-                                             false /* is_fused */);
+                                             false /* is_fused */, option);
         }
         if (input_type == PrimitiveType::TYPE_ARRAY) {
             const auto& array_type =
@@ -116,12 +114,12 @@ public:
             }
             return _execute_multimodal_embed(context, block, result, input_rows_count, config,
                                              adapter, input_column, std::move(result_null_map),
-                                             true /* is_fused */);
+                                             true /* is_fused */, option);
         }
         if (input_type == PrimitiveType::TYPE_STRING || input_type == PrimitiveType::TYPE_VARCHAR ||
             input_type == PrimitiveType::TYPE_CHAR) {
             return _execute_text_embed(context, block, result, input_rows_count, config, adapter,
-                                       input_column, std::move(result_null_map));
+                                       input_column, std::move(result_null_map), option);
         }
         return Status::InvalidArgument(
                 "Function EMBED expects the second argument to be STRING, JSON, or ARRAY<JSON>, "
@@ -150,7 +148,8 @@ private:
     Status _execute_text_embed(FunctionContext* context, Block& block, uint32_t result,
                                size_t input_rows_count, const AIResource& config,
                                std::shared_ptr<AIAdapter>& adapter, const ColumnPtr& input_column,
-                               ColumnUInt8::MutablePtr result_null_map) const {
+                               ColumnUInt8::MutablePtr result_null_map,
+                               const rapidjson::Value* option) const {
         auto col_result = ColumnArray::create(
                 ColumnNullable::create(ColumnFloat32::create(), ColumnUInt8::create()));
         std::vector<std::string> batch_prompts;
@@ -174,12 +173,12 @@ private:
             if (prompt_size > max_context_window_size) {
                 // flush history batch
                 RETURN_IF_ERROR(_flush_text_embedding_batch(batch_prompts, *col_result, config,
-                                                            adapter, context));
+                                                            adapter, context, option));
                 current_batch_size = 0;
 
                 batch_prompts.emplace_back(std::move(prompt));
                 RETURN_IF_ERROR(_flush_text_embedding_batch(batch_prompts, *col_result, config,
-                                                            adapter, context));
+                                                            adapter, context, option));
                 continue;
             }
 
@@ -187,7 +186,7 @@ private:
                 (current_batch_size + prompt_size > max_context_window_size ||
                  batch_prompts.size() >= static_cast<size_t>(max_batch_size))) {
                 RETURN_IF_ERROR(_flush_text_embedding_batch(batch_prompts, *col_result, config,
-                                                            adapter, context));
+                                                            adapter, context, option));
                 current_batch_size = 0;
             }
 
@@ -195,8 +194,8 @@ private:
             current_batch_size += prompt_size;
         }
 
-        RETURN_IF_ERROR(
-                _flush_text_embedding_batch(batch_prompts, *col_result, config, adapter, context));
+        RETURN_IF_ERROR(_flush_text_embedding_batch(batch_prompts, *col_result, config, adapter,
+                                                    context, option));
 
         block.replace_by_position(result, _expand_and_wrap_nullable_result(
                                                   std::move(col_result), std::move(result_null_map),
@@ -228,7 +227,8 @@ private:
                                      size_t input_rows_count, const AIResource& config,
                                      std::shared_ptr<AIAdapter>& adapter,
                                      const ColumnPtr& input_column,
-                                     ColumnUInt8::MutablePtr result_null_map, bool is_fused) const {
+                                     ColumnUInt8::MutablePtr result_null_map, bool is_fused,
+                                     const rapidjson::Value* option) const {
         auto col_result = ColumnArray::create(
                 ColumnNullable::create(ColumnFloat32::create(), ColumnUInt8::create()));
         const int32_t max_batch_size = _get_embed_max_batch_size(context);
@@ -299,14 +299,14 @@ private:
             if (!batch_inputs.empty() &&
                 batch_inputs.size() >= static_cast<size_t>(max_batch_size)) {
                 RETURN_IF_ERROR(_flush_multimodal_embedding_batch(
-                        batch_inputs, is_fused, *col_result, config, adapter, context));
+                        batch_inputs, is_fused, *col_result, config, adapter, context, option));
             }
 
             batch_inputs.emplace_back(std::move(row_items));
         }
 
         RETURN_IF_ERROR(_flush_multimodal_embedding_batch(batch_inputs, is_fused, *col_result,
-                                                          config, adapter, context));
+                                                          config, adapter, context, option));
 
         block.replace_by_position(result, _expand_and_wrap_nullable_result(
                                                   std::move(col_result), std::move(result_null_map),
@@ -362,13 +362,14 @@ private:
     Status _flush_text_embedding_batch(std::vector<std::string>& batch_prompts,
                                        ColumnArray& col_result, const AIResource& config,
                                        std::shared_ptr<AIAdapter>& adapter,
-                                       FunctionContext* context) const {
+                                       FunctionContext* context,
+                                       const rapidjson::Value* option) const {
         if (batch_prompts.empty()) {
             return Status::OK();
         }
 
         std::string request_body;
-        RETURN_IF_ERROR(adapter->build_embedding_request(batch_prompts, request_body));
+        RETURN_IF_ERROR(adapter->build_embedding_request(batch_prompts, request_body, option));
         std::vector<std::vector<float>> batch_results;
         RETURN_IF_ERROR(_execute_prebuilt_embedding_request(
                 request_body, batch_results, batch_prompts.size(), config, adapter, context));
@@ -384,15 +385,15 @@ private:
     Status _flush_multimodal_embedding_batch(
             std::vector<std::vector<MultimodalInputItem>>& batch_inputs, bool is_fused,
             ColumnArray& col_result, const AIResource& config, std::shared_ptr<AIAdapter>& adapter,
-            FunctionContext* context) const {
+            FunctionContext* context, const rapidjson::Value* option) const {
         if (batch_inputs.empty()) {
             return Status::OK();
         }
 
         std::string request_body;
         if (is_fused) {
-            RETURN_IF_ERROR(
-                    adapter->build_fused_multimodal_embedding_request(batch_inputs, request_body));
+            RETURN_IF_ERROR(adapter->build_fused_multimodal_embedding_request(
+                    batch_inputs, request_body, option));
         } else {
             std::vector<MultimodalType> media_types;
             std::vector<std::string> media_urls;
@@ -406,7 +407,7 @@ private:
                 media_content_types.push_back(std::move(row[0].content_type));
             }
             RETURN_IF_ERROR(adapter->build_multimodal_embedding_request(
-                    media_types, media_urls, media_content_types, request_body));
+                    media_types, media_urls, media_content_types, request_body, option));
         }
 
         std::vector<std::vector<float>> batch_results;
