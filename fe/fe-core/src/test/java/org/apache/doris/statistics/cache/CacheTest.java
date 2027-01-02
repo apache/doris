@@ -21,7 +21,6 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.statistics.StatisticConstants;
@@ -39,7 +38,6 @@ import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUpdateFollowerStatsCacheRequest;
 import org.apache.doris.utframe.TestWithFeService;
 
-import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.Lists;
@@ -47,7 +45,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import org.checkerframework.checker.nullness.qual.NonNull;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
@@ -58,10 +55,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class CacheTest extends TestWithFeService {
@@ -322,29 +318,19 @@ public class CacheTest extends TestWithFeService {
     }
 
     @Test
-    public void testEvict() throws InterruptedException {
-        ThreadPoolExecutor threadPool
-                = ThreadPoolManager.newDaemonFixedThreadPool(
-                1, Integer.MAX_VALUE, "STATS_FETCH", true);
-        AsyncLoadingCache<Integer, Integer> columnStatisticsCache =
-                Caffeine.newBuilder()
-                        .maximumSize(1)
-                        .refreshAfterWrite(Duration.ofHours(StatisticConstants.STATISTICS_CACHE_REFRESH_INTERVAL))
-                        .executor(threadPool)
-                        .buildAsync(new AsyncCacheLoader<Integer, Integer>() {
-                            @Override
-                            public @NonNull CompletableFuture<Integer> asyncLoad(@NonNull Integer integer,
-                                    @NonNull Executor executor) {
-                                return CompletableFuture.supplyAsync(() -> {
-                                    return integer;
-                                }, threadPool);
-                            }
-                        });
-        columnStatisticsCache.get(1);
-        columnStatisticsCache.get(2);
-        Assertions.assertTrue(columnStatisticsCache.synchronous().asMap().containsKey(2));
-        Thread.sleep(100);
-        Assertions.assertEquals(1, columnStatisticsCache.synchronous().asMap().size());
+    public void testEvict() {
+        // Run loads and maintenance on the test thread so eviction does not depend on worker scheduling.
+        AsyncLoadingCache<Integer, Integer> cache = Caffeine.newBuilder()
+                .maximumSize(1)
+                .refreshAfterWrite(Duration.ofHours(StatisticConstants.STATISTICS_CACHE_REFRESH_INTERVAL))
+                .executor(Runnable::run)
+                .buildAsync(key -> key);
+
+        cache.get(1).join();
+        Assertions.assertEquals(Map.of(1, 1), cache.synchronous().asMap());
+        cache.get(2).join();
+        cache.synchronous().cleanUp();
+        Assertions.assertEquals(Map.of(2, 2), cache.synchronous().asMap());
     }
 
     @Test
