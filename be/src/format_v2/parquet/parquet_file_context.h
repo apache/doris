@@ -110,6 +110,10 @@ struct ParquetPageCacheStats {
 
 namespace detail {
 
+// The index must have passed validate_offset_index. Row bounds are half-open.
+ParquetPageCacheRange indexed_data_range(const tparquet::OffsetIndex& index, int64_t first_row,
+                                         int64_t end_row);
+
 inline constexpr int64_t MAX_SERIALIZED_PARQUET_INDEX_BYTES = 64LL << 20;
 
 Status validate_native_footer_size(uint32_t serialized_size, size_t file_size);

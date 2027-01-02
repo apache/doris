@@ -790,6 +790,16 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         // turn off prefetch data when using MergeRangeFileReader
         prefetch_buffer_size = 0;
     }
+    if constexpr (OFFSET_INDEX && !IN_COLLECTION) {
+        // A header probe at the chunk start and the seek to the selected pages can each
+        // otherwise pull in a full read-ahead buffer even after cache prefetch was narrowed.
+        if (prefetch_buffer_size > 0 && !options.compat.parquet_816_padding &&
+            _row_ranges.range_size() == 1 && _row_ranges.get_range_count(0) < _total_rows) {
+            const auto data = format::parquet::detail::indexed_data_range(
+                    *_offset_index, _row_ranges.get_range_from(0), _row_ranges.get_range_to(0));
+            prefetch_buffer_size = std::min(prefetch_buffer_size, static_cast<size_t>(data.size));
+        }
+    }
     if (auto* budget = options.local_read_ahead) {
         // Multiple readers can visit one leaf, so charge every actual stream against the budget.
         prefetch_buffer_size =
