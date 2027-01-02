@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -633,11 +634,15 @@ public:
 
     std::vector<const TabletIndex*> inverted_indexs(int32_t col_unique_id,
                                                     const std::string& suffix_path = "") const;
-    const TabletIndex* ann_index(const TabletColumn& col) const;
+    // Index change tasks must match the requested ID even when an old rowset has
+    // more than one ANN index on the column.
+    const TabletIndex* ann_index(const TabletColumn& col,
+                                 std::optional<int64_t> index_id = std::nullopt) const;
 
     // Regardless of whether this column supports inverted index
     // TabletIndex information will be returned as long as it exists.
-    const TabletIndex* ann_index(int32_t col_unique_id, const std::string& suffix_path = "") const;
+    const TabletIndex* ann_index(int32_t col_unique_id, const std::string& suffix_path = "",
+                                 std::optional<int64_t> index_id = std::nullopt) const;
 
     std::vector<TabletIndexPtr> inverted_index_by_field_pattern(
             int32_t col_unique_id, const std::string& field_pattern) const;

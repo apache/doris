@@ -33,6 +33,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/clucene_terms.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_writer.h"
@@ -44,6 +45,7 @@
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/schema.h"
 #include "storage/segment/array_index_input.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
@@ -162,6 +164,29 @@ protected:
         column_2.set_name("k2");
         column_2.set_is_key(false);
         tablet_schema->append_column(column_2);
+    }
+
+    static void check_ann_directories(const RowsetSharedPtr& rowset, const std::set<int64_t>& ids) {
+        auto path = rowset->segment_path(0);
+        ASSERT_TRUE(path.has_value()) << path.error();
+        auto prefix = segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(path.value());
+        segment_v2::IndexFileReader reader(io::global_local_filesystem(), std::string(prefix),
+                                           InvertedIndexStorageFormatPB::V2);
+        ASSERT_TRUE(reader.init().ok());
+        auto dirs = reader.get_all_directories();
+        ASSERT_TRUE(dirs.has_value()) << dirs.error();
+        ASSERT_EQ(dirs->size(), ids.size());
+        const auto& schema = *rowset->tablet_schema();
+        for (auto id : ids) {
+            ASSERT_TRUE(dirs->contains({id, ""}));
+            const auto* index = schema.ann_index(schema.column(0), id);
+            ASSERT_NE(index, nullptr);
+            auto source = reader.open_ann_source(index, nullptr);
+            ASSERT_TRUE(source.has_value()) << source.error();
+            auto file = source.value()->open_input("ann.faiss");
+            ASSERT_TRUE(file.has_value()) << file.error();
+            EXPECT_GT(file.value()->length(), 0);
+        }
     }
 
     TabletSchemaSPtr create_ann_tablet_schema() {
@@ -1695,6 +1720,148 @@ TEST_F(IndexBuilderTest, BuildAnnIndexAfterWritingDataTest) {
     }
     EXPECT_EQ(new_idx_file_count, 1) << "New directory should contain exactly 1 .idx files";
     EXPECT_EQ(new_dat_file_count, 1) << "New directory should contain exactly 1 .dat file";
+
+    // Force the order where a replacement BUILD reaches the tablet before the old DROP.
+    auto replacement = ann_index;
+    replacement.__set_index_id(2);
+    replacement.__set_index_name("replacement");
+    replacement.properties["metric_type"] = "inner_product";
+    IndexBuilder rebuild(*_engine_ref, _tablet, _columns, {replacement});
+    ASSERT_TRUE(rebuild.init().ok());
+    const auto conflict = rebuild.do_build_inverted_index();
+    ASSERT_TRUE(conflict.is<ErrorCode::INVALID_ARGUMENT>()) << conflict;
+    EXPECT_THAT(conflict.msg(), testing::HasSubstr("column arr1 already has ANN index 1"));
+    EXPECT_TRUE(rebuild._output_rowsets.empty());
+    ASSERT_EQ(builder._output_rowsets.size(), 1U);
+    const auto& schema = *builder._output_rowsets.front()->tablet_schema();
+    EXPECT_TRUE(schema.has_inverted_index_with_index_id(1));
+    EXPECT_FALSE(schema.has_inverted_index_with_index_id(2));
+
+    // The old DROP was cancelled. Recreate the original definition with a new ID to
+    // recover it, then DROP that ID before building a different definition.
+    auto restored = ann_index;
+    restored.__set_index_id(3);
+    IndexBuilder restore(*_engine_ref, _tablet, _columns, {restored});
+    ASSERT_TRUE(restore.init().ok());
+    status = restore.do_build_inverted_index();
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(restore._output_rowsets.size(), 1);
+    EXPECT_FALSE(
+            restore._output_rowsets.front()->tablet_schema()->has_inverted_index_with_index_id(1));
+    ASSERT_NO_FATAL_FAILURE(check_ann_directories(restore._output_rowsets.front(), {3}));
+
+    IndexBuilder drop(*_engine_ref, _tablet, _columns, {restored}, true);
+    ASSERT_TRUE(drop.init().ok());
+    ASSERT_TRUE(drop.do_build_inverted_index().ok());
+    IndexBuilder retry(*_engine_ref, _tablet, _columns, {replacement});
+    ASSERT_TRUE(retry.init().ok());
+    status = retry.do_build_inverted_index();
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(retry._output_rowsets.size(), 1);
+    ASSERT_NO_FATAL_FAILURE(check_ann_directories(retry._output_rowsets.front(), {2}));
+}
+
+TEST_F(IndexBuilderTest, DropSecondAnnIndexOnSameColumn) {
+    // Write two real V2 directories. The segment writer only builds one ANN index per
+    // column, so use two identical vectors and then bind both IDs to arr1 in the fixture.
+    _tablet_schema = create_ann_tablet_schema();
+    auto second = _tablet_schema->column(0);
+    second.set_name("arr2");
+    second.set_unique_id(2);
+    _tablet_schema->append_column(second);
+    for (int id : {1, 2}) {
+        auto request = create_build_index(
+                id, fmt::format("idx_{}", id), fmt::format("arr{}", id), id,
+                {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "4"}});
+        request.__set_index_type(TIndexType::ANN);
+        TabletIndex index;
+        index.init_from_thrift(request, std::vector<int32_t> {id});
+        _tablet_schema->append_index(std::move(index));
+    }
+    _tablet->_tablet_path = _absolute_dir + "/15704";
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+    auto context = single_index_writer_context(_tablet->tablet_path(), Version(10, 10));
+    auto writer = RowsetFactory::create_rowset_writer(*_engine_ref, context, false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    auto block = _tablet_schema->create_storage_block();
+    auto columns = std::move(block).mutate_columns();
+    Array values;
+    for (float value : {1.F, 2.F, 3.F, 4.F}) {
+        values.push_back(Field::create_field<TYPE_FLOAT>(value));
+    }
+    for (auto& column : columns) {
+        column->insert(Field::create_field<TYPE_ARRAY>(values));
+    }
+    block = _tablet_schema->create_storage_block();
+    block.set_columns(std::move(columns));
+    ASSERT_TRUE(writer.value()->add_block(&block).ok());
+    ASSERT_TRUE(writer.value()->flush().ok());
+    RowsetSharedPtr rowset;
+    ASSERT_TRUE(writer.value()->build(rowset).ok());
+    TabletSchemaPB legacy;
+    _tablet_schema->to_schema_pb(&legacy);
+    legacy.mutable_index(1)->set_col_unique_id(0, 1);
+    rowset->_schema = std::make_shared<TabletSchema>();
+    rowset->_schema->init_from_pb(legacy);
+    ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
+    ASSERT_NO_FATAL_FAILURE(check_ann_directories(rowset, {1, 2}));
+
+    auto drop = create_drop_index(2, "idx_2", "arr1", 1);
+    drop.__set_index_type(TIndexType::ANN);
+    IndexBuilder builder(*_engine_ref, _tablet, _columns, {drop}, true);
+    ASSERT_TRUE(builder.init().ok());
+    auto st = builder.do_build_inverted_index();
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const auto& output = builder._output_rowsets.front();
+    EXPECT_FALSE(output->tablet_schema()->has_inverted_index_with_index_id(2));
+    ASSERT_NO_FATAL_FAILURE(check_ann_directories(output, {1}));
+}
+
+TEST_F(IndexBuilderTest, AnnLookupMatchesRequestedIdOnSameColumn) {
+    auto schema = create_ann_tablet_schema();
+    for (int64_t id : {1, 2}) {
+        auto request = create_build_index(id, fmt::format("idx_{}", id), "arr1", 1, {});
+        request.__set_index_type(TIndexType::ANN);
+        TabletIndex index;
+        index.init_from_thrift(request, {1});
+        schema->append_index(std::move(index));
+    }
+    const auto& column = schema->column(0);
+    const auto* second = schema->ann_index(column, 2);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->index_id(), 2);
+    EXPECT_EQ(schema->ann_index(column, 3), nullptr);
+    EXPECT_EQ(schema->ann_index(2, "", 2), nullptr);
+}
+
+TEST_F(IndexBuilderTest, MissingIndexWriterReturnsError) {
+    IndexBuilder builder(*_engine_ref, _tablet, {}, {});
+    auto schema = create_ann_tablet_schema();
+    Block block = schema->create_storage_block();
+    const auto status =
+            builder._write_inverted_index_data(ReadSchema(schema->columns()), {{7, 42}}, &block);
+    ASSERT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+    EXPECT_THAT(status.msg(), testing::HasSubstr("segment 7, index 42"));
+    EXPECT_TRUE(builder._index_column_writers.empty());
+}
+
+TEST_F(IndexBuilderTest, BuildIndexSkipsMissingColumnBeforeProjectedColumn) {
+    TabletSharedPtr tablet;
+    ASSERT_NO_FATAL_FAILURE(
+            create_rows_after_all_empty_block(InvertedIndexStorageFormatPB::V2, 15704, &tablet));
+    std::vector<RowsetSharedPtr> output;
+    const auto status = build_snii_index(tablet,
+                                         {create_build_index(1, "idx_missing", "missing", -1, {}),
+                                          create_build_index(2, "idx_tags", "tags", 2, {})},
+                                         &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.size(), 1U);
+    EXPECT_FALSE(output.front()->tablet_schema()->has_inverted_index_with_index_id(1));
+    const int first = empty_rows_before_items();
+    EXPECT_EQ(clucene_terms(output.front(), 2, 2),
+              (std::vector<std::pair<std::string, std::vector<int>>> {{"a", {first, first + 1}},
+                                                                      {"b", {first + 1}}}));
 }
 
 TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTest) {
@@ -3687,7 +3854,8 @@ TEST_F(IndexBuilderTest, BuildIndexFeedsCharPaddedToItsLength) {
     }
     block.set_columns(std::move(columns));
 
-    const Status st = builder._write_inverted_index_data(tablet_schema, 0, &block);
+    const Status st = builder._write_inverted_index_data(ReadSchema(tablet_schema->columns()),
+                                                         {{0, 1}, {0, 2}}, &block);
     ASSERT_TRUE(st.ok()) << st;
     using Values = std::vector<std::optional<std::string>>;
     EXPECT_EQ(char_values,

@@ -28,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -175,10 +176,16 @@ public class IndexChangeJob implements Writable {
 
     // Whether this job builds or drops any of the given indexes, in either direction: jobs of one index are
     // not ordered, so a build running after a drop would add the dropped index back, and the other way round.
-    public boolean hasAlterInvertedIndex(List<Index> inputAlterInvertedIndexes) {
+    public boolean hasAlterInvertedIndex(List<Index> inputAlterInvertedIndexes, List<Column> currentSchema) {
         for (Index inputIndex : inputAlterInvertedIndexes) {
             for (Index existIndex : this.alterInvertedIndexes) {
                 if (inputIndex.getIndexId() == existIndex.getIndexId()) {
+                    return true;
+                }
+                // DROP removes the old definition from the catalog before it removes it from rowsets.
+                // A replacement ANN index has a new ID but needs the same single slot on the column.
+                if (inputIndex.getIndexType() == IndexType.ANN && existIndex.getIndexType() == IndexType.ANN
+                        && overlapsAnnColumn(existIndex, inputIndex, currentSchema)) {
                     return true;
                 }
             }
@@ -186,9 +193,25 @@ public class IndexChangeJob implements Writable {
         return false;
     }
 
-    // A DROP INDEX ... PARTITION job keeps the index in the table schema, a table wide drop removes it.
+    private boolean overlapsAnnColumn(Index existing, Index requested, List<Column> currentSchema) {
+        // Each index must resolve its names against the schema at its own submission time.
+        List<Integer> ids = existing.getColumnUniqueIds(colList);
+        if (ids.isEmpty() || ids.contains(Column.COLUMN_UNIQUE_ID_INIT_VALUE)) {
+            // Legacy jobs without a schema and tables without column unique IDs only have names.
+            return requested.getColumns().stream().anyMatch(column ->
+                    existing.getColumns().stream().anyMatch(column::equalsIgnoreCase));
+        }
+        return requested.getColumnUniqueIds(currentSchema).stream().anyMatch(ids::contains);
+    }
+
+    // Only a partition DROP keeps the original index ID in the catalog. A replacement ANN
+    // on the same column conflicts with the job but does not make it a partition DROP.
     public boolean isPartitionIndexDrop(OlapTable olapTable) {
-        return isDropOp && hasAlterInvertedIndex(olapTable.getIndexes());
+        if (!isDropOp) {
+            return false;
+        }
+        List<Long> currentIndexIds = olapTable.getIndexIds();
+        return alterInvertedIndexes.stream().anyMatch(index -> currentIndexIds.contains(index.getIndexId()));
     }
 
     public void setCloudClusterName(String cloudClusterName) {
