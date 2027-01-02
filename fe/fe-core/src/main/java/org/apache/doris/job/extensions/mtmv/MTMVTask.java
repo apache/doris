@@ -1730,7 +1730,7 @@ public class MTMVTask extends AbstractTask {
         try {
             Database mvDb = (Database) mtmv.getDatabase();
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
-            for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+            for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
                 // Resolve the live table first so the exclusion check uses its current qualifiers
                 // (required for legacy ID-only entries and lower_case_table_names=2 casing changes).
                 // Only fall back to recorded qualifiers if lookup fails for an excluded table.

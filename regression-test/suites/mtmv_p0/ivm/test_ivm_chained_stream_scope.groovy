@@ -20,21 +20,17 @@ import org.awaitility.Awaitility
 import static java.util.concurrent.TimeUnit.SECONDS
 
 /**
- * Which streams decide that a refresh needs the complete attempt.
+ * Which streams are created and read for a chained IVM MV.
  *
- * <p>An IVM MV is created with a stream for every base table in its relation, and for a chained MV the
- * relation carries more than the plan reads: mv2 reads mv1, while the table behind mv1 is in mv2's
- * relation only through the closure. Both rewrites that read streams -- the incremental delta rewriter
- * and the full refresh -- take the streams of the plan's scans, so mv2's stream on that table is never
- * read, and its absence must not turn mv2's incremental refresh into a rebuild of the whole MV.
+ * <p>A chained IVM MV reads only its direct upstream MV ({@code mv2 -> mv1 -> baseTable}), so
+ * {@code mv2} creates and maintains a stream only on {@code mv1} and never on the transitive
+ * grandparent {@code baseTable}.
  *
  * <p>Pinned here:
  * <ol>
- *   <li>the unused stream exists, so the setup is the one the case is about;</li>
- *   <li>an incremental refresh of the upstream MV succeeds with it dropped, which is what makes the
- *       refresh below able to stay incremental;</li>
- *   <li>the downstream MV still refreshes incrementally rather than falling back to a complete
- *       refresh for a stream nothing reads.</li>
+ *   <li>the downstream MV has a stream on the upstream MV and no stream on the grandparent base table;</li>
+ *   <li>an incremental refresh of the upstream MV propagates changes into its changelog;</li>
+ *   <li>the downstream MV refreshes incrementally without falling back to a complete refresh.</li>
  * </ol>
  */
 suite("test_ivm_chained_stream_scope") {
@@ -135,11 +131,9 @@ suite("test_ivm_chained_stream_scope") {
     sql """REFRESH MATERIALIZED VIEW ${downstreamMv} COMPLETE"""
     def downstreamTaskId = waitForNewTask(downstreamMv, null)
 
-    // The downstream MV's plan scans the upstream MV only, but its relation also carries the upstream's
-    // base table, and the MV was created with a stream for it.
-    def unusedStreams = streamNamesOf(downstreamMv, baseTable)
-    assertEquals(1, unusedStreams.size())
-    sql """DROP STREAM ${context.dbName}.${unusedStreams[0]} FORCE"""
+    // The downstream MV scans only the upstream MV, so it creates a stream on the upstream MV
+    // and never creates an unused stream on the transitive grandparent base table.
+    assertEquals(1, streamNamesOf(downstreamMv, upstreamMv).size())
     assertEquals(0, streamNamesOf(downstreamMv, baseTable).size())
 
     // One change reaches the downstream MV through the upstream MV, so the refresh below has something

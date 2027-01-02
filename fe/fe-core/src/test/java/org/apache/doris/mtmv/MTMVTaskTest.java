@@ -2724,7 +2724,7 @@ public class MTMVTaskTest {
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo excludedExtInfo = new BaseTableInfo(new TableNameInfo("ext_ctl", "ext_db", "dim_ext"));
         BaseTableInfo olapInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "fact_olap"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Sets.newLinkedHashSet(
                 ImmutableList.of(excludedExtInfo, olapInfo)));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("ext_ctl", "ext_db", "dim_ext")));
@@ -2767,7 +2767,7 @@ public class MTMVTaskTest {
         // Reconciliation must resolve the live table first and provision its stream.
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo recordedLower = new BaseTableInfo(new TableNameInfo("internal", "test_db", "src"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(recordedLower));
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Collections.singleton(recordedLower));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("internal", "test_db", "src")));
 
@@ -2803,7 +2803,7 @@ public class MTMVTaskTest {
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo renamedInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "old_name"));
         BaseTableInfo olapInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "fact_olap"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Sets.newLinkedHashSet(
                 ImmutableList.of(renamedInfo, olapInfo)));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("internal", "test_db", "new_excluded_view")));
@@ -2845,7 +2845,7 @@ public class MTMVTaskTest {
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo legacyExcludedInfo = Mockito.mock(BaseTableInfo.class);
         BaseTableInfo legacyOlapInfo = Mockito.mock(BaseTableInfo.class);
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Sets.newLinkedHashSet(
                 ImmutableList.of(legacyExcludedInfo, legacyOlapInfo)));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("ext_ctl", "ext_db", "legacy_excluded_ext")));
@@ -2886,7 +2886,7 @@ public class MTMVTaskTest {
 
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo viewInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "replaced_with_view"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(viewInfo));
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Collections.singleton(viewInfo));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
 
         View view = Mockito.mock(View.class);
@@ -2915,5 +2915,45 @@ public class MTMVTaskTest {
                 "unexpected message: " + ex.getMessage());
         Assertions.assertTrue(ex.getMessage().contains("VIEW"),
                 "unexpected message: " + ex.getMessage());
+    }
+
+    @Test
+    public void testReconcileIvmStreamsOnlyReconcilesDirectBaseTables() throws Exception {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo grandparentInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "gp_base"));
+        BaseTableInfo directChildInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "direct_mv"));
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+                ImmutableList.of(grandparentInfo, directChildInfo)));
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(
+                Collections.singleton(directChildInfo));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+
+        OlapTable directTable = Mockito.mock(OlapTable.class);
+        Mockito.when(directTable.getFullQualifiers()).thenReturn(
+                ImmutableList.of("internal", "test_db", "direct_mv"));
+        Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(directChildInfo)).thenReturn(directTable);
+
+        try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
+            Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
+
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(directChildInfo));
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(grandparentInfo), Mockito.never());
+            createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, directTable));
+        }
     }
 }

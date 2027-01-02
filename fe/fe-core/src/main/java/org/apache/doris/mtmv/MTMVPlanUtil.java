@@ -983,11 +983,12 @@ public class MTMVPlanUtil {
         Set<TableNameInfo> oldExcludedTriggerTables = mtmv.getExcludedTriggerTables();
         Set<TableNameInfo> newExcludedTriggerTables = getExcludedTriggerTables(mvProperties);
         MTMVRelation relation = mtmv.getRelation();
-        if (relation == null || relation.getBaseTables() == null) {
+        Set<BaseTableInfo> directBaseTables = relation == null ? null : relation.getBaseTablesOneLevelAndFromView();
+        if (directBaseTables == null) {
             return;
         }
         // A base table removed from excluded_trigger_tables starts participating in incremental refresh.
-        boolean includesNewTriggerTable = relation.getBaseTables().stream().anyMatch(baseTableInfo -> {
+        boolean includesNewTriggerTable = directBaseTables.stream().anyMatch(baseTableInfo -> {
             TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
                     baseTableInfo.getDbName(), baseTableInfo.getTableName());
             return MTMVPartitionUtil.isTableExcluded(oldExcludedTriggerTables, baseTableName)

@@ -25,11 +25,13 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
 import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.mtmv.ivm.IvmUtil;
@@ -281,6 +283,132 @@ public class AlterMTMVTest extends TestWithFeService {
                         + " SET ('ivm_partition_window_limit' = 'unknown_table:1')"));
         Assertions.assertTrue(exception.getMessage().contains("not a base table"),
                 exception.getMessage());
+    }
+
+    @Test
+    public void testNestedIvmWindowLimitAndExcludedTriggerTablesUseDirectBaseTables() throws Exception {
+        createDatabaseAndUse("nested_ivm_direct_base");
+        createTableWithChangelog("CREATE TABLE nested_ivm_direct_base.gp_base (k1 int, v1 int)\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
+        boolean oldChangelog = Config.enable_feature_changelog;
+        Config.enable_feature_changelog = true;
+        try {
+            createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv1\n"
+                    + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                    + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + " PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')\n"
+                    + " AS SELECT k1, v1 FROM gp_base");
+        } finally {
+            Config.enable_feature_changelog = oldChangelog;
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("nested_ivm_direct_base");
+
+        // An ordinary nested MV (COMPLETE or AUTO fallback) keeps accepting a transitive input
+        // in ivm_partition_window_limit
+        createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv_complete\n"
+                + " BUILD DEFERRED REFRESH COMPLETE ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1',"
+                + " 'ivm_partition_window_limit' = 'gp_base:1')\n"
+                + " AS SELECT k1, v1 FROM gp_mv1");
+        createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv_auto_fallback\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1',"
+                + " 'ivm_partition_window_limit' = 'gp_base:1')\n"
+                + " AS SELECT k1, v1 FROM gp_mv1 ORDER BY k1 LIMIT 1");
+        Assertions.assertFalse(((MTMV) db.getTableOrMetaException("gp_mv_auto_fallback")).isIvm());
+
+        // A nested IVM MV whose grandparent has no changelog (excluded by its parent) still passes
+        // CREATE stream prerequisite validation and provisions a stream only on its direct parent
+        createTable("CREATE TABLE nested_ivm_direct_base.gp_no_cl (k1 int, v1 int)\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1')");
+        Config.enable_feature_changelog = true;
+        try {
+            createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv1_no_cl\n"
+                    + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                    + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + " PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true',"
+                    + " 'excluded_trigger_tables' = 'gp_no_cl')\n"
+                    + " AS SELECT k1, v1 FROM gp_no_cl");
+        } finally {
+            Config.enable_feature_changelog = oldChangelog;
+        }
+        createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv3\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, v1 FROM gp_mv1_no_cl");
+        MTMV gpMv3 = (MTMV) db.getTableOrMetaException("gp_mv3");
+        Assertions.assertNull(db.getTableNullable(ivmStreamName(db, gpMv3.getId(), "gp_no_cl")));
+        Assertions.assertNotNull(db.getTableNullable(ivmStreamName(db, gpMv3.getId(), "gp_mv1_no_cl")));
+
+        // Creating gp_mv2 with grandparent table gp_base in ivm_partition_window_limit must be rejected
+        Exception createEx = Assertions.assertThrows(Exception.class, () -> createMvByNereids(
+                "CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2_bad\n"
+                        + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                        + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                        + " PROPERTIES ('replication_num' = '1',"
+                        + " 'ivm_partition_window_limit' = 'gp_base:1')\n"
+                        + " AS SELECT k1, v1 FROM gp_mv1"));
+        Assertions.assertTrue(createEx.getMessage().contains("not a base table"),
+                createEx.getMessage());
+
+        // Creating gp_mv2 with an ineffective grandparent entry in excluded_trigger_tables succeeds
+        createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1',"
+                + " 'excluded_trigger_tables' = 'gp_base')\n"
+                + " AS SELECT k1, v1 FROM gp_mv1");
+        MTMV gpMv2 = (MTMV) db.getTableOrMetaException("gp_mv2");
+        String gpBaseStream = ivmStreamName(db, gpMv2.getId(), "gp_base");
+        String gpMv1Stream = ivmStreamName(db, gpMv2.getId(), "gp_mv1");
+        Assertions.assertNull(db.getTableNullable(gpBaseStream));
+        Assertions.assertNotNull(db.getTableNullable(gpMv1Stream));
+
+        // Altering gp_mv2 with grandparent table gp_base in ivm_partition_window_limit must be rejected
+        AnalysisException alterBadEx = Assertions.assertThrows(AnalysisException.class, () -> alterMv(
+                "ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                        + " SET ('ivm_partition_window_limit' = 'gp_base:1')"));
+        Assertions.assertTrue(alterBadEx.getMessage().contains("not a base table"),
+                alterBadEx.getMessage());
+
+        // Altering gp_mv2 with direct parent gp_mv1 succeeds
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = 'gp_mv1:1')");
+
+        // Clearing an ineffective grandparent entry from excluded_trigger_tables must not mark gp_mv2 SCHEMA_CHANGE
+        gpMv2.getStatus().setState(MTMVState.NORMAL);
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('excluded_trigger_tables' = '')");
+        Assertions.assertEquals(MTMVState.NORMAL, gpMv2.getStatus().getState());
+        Assertions.assertNull(db.getTableNullable(gpBaseStream));
+        Assertions.assertNotNull(db.getTableNullable(gpMv1Stream));
+
+        // COMPLETE refresh stream reconciliation must not provision the cleared grandparent stream either
+        Deencapsulation.invoke(new MTMVTask(gpMv2, gpMv2.getRelation(),
+                new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL)), "reconcileIvmStreams", connectContext);
+        Assertions.assertNull(db.getTableNullable(gpBaseStream));
+        Assertions.assertNotNull(db.getTableNullable(gpMv1Stream));
+
+        // Clearing a legacy grandparent entry from ivm_partition_window_limit must not mark gp_mv2 SCHEMA_CHANGE
+        gpMv2.getMvProperties().put("ivm_partition_window_limit", "gp_base:1");
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = '')");
+        Assertions.assertEquals(MTMVState.NORMAL, gpMv2.getStatus().getState());
+
+        // Widening direct parent gp_mv1 in ivm_partition_window_limit must still mark gp_mv2 SCHEMA_CHANGE
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = 'gp_mv1:1')");
+        gpMv2.getStatus().setState(MTMVState.NORMAL);
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = '')");
+        Assertions.assertEquals(MTMVState.SCHEMA_CHANGE, gpMv2.getStatus().getState());
     }
 
     @Test

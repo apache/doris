@@ -106,7 +106,7 @@ public class CreateMTMVCommand extends Command implements ForwardWithSync {
                     createMTMVInfo.getTableName());
             return;
         }
-        Set<BaseTableInfo> baseTables = relation.getBaseTables();
+        Set<BaseTableInfo> baseTables = relation.getBaseTablesOneLevelAndFromView();
         if (baseTables == null || baseTables.isEmpty()) {
             return;
         }
