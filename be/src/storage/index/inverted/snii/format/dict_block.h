@@ -116,6 +116,7 @@ public:
 
     // Reads bounded inline DD bytes and a PRX length per entry, in order, so the
     // writer can retain both payload fields in shared replayable streams.
+    // Leaves out the footer, which is the crc32c of the appended bytes as a fixed32.
     Status finish_streamed_sequential(
             const std::function<Status(Slice*, uint64_t*)>& next_inline_fields,
             const std::function<Status(uint32_t, const std::function<Status(Slice)>&)>& inline_prx,

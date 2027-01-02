@@ -40,8 +40,10 @@ class PostingByteBuffer {
 public:
     static constexpr size_t kDefaultBufferBytes = 64 * 1024;
 
+    // Only a buffer with `keep_checksum` can return its checksum().
     explicit PostingByteBuffer(MemoryReporter* reporter = nullptr,
-                               size_t buffer_bytes = kDefaultBufferBytes);
+                               size_t buffer_bytes = kDefaultBufferBytes,
+                               bool keep_checksum = false);
     ~PostingByteBuffer();
     PostingByteBuffer(const PostingByteBuffer&) = delete;
     PostingByteBuffer& operator=(const PostingByteBuffer&) = delete;
@@ -52,7 +54,8 @@ public:
     Status read_at(uint64_t offset, std::span<uint8_t> destination);
     Status copy_to(PostingByteBuffer* destination);
     Status stream_into(io::FileWriter* destination);
-    Status checksum(uint32_t* crc);
+    // The crc32c of the bytes as they were appended, not as the file returns them.
+    uint32_t checksum() const;
     // Freeze a retained inline payload without keeping one cache per entry.
     // Subsequent reads use their own bounded cursor; append remains supported.
     Status spill_and_release_buffer();
@@ -77,10 +80,13 @@ private:
     MemoryReporter::Reservation reservation_;
     MemoryReporter::Reservation path_reservation_;
     std::unique_ptr<uint8_t[]> buffer_;
-    const size_t buffer_limit_;
+    // The flag shares the limit's word, so that it does not add to what writers reserve.
+    const size_t buffer_limit_ : 63;
+    const bool keep_checksum_ : 1;
     size_t capacity_ = 0;
     size_t buffered_ = 0;
     uint64_t size_ = 0;
+    uint32_t flushed_crc_ = 0; // crc32c of the bytes already in the file
     int fd_ = -1;
     std::string path_;
 };

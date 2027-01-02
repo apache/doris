@@ -27,6 +27,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -37,6 +38,7 @@
 #include "storage/index/inverted/snii/staged_file_probe.h"
 #include "storage/index/inverted/snii/writer/encoded_spill_run.h"
 #include "storage/index/inverted/snii/writer/posting_byte_buffer.h"
+#include "storage/index/inverted/snii/writer/posting_external_sort.h"
 #include "storage/index/inverted/snii/writer/posting_prx_encoder.h"
 #include "storage/index/inverted/snii/writer/spill_run_codec.h"
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
@@ -542,7 +544,7 @@ TEST(SniiBoundedPostingCodec, ByteBufferReadsPendingBytesWithoutFlushing) {
 // retry must continue after that prefix, not append the whole pending buffer
 // again.
 TEST(SniiBoundedPostingCodec, ByteBufferRetriesAfterShortWriteWithoutDuplicating) {
-    PostingByteBuffer bytes(nullptr, /*buffer_bytes=*/8);
+    PostingByteBuffer bytes(nullptr, /*buffer_bytes=*/8, /*keep_checksum=*/true);
     std::array<uint8_t, 20> pattern {};
     for (size_t i = 0; i < pattern.size(); ++i) {
         pattern[i] = static_cast<uint8_t>(i * 29 + 3);
@@ -561,6 +563,7 @@ TEST(SniiBoundedPostingCodec, ByteBufferRetriesAfterShortWriteWithoutDuplicating
     EXPECT_EQ(bytes.size(), pattern.size());
     ASSERT_TRUE(bytes.read_at(0, replay).ok());
     EXPECT_EQ(replay, pattern);
+    EXPECT_EQ(bytes.checksum(), crc32c(Slice(pattern.data(), pattern.size())));
 }
 
 TEST(SniiBoundedPostingCodec, SmallWindowsKeepTheExistingBytes) {
@@ -584,13 +587,95 @@ TEST(SniiBoundedPostingCodec, SmallWindowsKeepTheExistingBytes) {
     }
 }
 
+Status encode_window(PostingPrxEncoder* encoder, uint32_t documents, uint32_t frequency, int level,
+                     std::vector<uint8_t>* encoded) {
+    const std::vector<uint32_t> frequencies(documents, frequency);
+    std::vector<uint32_t> positions;
+    for (uint32_t doc = 0; doc < documents; ++doc) {
+        for (uint32_t i = 0; i < frequency; ++i) {
+            positions.push_back(doc * 7 % 50 + i * (doc % 5 + 1));
+        }
+    }
+    format::PrxWindowBuildOutcome outcome = format::PrxWindowBuildOutcome::kNeedsSplit;
+    RETURN_IF_ERROR(encoder->build(
+            {.flat = positions, .buffer = nullptr, .offset = 0, .count = positions.size()},
+            frequencies, level, format::kReaderPrxWindowLimits, &outcome));
+    if (outcome != format::PrxWindowBuildOutcome::kBuilt || !encoder->resident()) {
+        return Status::InternalError("the window is not built in memory");
+    }
+    const Slice bytes = encoder->resident_bytes();
+    encoded->assign(bytes.data(), bytes.data() + bytes.size());
+    return Status::OK();
+}
+
+void expect_window_of_fresh_encoder(PostingPrxEncoder* keeping, uint32_t documents,
+                                    uint32_t frequency, int level) {
+    PostingPrxEncoder fresh(nullptr);
+    std::vector<uint8_t> expected;
+    std::vector<uint8_t> actual;
+    Status status = encode_window(&fresh, documents, frequency, level, &expected);
+    ASSERT_TRUE(status.ok()) << status;
+    status = encode_window(keeping, documents, frequency, level, &actual);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(actual, expected);
+}
+
+TEST(SniiBoundedPostingCodec, KeptSmallBuffersLeaveWindowsAndBudgetUnchanged) {
+    MemoryReporter reporter(nullptr, 32 * kMiB);
+    PostingPrxEncoder keeping(&reporter, /*keep_small_buffers=*/true);
+    // Small windows run before and after one large enough for ZSTD. 101 and 102 values are the two
+    // sides of the small-window bound.
+    const std::vector<std::pair<uint32_t, uint32_t>> windows {{1, 1},    {3, 2}, {1, 100}, {1, 101},
+                                                              {4000, 4}, {1, 1}, {20, 3},  {1, 2}};
+    for (int level : {0, -3, 3}) {
+        for (const auto& [documents, frequency] : windows) {
+            SCOPED_TRACE(::testing::Message()
+                         << "level " << level << " window " << documents << "x" << frequency);
+            expect_window_of_fresh_encoder(&keeping, documents, frequency, level);
+            if (level <= 0 && documents * (frequency + 1) <= 101) {
+                EXPECT_EQ(reporter.postings_current_bytes(), 0);
+            } else {
+                EXPECT_GT(reporter.postings_current_bytes(), 0);
+            }
+            keeping.clear();
+            EXPECT_EQ(keeping.size(), 0);
+            EXPECT_EQ(reporter.postings_current_bytes(), 0);
+        }
+    }
+}
+
+TEST(SniiBoundedPostingCodec, SmallWindowsAllocateNoNewBuffers) {
+    PostingPrxEncoder keeping(nullptr, /*keep_small_buffers=*/true);
+    // ASAN does not hand out a freed address again soon, so a new buffer has another address.
+    const auto buffers = [&keeping] {
+        return std::array<const void*, 3> {keeping.small_scratch_.deltas.data(),
+                                           keeping.small_scratch_.pfor_payload.view().data(),
+                                           keeping.resident_.view().data()};
+    };
+    std::vector<uint8_t> encoded;
+    ASSERT_TRUE(encode_window(&keeping, 20, 3, -3, &encoded).ok());
+    const auto warmed = buffers();
+    ASSERT_EQ(std::ranges::count(warmed, nullptr), 0);
+    for (const auto& [documents, frequency] :
+         std::vector<std::pair<uint32_t, uint32_t>> {{3, 2}, {1, 1}, {20, 3}}) {
+        keeping.clear();
+        ASSERT_TRUE(encode_window(&keeping, documents, frequency, -3, &encoded).ok());
+        EXPECT_EQ(buffers(), warmed) << documents << "x" << frequency;
+    }
+}
+
 void verify_large_position_frame(MemoryReporter* reporter, const std::vector<uint32_t>& docs,
                                  const std::vector<uint32_t>& frequencies,
                                  const std::vector<uint32_t>& positions, int level) {
     TermPostingBuffer source(reporter);
     ASSERT_TRUE(source.append(docs, frequencies, positions).ok());
     ASSERT_TRUE(source.positions_spooled());
-    PostingPrxEncoder encoder(reporter);
+    const uint64_t source_bytes = reporter->postings_current_bytes();
+    // A small window comes first, so the spooled one must not be taken for it.
+    PostingPrxEncoder encoder(reporter, /*keep_small_buffers=*/true);
+    std::vector<uint8_t> small;
+    const Status small_built = encode_window(&encoder, 1, 2, level, &small);
+    ASSERT_TRUE(small_built.ok()) << small_built;
     format::PrxWindowBuildOutcome outcome;
     const Status built =
             encoder.build({.flat = {}, .buffer = &source, .offset = 0, .count = positions.size()},
@@ -613,6 +698,9 @@ void verify_large_position_frame(MemoryReporter* reporter, const std::vector<uin
     for (size_t doc = 0; doc <= docs.size(); ++doc) {
         EXPECT_EQ(offsets[doc], doc * frequencies.front());
     }
+    encoder.clear();
+    EXPECT_EQ(encoder.size(), 0);
+    EXPECT_EQ(reporter->postings_current_bytes(), source_bytes);
     EXPECT_LE(reporter->postings_peak_bytes(), 8 * kMiB);
 }
 
@@ -635,6 +723,31 @@ TEST(SniiBoundedPostingCodec, LargePositionFramesDecodeWithTheExistingReader) {
         EXPECT_EQ(reporter.current_bytes(), 0);
         EXPECT_EQ(reporter.postings_current_bytes(), 0);
     }
+}
+
+// A window of few positions that are on disk is not a small window, which would keep its buffers.
+TEST(SniiBoundedPostingCodec, ShortWindowOfASpooledTermLeavesNothingBehind) {
+    MemoryReporter reporter(nullptr, 8 * kMiB, MemoryReporter::CapPolicy::kHardLimit, 8 * kMiB);
+    std::vector<uint32_t> positions(200'000);
+    std::iota(positions.begin(), positions.end(), 0);
+    const std::array<uint32_t, 1> documents {0};
+    const std::array<uint32_t, 1> all {static_cast<uint32_t>(positions.size())};
+    TermPostingBuffer source(&reporter);
+    ASSERT_TRUE(source.append(documents, all, positions).ok());
+    ASSERT_TRUE(source.positions_spooled());
+    const uint64_t source_bytes = reporter.postings_current_bytes();
+
+    PostingPrxEncoder encoder(&reporter, /*keep_small_buffers=*/true);
+    const std::array<uint32_t, 1> two {2};
+    format::PrxWindowBuildOutcome outcome = format::PrxWindowBuildOutcome::kNeedsSplit;
+    const Status built = encoder.build({.flat = {}, .buffer = &source, .offset = 0, .count = 2},
+                                       two, -3, format::kReaderPrxWindowLimits, &outcome);
+    ASSERT_TRUE(built.ok()) << built;
+    ASSERT_EQ(outcome, format::PrxWindowBuildOutcome::kBuilt);
+    EXPECT_GT(encoder.size(), 0);
+    encoder.clear();
+    EXPECT_EQ(encoder.size(), 0);
+    EXPECT_EQ(reporter.postings_current_bytes(), source_bytes);
 }
 
 Status encode_high_level_positions(MemoryReporter* reporter, const std::vector<uint32_t>& positions,
@@ -719,6 +832,70 @@ TEST(SniiBoundedPostingCodec, StreamedInlineDictionaryKeepsBytesAndAnchorOffsets
             });
     ASSERT_TRUE(encoded.ok()) << encoded.to_string();
     EXPECT_EQ(actual, resident.finish_owned());
+}
+
+TEST(SniiBoundedPostingCodec, ChecksumIsTheSameInMemoryAndOnDisk) {
+    std::vector<uint8_t> bytes(5000);
+    std::iota(bytes.begin(), bytes.end(), uint8_t {3});
+    for (size_t buffer_bytes : {size_t {64}, bytes.size()}) {
+        PostingByteBuffer buffer(nullptr, buffer_bytes, /*keep_checksum=*/true);
+        EXPECT_EQ(buffer.checksum(), 0);
+        ASSERT_TRUE(buffer.append(bytes).ok());
+        EXPECT_EQ(buffer.spilled(), buffer_bytes < bytes.size());
+        EXPECT_EQ(buffer.checksum(), crc32c(Slice(bytes)));
+    }
+}
+
+TEST(SniiBoundedPostingCodec, ChecksumStartsOverWithEachStream) {
+    std::vector<uint8_t> bytes(200);
+    std::iota(bytes.begin(), bytes.end(), uint8_t {3});
+    PostingByteBuffer buffer(nullptr, /*buffer_bytes=*/64, /*keep_checksum=*/true);
+    for (int stream = 0; stream < 2; ++stream) {
+        ASSERT_TRUE(buffer.append(bytes).ok());
+        EXPECT_EQ(buffer.checksum(), crc32c(Slice(bytes)));
+        ASSERT_TRUE(buffer.clear_reuse().ok());
+    }
+    ASSERT_TRUE(buffer.append(bytes).ok());
+    buffer.release();
+    EXPECT_EQ(buffer.checksum(), 0);
+}
+
+TEST(SniiBoundedPostingCodec, SpillsComputeAChecksumOnlyOnRequest) {
+    const std::vector<uint8_t> bytes(200, 3);
+    for (bool keep_checksum : {false, true}) {
+        PostingByteBuffer buffer(nullptr, /*buffer_bytes=*/64, keep_checksum);
+        ASSERT_TRUE(buffer.append(bytes).ok());
+        ASSERT_TRUE(buffer.spilled());
+        EXPECT_EQ(buffer.flushed_crc_ != 0, keep_checksum);
+    }
+}
+
+// A disk that silently changes a spilled byte must leave a checksum that no longer matches.
+TEST(SniiBoundedPostingCodec, ChecksumDoesNotTrustTheTemporaryFile) {
+    std::vector<uint8_t> bytes(200);
+    std::iota(bytes.begin(), bytes.end(), uint8_t {3});
+    PostingByteBuffer buffer(nullptr, /*buffer_bytes=*/64, /*keep_checksum=*/true);
+    ASSERT_TRUE(buffer.append(bytes).ok());
+    ASSERT_TRUE(buffer.spilled());
+    const uint8_t damaged = bytes[10] ^ 1;
+    ASSERT_EQ(::pwrite(buffer.fd_, &damaged, 1, 10), 1);
+    uint8_t stored = 0;
+    ASSERT_TRUE(buffer.read_at(10, {&stored, 1}).ok());
+    ASSERT_EQ(stored, damaged);
+    EXPECT_EQ(buffer.checksum(), crc32c(Slice(bytes)));
+}
+
+// Writers reserve sizeof(PostingByteBuffer) for a buffer, so padding in it raises the smallest
+// budget that a build works with.
+TEST(SniiBoundedPostingCodec, SortStartsWithinTheBytesOfItsPackedBuffers) {
+    constexpr size_t packed_buffer =
+            7 * sizeof(uint64_t) + 2 * sizeof(MemoryReporter::Reservation) + sizeof(std::string);
+    constexpr size_t budget =
+            SortedPostingTokens::kChunkTokens * sizeof(SortedPostingTokens::Token) +
+            2 * packed_buffer + sizeof(PostingByteCursor);
+    MemoryReporter reporter(nullptr, 0, MemoryReporter::CapPolicy::kHardLimit, budget);
+    SortedPostingTokens tokens(&reporter);
+    EXPECT_TRUE(tokens.append(1, 2).ok());
 }
 
 void verify_sorted_posting_batch(const TermPostingBuffer& postings, uint32_t* next_doc) {

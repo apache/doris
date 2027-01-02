@@ -27,6 +27,7 @@
 #include <span>
 #include <vector>
 
+#include "common/check.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/encoding/byte_source.h"
 #include "storage/index/inverted/snii/encoding/crc32c.h"
@@ -597,7 +598,8 @@ void write_zstd_compressed(Slice plain, Slice compressed, ByteSink* sink) {
 Status build_prx_window_auto_from_flat(std::span<const uint32_t> positions_flat,
                                        std::span<const uint32_t> freqs, int zstd_level,
                                        const PrxWindowLimits& limits, ByteSink* sink,
-                                       PrxWindowBuildOutcome* outcome) {
+                                       PrxWindowBuildOutcome* outcome,
+                                       PrxEncodeScratch* scratch = nullptr) {
     if (freqs.size() == 1 && freqs.front() == 1) {
         const size_t plain_size =
                 varint32_size(1) + varint32_size(1) + varint32_size(positions_flat.front());
@@ -610,12 +612,14 @@ Status build_prx_window_auto_from_flat(std::span<const uint32_t> positions_flat,
         return Status::OK();
     }
 
-    std::vector<uint32_t> deltas;
+    PrxEncodeScratch own_scratch;
+    std::vector<uint32_t>& deltas = scratch == nullptr ? own_scratch.deltas : scratch->deltas;
+    ByteSink& payload = scratch == nullptr ? own_scratch.pfor_payload : scratch->pfor_payload;
     size_t plain_size = 0;
     RETURN_IF_ERROR(compute_flat_deltas(positions_flat, freqs, &deltas, &plain_size));
     const bool plain_readable = plain_size <= limits.max_uncomp_bytes;
 
-    ByteSink payload;
+    payload.clear();
     encode_pfor_payload_from_deltas(freqs, deltas, &payload);
     const bool pfor_readable = payload.size() <= limits.max_uncomp_bytes;
     if (!pfor_readable && !plain_readable) {
@@ -1395,10 +1399,12 @@ Status build_prx_window_flat(std::span<const uint32_t> positions_flat,
 Status try_build_prx_window_flat(std::span<const uint32_t> positions_flat,
                                  std::span<const uint32_t> freqs,
                                  int zstd_level_or_negative_for_auto, const PrxWindowLimits& limits,
-                                 ByteSink* sink, PrxWindowBuildOutcome* outcome) {
+                                 ByteSink* sink, PrxWindowBuildOutcome* outcome,
+                                 PrxEncodeScratch* scratch) {
     if (sink == nullptr || outcome == nullptr) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("prx: null arg");
     }
+    DORIS_CHECK(scratch == nullptr || sink != &scratch->pfor_payload);
     RETURN_IF_ERROR(validate_prx_window_limits(limits));
     RETURN_IF_ERROR(check_flat_partition(positions_flat, freqs));
     if (freqs.size() > limits.max_docs || positions_flat.size() > limits.max_positions) {
@@ -1447,8 +1453,8 @@ Status try_build_prx_window_flat(std::span<const uint32_t> positions_flat,
     // Level < -1 is auto mode at zstd level |level| (-1 stays the default).
     const int auto_level = zstd_level_or_negative_for_auto == -1 ? kPrxPodDefaultZstdLevel
                                                                  : -zstd_level_or_negative_for_auto;
-    return build_prx_window_auto_from_flat(positions_flat, freqs, auto_level, limits, sink,
-                                           outcome);
+    return build_prx_window_auto_from_flat(positions_flat, freqs, auto_level, limits, sink, outcome,
+                                           scratch);
 }
 
 Status read_prx_window(ByteSource* source, std::vector<std::vector<uint32_t>>* per_doc_positions) {

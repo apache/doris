@@ -49,13 +49,15 @@ Status truncated_posting_bytes() {
 
 } // namespace
 
-PostingByteBuffer::PostingByteBuffer(MemoryReporter* reporter, size_t buffer_bytes)
+PostingByteBuffer::PostingByteBuffer(MemoryReporter* reporter, size_t buffer_bytes,
+                                     bool keep_checksum)
         : reporter_(reporter),
           reservation_(reporter == nullptr ? MemoryReporter::Reservation()
                                            : reporter->make_postings_reservation()),
           path_reservation_(reporter == nullptr ? MemoryReporter::Reservation()
                                                 : reporter->make_postings_reservation()),
-          buffer_limit_(buffer_bytes) {
+          buffer_limit_(buffer_bytes),
+          keep_checksum_(keep_checksum) {
     DORIS_CHECK(buffer_bytes != 0);
 }
 
@@ -135,6 +137,9 @@ Status PostingByteBuffer::flush() {
         }
         if (reporter_ != nullptr) {
             reporter_->record_postings_io(0, static_cast<uint64_t>(written));
+        }
+        if (keep_checksum_) {
+            flushed_crc_ = crc32c_extend(flushed_crc_, Slice(buffer_.get(), written));
         }
         // The file already holds these bytes, so a retry after a short write
         // continues with the unwritten tail instead of repeating the prefix.
@@ -266,16 +271,9 @@ Status PostingByteBuffer::stream_into(io::FileWriter* destination) {
     return Status::OK();
 }
 
-Status PostingByteBuffer::checksum(uint32_t* crc) {
-    *crc = 0;
-    PostingByteCursor cursor(this);
-    RETURN_IF_ERROR(cursor.reset());
-    while (cursor.remaining() != 0) {
-        std::span<const uint8_t> bytes;
-        RETURN_IF_ERROR(cursor.next_span(&bytes));
-        *crc = crc32c_extend(*crc, Slice(bytes.data(), bytes.size()));
-    }
-    return Status::OK();
+uint32_t PostingByteBuffer::checksum() const {
+    DORIS_CHECK(keep_checksum_);
+    return crc32c_extend(flushed_crc_, Slice(buffer_.get(), buffered_));
 }
 
 Status PostingByteCursor::next_span(std::span<const uint8_t>* bytes, uint64_t maximum_bytes) {
@@ -322,6 +320,7 @@ Status PostingByteBuffer::clear_reuse() {
     close_and_remove();
     buffered_ = 0;
     size_ = 0;
+    flushed_crc_ = 0;
     return Status::OK();
 }
 
@@ -331,6 +330,7 @@ void PostingByteBuffer::release() {
     capacity_ = 0;
     buffered_ = 0;
     size_ = 0;
+    flushed_crc_ = 0;
     reservation_.reset();
 }
 

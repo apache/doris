@@ -65,14 +65,6 @@ size_t estimate_entry_bytes(const DictEntry& e, IndexTier tier,
     return varint_len(static_cast<uint64_t>(body)) + body;
 }
 
-Status append_dictionary_bytes(Slice bytes, const std::function<Status(Slice)>& append,
-                               uint32_t* crc, uint64_t* written) {
-    RETURN_IF_ERROR(append(bytes));
-    *crc = crc32c_extend(*crc, bytes);
-    *written += bytes.size();
-    return Status::OK();
-}
-
 // Replace the empty inline PRX field emitted by the shared entry codec with a streamed field.
 Status append_external_inline_prx(
         Slice entry_bytes, uint64_t length,
@@ -195,12 +187,20 @@ Status DictBlockBuilder::finish_streamed(
         const std::function<Status(Slice)>& append) const {
     DORIS_CHECK(inline_prx_lengths.size() == entries_.size());
     size_t next = 0;
-    return finish_streamed_sequential(
+    uint32_t crc = 0;
+    RETURN_IF_ERROR(finish_streamed_sequential(
             [&](Slice*, uint64_t* length) {
                 *length = inline_prx_lengths[next++];
                 return Status::OK();
             },
-            inline_prx, append);
+            inline_prx,
+            [&](Slice bytes) {
+                crc = crc32c_extend(crc, bytes);
+                return append(bytes);
+            }));
+    ByteSink footer;
+    footer.put_fixed32(crc);
+    return append(footer.view());
 }
 
 Status DictBlockBuilder::finish_streamed_sequential(
@@ -208,9 +208,9 @@ Status DictBlockBuilder::finish_streamed_sequential(
         const std::function<Status(uint32_t, const std::function<Status(Slice)>&)>& inline_prx,
         const std::function<Status(Slice)>& append) const {
     uint64_t written = 0;
-    uint32_t crc = 0;
     auto covered = [&](Slice bytes) {
-        return append_dictionary_bytes(bytes, append, &crc, &written);
+        written += bytes.size();
+        return append(bytes);
     };
     ByteSink sink;
     sink.put_varint64(n_entries_);
@@ -260,9 +260,6 @@ Status DictBlockBuilder::finish_streamed_sequential(
         sink.put_fixed32(offset);
     }
     sink.put_fixed32(static_cast<uint32_t>(anchors.size()));
-    RETURN_IF_ERROR(covered(sink.view()));
-    sink.clear();
-    sink.put_fixed32(crc);
     return append(sink.view());
 }
 
