@@ -29,14 +29,20 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdaf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdtf;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.system.Backend;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTaskExecutor;
+import org.apache.doris.task.CleanUDFCacheTask;
 import org.apache.doris.thrift.TFunctionBinaryType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentMap;
@@ -238,6 +244,34 @@ public class FunctionUtil {
     public static void checkEnablePythonUdf() throws AnalysisException {
         if (!Config.enable_python_udf) {
             throw new AnalysisException("python_udf has been disabled.");
+        }
+    }
+
+    public static void submitCleanUdfCacheTasks(Collection<Function> functions) {
+        if (functions == null || functions.isEmpty()) {
+            return;
+        }
+        ImmutableMap<Long, Backend> backendsInfo = Env.getCurrentSystemInfo().getAllClusterBackendsNoException();
+        if (backendsInfo.isEmpty()) {
+            return;
+        }
+        AgentBatchTask batchTask = new AgentBatchTask();
+        boolean hasTask = false;
+        for (Backend backend : backendsInfo.values()) {
+            for (Function fn : functions) {
+                if (fn.getId() <= 0) {
+                    continue;
+                }
+                CleanUDFCacheTask cleanUDFCacheTask = new CleanUDFCacheTask(
+                        backend.getId(), fn.signatureString(), fn.getId());
+                batchTask.addTask(cleanUDFCacheTask);
+                hasTask = true;
+                LOG.info("clean udf cache in be {}, beId {}, functionId {}",
+                        backend.getHost(), backend.getId(), fn.getId());
+            }
+        }
+        if (hasTask) {
+            AgentTaskExecutor.submit(batchTask);
         }
     }
 }

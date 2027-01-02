@@ -44,7 +44,7 @@ import java.util.Map;
  */
 public class ScalarFunction extends Function {
     private static final Logger LOG = LogManager.getLogger(ScalarFunction.class);
-    private static final long DEFAULT_EXPIRATION_TIME = 360;
+    static final long DEFAULT_EXPIRATION_TIME = 360;
     // The name inside the binary at location_ that contains this particular
     // function. e.g. org.example.MyUdf.class.
     @SerializedName("sn")
@@ -252,6 +252,8 @@ public class ScalarFunction extends Function {
             boolean isReturnNull = this.getNullableMode() == NullableMode.ALWAYS_NULLABLE;
             sb.append(",\n  \"ALWAYS_NULLABLE\"=").append("\"" + isReturnNull + "\"");
             sb.append(",\n  \"RUNTIME_VERSION\"=").append("\"" + Strings.nullToEmpty(getRuntimeVersion()) + "\"");
+            sb.append(",\n  \"POOL_SIZE\"=\"").append(getPoolSize()).append("\"");
+            sb.append(",\n  \"AUTO_SUSPEND\"=\"").append(getAutoSuspend()).append("\"");
             if (getExpirationTime() != DEFAULT_EXPIRATION_TIME) {
                 sb.append(",\n  \"EXPIRATION_TIME\"=").append("\"" + getExpirationTime() + "\"");
             }
@@ -287,6 +289,8 @@ public class ScalarFunction extends Function {
                 fn.setFunctionCode(functionCode);
             }
             fn.setRuntimeVersion(runtimeVersion);
+            fn.setPoolSize(poolSize);
+            fn.setAutoSuspend(autoSuspend);
         }
         if (dictFunction != null) {
             fn.setDictFunction(dictFunction);

@@ -67,6 +67,8 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
     private final String checkSum;
     private final boolean isStaticLoad;
     private final long expirationTime;
+    private final int poolSize;
+    private final long autoSuspend;
     private final String runtimeVersion;
     private final String functionCode;
 
@@ -81,7 +83,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                       String initFn, String updateFn, String mergeFn,
                       String serializeFn, String finalizeFn, String getValueFn, String removeFn,
                       boolean isDistinct, String checkSum, boolean isStaticLoad, long expirationTime,
-                      String runtimeVersion, String functionCode, Expression... args) {
+                      String runtimeVersion, String functionCode, int poolSize, long autoSuspend, Expression... args) {
         super(name, isDistinct, args);
         this.dbName = dbName;
         this.functionId = functionId;
@@ -103,6 +105,8 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
         this.checkSum = checkSum;
         this.isStaticLoad = isStaticLoad;
         this.expirationTime = expirationTime;
+        this.poolSize = poolSize;
+        this.autoSuspend = autoSuspend;
         this.runtimeVersion = runtimeVersion;
         this.functionCode = functionCode;
     }
@@ -136,7 +140,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
         return new PythonUdaf(getName(), functionId, dbName, binaryType, signature, intermediateType, nullableMode,
                 volatility, volatileIdentity, objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn,
                 getValueFn, removeFn,
-                isDistinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode,
+                isDistinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode, poolSize, autoSuspend,
                 children.toArray(new Expression[0]));
     }
 
@@ -151,7 +155,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
         return new PythonUdaf(getName(), functionId, dbName, binaryType, signature, intermediateType, nullableMode,
                 volatility, volatileIdentity.withIgnoreUniqueId(ignoreUniqueId),
                 objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn, getValueFn, removeFn,
-                distinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode,
+                distinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode, poolSize, autoSuspend,
                 children.toArray(new Expression[0]));
     }
 
@@ -163,7 +167,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
         return new PythonUdaf(getName(), functionId, dbName, binaryType, signature, intermediateType, nullableMode,
                 volatility, VolatileIdentity.newVolatileIdentity(),
                 objectFile, symbol, initFn, updateFn, mergeFn, serializeFn, finalizeFn, getValueFn, removeFn,
-                distinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode,
+                distinct, checkSum, isStaticLoad, expirationTime, runtimeVersion, functionCode, poolSize, autoSuspend,
                 children.toArray(new Expression[0]));
     }
 
@@ -224,7 +228,7 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
                 aggregate.isStaticLoad(),
                 aggregate.getExpirationTime(),
                 aggregate.getRuntimeVersion(),
-                aggregate.getFunctionCode(),
+                aggregate.getFunctionCode(), aggregate.getPoolSize(), aggregate.getAutoSuspend(),
                 arguments);
 
         PythonUdafBuilder builder = new PythonUdafBuilder(udaf);
@@ -262,6 +266,8 @@ public class PythonUdaf extends AggregateFunction implements ExplicitlyCastableS
             expr.setStaticLoad(isStaticLoad);
             expr.setExpirationTime(expirationTime);
             expr.setRuntimeVersion(runtimeVersion);
+            expr.setPoolSize(poolSize);
+            expr.setAutoSuspend(autoSuspend);
             expr.setFunctionCode(functionCode);
             expr.setVolatility(volatility);
             return expr;

@@ -27,6 +27,10 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.URI;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTask;
+import org.apache.doris.task.AgentTaskExecutor;
+import org.apache.doris.task.CleanUDFCacheTask;
 import org.apache.doris.thrift.TFunctionBinaryType;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
@@ -39,6 +43,9 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -1071,6 +1078,66 @@ public class CatalogRecycleBinTest {
                     recycleCompleted.get());
             Assert.assertTrue(recycleBin.isRecyclePartition(CatalogTestUtil.testDbId1,
                     CatalogTestUtil.testTableId1, 9000));
+        }
+    }
+
+    @Test
+    public void testEraseDatabaseSubmitsCleanUdfCacheTasks() throws Exception {
+        CatalogRecycleBin recycleBin = Env.getCurrentRecycleBin();
+        int backendCount = Env.getCurrentSystemInfo().getAllBackendsByAllCluster().size();
+        Assert.assertTrue(backendCount > 0);
+
+        Database instantDb = new Database(CatalogTestUtil.testDbId1, CatalogTestUtil.testDb1);
+        ScalarFunction instantFn = new ScalarFunction(
+                new FunctionName(CatalogTestUtil.testDb1, "py_resident_instant"),
+                Lists.newArrayList(Type.INT), Type.INT, false, "evaluate",
+                TFunctionBinaryType.PYTHON_UDF, true, true, NullableMode.ALWAYS_NULLABLE);
+        instantFn.setAutoSuspend(-1L);
+        instantDb.addFunction(instantFn, false);
+        Assert.assertTrue(instantFn.getId() > 0);
+
+        long expiredDbId = CatalogTestUtil.testDbId1 + 100;
+        String expiredDbName = "test_py_udf_expired_db";
+        Database expiredDb = new Database(expiredDbId, expiredDbName);
+        ScalarFunction expiredFn = new ScalarFunction(
+                new FunctionName(expiredDbName, "py_resident_expired"),
+                Lists.newArrayList(Type.INT), Type.INT, false, "evaluate",
+                TFunctionBinaryType.PYTHON_UDF, true, true, NullableMode.ALWAYS_NULLABLE);
+        expiredFn.setAutoSuspend(-1L);
+        expiredDb.addFunction(expiredFn, false);
+        Assert.assertTrue(expiredFn.getId() > 0);
+
+        try (MockedStatic<AgentTaskExecutor> mockedExecutor = Mockito.mockStatic(AgentTaskExecutor.class)) {
+            recycleBin.recycleDatabase(instantDb, Sets.newHashSet(), Sets.newHashSet(), false, false, 0);
+            mockedExecutor.verifyNoInteractions();
+
+            recycleBin.eraseDatabaseInstantly(instantDb.getId());
+            ArgumentCaptor<AgentBatchTask> instantCaptor = ArgumentCaptor.forClass(AgentBatchTask.class);
+            mockedExecutor.verify(() -> AgentTaskExecutor.submit(instantCaptor.capture()), Mockito.times(1));
+            List<AgentTask> instantTasks = instantCaptor.getValue().getAllTasks();
+            Assert.assertEquals(backendCount, instantTasks.size());
+            for (AgentTask task : instantTasks) {
+                Assert.assertTrue(task instanceof CleanUDFCacheTask);
+                CleanUDFCacheTask cleanTask = (CleanUDFCacheTask) task;
+                Assert.assertEquals(instantFn.getId(), cleanTask.toThrift().getFunctionId());
+                Assert.assertEquals(instantFn.signatureString(), cleanTask.toThrift().getFunctionSignature());
+            }
+
+            mockedExecutor.clearInvocations();
+            recycleBin.recycleDatabase(expiredDb, Sets.newHashSet(), Sets.newHashSet(), false, true, 0);
+            mockedExecutor.verifyNoInteractions();
+
+            recycleBin.runAfterCatalogReady();
+            ArgumentCaptor<AgentBatchTask> expiredCaptor = ArgumentCaptor.forClass(AgentBatchTask.class);
+            mockedExecutor.verify(() -> AgentTaskExecutor.submit(expiredCaptor.capture()), Mockito.times(1));
+            List<AgentTask> expiredTasks = expiredCaptor.getValue().getAllTasks();
+            Assert.assertEquals(backendCount, expiredTasks.size());
+            for (AgentTask task : expiredTasks) {
+                Assert.assertTrue(task instanceof CleanUDFCacheTask);
+                CleanUDFCacheTask cleanTask = (CleanUDFCacheTask) task;
+                Assert.assertEquals(expiredFn.getId(), cleanTask.toThrift().getFunctionId());
+                Assert.assertEquals(expiredFn.signatureString(), cleanTask.toThrift().getFunctionSignature());
+            }
         }
     }
 }
