@@ -42,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
@@ -133,7 +134,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                         if (function.arity() == 1) {
                             // $c$1.VALUES.b
                             CollectorContext argumentContext = new CollectorContext(context, false);
-                            argumentContext.setType(accessPath.getType());
+                            argumentContext.inheritAccess(accessPath);
                             if (!isNestedGroupVariant(function.child(0))) {
                                 argumentContext.getAccessPathBuilder().addSuffix(AccessPathInfo.ACCESS_ALL);
                             }
@@ -146,7 +147,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             // extract '1' in 'col1'
                             int colIndex = Integer.parseInt(colName.substring(StructLiteral.COL_PREFIX.length())) - 1;
                             CollectorContext argumentContext = new CollectorContext(context, false);
-                            argumentContext.setType(accessPath.getType());
+                            argumentContext.inheritAccess(accessPath);
                             if (function.child(colIndex).getDataType().isVariantType()
                                     && !isNestedGroupVariant(function.child(colIndex))) {
                                 // Its whole container is collected above, so an output-field path
@@ -182,7 +183,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                 // key
                                 for (Expression child : function.children()) {
                                     CollectorContext argumentContext = new CollectorContext(context, false);
-                                    argumentContext.setType(accessPath.getType());
+                                    argumentContext.inheritAccess(accessPath);
                                     argumentContext.getAccessPathBuilder()
                                             .addSuffix(AccessPathInfo.ACCESS_MAP_KEYS)
                                             .addSuffix(path.subList(2, path.size()));
@@ -193,7 +194,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                 // value
                                 for (Expression child : function.children()) {
                                     CollectorContext argumentContext = new CollectorContext(context, false);
-                                    argumentContext.setType(accessPath.getType());
+                                    argumentContext.inheritAccess(accessPath);
                                     argumentContext.getAccessPathBuilder()
                                             .addSuffix(AccessPathInfo.ACCESS_MAP_VALUES)
                                             .addSuffix(path.subList(2, path.size()));
@@ -226,7 +227,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                 int colIndex
                                         = Integer.parseInt(colName.substring(StructLiteral.COL_PREFIX.length())) - 1;
                                 CollectorContext argumentContext = new CollectorContext(context, false);
-                                argumentContext.setType(accessPath.getType());
+                                argumentContext.inheritAccess(accessPath);
                                 argumentContext.getAccessPathBuilder()
                                         .addSuffix(AccessPathInfo.ACCESS_ALL)
                                         .addSuffix(path.subList(2, path.size()));
@@ -296,18 +297,40 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     replaceSlotNamePath.addAll(outerPath.subList(1, outerPath.size()));
                     allSlotToAccessPaths.put(
                             innerSlot.getExprId().asInt(),
-                            new CollectAccessPathResult(
-                                    replaceSlotNamePath,
-                                    outerSlotAccessPath.isPredicate(),
-                                    outerSlotAccessPath.getType()
-                            )
-                    );
+                            outerSlotAccessPath.withPath(replaceSlotNamePath));
                 }
             } else {
                 exprCollector.collect(output);
             }
         }
+        // Column pruning leaves Project(1) above Generate for COUNT(*). This direct parent
+        // proves that no generated value is consumed. An empty access-path list alone does
+        // not prove that: an ordinary scalar slot can be used without a nested access path.
+        if (!skipMetaPath && project.child() instanceof LogicalGenerate && project.getInputSlots().isEmpty()) {
+            LogicalGenerate<?> generate = (LogicalGenerate<?>) project.child();
+            if (canReadArrayOffsets(generate)) {
+                // Like CARDINALITY(a), EXPLODE([7, NULL]) needs the length (2) even when an
+                // element is NULL. Use the normal collector below Generate so a predicate
+                // such as array_contains(a, 7) can still request the actual elements.
+                CollectorContext offsets = new CollectorContext(context, false);
+                offsets.setType(ColumnAccessPathType.META);
+                offsets.getAccessPathBuilder().addSuffix(AccessPathInfo.ACCESS_OFFSET);
+                generate.getGenerators().get(0).child(0).accept(exprCollector, offsets);
+                return generate.child().accept(this, context);
+            }
+        }
         return project.child().accept(this, context);
+    }
+
+    private static boolean canReadArrayOffsets(LogicalGenerate<?> generate) {
+        // A local predicate can read the generated value even if the parent drops it.
+        // Computing the array (e.g. array_distinct(a)) can also require element data.
+        if (!generate.getConjuncts().isEmpty() || generate.getGenerators().size() != 1) {
+            return false;
+        }
+        Function function = generate.getGenerators().get(0);
+        return function instanceof Explode && function.arity() == 1
+                && function.child(0) instanceof SlotReference && function.child(0).getDataType().isArrayType();
     }
 
     @Override
@@ -359,17 +382,39 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalUnion(LogicalUnion union, StatementContext context) {
-        // now we will not prune complex type through union, because we can not prune the complex type's literal,
-        // for example, we can not prune the literal now: array(map(1, named_struct('a', 100, 'b', 100))),
-        // so we can not prune this sql:
-        // select element_at(map_values(s[0]), 'a')
-        // from (
-        //     select s from tbl
-        //     union all
-        //     select array(map(1, named_struct('a', 100, 'b', 100)))
-        // ) tbl;
-        //
-        // so we will not propagate access paths through the union
+        AccessPathExpressionCollector exprCollector
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
+        for (int i = 0; i < union.getOutputs().size(); i++) {
+            NamedExpression output = union.getOutputs().get(i);
+            // A bare CTE consumer can return a struct or map containing the array
+            // that another consumer expands. It needs the complete value.
+            if (!(output.getDataType() instanceof NestedColumnPrunable)) {
+                continue;
+            }
+            Collection<CollectAccessPathResult> paths = allSlotToAccessPaths.get(output.getExprId().asInt());
+            // ARRAY and MAP cardinality use the same root offsets. DISTINCT compares values.
+            boolean metadataOnly = union.getQualifier() == Qualifier.ALL && !paths.isEmpty()
+                    && paths.stream().allMatch(path -> path.getType() == ColumnAccessPathType.META
+                            && path.getPath().size() == 2
+                            && (output.getDataType().isArrayType()
+                                    || (output.getDataType().isMapType()
+                                            && AccessPathInfo.ACCESS_OFFSET.equals(path.getPath().get(1)))));
+            for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
+                SlotReference input = inputs.get(i);
+                if (!metadataOnly || !input.getDataType().equals(output.getDataType())) {
+                    exprCollector.collect(input);
+                    continue;
+                }
+                for (CollectAccessPathResult path : paths) {
+                    CollectorContext metadata = new CollectorContext(context, false);
+                    metadata.setType(ColumnAccessPathType.META);
+                    // Keep the branch type aligned with the other inputs, including literals.
+                    metadata.preserveType();
+                    metadata.getAccessPathBuilder().addSuffix(path.getPath().get(1));
+                    input.accept(exprCollector, metadata);
+                }
+            }
+        }
         for (Plan child : union.children()) {
             child.accept(this, context);
         }
