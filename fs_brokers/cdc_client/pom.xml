@@ -67,8 +67,15 @@ under the License.
         <jetty.version>12.1.15</jetty.version>
         <jackson.version>2.21.8</jackson.version>
         <slf4j.version>2.0.18</slf4j.version>
-        <flink.version>1.20.3</flink.version>
+        <flink.version>1.20.6</flink.version>
         <flink.cdc.version>3.6.0-1.20</flink.cdc.version>
+        <kafka.version>4.3.2</kafka.version>
+        <mysql-connector.version>8.4.0</mysql-connector.version>
+        <lz4.version>1.17.1</lz4.version>
+        <snappy.version>1.1.10.13</snappy.version>
+        <protobuf.version>3.25.9</protobuf.version>
+        <guava.version>33.7.2-jre</guava.version>
+        <commons-compress.version>1.26.0</commons-compress.version>
         <doris.version>1.2-SNAPSHOT</doris.version>
         <spotless.version>2.43.0</spotless.version>
         <checkstyle.version>8.14</checkstyle.version>
@@ -114,6 +121,53 @@ under the License.
                 <groupId>org.apache.flink</groupId>
                 <artifactId>flink-shaded-jackson</artifactId>
                 <version>2.21.8-21.1</version>
+            </dependency>
+            <!-- Flink and Debezium ask for older versions, which have known vulnerabilities. -->
+            <dependency>
+                <groupId>org.apache.kafka</groupId>
+                <artifactId>kafka-clients</artifactId>
+                <version>${kafka.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kafka</groupId>
+                <artifactId>connect-api</artifactId>
+                <version>${kafka.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kafka</groupId>
+                <artifactId>connect-json</artifactId>
+                <version>${kafka.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.kafka</groupId>
+                <artifactId>connect-file</artifactId>
+                <version>${kafka.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>${lz4.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.xerial.snappy</groupId>
+                <artifactId>snappy-java</artifactId>
+                <version>${snappy.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.protobuf</groupId>
+                <artifactId>protobuf-java</artifactId>
+                <version>${protobuf.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>${guava.version}</version>
+            </dependency>
+            <!-- What Flink asks for. Testcontainers, a test library, would bring an older one. -->
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-compress</artifactId>
+                <version>${commons-compress.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>
@@ -179,14 +233,14 @@ under the License.
             <artifactId>flink-connector-mysql-cdc</artifactId>
             <version>${flink.cdc.version}</version>
             <exclusions>
-                <!-- Embedded Debezium does not start Kafka Connect's legacy Jetty REST server. -->
+                <!-- Kafka Connect's worker: only Debezium's own engine uses it, not Doris. -->
                 <exclusion>
-                    <groupId>org.eclipse.jetty</groupId>
-                    <artifactId>*</artifactId>
+                    <groupId>org.apache.kafka</groupId>
+                    <artifactId>connect-runtime</artifactId>
                 </exclusion>
                 <exclusion>
-                    <groupId>ch.qos.reload4j</groupId>
-                    <artifactId>reload4j</artifactId>
+                    <groupId>mysql</groupId>
+                    <artifactId>mysql-connector-java</artifactId>
                 </exclusion>
             </exclusions>
         </dependency>
@@ -195,16 +249,17 @@ under the License.
             <artifactId>flink-connector-postgres-cdc</artifactId>
             <version>${flink.cdc.version}</version>
             <exclusions>
-                <!-- Embedded Debezium does not start Kafka Connect's legacy Jetty REST server. -->
+                <!-- Kafka Connect's worker: only Debezium's own engine uses it, not Doris. -->
                 <exclusion>
-                    <groupId>org.eclipse.jetty</groupId>
-                    <artifactId>*</artifactId>
-                </exclusion>
-                <exclusion>
-                    <groupId>ch.qos.reload4j</groupId>
-                    <artifactId>reload4j</artifactId>
+                    <groupId>org.apache.kafka</groupId>
+                    <artifactId>connect-runtime</artifactId>
                 </exclusion>
             </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>${mysql-connector.version}</version>
         </dependency>
         <dependency>
             <groupId>org.postgresql</groupId>
@@ -215,6 +270,21 @@ under the License.
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-clients</artifactId>
             <version>${flink.version}</version>
+            <exclusions>
+                <!-- Flink's cluster networking, not used by Doris, with an old Netty in it. -->
+                <exclusion>
+                    <groupId>org.apache.flink</groupId>
+                    <artifactId>flink-rpc-akka-loader</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apache.flink</groupId>
+                    <artifactId>flink-shaded-netty</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apache.flink</groupId>
+                    <artifactId>flink-shaded-zookeeper-3</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.apache.flink</groupId>

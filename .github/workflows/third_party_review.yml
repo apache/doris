@@ -107,6 +107,11 @@ jobs:
           # their embedded dependencies and reports expressions that the repository-level allow
           # list cannot represent. Keep the exception on these exact package names; the embedded
           # dependency licenses and notices remain carried inside the jars.
+          #
+          # com.mysql:mysql-connector-j (GPL-2.0 with the Universal FOSS Exception): the MySQL
+          # driver of the CDC client. cdc-client.jar already contains it, brought in by Debezium
+          # under its old name, mysql:mysql-connector-java. Declaring it to get a version without
+          # known vulnerabilities is what makes it visible to this check.
           allow-dependencies-licenses: >-
             pkg:npm/caniuse-lite@1.0.30001809,
             pkg:maven/org.junit.jupiter/junit-jupiter,
@@ -115,6 +120,7 @@ jobs:
             pkg:maven/org.glassfish.hk2/hk2-bom,
             pkg:maven/com.sun.jersey/jersey-client,
             pkg:maven/javax.ws.rs/jsr311-api,
+            pkg:maven/com.mysql/mysql-connector-j,
             pkg:maven/org.apache.paimon/paimon-common,
             pkg:maven/org.apache.paimon/paimon-format,
             pkg:maven/org.apache.paimon/paimon-hive-connector-3.1

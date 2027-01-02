@@ -143,6 +143,53 @@ class MySqlCharsetITCase {
         }
     }
 
+    /** MySQL accepts both names of a collation, and the binlog keeps the one that was typed. */
+    @Test
+    void binlogDecodesColumnsAddedWithOnlyCollation() throws Exception {
+        try (Connection conn = rootConnection(database);
+                Statement st = conn.createStatement()) {
+            st.execute(
+                    "CREATE TABLE t_latin1 (id INT NOT NULL, PRIMARY KEY (id))"
+                            + " DEFAULT CHARSET=latin1");
+            st.execute("INSERT INTO t_latin1 VALUES (1)");
+        }
+        try (MockDorisServer mock = new MockDorisServer();
+                CdcClientWriteHarness harness =
+                        CdcClientWriteHarness.mysql(
+                                jobId,
+                                MYSQL.getHost(),
+                                MYSQL.getMappedPort(MySQLContainer.MYSQL_PORT),
+                                ROOT_USER,
+                                ROOT_PASSWORD,
+                                database,
+                                "t_latin1",
+                                "initial",
+                                "doris_target_db",
+                                mock)) {
+
+            List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_latin1");
+            harness.writeSnapshot(splits);
+            harness.enterBinlog(splits);
+
+            try (Connection conn = rootConnection(database);
+                    Statement st = conn.createStatement()) {
+                st.execute(
+                        "ALTER TABLE t_latin1"
+                                + " ADD COLUMN c_utf8 VARCHAR(50) COLLATE utf8_general_ci");
+                st.execute(
+                        "ALTER TABLE t_latin1"
+                                + " ADD COLUMN c_utf8mb3 VARCHAR(50) COLLATE utf8mb3_general_ci");
+                st.execute(
+                        "INSERT INTO t_latin1 VALUES (2, '" + GBK_INCR + "', '" + GBK_INCR + "')");
+            }
+            List<String> binlog = harness.continueBinlog(1, Duration.ofSeconds(90));
+            assertThat(binlog).hasSize(1);
+            JsonNode incr = MAPPER.readTree(binlog.get(0));
+            assertThat(incr.get("c_utf8").asText()).isEqualTo(GBK_INCR);
+            assertThat(incr.get("c_utf8mb3").asText()).isEqualTo(GBK_INCR);
+        }
+    }
+
     private void insertRow(Connection conn, int id, String utf8mb4, String gbk, String latin1)
             throws Exception {
         try (PreparedStatement ps =

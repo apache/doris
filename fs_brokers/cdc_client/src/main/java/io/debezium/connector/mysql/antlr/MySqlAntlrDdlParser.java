@@ -42,8 +42,11 @@ import io.debezium.relational.Tables.TableFilter;
  *
  * <p>Copied from io.debezium:debezium-connector-mysql:1.9.8.Final.
  *
- * <p>Line 185: register VECTOR as Types.OTHER with a default dimension of 2048 in
+ * <p>Line 188: register VECTOR as Types.OTHER with a default dimension of 2048 in
  * initializeDataTypeResolver; compile against the updated MySQL grammar token constants.
+ *
+ * <p>Line 412: extractCharset looks a collation up by any of its names. The list by index only has
+ * one name per collation, which Connector/J 8.0.30 changed from utf8_* to utf8mb3_*.
  *
  * @author Roman Kuchár <kucharrom@gmail.com>.
  */
@@ -406,14 +409,16 @@ public class MySqlAntlrDdlParser extends AntlrDdlParser<MySqlLexer, MySqlParser>
         }
         else if (collationNode != null && collationNode.getText() != null) {
             final String collationName = withoutQuotes(collationNode.getText()).toLowerCase();
-            for (int index = 0; index < CharsetMapping.MAP_SIZE; index++) {
-                if (collationName.equals(
-                        CharsetMapping.getStaticCollationNameForCollationIndex(index))) {
-                    charsetName = CharsetMapping.getStaticMysqlCharsetNameForCollationIndex(index);
-                    break;
-                }
-            }
+            charsetName = Collations.charsetOf(collationName);
         }
         return charsetName;
+    }
+
+    /** Gives access to the lookup by collation name, which is protected in Connector/J. */
+    private static final class Collations extends CharsetMapping {
+        static String charsetOf(String collationName) {
+            return getStaticMysqlCharsetNameForCollationIndex(
+                    getStaticCollationIndexForCollationName(collationName));
+        }
     }
 }
