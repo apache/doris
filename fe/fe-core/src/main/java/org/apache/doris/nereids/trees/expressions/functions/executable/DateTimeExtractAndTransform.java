@@ -1019,7 +1019,7 @@ public class DateTimeExtractAndTransform {
         if (minuteValue < 0 || minuteValue >= 60 || secondValue < 0 || secondValue >= 60) {
             return new NullLiteral(TimeV2Type.SYSTEM_DEFAULT);
         }
-        if (Math.abs(hourValue) > 838) {
+        if (hourValue < -838 || hourValue > 838) {
             hourValue = hourValue > 0 ? 838 : -838;
             minuteValue = 59;
             secondValue = 59;
@@ -1051,7 +1051,7 @@ public class DateTimeExtractAndTransform {
         if (minuteValue < 0 || minuteValue >= 60 || secondValue < 0 || secondValue >= 60) {
             return new NullLiteral(TimeV2Type.SYSTEM_DEFAULT);
         }
-        if (Math.abs(hourValue) > 838) {
+        if (hourValue < -838 || hourValue > 838) {
             hourValue = hourValue > 0 ? 838 : -838;
             minuteValue = 59;
             secondValue = 59;

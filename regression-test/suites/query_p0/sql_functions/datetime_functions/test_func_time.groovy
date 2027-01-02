@@ -78,4 +78,18 @@ suite("test_func_time") {
     """
     qt_sql_time_null "select time(time_null) from ${tableName}"
     qt_sql_time_not_null "select time(time_not_null) from ${tableName}"
+
+    sql """ DROP TABLE IF EXISTS test_maketime_bigint_hour """
+    sql """
+            CREATE TABLE test_maketime_bigint_hour (
+                k int,
+                h bigint
+            ) DUPLICATE KEY(k)
+            DISTRIBUTED BY HASH(k) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+        """
+    sql """ insert into test_maketime_bigint_hour values (1, -9223372036854775808), (2, 9223372036854775807) """
+    qt_maketime_bigint_hour "select k, maketime(h, 0, 0), maketime(h, 0, cast(0.5 as double)) from test_maketime_bigint_hour order by k"
+    testFoldConst("select maketime(cast(-9223372036854775808 as bigint), 0, 0), maketime(cast(-9223372036854775808 as bigint), 0, cast(0.5 as double));")
+    testFoldConst("select maketime(cast(9223372036854775807 as bigint), 0, 0), maketime(cast(9223372036854775807 as bigint), 0, cast(0.5 as double));")
 }
