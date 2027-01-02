@@ -228,6 +228,14 @@ std::string get_analyzer_name_from_properties(
     return "";
 }
 
+std::string get_query_lowercase_from_properties(
+        const std::map<std::string, std::string>& properties) {
+    if (get_analyzer_name_from_properties(properties).empty()) {
+        return get_parser_lowercase_from_properties(properties);
+    }
+    return get_parser_lowercase_from_properties<true>(properties);
+}
+
 std::string normalize_analyzer_key(std::string_view analyzer) {
     return std::string(analyzer);
 }

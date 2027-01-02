@@ -21,22 +21,27 @@
 #include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
+#include <map>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <string>
 #include <unordered_map>
 
+#include "common/config.h"
 #include "common/exception.h"
 #include "core/block/block.h"
 #include "exprs/function/search/function_search.h"
 #include "exprs/function/search/variant_inverted_index_search.h"
 #include "runtime/exec_env.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_query.h"
 #include "storage/index/inverted/query/engine/query.h"
 #include "storage/index/inverted/query/engine/weight.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/segment/variant/variant_column_reader.h"
+#include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -721,6 +726,50 @@ TEST(SearchAnalyzerContextTest, ReportsWrongFamilyComponentAsStatus) {
 
     const std::map<std::string, std::string> valid = {{"parser", "english"}};
     EXPECT_TRUE(build_search_analyzer_context(valid, "english").has_value());
+}
+
+// SEARCH must change the case of its query as the writer of the segment did. A chinese segment that
+// has a `parser` and no lower_case is older than the default "true" and keeps case. An `analyzer`
+// is newer than that default, so its segments are lowercase even if they do not record it.
+TEST(SearchAnalyzerContextTest, FollowsTheCaseOfTheSegment) {
+    // Unit tests run from the source root.
+    test::set_config(config::inverted_index_dict_path,
+                     "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+
+    const auto query_term = [](std::map<std::string, std::string> properties) {
+        const auto single_term = [](const std::vector<segment_v2::TermInfo>& terms) {
+            return terms.size() == 1 ? terms[0].get_single_term() : std::string();
+        };
+        auto analyzer_ctx = build_search_analyzer_context(properties, "");
+        EXPECT_TRUE(analyzer_ctx.has_value());
+        const auto term =
+                single_term(segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                        "APP", *analyzer_ctx.value()->get_analyzer()));
+        // A query without an analyzer context is analyzed by the properties alone.
+        EXPECT_EQ(single_term(segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                          "APP", properties)),
+                  term);
+        return term;
+    };
+    const auto recorded = [](const std::map<std::string, std::string>& properties) {
+        TabletIndex declared;
+        declared._index_type = IndexType::INVERTED;
+        declared._properties = properties;
+        TabletIndexPB segment_pb;
+        declared.to_schema_pb(&segment_pb);
+        TabletIndex segment;
+        segment.init_from_pb(segment_pb);
+        return segment.properties();
+    };
+    for (const std::string property : {"analyzer", "parser"}) {
+        for (const std::string name : {"chinese", "standard", "english", "unicode", "basic"}) {
+            SCOPED_TRACE(property + " " + name);
+            const bool older_segment = property == "parser" && name == "chinese";
+            EXPECT_EQ(query_term({{property, name}}), older_segment ? "APP" : "app");
+            EXPECT_EQ(query_term(recorded({{property, name}})), "app");
+            EXPECT_EQ(query_term({{property, name}, {"lower_case", "false"}}), "APP");
+        }
+    }
 }
 
 } // namespace doris

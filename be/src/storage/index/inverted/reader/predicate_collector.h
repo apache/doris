@@ -89,6 +89,8 @@ struct ScoringIndexCandidates {
 
 Result<std::vector<segment_v2::TermInfo>> analyze_plain_query(
         const std::string& value, const InvertedIndexAnalyzerCtx& analyzer_ctx);
+// Collects the document frequency of a term, once per field, and returns its slot.
+uint32_t register_scoring_term(CollectInfo* collect_info, const segment_v2::TermInfo& term_info);
 Status append_scoring_leaf(CollectInfo* collect_info,
                            const std::vector<segment_v2::TermInfo>& term_infos);
 // Registers the prefix of a scored phrase prefix once, however many predicates repeat it.

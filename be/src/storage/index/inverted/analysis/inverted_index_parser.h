@@ -189,6 +189,13 @@ std::string get_parser_lowercase_from_properties(
     }
 }
 
+// The lower_case to analyze a query with, given the index properties of the segment it searches.
+// Empty for a `parser` without lower_case: segments record the default "true" since it exists, so
+// this one is older, and its chinese terms keep their case. An `analyzer` without lower_case means
+// "true": that property is newer than the default, which segments on cloud do not record for it.
+std::string get_query_lowercase_from_properties(
+        const std::map<std::string, std::string>& properties);
+
 std::string get_parser_stopwords_from_properties(
         const std::map<std::string, std::string>& properties);
 
