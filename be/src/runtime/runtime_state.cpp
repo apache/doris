@@ -29,6 +29,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
@@ -171,7 +172,7 @@ void RuntimeState::release_external_file_report_reservation(size_t reserved_byte
 }
 
 size_t RuntimeState::coordinator_thrift_message_limit() const {
-    int32_t effective_thrift_limit = std::max(config::thrift_max_message_size, 0);
+    int32_t effective_thrift_limit = std::max(config::thrift_max_message_size.load(), 0);
     if (_query_options.__isset.coordinator_thrift_max_message_size &&
         _query_options.coordinator_thrift_max_message_size > 0) {
         // An older FE omits this field; otherwise the receiver's smaller limit is authoritative.
@@ -528,9 +529,11 @@ Status RuntimeState::append_error_msg_to_file(std::function<std::string()> line,
 
     size_t error_row_size = out.size();
     if (error_row_size > 0) {
-        if (error_row_size > config::load_error_log_limit_bytes) {
+        // Snapshot the limit once so a concurrent increase cannot advance out.data() past out.size().
+        const int64_t error_log_limit_bytes = config::load_error_log_limit_bytes.load();
+        if (error_log_limit_bytes >= 0 && std::cmp_greater(error_row_size, error_log_limit_bytes)) {
             fmt::memory_buffer limit_byte_out;
-            limit_byte_out.append(out.data(), out.data() + config::load_error_log_limit_bytes);
+            limit_byte_out.append(out.data(), out.data() + error_log_limit_bytes);
             (*_error_log_file) << fmt::to_string(limit_byte_out) + "error log is too long"
                                << std::endl;
         } else {

@@ -352,7 +352,7 @@ TEST_F(VariantRowStoreTest, VariantAfterPartialUpdateFill) {
     kc->insert_data(reinterpret_cast<const char*>(&k3), sizeof(int32_t));
     insert_variant_json(block, 1, R"({"p":8})");
 
-    auto saved = config::enable_merge_on_write_correctness_check;
+    auto saved = config::enable_merge_on_write_correctness_check.load();
     test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
     test::set_config(config::enable_merge_on_write_correctness_check, saved);
@@ -896,7 +896,7 @@ TEST_F(VariantRowStoreTest, RowStoreFillAfterPartialUpdate) {
         kc->insert_data(reinterpret_cast<const char*>(&kk), sizeof(int32_t));
     }
 
-    auto saved = config::enable_merge_on_write_correctness_check;
+    auto saved = config::enable_merge_on_write_correctness_check.load();
     test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
     test::set_config(config::enable_merge_on_write_correctness_check, saved);

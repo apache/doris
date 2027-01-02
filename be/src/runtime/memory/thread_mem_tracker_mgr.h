@@ -299,8 +299,9 @@ inline void ThreadMemTrackerMgr::consume(int64_t size) {
         flush_untracked_mem();
         // If size is large, then _untracked_mem must be larger than config::mem_tracker_consume_min_size_bytes.
         if (skip_large_memory_check == 0) {
-            if (doris::config::stacktrace_in_alloc_large_memory_bytes > 0 &&
-                size > doris::config::stacktrace_in_alloc_large_memory_bytes) {
+            const int64_t stacktrace_threshold =
+                    doris::config::stacktrace_in_alloc_large_memory_bytes.load();
+            if (stacktrace_threshold > 0 && size > stacktrace_threshold) {
                 _stop_consume = true;
                 LOG(WARNING) << fmt::format(
                         "alloc large memory: {}, consume tracker: {}, this is just a warning, not "
@@ -309,8 +310,8 @@ inline void ThreadMemTrackerMgr::consume(int64_t size) {
                         size, _limiter_tracker->label(), get_stack_trace());
                 _stop_consume = false;
             }
-            if (doris::config::crash_in_alloc_large_memory_bytes > 0 &&
-                size > doris::config::crash_in_alloc_large_memory_bytes) {
+            const int64_t crash_threshold = doris::config::crash_in_alloc_large_memory_bytes.load();
+            if (crash_threshold > 0 && size > crash_threshold) {
                 throw Exception(
                         Status::FatalError("alloc large memory: {}, consume tracker: {}, crash "
                                            "generate core dumpsto help analyze, "

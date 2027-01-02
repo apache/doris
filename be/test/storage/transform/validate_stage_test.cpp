@@ -348,7 +348,7 @@ TEST_F(ValidateStageTest, V5_FixedPartialUpdateAcceptsNarrowWidth) {
         kc->insert_data(reinterpret_cast<const char*>(&k), sizeof(int32_t));
     }
 
-    auto saved = config::enable_merge_on_write_correctness_check;
+    auto saved = config::enable_merge_on_write_correctness_check.load();
     test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
     test::set_config(config::enable_merge_on_write_correctness_check, saved);

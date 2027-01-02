@@ -50,7 +50,8 @@ int64_t calc_process_max_snii_build_memory(int64_t process_mem_limit) {
     if (process_mem_limit <= 0 || process_mem_limit == std::numeric_limits<int64_t>::max()) {
         return -1;
     }
-    const int32_t percent = std::clamp(config::snii_index_build_max_memory_limit_percent, 0, 100);
+    const int32_t percent =
+            std::clamp(config::snii_index_build_max_memory_limit_percent.load(), 0, 100);
     if (percent <= 0) {
         return 0; // share trigger explicitly disabled
     }

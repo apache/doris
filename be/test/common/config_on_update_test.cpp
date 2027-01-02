@@ -187,13 +187,13 @@ TEST_F(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate)
 TEST_F(ConfigOnUpdateTest, StringCallback) {
     test::expect_config_change(cfg_on_update_string);
     // Initial value should be "default"
-    EXPECT_EQ(cfg_on_update_string, "default");
+    EXPECT_EQ(cfg_on_update_string.get(), "default");
     EXPECT_EQ(g_string_callback_count, 0);
 
     // Update config
     Status s = config::set_config("cfg_on_update_string", "new_value");
     EXPECT_TRUE(s.ok());
-    EXPECT_EQ(cfg_on_update_string, "new_value");
+    EXPECT_EQ(cfg_on_update_string.get(), "new_value");
 
     // Verify callback was invoked with correct values
     EXPECT_EQ(g_string_callback_count, 1);

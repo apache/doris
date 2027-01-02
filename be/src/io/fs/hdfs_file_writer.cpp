@@ -122,7 +122,7 @@ public:
         if (!config::enable_hdfs_mem_limiter) {
             return Status::OK();
         }
-        auto unit = config::hdfs_jni_write_sleep_milliseconds;
+        auto unit = config::hdfs_jni_write_sleep_milliseconds.load();
         std::default_random_engine rng = make_random_engine();
         std::uniform_int_distribution<int64_t> u(unit, 2 * unit);
         std::uniform_int_distribution<int64_t> u2(2 * unit, 4 * unit);

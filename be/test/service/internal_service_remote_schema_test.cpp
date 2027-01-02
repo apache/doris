@@ -61,13 +61,15 @@ int start_schema_worker(brpc::Server& server) {
 template <typename T>
 class ScopedConfigValue {
 public:
-    ScopedConfigValue(T& setting, T value)
-            : _setting(setting), _old(std::exchange(setting, value)) {}
+    using ValueType = config::ConfigValueTypeT<T>;
+    ScopedConfigValue(T& setting, ValueType value) : _setting(setting), _old(setting) {
+        _setting = value;
+    }
     ~ScopedConfigValue() { _setting = _old; }
 
 private:
     T& _setting;
-    T _old;
+    ValueType _old;
 };
 
 class HeldSchemaWorker final : public PBackendService {

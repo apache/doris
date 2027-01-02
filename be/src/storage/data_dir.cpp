@@ -877,10 +877,10 @@ void DataDir::_perform_rowset_gc(const std::string& tablet_schema_hash_path) {
         }
 
         if (should_reclaim(rowset_id)) {
-            if (config::path_gc_check_step > 0 &&
-                ++_path_gc_step % config::path_gc_check_step == 0) {
+            if (const int32_t gc_step = config::path_gc_check_step.load();
+                gc_step > 0 && ++_path_gc_step % gc_step == 0) {
                 std::this_thread::sleep_for(
-                        std::chrono::milliseconds(config::path_gc_check_step_interval_ms));
+                        std::chrono::milliseconds(config::path_gc_check_step_interval_ms.load()));
             }
             reclaim_rowset_file(tablet_schema_hash_path + '/' + filename);
             checked_rowsets.emplace(rowset_id, true);
@@ -946,10 +946,10 @@ void DataDir::perform_path_gc() {
                     continue;
                 }
 
-                if (config::path_gc_check_step > 0 &&
-                    ++_path_gc_step % config::path_gc_check_step == 0) {
-                    std::this_thread::sleep_for(
-                            std::chrono::milliseconds(config::path_gc_check_step_interval_ms));
+                if (const int32_t gc_step = config::path_gc_check_step.load();
+                    gc_step > 0 && ++_path_gc_step % gc_step == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(
+                            config::path_gc_check_step_interval_ms.load()));
                 }
                 int16_t shard_id = -1;
                 try {

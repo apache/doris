@@ -155,7 +155,7 @@ std::shared_ptr<PeerShardedStubs> make_peer_stub_pool(const std::string& resolve
 std::pair<std::shared_ptr<PBackendService_Stub>, size_t> get_or_create_sharded_peer_stub(
         const std::string& raw_host_port, const std::string& resolved_addr) {
     const size_t pool_size =
-            static_cast<size_t>(std::max(1, config::peer_read_brpc_connection_pool_size));
+            static_cast<size_t>(std::max(1, config::peer_read_brpc_connection_pool_size.load()));
     const int64_t now_ms = now_steady_ms();
     std::shared_ptr<PeerShardedStubs> entry;
     size_t slot = 0;
@@ -267,7 +267,8 @@ void finish_peer_connection_attempt(const std::string& resolved_addr, PeerAttemp
         health.probe_in_flight = false;
         health.last_update_time_ms = now_ms;
         ++health.consecutive_failures;
-        if (health.consecutive_failures >= std::max(1, config::cache_peer_read_failure_threshold)) {
+        if (health.consecutive_failures >=
+            std::max(1, config::cache_peer_read_failure_threshold.load())) {
             health.circuit_open_until_ms =
                     now_ms +
                     std::max<int64_t>(0, config::cache_peer_read_circuit_open_seconds) * 1000;

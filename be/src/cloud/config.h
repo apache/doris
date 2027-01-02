@@ -125,9 +125,9 @@ DECLARE_mInt32(get_delete_bitmap_lock_max_retry_times);
 
 DECLARE_mBool(enable_sync_tablet_delete_bitmap_by_cache);
 // 1: write v1, 2: write v2, 3: double write v1 and v2
-DECLARE_Int32(delete_bitmap_store_write_version);
+DECLARE_mInt32(delete_bitmap_store_write_version);
 // 1: read v1, 2: read v2, 3: double read v1 and v2
-DECLARE_Int32(delete_bitmap_store_read_version);
+DECLARE_mInt32(delete_bitmap_store_read_version);
 // for store v2
 DECLARE_mBool(enable_agg_delta_delete_bitmap_for_store_v2);
 DECLARE_mInt64(delete_bitmap_store_v2_max_bytes_in_fdb);
@@ -141,7 +141,7 @@ DECLARE_mInt64(get_delete_bitmap_bytes_threshold);
 DECLARE_mBool(skip_writing_empty_rowset_metadata);
 
 // enable large txn lazy commit in meta-service `commit_txn`
-DECLARE_mBool(enable_cloud_txn_lazy_commit);
+DECLARE_Bool(enable_cloud_txn_lazy_commit);
 
 DECLARE_mInt32(remove_expired_tablet_txn_info_interval_seconds);
 
@@ -149,7 +149,7 @@ DECLARE_mInt32(tablet_txn_info_min_expired_seconds);
 
 DECLARE_mBool(enable_use_cloud_unique_id_from_fe);
 
-DECLARE_Bool(enable_cloud_tablet_report);
+DECLARE_mBool(enable_cloud_tablet_report);
 
 DECLARE_mInt64(meta_service_rpc_reconnect_interval_ms);
 

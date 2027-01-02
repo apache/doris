@@ -213,7 +213,8 @@ Status AnnIndexColumnWriter::finish() {
         return _index_file_writer->delete_index(_index_meta);
     }
 
-    const Int64 configured_min_rows = cast_set<Int64>(config::ann_index_build_min_segment_rows);
+    const Int64 configured_min_rows =
+            cast_set<Int64>(config::ann_index_build_min_segment_rows.load());
     if (_num_rows_in_index_file != 0 && _num_rows_in_index_file < configured_min_rows) {
         LOG_INFO(
                 "Skip ANN index build: insufficient non-empty vectors, index_id={}, "

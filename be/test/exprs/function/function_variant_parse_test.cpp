@@ -44,12 +44,13 @@ namespace {
 template <typename T>
 class ScopedValue {
 public:
-    ScopedValue(T& target, T value) : _target(target), _old(target) { _target = value; }
+    using ValueType = config::ConfigValueTypeT<T>;
+    ScopedValue(T& target, ValueType value) : _target(target), _old(target) { _target = value; }
     ~ScopedValue() { _target = _old; }
 
 private:
     T& _target;
-    T _old;
+    ValueType _old;
 };
 
 ColumnPtr make_strings(const std::vector<std::string>& values) {

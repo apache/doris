@@ -114,7 +114,7 @@ class ImprovedServerSocket final : public apache::thrift::transport::TServerSock
 public:
     ImprovedServerSocket(const std::string& address, int port)
             : TServerSocket(address, port),
-              _config(std::make_shared<TConfiguration>(config::thrift_max_message_size)) {}
+              _config(std::make_shared<TConfiguration>(config::thrift_max_message_size.load())) {}
     ~ImprovedServerSocket() override = default;
 
 protected:
@@ -149,7 +149,7 @@ public:
     // Constructor.
     ImprovedNonblockingServerSocket(int port)
             : TNonblockingServerSocket(port),
-              config(std::make_shared<TConfiguration>(config::thrift_max_message_size)) {}
+              config(std::make_shared<TConfiguration>(config::thrift_max_message_size.load())) {}
     ~ImprovedNonblockingServerSocket() override = default;
 
 protected:
@@ -169,7 +169,7 @@ class ImprovedBufferedTransportFactory
 
 public:
     ImprovedBufferedTransportFactory()
-            : config(std::make_shared<TConfiguration>(config::thrift_max_message_size)) {}
+            : config(std::make_shared<TConfiguration>(config::thrift_max_message_size.load())) {}
     ~ImprovedBufferedTransportFactory() override = default;
 
     std::shared_ptr<TTransport> getTransport(std::shared_ptr<TTransport> trans) override {

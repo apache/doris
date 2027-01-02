@@ -924,17 +924,16 @@ TEST_F(SpillFileRemoteTest, StorageTypeValidatorAcceptsOnlyLocalAndRemote) {
     const auto& validate =
             config::RegisterConfValidator::_s_field_validator->at("spill_storage_type");
     test::set_config(config::spill_storage_type, spill_storage_type::LOCAL);
-    EXPECT_TRUE(validate());
+    EXPECT_TRUE(validate(&config::spill_storage_type));
     EXPECT_FALSE(spill_storage_type::is_remote(config::spill_storage_type));
     test::set_config(config::spill_storage_type, spill_storage_type::REMOTE);
-    EXPECT_TRUE(validate());
+    EXPECT_TRUE(validate(&config::spill_storage_type));
     EXPECT_TRUE(spill_storage_type::is_remote(config::spill_storage_type));
     // Remote spill has not been released; there is no legacy "s3" value to support.
     // Feed the rejected value directly to the production validator.
-    test::expect_config_change(config::spill_storage_type);
-    config::spill_storage_type = "s3";
-    EXPECT_FALSE(validate());
-    EXPECT_FALSE(spill_storage_type::is_remote(config::spill_storage_type));
+    const std::string invalid_type = "s3";
+    EXPECT_FALSE(validate(&invalid_type));
+    EXPECT_FALSE(spill_storage_type::is_remote(invalid_type));
 }
 
 // Without spill_remote_storage_vault_id an instance without storage vaults spills to its latest
@@ -1316,7 +1315,7 @@ TEST_F(SpillFileRemoteTest, NotReadyUntilVaultResolved) {
 
     // Cloud mode but the configured vault has not been discovered yet.
     auto saved_deploy_mode = config::deploy_mode;
-    auto saved_cloud_unique_id = config::cloud_unique_id;
+    const std::string saved_cloud_unique_id = config::cloud_unique_id.get();
     test::set_config(config::deploy_mode, "cloud");
     test::set_config(config::cloud_unique_id, "");
     st = _manager->create_spill_file("q/not_ready", spill_file);

@@ -296,13 +296,13 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                       << " " << st;
         }
 
-        if (master_info.meta_service_endpoint != config::meta_service_endpoint) {
+        const std::string be_meta_service_endpoint = config::meta_service_endpoint.get();
+        if (master_info.meta_service_endpoint != be_meta_service_endpoint) {
             LOG(WARNING) << "Detected mismatch in meta_service_endpoint configuration between FE "
                             "and BE. "
                          << "FE meta_service_endpoint: " << master_info.meta_service_endpoint
-                         << ", BE meta_service_endpoint: " << config::meta_service_endpoint;
-            std::vector<std::string> old_endpoints =
-                    doris::split(config::meta_service_endpoint, ",");
+                         << ", BE meta_service_endpoint: " << be_meta_service_endpoint;
+            std::vector<std::string> old_endpoints = doris::split(be_meta_service_endpoint, ",");
             std::vector<std::string> new_endpoints =
                     doris::split(master_info.meta_service_endpoint, ",");
             auto has_intersection = false;
@@ -322,14 +322,13 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                 return Status::InvalidArgument<false>(
                         "fe and be do not work in same mode or meta_service_endpoint mismatch,"
                         "fe meta_service_endpoint: {}, be meta_service_endpoint: {}",
-                        master_info.meta_service_endpoint, config::meta_service_endpoint);
+                        master_info.meta_service_endpoint, be_meta_service_endpoint);
             }
         }
     }
 
-    if (master_info.__isset.cloud_unique_id &&
-        config::cloud_unique_id != master_info.cloud_unique_id &&
-        config::enable_use_cloud_unique_id_from_fe) {
+    if (master_info.__isset.cloud_unique_id && config::enable_use_cloud_unique_id_from_fe &&
+        !config::cloud_unique_id.equals(master_info.cloud_unique_id)) {
         auto st = config::set_config("cloud_unique_id", master_info.cloud_unique_id, true);
         LOG(INFO) << "set config cloud_unique_id " << master_info.cloud_unique_id << " " << st;
     }

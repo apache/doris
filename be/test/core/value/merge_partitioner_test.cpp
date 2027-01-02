@@ -49,11 +49,13 @@ namespace {
 template <typename T>
 class ScopedConfigValue {
 public:
-    ScopedConfigValue(T& ref, T value) : _ref(ref), _old(ref) { _ref = value; }
+    ScopedConfigValue(config::AtomicConfig<T>& ref, T value) : _ref(ref), _old(ref) {
+        _ref = value;
+    }
     ~ScopedConfigValue() { _ref = _old; }
 
 private:
-    T& _ref;
+    config::AtomicConfig<T>& _ref;
     T _old;
 };
 

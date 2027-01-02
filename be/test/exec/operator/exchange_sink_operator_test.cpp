@@ -35,11 +35,13 @@ namespace doris {
 template <typename T>
 class ScopedConfigValue {
 public:
-    ScopedConfigValue(T& target, T value) : _target(target), _old(target) { _target = value; }
+    ScopedConfigValue(config::AtomicConfig<T>& target, T value) : _target(target), _old(target) {
+        _target = value;
+    }
     ~ScopedConfigValue() { _target = _old; }
 
 private:
-    T& _target;
+    config::AtomicConfig<T>& _target;
     T _old;
 };
 

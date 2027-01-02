@@ -1014,7 +1014,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, SameRootMultiIndexesSurviveCompact
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size): one lifecycle follows rowid remapping, zero output, and refill for native/rebuild.
 TEST_F(IndexStorageVariantCompactionReadTest, ValuesMultiSegmentMowRowidsAndEmptyOutput) {
     test::set_config(config::compaction_batch_size, 1);
-    const auto old_segment_size = config::vertical_compaction_max_segment_size;
+    const auto old_segment_size = config::vertical_compaction_max_segment_size.load();
     test::set_config(config::enable_vertical_compaction, true);
     test::set_config(config::enable_ordered_data_compaction, false);
     int64_t tablet_id = 120500;

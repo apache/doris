@@ -876,7 +876,7 @@ TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
     sigemptyset(&ignored_pipe_action.sa_mask);
     ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
     Defer restore_signal {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
-    const auto previous_timeout = config::thrift_rpc_timeout_ms;
+    const auto previous_timeout = config::thrift_rpc_timeout_ms.load();
     test::set_config(config::thrift_rpc_timeout_ms, 500);
     Defer restore_timeout {
             [&] { test::set_config(config::thrift_rpc_timeout_ms, previous_timeout); }};

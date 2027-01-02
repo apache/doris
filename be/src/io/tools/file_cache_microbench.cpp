@@ -1097,7 +1097,8 @@ public:
             exit(-1);
         }
         std::set<std::string> broken_paths;
-        doris::parse_conf_broken_store_paths(doris::config::broken_storage_path, &broken_paths);
+        doris::parse_conf_broken_store_paths(doris::config::broken_storage_path.get(),
+                                             &broken_paths);
 
         auto it = paths.begin();
         for (; it != paths.end();) {

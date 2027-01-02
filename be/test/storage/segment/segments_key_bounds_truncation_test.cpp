@@ -243,7 +243,7 @@ public:
 
     std::string do_trunacte(std::string key) {
         if (segments_key_bounds_truncation_enabled()) {
-            auto threshold = config::segments_key_bounds_truncation_threshold;
+            auto threshold = config::segments_key_bounds_truncation_threshold.load();
             if (key.size() > threshold) {
                 key.resize(threshold);
             }

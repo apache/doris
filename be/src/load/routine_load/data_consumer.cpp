@@ -685,7 +685,7 @@ Status KinesisDataConsumer::_create_kinesis_client(std::shared_ptr<StreamLoadCon
     }
 
     std::string ca_cert_file_path =
-            get_valid_ca_cert_path(doris::split(config::ca_cert_file_paths, ";"));
+            get_valid_ca_cert_path(doris::split(config::ca_cert_file_paths.get(), ";"));
     if (!ca_cert_file_path.empty()) {
         aws_config.caFile = ca_cert_file_path;
     }

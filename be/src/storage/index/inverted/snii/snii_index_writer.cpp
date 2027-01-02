@@ -379,7 +379,7 @@ Status SniiIndexColumnWriter::_finish_density_calibration() {
         return Status::OK();
     }
     _density_calibrating = false;
-    const auto coverage = cast_set<uint32_t>(config::gram_index_density_coverage_permille);
+    const auto coverage = cast_set<uint32_t>(config::gram_index_density_coverage_permille.load());
     const gram::DensitySolver::Solution solution = _density_solver->solve_detailed(coverage);
     if (_density_solver->observed_windows() > 0) {
         _gram_scheme->density_permille = solution.density_permille;

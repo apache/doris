@@ -136,7 +136,7 @@ CloudStorageEngine& BaseStorageEngine::to_cloud() {
 
 int64_t BaseStorageEngine::memory_limitation_bytes_per_thread_for_schema_change() const {
     return std::max(_memory_limitation_bytes_for_schema_change / config::alter_tablet_worker_count,
-                    config::memory_limitation_per_thread_for_schema_change_bytes);
+                    config::memory_limitation_per_thread_for_schema_change_bytes.load());
 }
 
 void BaseStorageEngine::_start_adaptive_thread_controller() {

@@ -272,7 +272,8 @@ void Reusable::return_block(std::unique_ptr<Block>& block) {
     }
     block->clear_column_data();
     _block_pool.push_back(std::move(block));
-    const auto block_pool_size = config::get_lookup_connection_cache_block_pool_size();
+    const auto block_pool_size =
+            static_cast<size_t>(config::lookup_connection_cache_block_pool_size.load());
     if (_block_pool.size() > block_pool_size) {
         _block_pool.resize(block_pool_size);
     }

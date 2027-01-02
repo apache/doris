@@ -184,7 +184,7 @@ bool init_glog(const char* basename) {
     FLAGS_log_filenum_quota = config::sys_log_roll_num;
 
     // set log level
-    std::string& loglevel = config::sys_log_level;
+    std::string loglevel = config::sys_log_level.get();
     if (iequals(loglevel, "INFO")) {
         FLAGS_minloglevel = 0;
     } else if (iequals(loglevel, "WARNING")) {

@@ -287,7 +287,7 @@ protected:
     // re-probe the segment we never actually wrote) around chain.apply.
     Status apply_no_correctness_check(const segment_v2::BlockTransformChain& chain,
                                       TransformExecContext& ctx, Block* block) {
-        auto saved = config::enable_merge_on_write_correctness_check;
+        auto saved = config::enable_merge_on_write_correctness_check.load();
         test::set_config(config::enable_merge_on_write_correctness_check, false);
         auto st = chain.apply(ctx, block);
         test::set_config(config::enable_merge_on_write_correctness_check, saved);

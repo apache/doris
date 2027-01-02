@@ -399,7 +399,7 @@ Status Segment::_open(OlapReaderStatistics* stats, const io::IOContext* source_i
 
     _meta_mem_usage += sizeof(*this);
     _meta_mem_usage += std::min(static_cast<int>(_tablet_schema->num_columns()),
-                                config::max_segment_partial_column_cache_size) *
+                                config::max_segment_partial_column_cache_size.load()) *
                        config::estimated_mem_per_column_reader;
 
     // 1024 comes from VerticalSegmentWriterOptions

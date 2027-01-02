@@ -83,8 +83,9 @@ bvar::Adder<uint64_t> g_cumu_compaction_running_task_count(
         "cumulative_compaction_running_task_count");
 
 int get_cumu_thread_num() {
-    if (config::max_cumu_compaction_threads > 0) {
-        return config::max_cumu_compaction_threads;
+    const int32_t max_threads = config::max_cumu_compaction_threads.load();
+    if (max_threads > 0) {
+        return max_threads;
     }
 
     int num_cores = doris::CpuInfo::num_cores();
@@ -92,8 +93,9 @@ int get_cumu_thread_num() {
 }
 
 int get_base_thread_num() {
-    if (config::max_base_compaction_threads > 0) {
-        return config::max_base_compaction_threads;
+    const int32_t max_threads = config::max_base_compaction_threads.load();
+    if (max_threads > 0) {
+        return max_threads;
     }
 
     int num_cores = doris::CpuInfo::num_cores();
@@ -101,8 +103,9 @@ int get_base_thread_num() {
 }
 
 int get_changelog_thread_num() {
-    if (config::max_changelog_compaction_threads > 0) {
-        return config::max_changelog_compaction_threads;
+    const int32_t max_threads = config::max_changelog_compaction_threads.load();
+    if (max_threads > 0) {
+        return max_threads;
     }
 
     int num_cores = doris::CpuInfo::num_cores();
@@ -257,9 +260,10 @@ Status CloudStorageEngine::open() {
     // check cluster id
     RETURN_NOT_OK_STATUS_WITH_WARN(_check_all_root_path_cluster_id(), "fail to check cluster id");
 
+    const int32_t sync_load_threads = config::sync_load_for_tablets_thread.load();
     RETURN_NOT_OK_STATUS_WITH_WARN(ThreadPoolBuilder("SyncLoadForTabletsThreadPool")
-                                           .set_max_threads(config::sync_load_for_tablets_thread)
-                                           .set_min_threads(config::sync_load_for_tablets_thread)
+                                           .set_max_threads(sync_load_threads)
+                                           .set_min_threads(sync_load_threads)
                                            .build(&_sync_load_for_tablets_thread_pool),
                                    "fail to build SyncLoadForTabletsThreadPool");
 
@@ -830,7 +834,8 @@ std::vector<CloudTabletSPtr> CloudStorageEngine::_generate_cloud_compaction_task
         // We need to reserve at least one thread for cumulative compaction,
         // because base compactions may take too long to complete, which may
         // leads to "too many rowsets" error.
-        int base_n = std::min(config::max_base_compaction_task_num_per_disk, thread_per_disk - 1) -
+        int base_n = std::min(config::max_base_compaction_task_num_per_disk.load(),
+                              thread_per_disk - 1) -
                      num_base;
         n = std::min(base_n, n);
     }

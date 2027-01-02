@@ -719,8 +719,9 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
             auto writer_iter = _partitions_to_writers.find(partition_name);
             std::shared_ptr<IPartitionWriterBase> writer;
             if (writer_iter == _partitions_to_writers.end()) {
-                if (_partitions_to_writers.size() + 1 >
-                    config::table_sink_partition_write_max_partition_nums_per_writer) {
+                const auto max_partitions_per_writer =
+                        config::table_sink_partition_write_max_partition_nums_per_writer.load();
+                if (_partitions_to_writers.size() + 1 > max_partitions_per_writer) {
                     return Status::InvalidArgument(
                             "Too many open partitions for Iceberg writer: open partitions={}, "
                             "attempted partitions={}, limit={}. This is a per-writer limit "
@@ -729,7 +730,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                             "Split the write into multiple statements or increase this "
                             "configuration.",
                             _partitions_to_writers.size(), _partitions_to_writers.size() + 1,
-                            config::table_sink_partition_write_max_partition_nums_per_writer);
+                            max_partitions_per_writer);
                 }
                 RETURN_IF_ERROR(create_and_open_writer(nullptr, 0, writer));
             } else {
