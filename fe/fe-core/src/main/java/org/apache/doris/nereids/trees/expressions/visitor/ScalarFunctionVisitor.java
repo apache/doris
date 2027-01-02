@@ -259,6 +259,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.H3CellToBound
 import org.apache.doris.nereids.trees.expressions.functions.scalar.H3CellToLatLng;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.H3LatLngToCell;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HammingDistance;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Hash128;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Hex;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HllCardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HllEmpty;
@@ -1621,6 +1622,10 @@ public interface ScalarFunctionVisitor<R, C> {
 
     default R visitGreatest(Greatest greatest, C context) {
         return visitScalarFunction(greatest, context);
+    }
+
+    default R visitHash128(Hash128 hash128, C context) {
+        return visitScalarFunction(hash128, context);
     }
 
     default R visitHex(Hex hex, C context) {
