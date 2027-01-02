@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,10 +35,13 @@
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -3983,6 +3987,274 @@ int InstanceRecycler::delete_rowset_data(const RowsetMetaCloudPB& rs_meta_pb) {
     return accessor->delete_files(file_paths);
 }
 
+namespace {
+
+size_t packed_batch_keys_for_page() {
+    std::string value;
+    {
+        std::shared_lock lock(*config::get_mutable_string_config_lock());
+        value = config::recycler_packed_ref_batch_keys;
+    }
+    size_t keys = 0;
+    const auto* end = value.data() + value.size();
+    auto [ptr, ec] = std::from_chars(value.data(), end, keys);
+    if (ec != std::errc() || ptr != end || keys > 128) {
+        LOG_WARNING("invalid recycler_packed_ref_batch_keys, disabling batching");
+        return 0;
+    }
+    return keys;
+}
+
+// Request paths and rowset pointers borrow storage from the input map.
+struct PackedRefGroup {
+    std::string path;
+    std::multimap<std::string_view, const RowsetMetaCloudPB*> requests;
+};
+
+using PackedRefGroups = std::map<std::string, PackedRefGroup>;
+using PackedRefIt = PackedRefGroups::const_iterator;
+
+using FailedRows = std::unordered_set<const RowsetMetaCloudPB*>;
+
+TxnErrorCode update_packed_refs(const std::string& instance_id, const PackedRefGroup& group,
+                                PackedFileInfoPB* info, bool* changed, FailedRows& failed) {
+    for (const auto& [path, rs] : group.requests) {
+        auto& slices = *info->mutable_slices();
+        // Match only the first entry, as in the single-rowset path.
+        auto it = std::find_if(slices.begin(), slices.end(),
+                               [&](const auto& slice) { return slice.path() == path; });
+        if (it == slices.end()) {
+            LOG_WARNING("packed file info missing small file entry")
+                    .tag("instance_id", instance_id)
+                    .tag("packed_file_path", group.path)
+                    .tag("small_file_path", path)
+                    .tag("tablet_id", rs->tablet_id())
+                    .tag("rowset_id", rs->rowset_id_v2());
+            continue;
+        }
+        // Legacy writers can explicitly set proto2 identity fields to their unset sentinels.
+        if ((it->has_tablet_id() && it->tablet_id() != 0 && it->tablet_id() != rs->tablet_id()) ||
+            (!it->rowset_id().empty() && it->rowset_id() != rs->rowset_id_v2()) ||
+            (!info->resource_id().empty() && info->resource_id() != rs->resource_id())) {
+            LOG_WARNING("inconsistent packed slice identity")
+                    .tag("instance_id", instance_id)
+                    .tag("packed_file_path", group.path)
+                    .tag("small_file_path", path)
+                    .tag("tablet_id", rs->tablet_id())
+                    .tag("rowset_id", rs->rowset_id_v2())
+                    .tag("resource_id", rs->resource_id())
+                    .tag("slice_tablet_id", it->tablet_id())
+                    .tag("slice_rowset_id", it->rowset_id())
+                    .tag("packed_resource_id", info->resource_id());
+            failed.insert(rs);
+            continue;
+        }
+        if (it->deleted()) continue;
+        it->set_deleted(true);
+        it->set_corrected(true);
+        *changed = true;
+    }
+    if (!*changed) return TxnErrorCode::TXN_OK;
+
+    int64_t live = 0;
+    int64_t bytes = 0;
+    for (const auto& slice : info->slices()) {
+        if (slice.deleted()) continue;
+        if (slice.size() < 0 || slice.size() > std::numeric_limits<int64_t>::max() - bytes) {
+            return TxnErrorCode::TXN_INVALID_DATA;
+        }
+        ++live;
+        bytes += slice.size();
+    }
+    info->set_ref_cnt(live);
+    info->set_remaining_slice_bytes(bytes);
+    if (live == 0) info->set_state(PackedFileInfoPB::RECYCLING);
+    return TxnErrorCode::TXN_OK;
+}
+
+using PackedDelete = std::pair<PackedRefIt, PackedFileInfoPB>;
+
+TxnErrorCode commit_packed_refs(TxnKv* kv, const std::string& instance_id, PackedRefIt begin,
+                                PackedRefIt end, FailedRows& failed,
+                                std::vector<PackedDelete>* ready) {
+    std::vector<std::string> keys;
+    size_t bytes = 0;
+    for (auto it = begin; it != end; ++it) {
+        const auto& key = it->first;
+        if (key.size() > 10000) return TxnErrorCode::TXN_KEY_TOO_LARGE;
+        keys.push_back(key);
+        bytes += 2 * key.size() + 33; // read conflict range
+    }
+    std::unique_ptr<Transaction> txn;
+    auto err = kv->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) return err;
+    const auto start = steady_clock::now();
+    std::vector<std::optional<std::string>> values;
+    err = txn->batch_get(&values, keys, Transaction::BatchGetOptions(false));
+    if (err != TxnErrorCode::TXN_OK) return err;
+    if (values.size() != keys.size()) return TxnErrorCode::TXN_INVALID_DATA;
+
+    // Include read and write conflict ranges in the estimate. A changed key
+    // costs 5 * key.size() + value.size() + 122 bytes. The floor accommodates
+    // one maximum-size FDB key and value.
+    const auto limit = std::clamp<int64_t>(config::max_txn_commit_byte, 160 * 1024, 1024 * 1024);
+    auto it = begin;
+    bool dirty = false;
+    for (const auto& value : values) {
+        auto entry = it++;
+        const auto& [key, group] = *entry;
+        if (!value) {
+            LOG_WARNING("packed file info not found when recycling rowset")
+                    .tag("instance_id", instance_id)
+                    .tag("packed_file_path", group.path);
+            continue;
+        }
+        PackedFileInfoPB info;
+        if (!info.ParseFromString(*value)) {
+            LOG_WARNING("failed to parse packed file info")
+                    .tag("instance_id", instance_id)
+                    .tag("packed_file_path", group.path);
+            return TxnErrorCode::TXN_INVALID_DATA;
+        }
+        bool changed = false;
+        err = update_packed_refs(instance_id, group, &info, &changed, failed);
+        if (err != TxnErrorCode::TXN_OK) return err;
+        if (!changed) continue;
+        std::string encoded;
+        if (!info.SerializeToString(&encoded)) {
+            LOG_WARNING("failed to serialize packed file info")
+                    .tag("instance_id", instance_id)
+                    .tag("packed_file_path", group.path);
+            return TxnErrorCode::TXN_INVALID_DATA;
+        }
+        if (encoded.size() > 100000) return TxnErrorCode::TXN_VALUE_TOO_LARGE;
+        bytes += 3 * key.size() + encoded.size() + 89; // mutation and write conflict range
+        if (bytes > static_cast<size_t>(limit)) return TxnErrorCode::TXN_BYTES_TOO_LARGE;
+        txn->put(key, encoded);
+        dirty = true;
+        if (info.ref_cnt() == 0) ready->emplace_back(entry, std::move(info));
+    }
+    if (!dirty) return TxnErrorCode::TXN_OK;
+    if (txn->approximate_bytes() > static_cast<size_t>(limit)) {
+        return TxnErrorCode::TXN_BYTES_TOO_LARGE;
+    }
+    if (steady_clock::now() - start >= seconds(4)) return TxnErrorCode::TXN_TOO_OLD;
+    return txn->commit();
+}
+
+} // namespace
+
+std::unordered_set<const RowsetMetaCloudPB*>
+InstanceRecycler::decrement_packed_file_ref_counts_batch(
+        const std::vector<const RowsetMetaCloudPB*>& rows, size_t max_keys) {
+    DCHECK(max_keys > 0 && max_keys <= 128);
+    std::unordered_set<const RowsetMetaCloudPB*> failed;
+    auto fail_group = [&](const PackedRefGroup& group) {
+        for (const auto& [_, rs] : group.requests) failed.insert(rs);
+    };
+    const int attempts = std::max(1, config::decrement_packed_file_ref_counts_retry_times);
+    auto apply = [&](auto&& self, PackedRefIt begin, PackedRefIt end, int& budget) -> void {
+        const bool single = std::next(begin) == end;
+        for (int attempt = 0; !stopped() && budget > 0; ++attempt) {
+            --budget;
+            TxnErrorCode err;
+            {
+                // Release uncommitted zero-ref PBs before retries or recursive splits.
+                std::vector<PackedDelete> ready;
+                err = commit_packed_refs(txn_kv_.get(), instance_id_, begin, end, failed, &ready);
+                if (err == TxnErrorCode::TXN_OK) {
+                    for (const auto& [it, info] : ready) {
+                        // Committed RECYCLING packs bypass the correction delay on the next sweep.
+                        if (stopped() ||
+                            delete_packed_file_and_kv(it->second.path, it->first, info) != 0) {
+                            fail_group(it->second);
+                        }
+                    }
+                    return;
+                }
+            }
+            if (single) {
+                LOG_WARNING("failed to update packed file references")
+                        .tag("instance_id", instance_id_)
+                        .tag("packed_file_path", begin->second.path)
+                        .tag("err", err);
+            } else {
+                LOG_WARNING("failed to update packed file references")
+                        .tag("instance_id", instance_id_)
+                        .tag("first_packed_file_path", begin->second.path)
+                        .tag("batch_keys", std::distance(begin, end))
+                        .tag("err", err);
+            }
+            if (!budget || stopped()) break;
+            if (err == TxnErrorCode::TXN_TOO_OLD) {
+                // Retry an expired read version once. Splitting would add more reads under load.
+                if (attempt != 0 || attempts == 1) break;
+                sleep_for_packed_file_retry();
+                continue;
+            }
+            if (err == TxnErrorCode::TXN_CONFLICT) {
+                if (single && attempt + 1 >= attempts) break;
+                sleep_for_packed_file_retry();
+                if (single) continue;
+            } else if (single || (err != TxnErrorCode::TXN_BYTES_TOO_LARGE &&
+                                  err != TxnErrorCode::TXN_KEY_TOO_LARGE &&
+                                  err != TxnErrorCode::TXN_VALUE_TOO_LARGE &&
+                                  err != TxnErrorCode::TXN_INVALID_DATA)) {
+                break;
+            }
+            // Independent, idempotent keys let us isolate a hot or malformed key in
+            // O(log B) levels. Both children spend the same root budget under broad contention.
+            auto mid = std::next(begin, std::distance(begin, end) / 2);
+            self(self, begin, mid, budget);
+            self(self, mid, end, budget);
+            return;
+        }
+        for (auto it = begin; it != end; ++it) fail_group(it->second);
+    };
+
+    PackedRefGroups groups;
+    bool first = true;
+    auto flush = [&]() {
+        auto it = groups.cbegin();
+        while (it != groups.cend()) {
+            if (stopped()) {
+                for (; it != groups.cend(); ++it) fail_group(it->second);
+                break;
+            }
+            // After a hot disable, finish this page one key at a time.
+            if (!first && max_keys > 1 && packed_batch_keys_for_page() == 0) max_keys = 1;
+            first = false;
+            auto begin = it;
+            for (size_t i = 0; i < max_keys && it != groups.cend(); ++i) ++it;
+            int budget = 24;
+            apply(apply, begin, it, budget);
+        }
+        groups.clear();
+    };
+    size_t path_bytes = 0;
+    for (const auto* rs : rows) {
+        if (stopped()) {
+            failed.insert(rs);
+            continue;
+        }
+        for (const auto& [small, loc] : rs->packed_slice_locations()) {
+            if (loc.packed_file_path().empty()) continue;
+            auto key = packed_file_key({instance_id_, loc.packed_file_path()});
+            path_bytes += small.size() + key.size();
+            if (groups.size() >= 4096 || path_bytes > 8 * 1024 * 1024) {
+                flush();
+                path_bytes = small.size() + key.size();
+            }
+            auto& group = groups[std::move(key)];
+            group.path = loc.packed_file_path();
+            // Validate each claimant independently, even when two rows name the same path.
+            group.requests.emplace(small, rs);
+        }
+    }
+    flush();
+    return failed;
+}
+
 int InstanceRecycler::decrement_packed_file_ref_counts(const doris::RowsetMetaCloudPB& rs_meta_pb) {
     LOG_INFO("begin process_packed_file_location_index")
             .tag("instance_id", instance_id_)
@@ -4586,6 +4858,9 @@ int InstanceRecycler::delete_rowset_data(
     std::vector<std::tuple<std::string, int64_t, std::string>> rowsets_delete_by_prefix;
     bool is_formal_rowset = (type == RowsetRecyclingState::FORMAL_ROWSET);
 
+    const size_t batch_keys = packed_batch_keys_for_page();
+    std::vector<const RowsetMetaCloudPB*> eligible;
+    eligible.reserve(rowsets.size());
     for (const auto& [_, rs] : rowsets) {
         // we have to treat tmp rowset as "orphans" that may not related to any existing tablets
         // due to aborted schema change.
@@ -4619,19 +4894,32 @@ int InstanceRecycler::delete_rowset_data(
             continue;
         }
 
-        auto& file_paths = resource_file_paths[rs.resource_id()];
+        eligible.push_back(&rs);
+    }
+
+    // Finish packed-file updates before collecting files for deletion.
+    std::unordered_set<const RowsetMetaCloudPB*> failed;
+    if (batch_keys) {
+        failed = decrement_packed_file_ref_counts_batch(eligible, batch_keys);
+    }
+    for (const auto* row : eligible) {
+        if (stopped()) return -1;
+        const auto& rs = *row;
         const auto& rowset_id = rs.rowset_id_v2();
         int64_t tablet_id = rs.tablet_id();
-        LOG_INFO("recycle rowset merge index size")
-                .tag("instance_id", instance_id_)
-                .tag("tablet_id", tablet_id)
-                .tag("rowset_id", rowset_id)
-                .tag("merge_index_size", rs.packed_slice_locations_size());
-        if (decrement_packed_file_ref_counts(rs) != 0) {
+        if (!batch_keys) {
+            LOG_INFO("recycle rowset merge index size")
+                    .tag("instance_id", instance_id_)
+                    .tag("tablet_id", tablet_id)
+                    .tag("rowset_id", rowset_id)
+                    .tag("merge_index_size", rs.packed_slice_locations_size());
+        }
+        if (batch_keys ? failed.contains(row) : decrement_packed_file_ref_counts(rs) != 0) {
             ret = -1;
             continue;
         }
 
+        auto& file_paths = resource_file_paths[rs.resource_id()];
         int should_delete_dbm = may_have_versioned_delete_bitmap(rs.partition_id(), tablet_id);
         if (should_delete_dbm == 1) {
             DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
@@ -4727,7 +5015,7 @@ int InstanceRecycler::delete_rowset_data(
             rowsets_delete_by_prefix.emplace_back(rs.resource_id(), tablet_id, rs.rowset_id_v2());
             continue;
         }
-        for (int64_t i = 0; i < num_segments; ++i) {
+        for (int64_t i = 0; i < rs.num_segments(); ++i) {
             auto segment_id = rowset_segment_id(rs, i);
             add_file_to_delete_if_not_packed(rs, segment_path(tablet_id, rowset_id, segment_id),
                                              &file_paths);

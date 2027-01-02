@@ -27,6 +27,7 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -8690,6 +8691,568 @@ TEST(RecyclerTest, delete_rowset_data_packed_file_respects_recycled_tablet) {
     ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
     std::string updated_val;
     EXPECT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND, txn->get(merged_key, &updated_val));
+}
+
+namespace {
+
+// Count only the reference transactions, excluding setup, verification and tail deletes.
+class PackedBatchKv : public MemTxnKv {
+public:
+    struct Txn : public memkv::Transaction {
+        explicit Txn(std::shared_ptr<PackedBatchKv> owner)
+                : memkv::Transaction(owner), kv(std::move(owner)) {}
+        TxnErrorCode batch_get(std::vector<std::optional<std::string>>* out,
+                               const std::vector<std::string>& keys,
+                               const BatchGetOptions& opts) override {
+            EXPECT_FALSE(opts.snapshot);
+            batch = true;
+            ++kv->reads;
+            auto err = memkv::Transaction::batch_get(out, keys, opts);
+            if (kv->after_read) kv->after_read();
+            return err;
+        }
+        TxnErrorCode commit() override {
+            if (!batch) {
+                if (num_del_keys() && kv->fail_remove) return TxnErrorCode::TXN_TIMEOUT;
+                auto err = memkv::Transaction::commit();
+                if (num_del_keys() && kv->after_remove) kv->after_remove();
+                return err;
+            }
+            ++kv->commits;
+            if (kv->persistent != TxnErrorCode::TXN_OK) return kv->persistent;
+            auto injected = kv->inject.exchange(TxnErrorCode::TXN_OK);
+            if (injected == TxnErrorCode::TXN_MAYBE_COMMITTED) {
+                EXPECT_EQ(memkv::Transaction::commit(), TxnErrorCode::TXN_OK);
+                return injected;
+            }
+            if (injected != TxnErrorCode::TXN_OK) return injected;
+            auto err = memkv::Transaction::commit();
+            if (err == TxnErrorCode::TXN_CONFLICT) ++kv->conflicts;
+            return err;
+        }
+        bool batch = false;
+        std::shared_ptr<PackedBatchKv> kv;
+    };
+    TxnErrorCode create_txn(std::unique_ptr<Transaction>* txn) override {
+        *txn = std::make_unique<Txn>(std::static_pointer_cast<PackedBatchKv>(shared_from_this()));
+        return TxnErrorCode::TXN_OK;
+    }
+    std::atomic<int> reads {0}, commits {0}, conflicts {0};
+    std::atomic<TxnErrorCode> inject {TxnErrorCode::TXN_OK};
+    TxnErrorCode persistent = TxnErrorCode::TXN_OK;
+    std::function<void()> after_read, after_remove;
+    bool fail_remove = false;
+};
+
+struct PackedBatchCase {
+    static constexpr auto resource = "packed_batch";
+    std::shared_ptr<PackedBatchKv> kv = std::make_shared<PackedBatchKv>();
+    std::unique_ptr<InstanceRecycler> recycler;
+    std::shared_ptr<StorageVaultAccessor> accessor;
+    std::map<std::string, RowsetMetaCloudPB> rows;
+    std::vector<const RowsetMetaCloudPB*> targets;
+    void init() {
+        ASSERT_EQ(kv->init(), 0);
+        InstanceInfoPB instance;
+        instance.set_instance_id(instance_id);
+        instance.add_obj_info()->set_id(resource);
+        recycler = std::make_unique<InstanceRecycler>(kv, instance, thread_group,
+                                                      std::make_shared<TxnLazyCommitter>(kv));
+        ASSERT_EQ(recycler->init(), 0);
+        recycler->partition_mow_cache[77] = false;
+        accessor = recycler->accessor_map_.at(resource);
+    }
+    void put(const std::string& path, const std::string& value) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(packed_file_key({instance_id, path}), value);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+    void seed(const std::string& path, int expired, int live = 0, size_t padding = 0) {
+        PackedFileInfoPB info;
+        info.set_state(PackedFileInfoPB::NORMAL);
+        info.set_resource_id(resource);
+        info.set_created_at_sec(1);
+        info.set_ref_cnt(expired + live);
+        info.set_remaining_slice_bytes(17 * (expired + live));
+        info.set_total_slice_bytes(17 * (expired + live));
+        info.set_total_slice_num(expired + live);
+        for (int i = 0; i < expired + live; ++i) {
+            auto rs = create_rowset(resource, 100 + i, 20, 1, TabletSchemaCloudPB {});
+            rs.set_partition_id(77);
+            auto small = segment_path(rs.tablet_id(), rs.rowset_id_v2(), 0);
+            if (i >= expired) small.append(padding, 'x');
+            auto* slice = info.add_slices();
+            slice->set_tablet_id(rs.tablet_id());
+            slice->set_rowset_id(rs.rowset_id_v2());
+            slice->set_txn_id(next_small_file_txn_id());
+            slice->set_path(small);
+            slice->set_size(17);
+            if (i >= expired) continue;
+            (*rs.mutable_packed_slice_locations())[small].set_packed_file_path(path);
+            targets.push_back(&rows.emplace(rs.rowset_id_v2(), rs).first->second);
+        }
+        ASSERT_EQ(accessor->put_file(path, ""), 0);
+        put(path, info.SerializeAsString());
+    }
+    PackedFileInfoPB read(const std::string& path) {
+        std::string value;
+        EXPECT_EQ(txn_get(kv.get(), packed_file_key({instance_id, path}), value), 0);
+        PackedFileInfoPB info;
+        EXPECT_TRUE(info.ParseFromString(value));
+        return info;
+    }
+    int run(size_t keys) {
+        return recycler->decrement_packed_file_ref_counts_batch(targets, keys).empty() ? 0 : -1;
+    }
+};
+
+} // namespace
+
+TEST(RecyclerTest, PackedBatchHotSwitch) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    const auto saved = config::recycler_packed_ref_batch_keys;
+    auto update = [](const std::string& value) {
+        return config::set_config({{"recycler_packed_ref_batch_keys", value}}, false, "").first;
+    };
+    DORIS_CLOUD_DEFER {
+        EXPECT_TRUE(update(saved));
+    };
+    ASSERT_TRUE(update("128"));
+    EXPECT_EQ(packed_batch_keys_for_page(), 128);
+    for (const auto& invalid : {"-1", "129", "8x", "18446744073709551616"}) {
+        ASSERT_TRUE(update(invalid));
+        EXPECT_EQ(packed_batch_keys_for_page(), 0);
+    }
+    ASSERT_TRUE(update("0"));
+    ASSERT_NO_FATAL_FAILURE(c.seed("old", 1, 1));
+    ASSERT_EQ(c.recycler->delete_rowset_data(c.rows, RowsetRecyclingState::FORMAL_ROWSET, ctx), 0);
+    EXPECT_EQ(c.kv->reads.load(), 0);
+    ASSERT_TRUE(update("8"));
+    ASSERT_NO_FATAL_FAILURE(c.seed("new", 2, 1));
+    ASSERT_EQ(c.recycler->delete_rowset_data(c.rows, RowsetRecyclingState::FORMAL_ROWSET, ctx), 0);
+    EXPECT_EQ(c.kv->commits.load(), 1);
+    EXPECT_EQ(c.read("new").ref_cnt(), 1);
+}
+
+TEST(RecyclerTest, PackedBatchMowDataIndexAndDeleteBitmap) {
+    const auto saved = config::recycler_packed_ref_batch_keys;
+    config::recycler_packed_ref_batch_keys = "8";
+    DORIS_CLOUD_DEFER {
+        config::recycler_packed_ref_batch_keys = saved;
+    };
+    for (auto type : {RowsetRecyclingState::FORMAL_ROWSET, RowsetRecyclingState::TMP_ROWSET}) {
+        PackedBatchCase c;
+        ASSERT_NO_FATAL_FAILURE(c.init());
+        c.recycler->partition_mow_cache.clear();
+        ASSERT_EQ(create_tablet(c.kv.get(), 88, 20, 77, 100, true), 0);
+        ASSERT_NO_FATAL_FAILURE(c.seed("data0", 1, 1));
+        ASSERT_NO_FATAL_FAILURE(c.seed("data1", 1, 1));
+        auto idx = c.read("data0");
+        auto bitmap = c.read("data1");
+        std::vector<std::string> standalone;
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(c.kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        for (auto& [id, rs] : c.rows) {
+            DeleteBitmapStoragePB dbm;
+            dbm.set_store_in_fdb(false);
+            auto dbm_path = delete_bitmap_path(rs.tablet_id(), id);
+            if (id == idx.slices(0).rowset_id()) {
+                auto name = inverted_index_path_v1(rs.tablet_id(), id, 0, 1, "");
+                idx.mutable_slices(0)->set_path(name);
+                (*rs.mutable_packed_slice_locations())[name].set_packed_file_path("idx");
+                auto* index = rs.mutable_tablet_schema()->add_index();
+                index->set_index_id(1);
+                index->set_index_type(IndexType::INVERTED);
+                ASSERT_EQ(c.accessor->put_file(dbm_path, ""), 0);
+                standalone.push_back(dbm_path);
+            } else {
+                dbm.mutable_packed_slice_location()->set_packed_file_path("bitmap");
+                bitmap.mutable_slices(0)->set_path(dbm_path);
+            }
+            blob_put(txn.get(),
+                     versioned::meta_delete_bitmap_key({instance_id, rs.tablet_id(), id}), dbm, 0);
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        c.put("idx", idx.SerializeAsString());
+        c.put("bitmap", bitmap.SerializeAsString());
+        ASSERT_EQ(c.accessor->put_file("idx", ""), 0);
+        ASSERT_EQ(c.accessor->put_file("bitmap", ""), 0);
+        std::vector<std::vector<std::string>> groups;
+        ASSERT_EQ(c.recycler->delete_rowset_data(c.rows, type, ctx, &groups), 0);
+        EXPECT_EQ(c.kv->commits.load(), 1);
+        EXPECT_EQ(c.kv->reads.load(), 1);
+        for (const auto& path : {"data0", "data1", "idx", "bitmap"}) {
+            auto info = c.read(path);
+            EXPECT_EQ(info.ref_cnt(), 1);
+            EXPECT_TRUE(info.slices(0).deleted());
+            EXPECT_FALSE(info.slices(1).deleted());
+            EXPECT_EQ(c.accessor->exists(path), 0);
+        }
+        ASSERT_EQ(standalone.size(), 1);
+        EXPECT_EQ(c.accessor->exists(standalone.front()), 1);
+        ASSERT_EQ(groups.size(), 2);
+        ASSERT_EQ(delete_versioned_delete_bitmap_by_rowset(c.kv.get(), groups), 0);
+        std::string value;
+        for (const auto& keys : groups) {
+            ASSERT_FALSE(keys.empty());
+            for (const auto& key : keys) EXPECT_EQ(txn_get(c.kv.get(), key, value), 1);
+        }
+    }
+}
+
+TEST(RecyclerTest, PackedBatchIsolatesFailedRows) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    const auto saved = config::recycler_packed_ref_batch_keys;
+    config::recycler_packed_ref_batch_keys = "8";
+    DORIS_CLOUD_DEFER {
+        config::recycler_packed_ref_batch_keys = saved;
+    };
+    c.recycler->partition_mow_cache[77] = true;
+    ASSERT_NO_FATAL_FAILURE(c.seed("bad", 1, 1));
+    ASSERT_NO_FATAL_FAILURE(c.seed("good", 1, 1));
+    auto bad = c.read("bad");
+    c.put("bad", std::string(1, '\xff'));
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(c.kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    for (auto& [id, rs] : c.rows) {
+        rs.set_num_segments(2);
+        ASSERT_EQ(c.accessor->put_file(segment_path(rs.tablet_id(), id, 1), ""), 0);
+        ASSERT_EQ(c.accessor->put_file(delete_bitmap_path(rs.tablet_id(), id), ""), 0);
+        DeleteBitmapStoragePB dbm;
+        dbm.set_store_in_fdb(false);
+        blob_put(txn.get(), versioned::meta_delete_bitmap_key({instance_id, rs.tablet_id(), id}),
+                 dbm, 0);
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    std::vector<std::vector<std::string>> groups;
+    EXPECT_NE(c.recycler->delete_rowset_data(c.rows, RowsetRecyclingState::FORMAL_ROWSET, ctx,
+                                             &groups),
+              0);
+    EXPECT_EQ(c.read("good").ref_cnt(), 1);
+    EXPECT_EQ(groups.size(), 1);
+    for (const auto& [id, rs] : c.rows) {
+        auto expected = id == bad.slices(0).rowset_id() ? 0 : 1;
+        EXPECT_EQ(c.accessor->exists(segment_path(rs.tablet_id(), id, 1)), expected);
+        EXPECT_EQ(c.accessor->exists(delete_bitmap_path(rs.tablet_id(), id)), expected);
+    }
+    c.put("bad", bad.SerializeAsString());
+    groups.clear();
+    EXPECT_EQ(c.recycler->delete_rowset_data(c.rows, RowsetRecyclingState::FORMAL_ROWSET, ctx,
+                                             &groups),
+              0);
+    EXPECT_EQ(c.read("good").ref_cnt(), 1);
+    EXPECT_EQ(c.read("bad").ref_cnt(), 1);
+    EXPECT_EQ(groups.size(), 2);
+}
+
+TEST(RecyclerTest, PackedBatchCoalesceAndReplay) {
+    const auto saved = config::recycler_packed_ref_batch_keys;
+    config::recycler_packed_ref_batch_keys = "2";
+    DORIS_CLOUD_DEFER {
+        config::recycler_packed_ref_batch_keys = saved;
+    };
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    for (int i = 0; i < 5; ++i) ASSERT_NO_FATAL_FAILURE(c.seed(std::to_string(i), 2, 1));
+    c.targets.push_back(c.targets.front());
+    ASSERT_EQ(c.run(2), 0);
+    EXPECT_EQ(c.kv->reads.load(), 3);
+    EXPECT_EQ(c.kv->commits.load(), 3);
+    auto info = c.read("0");
+    EXPECT_EQ(info.ref_cnt(), 1);
+    EXPECT_EQ(info.remaining_slice_bytes(), 17);
+    EXPECT_EQ(info.total_slice_bytes(), 51);
+    EXPECT_EQ(info.state(), PackedFileInfoPB::NORMAL);
+    EXPECT_FALSE(info.corrected());
+    EXPECT_TRUE(info.slices(0).deleted() && info.slices(0).corrected());
+    EXPECT_TRUE(info.slices(1).deleted() && info.slices(1).corrected());
+    EXPECT_FALSE(info.slices(2).deleted());
+    EXPECT_EQ(c.accessor->exists("0"), 0);
+    EXPECT_EQ(c.run(2), 0);
+    EXPECT_EQ(c.kv->commits.load(), 3);
+    EXPECT_EQ(c.read("0").SerializeAsString(), info.SerializeAsString());
+}
+
+TEST(RecyclerTest, PackedBatchSizeAndInvalidData) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    for (int i = 0; i < 12; ++i) ASSERT_NO_FATAL_FAILURE(c.seed(std::to_string(i), 1, 1, 90000));
+    ASSERT_EQ(c.run(12), 0);
+    EXPECT_EQ(c.kv->reads.load(), 3);
+    EXPECT_EQ(c.kv->commits.load(), 2);
+    ASSERT_NO_FATAL_FAILURE(c.seed("bad", 1, 1));
+    auto info = c.read("bad");
+    info.mutable_slices(0)->set_tablet_id(999);
+    c.put("bad", info.SerializeAsString());
+    EXPECT_NE(c.run(8), 0);
+    info.mutable_slices(0)->set_tablet_id(100);
+    auto* live = info.mutable_slices(1)->mutable_path();
+    live->append(90000, 'z');
+    live->append(100000 - info.ByteSizeLong(), 'z');
+    ASSERT_EQ(info.ByteSizeLong(), 100000);
+    c.put("bad", info.SerializeAsString());
+    EXPECT_NE(c.run(8), 0);
+    c.put("bad", std::string(1, '\xff'));
+    EXPECT_NE(c.run(8), 0);
+    EXPECT_EQ(c.kv->commits.load(), 2);
+    EXPECT_EQ(c.accessor->exists("bad"), 0);
+}
+
+TEST(RecyclerTest, PackedBatchTransientRetry) {
+    for (auto fault : {TxnErrorCode::TXN_CONFLICT, TxnErrorCode::TXN_TOO_OLD}) {
+        PackedBatchCase c;
+        ASSERT_NO_FATAL_FAILURE(c.init());
+        ASSERT_NO_FATAL_FAILURE(c.seed("a", 1));
+        ASSERT_NO_FATAL_FAILURE(c.seed("b", 1, 1));
+        c.kv->inject.store(fault);
+        EXPECT_EQ(c.run(2), 0);
+        const int expected = fault == TxnErrorCode::TXN_TOO_OLD ? 2 : 3;
+        EXPECT_EQ(c.kv->commits.load(), expected);
+        EXPECT_EQ(c.kv->reads.load(), expected);
+        EXPECT_EQ(c.accessor->exists("a"), 1);
+        EXPECT_EQ(c.accessor->exists("b"), 0);
+        EXPECT_EQ(c.read("b").ref_cnt(), 1);
+    }
+}
+
+TEST(RecyclerTest, PackedBatchRootBudgetAndTooOld) {
+    const auto retries = config::decrement_packed_file_ref_counts_retry_times;
+    config::decrement_packed_file_ref_counts_retry_times = 3;
+    DORIS_CLOUD_DEFER {
+        config::decrement_packed_file_ref_counts_retry_times = retries;
+    };
+    for (auto fault : {TxnErrorCode::TXN_TOO_OLD, TxnErrorCode::TXN_CONFLICT}) {
+        PackedBatchCase c;
+        ASSERT_NO_FATAL_FAILURE(c.init());
+        for (int i = 0; i < 64; ++i) ASSERT_NO_FATAL_FAILURE(c.seed(std::to_string(i), 1, 1));
+        c.kv->persistent = fault;
+        auto failed = c.recycler->decrement_packed_file_ref_counts_batch(c.targets, 64);
+        EXPECT_EQ(failed.size(), 64);
+        const int expected = fault == TxnErrorCode::TXN_TOO_OLD ? 2 : 24;
+        EXPECT_EQ(c.kv->reads.load(), expected);
+        EXPECT_EQ(c.kv->commits.load(), expected);
+        EXPECT_EQ(c.read("0").ref_cnt(), 2);
+        c.kv->commits = 0;
+        EXPECT_EQ(c.recycler->decrement_packed_file_ref_counts_batch({c.targets[0]}, 1).size(), 1);
+        EXPECT_EQ(c.kv->commits.load(), fault == TxnErrorCode::TXN_TOO_OLD ? 2 : 3);
+    }
+}
+
+TEST(RecyclerTest, PackedBatchFullPacksAndBudgetFloor) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    size_t bytes = 0;
+    for (int i = 0; i < 64; ++i) {
+        auto path = std::to_string(i);
+        ASSERT_NO_FATAL_FAILURE(c.seed(path, 1, 99));
+        auto info = c.read(path);
+        ASSERT_EQ(info.slices_size(), 100);
+        // Keep the fixture near 16 KiB per key, independent of generated rowset ID length.
+        auto* padding = info.mutable_slices(99)->mutable_path();
+        ASSERT_LT(info.ByteSizeLong(), 15500);
+        padding->append(15500 - info.ByteSizeLong(), 'p');
+        c.put(path, info.SerializeAsString());
+        bytes += 5 * packed_file_key({instance_id, path}).size() + info.ByteSizeLong() + 122;
+    }
+    ASSERT_GT(bytes, 950 * 1024);
+    ASSERT_LT(bytes, 1024 * 1024);
+    ASSERT_EQ(c.run(64), 0);
+    EXPECT_EQ(c.kv->reads.load(), 1);
+    EXPECT_EQ(c.kv->commits.load(), 1);
+    for (int i = 0; i < 64; ++i) EXPECT_EQ(c.read(std::to_string(i)).ref_cnt(), 99);
+
+    const auto saved = config::max_txn_commit_byte;
+    config::max_txn_commit_byte = 1;
+    DORIS_CLOUD_DEFER {
+        config::max_txn_commit_byte = saved;
+    };
+    ASSERT_NO_FATAL_FAILURE(c.seed("large", 1, 1, 99000));
+    EXPECT_TRUE(c.recycler->decrement_packed_file_ref_counts_batch({c.targets.back()}, 1).empty());
+    EXPECT_EQ(c.read("large").ref_cnt(), 1);
+}
+
+TEST(RecyclerTest, PackedBatchStopTailAndSweep) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    const bool saved = config::force_immediate_recycle;
+    config::force_immediate_recycle = false;
+    DORIS_CLOUD_DEFER {
+        config::force_immediate_recycle = saved;
+    };
+    for (auto path : {"a", "b", "c", "d"}) {
+        ASSERT_NO_FATAL_FAILURE(c.seed(path, 1));
+        auto info = c.read(path);
+        info.set_created_at_sec(time(nullptr));
+        c.put(path, info.SerializeAsString());
+    }
+    c.kv->after_remove = [&] { c.recycler->stop(); };
+    auto failed = c.recycler->decrement_packed_file_ref_counts_batch(c.targets, 3);
+    EXPECT_EQ(failed.size(), 3);
+    EXPECT_FALSE(failed.contains(c.targets.front()));
+    EXPECT_EQ(c.kv->reads.load(), 1);
+    EXPECT_EQ(c.accessor->exists("a"), 1);
+    for (auto path : {"b", "c"}) {
+        EXPECT_EQ(c.accessor->exists(path), 0);
+        EXPECT_EQ(c.read(path).state(), PackedFileInfoPB::RECYCLING);
+        EXPECT_EQ(c.read(path).ref_cnt(), 0);
+    }
+    c.kv->after_remove = nullptr;
+    c.recycler->stopped_.store(false);
+    ASSERT_EQ(c.recycler->recycle_packed_files(), 0);
+    for (auto path : {"b", "c"}) {
+        std::string value;
+        EXPECT_EQ(c.accessor->exists(path), 1);
+        EXPECT_EQ(txn_get(c.kv.get(), packed_file_key({instance_id, path}), value), 1);
+    }
+    EXPECT_EQ(c.read("d").ref_cnt(), 1);
+    EXPECT_EQ(c.accessor->exists("d"), 0);
+}
+
+TEST(RecyclerTest, PackedBatchHotDisableBetweenBlocks) {
+    const auto saved = config::recycler_packed_ref_batch_keys;
+    config::recycler_packed_ref_batch_keys = "2";
+    DORIS_CLOUD_DEFER {
+        config::recycler_packed_ref_batch_keys = saved;
+    };
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    for (int i = 0; i < 5; ++i) ASSERT_NO_FATAL_FAILURE(c.seed(std::to_string(i), 1, 1));
+    c.kv->after_read = [&] {
+        ASSERT_TRUE(config::set_config({{"recycler_packed_ref_batch_keys", "0"}}, false, "").first);
+    };
+    ASSERT_EQ(c.recycler->delete_rowset_data(c.rows, RowsetRecyclingState::FORMAL_ROWSET, ctx), 0);
+    EXPECT_EQ(c.kv->commits.load(), 4);
+    EXPECT_EQ(c.kv->reads.load(), 4);
+}
+
+TEST(RecyclerTest, PackedBatchSamePackIdentityIsolation) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    ASSERT_NO_FATAL_FAILURE(c.seed("shared", 3, 1));
+    auto info = c.read("shared");
+    info.mutable_slices(0)->set_tablet_id(0);
+    info.mutable_slices(0)->set_rowset_id("");
+    info.mutable_slices(1)->set_tablet_id(999);
+    c.put("shared", info.SerializeAsString());
+    auto failed = c.recycler->decrement_packed_file_ref_counts_batch(c.targets, 3);
+    ASSERT_EQ(failed.size(), 1);
+    EXPECT_TRUE(failed.contains(c.targets[1]));
+    EXPECT_EQ(c.kv->commits.load(), 1);
+    auto result = c.read("shared");
+    EXPECT_TRUE(result.slices(0).deleted() && result.slices(2).deleted());
+    EXPECT_FALSE(result.slices(1).deleted() || result.slices(3).deleted());
+    EXPECT_EQ(result.ref_cnt(), 2);
+    EXPECT_EQ(result.remaining_slice_bytes(), 34);
+}
+
+TEST(RecyclerTest, PackedBatchConcurrentWriters) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    ASSERT_NO_FATAL_FAILURE(c.seed("shared", 2, 1));
+    std::barrier both_read(2);
+    std::atomic<int> calls {0};
+    c.kv->after_read = [&] {
+        if (++calls <= 2) both_read.arrive_and_wait();
+    };
+    auto worker = [&](int i) {
+        EXPECT_TRUE(c.recycler->decrement_packed_file_ref_counts_batch({c.targets[i]}, 1).empty());
+    };
+    std::thread other(worker, 1);
+    worker(0);
+    other.join();
+    EXPECT_EQ(c.kv->conflicts.load(), 1);
+    EXPECT_EQ(c.kv->commits.load(), 3);
+    EXPECT_EQ(c.read("shared").ref_cnt(), 1);
+    EXPECT_FALSE(c.read("shared").slices(2).deleted());
+}
+
+TEST(RecyclerTest, PackedBatchUnknownCommitAndTailRecovery) {
+    for (bool fail_remove : {false, true}) {
+        PackedBatchCase c;
+        ASSERT_NO_FATAL_FAILURE(c.init());
+        ASSERT_NO_FATAL_FAILURE(c.seed("zero", 2));
+        if (fail_remove) {
+            c.kv->fail_remove = true;
+        } else {
+            c.kv->inject.store(TxnErrorCode::TXN_MAYBE_COMMITTED);
+        }
+        EXPECT_NE(c.run(8), 0);
+        EXPECT_EQ(c.accessor->exists("zero"), fail_remove ? 1 : 0);
+        auto info = c.read("zero");
+        EXPECT_EQ(info.ref_cnt(), 0);
+        EXPECT_EQ(info.state(), PackedFileInfoPB::RECYCLING);
+        c.kv->fail_remove = false;
+        EXPECT_EQ(c.run(8), 0);
+        EXPECT_EQ(c.kv->commits.load(), 1);
+        ASSERT_EQ(c.recycler->recycle_packed_files(), 0);
+        EXPECT_EQ(c.accessor->exists("zero"), 1);
+        std::string value;
+        EXPECT_EQ(txn_get(c.kv.get(), packed_file_key({instance_id, "zero"}), value), 1);
+    }
+}
+
+TEST(RecyclerTest, PackedBatchPageRetainsKeysOnFailure) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    ASSERT_NO_FATAL_FAILURE(c.seed("reenter", 2, 1));
+    const auto saved = config::recycler_packed_ref_batch_keys;
+    auto update = [](const std::string& value) {
+        return config::set_config({{"recycler_packed_ref_batch_keys", value}}, false, "").first;
+    };
+    DORIS_CLOUD_DEFER {
+        EXPECT_TRUE(update(saved));
+    };
+    ASSERT_TRUE(update("8"));
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(c.kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::vector<std::string> keys;
+    for (auto* rs : c.targets) {
+        RecycleRowsetPB item;
+        item.set_type(RecycleRowsetPB::COMPACT);
+        item.set_creation_time(1);
+        item.set_expiration(1);
+        *item.mutable_rowset_meta() = *rs;
+        keys.emplace_back(recycle_rowset_key({instance_id, rs->tablet_id(), rs->rowset_id_v2()}));
+        txn->put(keys.back(), item.SerializeAsString());
+    }
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    c.kv->inject.store(TxnErrorCode::TXN_TIMEOUT);
+    // A failed worker leaves the recycle keys for the next scan.
+    ASSERT_EQ(c.recycler->recycle_rowsets(), 0);
+    std::string val;
+    for (const auto& key : keys) EXPECT_EQ(txn_get(c.kv.get(), key, val), 0);
+    EXPECT_EQ(c.read("reenter").ref_cnt(), 3);
+    ASSERT_EQ(c.recycler->recycle_rowsets(), 0);
+    for (const auto& key : keys) EXPECT_EQ(txn_get(c.kv.get(), key, val), 1);
+    EXPECT_EQ(c.read("reenter").ref_cnt(), 1);
+    EXPECT_EQ(c.kv->commits.load(), 2);
+}
+
+TEST(RecyclerTest, PackedBatchMissingAndDuplicatePaths) {
+    PackedBatchCase c;
+    ASSERT_NO_FATAL_FAILURE(c.init());
+    ASSERT_NO_FATAL_FAILURE(c.seed("paths", 2, 1));
+    auto info = c.read("paths");
+    auto repeated = info.slices(0);
+    *info.mutable_slices(1) = repeated;
+    c.put("paths", info.SerializeAsString());
+    ASSERT_EQ(c.run(1), 0);
+    info = c.read("paths");
+    EXPECT_TRUE(info.slices(0).deleted());
+    EXPECT_FALSE(info.slices(1).deleted());
+    EXPECT_EQ(info.ref_cnt(), 2);
+    EXPECT_EQ(c.run(1), 0);
+    EXPECT_EQ(c.kv->commits.load(), 1);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(c.kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->remove(packed_file_key({instance_id, "paths"}));
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    EXPECT_EQ(c.run(1), 0);
+    EXPECT_EQ(c.kv->commits.load(), 1);
+    EXPECT_EQ(c.accessor->exists("paths"), 0);
 }
 
 TEST(RecyclerTest, delete_rowset_data_packed_file_batch_rowsets) {
