@@ -21,8 +21,11 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.ExpressionEvaluator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Decode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Encode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Ltrim;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.LtrimIn;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Rtrim;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.RtrimIn;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Trim;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TrimIn;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UrlDecode;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
@@ -93,6 +96,21 @@ class StringArithmeticTest {
                 new TimeStampNsLiteral("1970-01-01 00:00:00.000000002"));
 
         Assertions.assertEquals(2, result.getValue());
+    }
+
+    @Test
+    void testTrimRepeatedTokens() {
+        ExpressionEvaluator evaluator = ExpressionEvaluator.INSTANCE;
+        StringLiteral token = new StringLiteral("水🙂");
+        StringLiteral padded = new StringLiteral("水🙂水🙂x水🙂水🙂");
+        Assertions.assertEquals(new StringLiteral("x"), evaluator.eval(new Trim(padded, token)));
+        Assertions.assertEquals(new StringLiteral("x水🙂水🙂"), evaluator.eval(new Ltrim(padded, token)));
+        Assertions.assertEquals(new StringLiteral("水🙂水🙂x"), evaluator.eval(new Rtrim(padded, token)));
+        Assertions.assertEquals(padded, evaluator.eval(new Trim(padded, new StringLiteral(""))));
+        Assertions.assertEquals(new StringLiteral(""), evaluator.eval(new Trim(new StringLiteral("   "))));
+        // Removing the prefix leaves only "ba", so the overlapping suffix no longer matches.
+        Assertions.assertEquals(new StringLiteral("ba"),
+                evaluator.eval(new Trim(new StringLiteral("ababa"), new StringLiteral("aba"))));
     }
 
     @Test
