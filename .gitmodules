@@ -39,3 +39,7 @@
 	path = doris-skills
 	url = https://github.com/apache/doris-skills
 	branch = main
+[submodule "llvm-project"]
+	path = contrib/llvm-project
+	url = https://github.com/llvm/llvm-project.git
+	shallow = true
