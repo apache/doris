@@ -40,7 +40,8 @@ public class AddDefaultLimit extends DefaultPlanRewriter<StatementContext> imple
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
         StatementContext statementContext = jobContext.getCascadesContext().getStatementContext();
         ConnectContext ctx = jobContext.getCascadesContext().getConnectContext();
-        if (ctx == null || !ctx.getState().isQuery() || statementContext.isShowQuery()) {
+        // The limits are for the results of users. A query that the FE runs for itself needs all its rows.
+        if (ctx == null || !ctx.getState().isQuery() || ctx.getState().isInternal()) {
             return plan;
         }
         return plan.accept(this, statementContext);
