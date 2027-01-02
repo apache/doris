@@ -120,6 +120,7 @@ import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -155,6 +156,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -1949,6 +1951,26 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
         assertRewriteAfterTypeCoercion("random(0, 1)", "random(0, 1)");
         assertRewriteAfterTypeCoercion("sum(1 + 2)", "sum(3)");
         assertRewriteAfterTypeCoercion("explode([1, 2, 3])", "explode([1, 2, 3])");
+    }
+
+    @Test
+    void testFoldLcmZero() {
+        executor = new ExpressionRuleExecutor(ImmutableList.of(
+                bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)
+        ));
+
+        Expression analyzedInt = ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(
+                PARSER.parseExpression("lcm(cast(0 as int), cast(0 as int))"), context);
+        Expression foldedInt = executor.rewrite(analyzedInt, context);
+        Assertions.assertInstanceOf(Literal.class, foldedInt);
+        Assertions.assertEquals(new LargeIntLiteral(BigInteger.ZERO), foldedInt);
+
+        Expression analyzedBigInt = ExpressionAnalyzer.FUNCTION_ANALYZER_RULE.rewrite(
+                PARSER.parseExpression("lcm(cast(0 as bigint), cast(0 as bigint))"), context);
+        Expression foldedBigInt = executor.rewrite(analyzedBigInt, context);
+        Assertions.assertInstanceOf(LargeIntLiteral.class, foldedBigInt);
+        Assertions.assertEquals(analyzedBigInt.getDataType(), foldedBigInt.getDataType());
+        Assertions.assertEquals(new LargeIntLiteral(BigInteger.ZERO), foldedBigInt);
     }
 
     private void assertRewriteExpression(String actualExpression, String expectedExpression) {

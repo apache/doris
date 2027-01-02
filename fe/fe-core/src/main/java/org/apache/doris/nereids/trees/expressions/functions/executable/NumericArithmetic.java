@@ -861,8 +861,11 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "lcm")
     public static Expression lcm(BigIntLiteral first, BigIntLiteral second) {
-        BigInteger a = new BigInteger(first.getValue().toString());
-        BigInteger b = new BigInteger(second.getValue().toString());
+        BigInteger a = BigInteger.valueOf(first.getValue());
+        BigInteger b = BigInteger.valueOf(second.getValue());
+        if (a.signum() == 0 || b.signum() == 0) {
+            return new LargeIntLiteral(BigInteger.ZERO);
+        }
         BigInteger g = a.gcd(b);
         return abs(new LargeIntLiteral(a.multiply(b).divide(g)));
     }
@@ -874,6 +877,9 @@ public class NumericArithmetic {
     public static Expression lcm(LargeIntLiteral first, LargeIntLiteral second) {
         BigInteger a = first.getValue();
         BigInteger b = second.getValue();
+        if (a.signum() == 0 || b.signum() == 0) {
+            return new LargeIntLiteral(BigInteger.ZERO);
+        }
         BigInteger g = a.gcd(b);
         return abs(new LargeIntLiteral(a.multiply(b).divide(g)));
     }
