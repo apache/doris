@@ -15,9 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.junit.Assert;
-import org.codehaus.groovy.runtime.IOGroovyMethods
-
 suite("test_dml_insert_auth","p0,auth_call") {
 
     String user = 'test_dml_insert_auth_user'
@@ -26,8 +23,18 @@ suite("test_dml_insert_auth","p0,auth_call") {
     String tableName = 'test_dml_insert_auth_tb'
     String srcTableName = 'test_dml_insert_auth_tb_src'
 
-    try_sql("DROP USER ${user}")
-    try_sql """drop database if exists ${dbName}"""
+    def asUser = { Closure action ->
+        connect(user, pwd, context.config.jdbcUrl) {
+            assertEquals("'${user}'@'%'".toString(), sql("SELECT CURRENT_USER()")[0][0])
+            action()
+        }
+    }
+    def cleanup = {
+        sql "DROP USER IF EXISTS '${user}'"
+        sql "DROP DATABASE IF EXISTS ${dbName}"
+    }
+    cleanup()
+    onFail(cleanup)
     sql """CREATE USER '${user}' IDENTIFIED BY '${pwd}'"""
     //cloud-mode
     if (isCloudMode()) {
@@ -62,27 +69,33 @@ suite("test_dml_insert_auth","p0,auth_call") {
                    (3, "333")
             """
 
-    connect(user, "${pwd}", context.config.jdbcUrl) {
-        def insert_res = sql """SHOW LAST INSERT"""
-        logger.info("insert_res: " + insert_res)
+    def readRows = "SELECT id, username FROM ${dbName}.${tableName} ORDER BY id"
+    def insertRow = "INSERT INTO ${dbName}.${tableName} VALUES (5, '555')"
+    def expectReadDenied = {
         test {
-            sql """
-                INSERT INTO ${dbName}.${tableName} (id, username)
-                VALUES (1, "111"),
-                       (2, "222"),
-                       (3, "333")
-                """
-            exception "denied"
-        }
-        test {
-            sql """
-                INSERT OVERWRITE table ${dbName}.${tableName} VALUES (4, "444");
-                """
-            exception "denied"
+            sql readRows
+            exception "Permission denied"
         }
     }
+    def expectWriteDenied = {
+        test {
+            sql insertRow
+            exception "LOAD command denied"
+        }
+    }
+
+    asUser {
+        sql "SHOW LAST INSERT"
+        expectReadDenied()
+        expectWriteDenied()
+        test {
+            sql "INSERT OVERWRITE TABLE ${dbName}.${tableName} VALUES (4, '444')"
+            exception "LOAD command denied"
+        }
+    }
+    assertTrue(sql(readRows).isEmpty())
     sql """grant load_priv on ${dbName}.${tableName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """
                 INSERT INTO ${dbName}.${tableName} (id, username)
                 VALUES (1, "111"),
@@ -100,7 +113,7 @@ suite("test_dml_insert_auth","p0,auth_call") {
     assertTrue(rows[0][0] == 3)
 
     // insert overwrite
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """
             INSERT OVERWRITE table ${dbName}.${tableName} VALUES (4, "444");
             """
@@ -109,12 +122,34 @@ suite("test_dml_insert_auth","p0,auth_call") {
     assertTrue(rows[0][0] == 1)
 
     sql """grant select_priv on ${dbName}.${srcTableName} to ${user}"""
-    connect(user, "${pwd}", context.config.jdbcUrl) {
+    asUser {
         sql """INSERT OVERWRITE table ${dbName}.${tableName} SELECT * FROM ${dbName}.${srcTableName};"""
     }
     rows = sql """select count() from ${dbName}.${tableName}"""
     assertTrue(rows[0][0] == 3)
 
-    sql """drop database if exists ${dbName}"""
-    try_sql("DROP USER ${user}")
+    sql "GRANT SELECT_PRIV ON ${dbName}.${tableName} TO ${user}"
+    def expected = sql("SELECT id, username FROM ${dbName}.${srcTableName} ORDER BY id")
+    asUser {
+        assertEquals(expected, sql(readRows))
+        sql insertRow
+        expected = expected + [[5L, "555"]]
+        assertEquals(expected, sql(readRows))
+    }
+    assertEquals(expected, sql(readRows))
+
+    sql "REVOKE LOAD_PRIV ON ${dbName}.${tableName} FROM ${user}"
+    asUser {
+        assertEquals(expected, sql(readRows))
+        expectWriteDenied()
+    }
+    assertEquals(expected, sql(readRows))
+
+    sql "REVOKE SELECT_PRIV ON ${dbName}.${tableName} FROM ${user}"
+    asUser {
+        expectReadDenied()
+        expectWriteDenied()
+    }
+    assertEquals(expected, sql(readRows))
+    cleanup()
 }
