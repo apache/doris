@@ -327,7 +327,9 @@ public class PublishVersionDaemon extends MasterDaemon {
             Map<Long, Set<Long>> backendPartitions) {
         visibleVersionsLock.writeLock().lock();
         try {
-            this.partitionVisibleVersions.putAll(partitionVisibleVersions);
+            // Workers can reach this lock in a different order than their transactions became visible.
+            partitionVisibleVersions.forEach((partitionId, version) ->
+                    this.partitionVisibleVersions.merge(partitionId, version, Math::max));
             // merge backend partitions if exists merge value as set else add a new set
             for (Entry<Long, Set<Long>> entry : backendPartitions.entrySet()) {
                 this.backendPartitions.computeIfPresent(entry.getKey(),
