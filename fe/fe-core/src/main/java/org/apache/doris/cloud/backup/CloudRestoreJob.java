@@ -298,7 +298,7 @@ public class CloudRestoreJob extends RestoreJob {
                     Preconditions.checkState(tablet.getReplicas().size() == 1);
                     CloudReplica replica = (CloudReplica) tablet.getReplicaById(idChain.getReplicaId());
                     // Hash snapshot info to be(s) in cluster
-                    long backendId = replica.hashReplicaToBe(cloudClusterId, false);
+                    long backendId = replica.pickBackend(cloudClusterId, false);
                     // cloud restore job does not need to send snapshot task to be
                     SnapshotInfo info = new SnapshotInfo(db.getId(), tbl.getId(), part.getId(), index.getId(),
                             tablet.getId(), backendId, tbl.getSchemaHashByIndexId(index.getId()), storageVaultId);

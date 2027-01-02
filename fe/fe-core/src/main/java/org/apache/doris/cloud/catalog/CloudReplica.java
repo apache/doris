@@ -383,7 +383,7 @@ public class CloudReplica extends Replica implements GsonPostProcessable {
         }
 
         // be abnormal, rehash it. configure settings to different maps
-        long pickBeId = hashReplicaToBe(clusterId, false);
+        long pickBeId = pickBackend(clusterId, false);
         if (LOG.isDebugEnabled()) {
             LOG.debug("rehash replica backend, clusterId {}, pickedBeId {}, immediateAssign {}, replica info {}, "
                             + "primaryBackend {}, secondaryBackend {}",
@@ -462,7 +462,79 @@ public class CloudReplica extends Replica implements GsonPostProcessable {
         return Env.getCurrentSystemInfo().getBackend(secondBeAndChangeTimestamp.first);
     }
 
-    public long hashReplicaToBe(String clusterId, boolean isBackGround) throws ComputeGroupException {
+    /**
+     * Picks the backend that serves this non-colocated replica in a compute group whose primary
+     * backend is missing or not usable.
+     *
+     * <p>Initial placement (the replica has no primary backend yet) uses the modulo hash, which
+     * spreads the buckets of a partition exactly evenly over the available backends.
+     *
+     * <p>Failover (the primary backend exists but is not query-available, e.g. draining or
+     * restarting) uses the rendezvous hash when {@link Config#enable_cloud_failover_consistent_hash}
+     * is set. Each tablet then moves to its own runner-up backend, so a drained backend's tablets
+     * spread over all remaining backends, every FE picks the same one, and a drain of an unrelated
+     * backend does not change the pick. The modulo hash would send all of them to the same backend
+     * when they were first placed over one backend fewer than are available now.
+     *
+     * @param omitNoBackendWarning skip the "failed to get available be" warning when no backend is
+     *                             available; the rebalancer sets it because it calls this for every
+     *                             tablet in every round
+     */
+    public long pickBackend(String clusterId, boolean omitNoBackendWarning) throws ComputeGroupException {
+        boolean isInitialPlacement = !hasPrimaryBackend(clusterId);
+        List<Backend> candidates = getPlacementCandidates(clusterId, omitNoBackendWarning);
+        if (isInitialPlacement || !Config.enable_cloud_failover_consistent_hash) {
+            return pickByModulo(clusterId, candidates);
+        }
+        return pickByRendezvousHash(clusterId, candidates);
+    }
+
+    private boolean hasPrimaryBackend(String clusterId) {
+        return getClusterPrimaryBackendId(clusterId) != -1L;
+    }
+
+    /**
+     * Whether this replica knows its bucket number within the partition. Every current creation path
+     * sets it; replicas without one (idx == -1) are hashed by their replica id instead.
+     */
+    private boolean hasBucketIndex() {
+        return idx != -1;
+    }
+
+    private long pickByModulo(String clusterId, List<Backend> candidates) throws ComputeGroupException {
+        long index;
+        HashCode hashCode = null;
+        if (hasBucketIndex()) {
+            hashCode = Hashing.murmur3_128().hashLong(partitionId);
+            index = getIndexByBeNum(hashCode.asLong() + idx, candidates.size());
+        } else {
+            index = getId() % candidates.size();
+        }
+        long pickedBeId = candidates.get((int) index).getId();
+        LOG.info("picked clusterName {} beId {}, replicaId {}, partitionId {}, beNum {}, "
+                + "replicaIdx {}, picked Index {}, hashVal {}",
+                cloudInfoService().getClusterNameByClusterId(clusterId), pickedBeId, getId(), partitionId,
+                candidates.size(), idx, index, hashCode == null ? -1 : hashCode.asLong());
+        return pickedBeId;
+    }
+
+    private long pickByRendezvousHash(String clusterId, List<Backend> candidates) throws ComputeGroupException {
+        long[] candidateBeIds = candidates.stream().mapToLong(Backend::getId).toArray();
+        long key = hasBucketIndex() ? idx : getId();
+        long pickedBeId = CloudRendezvousHash.pickBackendId(partitionId, key, candidateBeIds);
+        LOG.info("picked clusterName {} beId {}, replicaId {}, partitionId {}, beNum {}, "
+                + "replicaIdx {}, picked by rendezvous hash",
+                cloudInfoService().getClusterNameByClusterId(clusterId), pickedBeId, getId(), partitionId,
+                candidates.size(), idx);
+        return pickedBeId;
+    }
+
+    /**
+     * The backends a replica can be placed on: query-available and not the source of a smooth upgrade,
+     * in backend id order. Decommissioning backends are used only when no other backend is available.
+     */
+    private List<Backend> getPlacementCandidates(String clusterId, boolean omitNoBackendWarning)
+            throws ComputeGroupException {
         // TODO(luwei) list should be sorted
         List<Backend> clusterBes = ((CloudSystemInfoService) Env.getCurrentSystemInfo())
                 .getBackendsByClusterId(clusterId);
@@ -488,7 +560,7 @@ public class CloudReplica extends Replica implements GsonPostProcessable {
             availableBes = decommissionAvailBes;
         }
         if (availableBes.isEmpty()) {
-            if (!isBackGround) {
+            if (!omitNoBackendWarning) {
                 LOG.warn("failed to get available be, clusterId: {}", clusterId);
             }
             throw new ComputeGroupException(
@@ -499,21 +571,7 @@ public class CloudReplica extends Replica implements GsonPostProcessable {
         if (LOG.isDebugEnabled()) {
             LOG.debug("availableBes={}", availableBes);
         }
-        long index = -1;
-        HashCode hashCode = null;
-        if (idx == -1) {
-            index = getId() % availableBes.size();
-        } else {
-            hashCode = Hashing.murmur3_128().hashLong(partitionId);
-            index = getIndexByBeNum(hashCode.asLong() + idx, availableBes.size());
-        }
-        long pickedBeId = availableBes.get((int) index).getId();
-        LOG.info("picked clusterName {} beId {}, replicaId {}, partitionId {}, beNum {}, "
-                + "replicaIdx {}, picked Index {}, hashVal {}",
-                clusterName, pickedBeId, getId(), partitionId, availableBes.size(), idx, index,
-                hashCode == null ? -1 : hashCode.asLong());
-
-        return pickedBeId;
+        return availableBes;
     }
 
     private long getIndexByBeNum(long hashValue, int beNum) {
@@ -644,7 +702,7 @@ public class CloudReplica extends Replica implements GsonPostProcessable {
      * Drop the route entries whose backend has been dropped from the cluster.
      *
      * Such an entry is already dead weight: getBackendIdImpl() resolves the backend id, gets null and
-     * falls back to hashReplicaToBe(), so removing it does not change routing. But nothing ever removes
+     * falls back to pickBackend(), so removing it does not change routing. But nothing ever removes
      * it either -- removeComputeGroup() only touches CloudSystemInfoService, and the rebalancer only walks the
      * compute groups that currently exist -- so entries of dropped compute groups pile up forever, both
      * in FE heap and in the image (the `bes`/`be` field).

@@ -41,7 +41,9 @@ import org.mockito.Mockito;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class CloudReplicaTest {
 
@@ -67,6 +69,8 @@ public class CloudReplicaTest {
     private int savedCloudReplicaNum;
     private String savedCloudUniqueId;
     private boolean savedEnableCloudColocateConsistentHash;
+    private boolean savedEnableImmediateBeAssign;
+    private boolean savedEnableCloudFailoverConsistentHash;
 
     @BeforeEach
     public void setUp() {
@@ -75,6 +79,8 @@ public class CloudReplicaTest {
         savedCloudReplicaNum = Config.cloud_replica_num;
         savedCloudUniqueId = Config.cloud_unique_id;
         savedEnableCloudColocateConsistentHash = Config.enable_cloud_colocate_consistent_hash;
+        savedEnableImmediateBeAssign = Config.enable_immediate_be_assign;
+        savedEnableCloudFailoverConsistentHash = Config.enable_cloud_failover_consistent_hash;
         Config.enable_cloud_colocate_consistent_hash = true;
         Config.cloud_unique_id = "test_cloud_unique_id";
 
@@ -106,6 +112,8 @@ public class CloudReplicaTest {
         Config.cloud_replica_num = savedCloudReplicaNum;
         Config.cloud_unique_id = savedCloudUniqueId;
         Config.enable_cloud_colocate_consistent_hash = savedEnableCloudColocateConsistentHash;
+        Config.enable_immediate_be_assign = savedEnableImmediateBeAssign;
+        Config.enable_cloud_failover_consistent_hash = savedEnableCloudFailoverConsistentHash;
     }
 
     private CloudReplica createReplica() {
@@ -297,7 +305,7 @@ public class CloudReplicaTest {
         Mockito.when(mockInfoService.getClusterNameByClusterId(CLUSTER_ID_1)).thenReturn(CLUSTER_NAME_1);
 
         CloudReplica replica = createReplica();
-        long pickedBeId = replica.hashReplicaToBe(CLUSTER_ID_1, false);
+        long pickedBeId = replica.pickBackend(CLUSTER_ID_1, false);
 
         Assertions.assertEquals(1001L, pickedBeId,
                 "Should exclude decommissioning BE from normal replica hash ring");
@@ -644,7 +652,7 @@ public class CloudReplicaTest {
             FeConstants.runningUnitTest = false;
             Mockito.when(mockColocateIndex.isColocateTableNoLock(TABLE_ID)).thenReturn(false);
 
-            // the compute group still lists be 1001, so hashReplicaToBe() picks it ...
+            // the compute group still lists be 1001, so pickBackend() picks it ...
             Backend be = createBackend(1001L, true, false);
             Mockito.when(mockInfoService.getBackendsByClusterId(CLUSTER_ID_1))
                     .thenReturn(new ArrayList<>(Arrays.asList(be)));
@@ -694,6 +702,163 @@ public class CloudReplicaTest {
         } finally {
             Config.enable_cloud_replica_stale_route_clean = savedClean;
             FeConstants.runningUnitTest = savedUnitTest;
+        }
+    }
+
+    private static final int PLACEMENT_BE_NUM = 23;
+    private static final long FIRST_BE_ID = 1001L;
+    private static final long DRAINED_BE_ID = 1006L;
+    private static final int PARTITION_NUM = 4;
+    private static final int TABLET_NUM_PER_PARTITION = 256;
+
+    private List<Backend> createAliveBackends(int num) {
+        List<Backend> backends = new ArrayList<>();
+        for (int i = 0; i < num; i++) {
+            backends.add(createBackend(FIRST_BE_ID + i, true, false));
+        }
+        return backends;
+    }
+
+    private void setupClusterWithLookup(List<Backend> backends) {
+        Mockito.when(mockInfoService.getBackendsByClusterId(CLUSTER_ID_1)).thenReturn(new ArrayList<>(backends));
+        Mockito.when(mockInfoService.getClusterNameByClusterId(CLUSTER_ID_1)).thenReturn(CLUSTER_NAME_1);
+        Mockito.when(mockInfoService.getBackend(Mockito.anyLong())).thenAnswer(invocation -> {
+            long beId = invocation.getArgument(0);
+            return backends.stream().filter(be -> be.getId() == beId).findFirst().orElse(null);
+        });
+        Mockito.when(mockInfoService.getBackendByIdWithBoxedId(Mockito.any())).thenAnswer(invocation -> {
+            Long beId = invocation.getArgument(0);
+            return backends.stream().filter(be -> beId != null && be.getId() == beId).findFirst().orElse(null);
+        });
+    }
+
+    private List<Backend> drainBackend(List<Backend> backends, long drainedBeId) {
+        List<Backend> result = new ArrayList<>();
+        for (Backend be : backends) {
+            result.add(be.getId() == drainedBeId
+                    ? createBackend(drainedBeId, false, false) : be);
+        }
+        return result;
+    }
+
+    private CloudReplica createReplica(long replicaId, long partitionId, long idx) {
+        return new CloudReplica(replicaId, -1L, Replica.ReplicaState.NORMAL, 1, 0,
+                DB_ID, TABLE_ID, partitionId, INDEX_ID, idx);
+    }
+
+    private List<CloudReplica> placeTabletsOverBackends(List<Backend> placementBes) throws ComputeGroupException {
+        setupClusterWithLookup(placementBes);
+        List<CloudReplica> replicas = new ArrayList<>();
+        long replicaId = REPLICA_ID;
+        for (int p = 0; p < PARTITION_NUM; p++) {
+            long partitionId = PARTITION_ID + p * 1031L;
+            for (int i = 0; i < TABLET_NUM_PER_PARTITION; i++) {
+                CloudReplica replica = createReplica(replicaId++, partitionId, i);
+                replica.updateClusterToPrimaryBe(CLUSTER_ID_1, replica.pickBackend(CLUSTER_ID_1, false));
+                replicas.add(replica);
+            }
+        }
+        return replicas;
+    }
+
+    private Map<Long, Integer> repickTabletsOfDrainedBackend(boolean consistentHash) throws ComputeGroupException {
+        Config.enable_cloud_multi_replica = false;
+        Config.enable_immediate_be_assign = false;
+        Config.enable_cloud_failover_consistent_hash = consistentHash;
+        List<Backend> backends = createAliveBackends(PLACEMENT_BE_NUM + 1);
+        List<CloudReplica> replicas = placeTabletsOverBackends(backends.subList(0, PLACEMENT_BE_NUM));
+        setupClusterWithLookup(drainBackend(backends, DRAINED_BE_ID));
+
+        Map<Long, Integer> picks = new HashMap<>();
+        for (CloudReplica replica : replicas) {
+            if (replica.getClusterPrimaryBackendId(CLUSTER_ID_1) == DRAINED_BE_ID) {
+                picks.merge(replica.getBackendIdWithClusterId(CLUSTER_ID_1), 1, Integer::sum);
+            }
+        }
+        Assertions.assertFalse(picks.isEmpty());
+        Assertions.assertFalse(picks.containsKey(DRAINED_BE_ID));
+        return picks;
+    }
+
+    @Test
+    public void testModuloFailoverSendsDrainedBackendTabletsToOneBackend() throws ComputeGroupException {
+        Map<Long, Integer> picks = repickTabletsOfDrainedBackend(false);
+
+        Assertions.assertEquals(1, picks.size(),
+                "tablets placed over 23 backends all rehash to the same backend once one of 24 drains");
+    }
+
+    @Test
+    public void testFailoverConsistentHashSpreadsDrainedBackendTablets() throws ComputeGroupException {
+        Map<Long, Integer> picks = repickTabletsOfDrainedBackend(true);
+
+        int total = picks.values().stream().mapToInt(Integer::intValue).sum();
+        int top = picks.values().stream().mapToInt(Integer::intValue).max().getAsInt();
+        Assertions.assertTrue(picks.size() >= 15, "picked backends: " + picks);
+        Assertions.assertTrue(top * 5 <= total, "top backend got " + top + " of " + total + ": " + picks);
+    }
+
+    @Test
+    public void testFailoverConsistentHashPickIsSharedAcrossFrontendsAndStable() throws ComputeGroupException {
+        Config.enable_cloud_multi_replica = false;
+        Config.enable_immediate_be_assign = false;
+        Config.enable_cloud_failover_consistent_hash = true;
+        List<Backend> backends = drainBackend(createAliveBackends(PLACEMENT_BE_NUM + 1), DRAINED_BE_ID);
+        setupClusterWithLookup(backends);
+
+        for (int i = 0; i < 64; i++) {
+            CloudReplica onFirstFe = createReplica(REPLICA_ID + i, PARTITION_ID, i);
+            onFirstFe.updateClusterToPrimaryBe(CLUSTER_ID_1, DRAINED_BE_ID);
+            CloudReplica onSecondFe = createReplica(REPLICA_ID + i, PARTITION_ID, i);
+            onSecondFe.updateClusterToPrimaryBe(CLUSTER_ID_1, DRAINED_BE_ID);
+            long picked = onFirstFe.getBackendIdWithClusterId(CLUSTER_ID_1);
+            Assertions.assertEquals(picked, onSecondFe.getBackendIdWithClusterId(CLUSTER_ID_1));
+
+            long unrelatedBeId = picked == FIRST_BE_ID ? FIRST_BE_ID + 1 : FIRST_BE_ID;
+            setupClusterWithLookup(drainBackend(backends, unrelatedBeId));
+            CloudReplica afterUnrelatedDrain = createReplica(REPLICA_ID + i, PARTITION_ID, i);
+            afterUnrelatedDrain.updateClusterToPrimaryBe(CLUSTER_ID_1, DRAINED_BE_ID);
+            Assertions.assertEquals(picked, afterUnrelatedDrain.getBackendIdWithClusterId(CLUSTER_ID_1));
+            setupClusterWithLookup(backends);
+        }
+    }
+
+    @Test
+    public void testFailoverConsistentHashKeepsModuloForInitialPlacement() throws ComputeGroupException {
+        Config.enable_cloud_multi_replica = false;
+        Config.enable_immediate_be_assign = false;
+        setupClusterWithLookup(createAliveBackends(PLACEMENT_BE_NUM + 1));
+
+        for (int i = 0; i < 64; i++) {
+            Config.enable_cloud_failover_consistent_hash = false;
+            long legacy = createReplica(REPLICA_ID + i, PARTITION_ID, i).getBackendIdWithClusterId(CLUSTER_ID_1);
+            Config.enable_cloud_failover_consistent_hash = true;
+            Assertions.assertEquals(legacy,
+                    createReplica(REPLICA_ID + i, PARTITION_ID, i).getBackendIdWithClusterId(CLUSTER_ID_1));
+        }
+    }
+
+    @Test
+    public void testFailoverConsistentHashKeysOnBucketIndexOrReplicaId() throws ComputeGroupException {
+        Config.enable_cloud_multi_replica = false;
+        Config.enable_immediate_be_assign = false;
+        Config.enable_cloud_failover_consistent_hash = true;
+        List<Backend> backends = drainBackend(createAliveBackends(PLACEMENT_BE_NUM + 1), DRAINED_BE_ID);
+        setupClusterWithLookup(backends);
+        long[] candidateBeIds = backends.stream().filter(Backend::isQueryAvailable)
+                .mapToLong(Backend::getId).toArray();
+
+        for (int i = 0; i < 64; i++) {
+            CloudReplica withBucket = createReplica(REPLICA_ID + i, PARTITION_ID, i);
+            withBucket.updateClusterToPrimaryBe(CLUSTER_ID_1, DRAINED_BE_ID);
+            Assertions.assertEquals(CloudRendezvousHash.pickBackendId(PARTITION_ID, i, candidateBeIds),
+                    withBucket.getBackendIdWithClusterId(CLUSTER_ID_1));
+
+            CloudReplica withoutBucket = createReplica(REPLICA_ID + 1000 + i, PARTITION_ID, -1);
+            withoutBucket.updateClusterToPrimaryBe(CLUSTER_ID_1, DRAINED_BE_ID);
+            Assertions.assertEquals(
+                    CloudRendezvousHash.pickBackendId(PARTITION_ID, REPLICA_ID + 1000 + i, candidateBeIds),
+                    withoutBucket.getBackendIdWithClusterId(CLUSTER_ID_1));
         }
     }
 }

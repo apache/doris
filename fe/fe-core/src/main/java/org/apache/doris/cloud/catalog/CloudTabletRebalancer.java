@@ -1028,7 +1028,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
         }
         if (lastSweptBackends == null || !currentBes.containsAll(lastSweptBackends)) {
             // Only a backend that went away can strand a route. Two rounds rather than one: a query
-            // thread can pick a backend in hashReplicaToBe() before the drop and publish the route in
+            // thread can pick a backend in pickBackend() before the drop and publish the route in
             // getBackendIdImpl() after this pass already visited that replica, so the extra round
             // catches writers that were in flight during the first one.
             pendingSweepRounds = 2;
@@ -1139,7 +1139,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
                             beId = be.getId();
                         } else {
                             try {
-                                beId = ((CloudReplica) replica).hashReplicaToBe(cluster, true);
+                                beId = ((CloudReplica) replica).pickBackend(cluster, true);
                             } catch (ComputeGroupException e) {
                                 if (LOG.isDebugEnabled()) {
                                     LOG.debug("failed to hash replica to be {}", cluster, e);
@@ -2375,7 +2375,7 @@ public class CloudTabletRebalancer extends MasterDaemon {
                 cloudReplica.updateClusterToPrimaryBe(clusterId, dstBe);
                 // Set old BE (srcBe) as secondary so queries can fall back to it when new BE
                 // is not alive yet (e.g. new BE heartbeat not registered). Otherwise
-                // hashReplicaToBe would exclude both: old BE (isSmoothUpgradeSrc) and new BE
+                // pickBackend would exclude both: old BE (isSmoothUpgradeSrc) and new BE
                 // (not alive), causing COMPUTE_GROUPS_NO_ALIVE_BE.
                 cloudReplica.updateClusterToSecondaryBe(clusterId, srcBe);
                 UpdateCloudReplicaInfo info = new UpdateCloudReplicaInfo(tabletMeta.getDbId(),
