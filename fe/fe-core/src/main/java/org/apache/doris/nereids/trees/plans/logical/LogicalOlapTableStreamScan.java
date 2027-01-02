@@ -133,7 +133,7 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
         if (cachedOutput.isPresent()) {
             return cachedOutput.get();
         }
-        // use full schema, and filter hidden columns except IVM row-id during IVM rewrite below
+        // use full schema, and filter hidden columns except IVM key / row-lsn columns during IVM rewrite below
         List<Column> baseSchema = table.getBaseSchema(true);
         List<SlotReference> slotFromColumn = createSlotsVectorized(baseSchema);
 
@@ -156,9 +156,14 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
             if (Column.isChangelogBeforeColumn(col.getName())) {
                 continue;
             }
-            // Keep visible columns, and IVM row-id / row lsn during IVM rewrite.
+            // Keep visible columns, and IVM key columns / row lsn during IVM rewrite.
             // Skip all other hidden columns. For reset, we could use get full schema of
             // base table; otherwise, we only need to get the schema without hidden columns.
+            // Upstream IVM MVs with ivm_use_full_keys store unprojected base keys as hidden
+            // key columns (__DORIS_IVM_KEY_*_COL__) alongside __DORIS_IVM_ROW_ID_COL__, and
+            // OlapTable#generateTableChangelogSchema preserves every key column in the changelog.
+            // Downstream IVM rewrites must read all of those key columns so incremental refreshes
+            // hash the exact same row-id as full refreshes instead of falling back to NULL.
             // DUP detail tables always carry __DORIS_ROW_LSN_COL__ (added at create time when
             // changelog is enabled); IVM needs it as the stable row identity. RESET/SNAPSHOT
             // stream scans are expanded from the base table olap scan, which carries the row
@@ -166,7 +171,8 @@ public class LogicalOlapTableStreamScan extends LogicalOlapScan {
             // (which carries the value as __DORIS_CHANGELOG_LSN__), so they expose the stream lsn
             // virtual column instead; the IVM delta rewrite maps it back to the row lsn slot.
             boolean ivmRewriteColumn = ivmRewriteEnabled
-                    && (Column.IVM_ROW_ID_COL.equals(col.getName())
+                    && (col.isKey()
+                            || Column.IVM_ROW_ID_COL.equals(col.getName())
                             || (Column.ROW_LSN_COL.equals(col.getName()) && !isIncremental()));
             boolean snapshotDupRowLsn = snapshotDupTable && Column.ROW_LSN_COL.equals(col.getName());
             if (!col.isVisible() && !isReset() && !ivmRewriteColumn && !snapshotDupRowLsn) {
