@@ -63,15 +63,37 @@ public:
     // A row the Boolean does not match is FALSE, even where a clause's field is NULL.
     bool is_two_valued() const override { return true; }
 
+    // An unscored AND, or an OR one of whose clauses must match, lists its rows when it holds a
+    // clause that reads last: its other clauses are read first, through the scorer built of them
+    // as before, and each clause reading last only on the rows they left undecided.
+    bool lists_rows(const QueryExecutionContext& context,
+                    const std::string& binding_key) const override;
+    // An OR matches at most the rows of its clauses added up.
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& context,
+                                           const std::string& binding_key) const override;
+    bool reads_last(const QueryExecutionContext& context,
+                    const std::string& binding_key) const override {
+        return lists_rows(context, binding_key);
+    }
+    index_query::TruthSet listed_rows(const QueryExecutionContext& context,
+                                      const std::string& binding_key,
+                                      const roaring::Roaring* candidates) override;
+
 private:
+    const std::string& clause_key(size_t clause, const std::string& binding_key) const {
+        return _binding_keys[clause].empty() ? binding_key : _binding_keys[clause];
+    }
+    // The scorers of the clauses by occur, without those of the clauses `skipped`.
     std::unordered_map<Occur, std::vector<ScorerPtr>> per_occur_scorers(
-            const QueryExecutionContext& context, const std::string& binding_key = {});
+            const QueryExecutionContext& context, const std::string& binding_key = {},
+            const std::vector<bool>* skipped = nullptr);
     AllAndEmptyScorerCounts remove_and_count_all_and_empty_scorers(std::vector<ScorerPtr>& scorers,
                                                                    bool preserve_all = false);
 
     template <typename CombinerT>
     SpecializedScorer complex_scorer(const QueryExecutionContext& context, CombinerT combiner,
-                                     const std::string& binding_key = {});
+                                     const std::string& binding_key = {},
+                                     const std::vector<bool>* skipped = nullptr);
 
     template <typename CombinerT>
     std::optional<CombinationMethod> build_should_opt(std::vector<ScorerPtr>& must_scorers,

@@ -17,7 +17,13 @@
 
 #include "storage/index/inverted/query/engine/boolean_query/occur_boolean_weight.h"
 
+#include <algorithm>
+#include <limits>
+#include <optional>
+
+#include "common/check.h"
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
+#include "storage/index/inverted/query/engine/complete_null_bitmap.h"
 #include "storage/index/inverted/query/engine/disjunction_scorer.h"
 #include "storage/index/inverted/query/engine/exclude_scorer.h"
 #include "storage/index/inverted/query/engine/intersection.h"
@@ -106,11 +112,15 @@ ScorerPtr OccurBooleanWeight<ScoreCombinerPtrT>::scorer(const QueryExecutionCont
 template <typename ScoreCombinerPtrT>
 std::unordered_map<Occur, std::vector<ScorerPtr>>
 OccurBooleanWeight<ScoreCombinerPtrT>::per_occur_scorers(const QueryExecutionContext& context,
-                                                         const std::string& binding_key) {
+                                                         const std::string& binding_key,
+                                                         const std::vector<bool>* skipped) {
     std::unordered_map<Occur, std::vector<ScorerPtr>> result;
     for (size_t i = 0; i < _sub_weights.size(); ++i) {
+        if (skipped != nullptr && (*skipped)[i]) {
+            continue;
+        }
         const auto& [occur, weight] = _sub_weights[i];
-        const auto& key = _binding_keys[i].empty() ? binding_key : _binding_keys[i];
+        const auto& key = clause_key(i, binding_key);
         auto sub_scorer = weight->scorer(context, key);
         if (sub_scorer) {
             result[occur].push_back(std::move(sub_scorer));
@@ -255,8 +265,9 @@ SpecializedScorer OccurBooleanWeight<ScoreCombinerPtrT>::build_positive_opt(
 template <typename ScoreCombinerPtrT>
 template <typename CombinerT>
 SpecializedScorer OccurBooleanWeight<ScoreCombinerPtrT>::complex_scorer(
-        const QueryExecutionContext& context, CombinerT combiner, const std::string& binding_key) {
-    auto scorers_by_occur = per_occur_scorers(context, binding_key);
+        const QueryExecutionContext& context, CombinerT combiner, const std::string& binding_key,
+        const std::vector<bool>* skipped) {
+    auto scorers_by_occur = per_occur_scorers(context, binding_key, skipped);
     auto must_scorers = std::move(scorers_by_occur[Occur::MUST]);
     auto should_scorers = std::move(scorers_by_occur[Occur::SHOULD]);
     auto must_not_scorers = std::move(scorers_by_occur[Occur::MUST_NOT]);
@@ -372,6 +383,159 @@ ScorerPtr OccurBooleanWeight<ScoreCombinerPtrT>::build_exclude_opt(
     auto do_nothing = std::make_shared<DoNothingCombiner>();
     auto specialized = scorer_union(std::move(must_not_scorers), do_nothing);
     return into_box_scorer(std::move(specialized), do_nothing);
+}
+
+template <typename ScoreCombinerPtrT>
+std::optional<uint64_t> OccurBooleanWeight<ScoreCombinerPtrT>::estimated_rows(
+        const QueryExecutionContext& context, const std::string& binding_key) const {
+    uint64_t rows = 0;
+    for (size_t i = 0; i < _sub_weights.size(); ++i) {
+        const auto& [occur, weight] = _sub_weights[i];
+        const auto clause = weight->estimated_rows(context, clause_key(i, binding_key));
+        if (occur != Occur::SHOULD || !clause.has_value()) {
+            return std::nullopt;
+        }
+        rows += *clause;
+    }
+    return rows;
+}
+
+template <typename ScoreCombinerPtrT>
+bool OccurBooleanWeight<ScoreCombinerPtrT>::lists_rows(const QueryExecutionContext& context,
+                                                       const std::string& binding_key) const {
+    if (_enable_scoring || _sub_weights.size() < 2) {
+        return false;
+    }
+    const Occur occur = _sub_weights.front().first;
+    const bool one_kind = std::ranges::all_of(
+            _sub_weights, [occur](const auto& clause) { return clause.first == occur; });
+    const size_t should_match_at_most = occur == Occur::SHOULD ? 1 : 0;
+    if (!one_kind || occur == Occur::MUST_NOT ||
+        _minimum_number_should_match > should_match_at_most) {
+        return false;
+    }
+    for (size_t i = 0; i < _sub_weights.size(); ++i) {
+        if (_sub_weights[i].second->reads_last(context, clause_key(i, binding_key))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// One function: its steps share the undecided rows and the order they are read in.
+template <typename ScoreCombinerPtrT>
+// NOLINTNEXTLINE(readability-function-size)
+index_query::TruthSet OccurBooleanWeight<ScoreCombinerPtrT>::listed_rows(
+        const QueryExecutionContext& context, const std::string& binding_key,
+        const roaring::Roaring* candidates) {
+    DORIS_CHECK(lists_rows(context, binding_key));
+    constexpr uint64_t kUnknown = std::numeric_limits<uint64_t>::max();
+    const bool conjunction = _sub_weights.front().first == Occur::MUST;
+    // The clauses reading last, and for an AND at most how many rows each clause matches: its
+    // clauses are read from the fewest rows up, the others together as one, at the rows of the
+    // rarest of them, and first while those are unknown, as their scorer led before.
+    std::vector<bool> last(_sub_weights.size());
+    std::vector<size_t> order;
+    std::vector<uint64_t> rows_of(_sub_weights.size(), kUnknown);
+    uint64_t first_rows = kUnknown;
+    for (size_t i = 0; i < _sub_weights.size(); ++i) {
+        const WeightPtr& weight = _sub_weights[i].second;
+        const std::string& key = clause_key(i, binding_key);
+        last[i] = weight->reads_last(context, key);
+        if (last[i]) {
+            order.push_back(i);
+        }
+        if (conjunction) {
+            const uint64_t rows = weight->estimated_rows(context, key).value_or(kUnknown);
+            if (last[i]) {
+                rows_of[i] = rows;
+            } else {
+                first_rows = std::min(first_rows, rows);
+            }
+        }
+    }
+    const bool any_first = order.size() < _sub_weights.size();
+    std::ranges::stable_sort(order, {}, [&rows_of](size_t i) { return rows_of[i]; });
+    // The rows still undecided: for an AND those every clause read so far holds, for an OR those
+    // the first clauses did not match. Unset, they are every row asked about.
+    std::optional<roaring::Roaring> open;
+    // An OR's rows, merged every so many clauses so that few bitmaps are held at once.
+    constexpr size_t kMergedAtOnce = 64;
+    std::vector<roaring::Roaring> matched;
+    const auto merged = [&matched]() {
+        std::vector<const roaring::Roaring*> rows;
+        rows.reserve(matched.size());
+        for (const roaring::Roaring& one : matched) {
+            rows.push_back(&one);
+        }
+        return roaring::Roaring::fastunion(rows.size(), rows.data());
+    };
+    const auto keep = [&](roaring::Roaring rows) {
+        if (conjunction) {
+            open = std::move(rows);
+            return;
+        }
+        matched.push_back(std::move(rows));
+        if (matched.size() == kMergedAtOnce) {
+            roaring::Roaring all = merged();
+            matched.clear();
+            matched.push_back(std::move(all));
+        }
+    };
+    const auto asked = [&]() { return open.has_value() ? &*open : candidates; };
+    const auto none_asked = [&]() { return asked() != nullptr && asked()->isEmpty(); };
+    // The other clauses, through the scorer the Boolean built of them before. It is built even
+    // where no row is left to read, as it was, so its clauses raise what they raised.
+    const auto read_first = [&]() {
+        _max_doc = context.segment_num_rows;
+        auto combiner = std::make_shared<DoNothingCombiner>();
+        auto scorer = two_valued(
+                into_box_scorer(complex_scorer(context, combiner, binding_key, &last), combiner),
+                context);
+        if (none_asked()) {
+            return;
+        }
+        roaring::Roaring rows = collect_truth_set(scorer, context.null_resolver, asked()).true_rows;
+        if (!conjunction && !rows.isEmpty()) {
+            if (candidates != nullptr) {
+                open = *candidates - rows;
+            } else {
+                open.emplace();
+                open->addRange(0, context.segment_num_rows);
+                *open -= rows;
+            }
+        }
+        keep(std::move(rows));
+    };
+    // An OR reads its other clauses first; an AND, before any clause reading last that matches
+    // no fewer rows than they do.
+    bool first_read = !any_first;
+    for (const size_t i : order) {
+        if (!first_read && (!conjunction || first_rows == kUnknown || rows_of[i] >= first_rows)) {
+            read_first();
+            first_read = true;
+        }
+        const WeightPtr& weight = _sub_weights[i].second;
+        const std::string& key = clause_key(i, binding_key);
+        if (none_asked()) {
+            // Left unread, the clause builds the scorer it built before, and raises what it
+            // raised.
+            static_cast<void>(weight->scorer(context, key));
+            continue;
+        }
+        keep(weight->listed_rows(context, key, asked()).true_rows);
+    }
+    if (!first_read) {
+        read_first();
+    }
+    index_query::TruthSet result;
+    if (conjunction) {
+        DORIS_CHECK(open.has_value());
+        result.true_rows = std::move(*open);
+    } else {
+        result.true_rows = merged();
+    }
+    return result;
 }
 
 template class OccurBooleanWeight<SumCombinerPtr>;

@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <random>
+#include <roaring/roaring.hh>
 #include <set>
 #include <vector>
 
@@ -33,6 +35,7 @@
 #include "storage/index/inverted/query/engine/scorer.h"
 #include "storage/index/inverted/query/engine/segment_postings.h"
 #include "storage/index/inverted/query/engine/weight.h"
+#include "storage/index/inverted/query/exec/truth_set.h"
 #include "storage/index/inverted/query/scoring/bm25_similarity.h"
 
 namespace doris::segment_v2::inverted_index::query_v2 {
@@ -1049,6 +1052,303 @@ TEST_F(OccurBooleanQueryTest, ShouldOnlyAllQueryScoring) {
             EXPECT_FLOAT_EQ(s, 1.0F);
         }
         doc = scorer->advance();
+    }
+}
+
+namespace {
+
+// What a clause reading last was asked: the rows of each listing (none for every row), in order.
+struct LastCalls {
+    std::vector<std::optional<roaring::Roaring>> asked;
+    // How often the clause's scorer was built.
+    size_t scorers = 0;
+};
+
+// A clause that reads last, as a phrase does: it lists its rows among the rows asked about, and
+// its scorer reads the same rows.
+class LastWeight : public Weight {
+public:
+    LastWeight(std::vector<uint32_t> docs, std::shared_ptr<LastCalls> calls,
+               std::optional<uint64_t> rows)
+            : _docs(std::move(docs)), _calls(std::move(calls)), _rows(rows) {}
+
+    ScorerPtr scorer(const QueryExecutionContext& /*context*/) override {
+        ++_calls->scorers;
+        return std::make_shared<MockScorer>(_docs);
+    }
+    bool reads_last(const QueryExecutionContext& /*context*/,
+                    const std::string& /*binding_key*/) const override {
+        return true;
+    }
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& /*context*/,
+                                           const std::string& /*binding_key*/) const override {
+        return _rows;
+    }
+    index_query::TruthSet listed_rows(const QueryExecutionContext& /*context*/,
+                                      const std::string& /*binding_key*/,
+                                      const roaring::Roaring* candidates) override {
+        _calls->asked.push_back(candidates == nullptr
+                                        ? std::nullopt
+                                        : std::optional<roaring::Roaring>(*candidates));
+        index_query::TruthSet result;
+        result.true_rows.addMany(_docs.size(), _docs.data());
+        if (candidates != nullptr) {
+            result.true_rows &= *candidates;
+        }
+        return result;
+    }
+
+private:
+    std::vector<uint32_t> _docs;
+    std::shared_ptr<LastCalls> _calls;
+    std::optional<uint64_t> _rows;
+};
+
+class LastQuery : public Query {
+public:
+    LastQuery(std::vector<uint32_t> docs, std::shared_ptr<LastCalls> calls,
+              std::optional<uint64_t> rows = std::nullopt)
+            : _docs(std::move(docs)), _calls(std::move(calls)), _rows(rows) {}
+
+    WeightPtr weight(bool /*enable_scoring*/) override {
+        return std::make_shared<LastWeight>(_docs, _calls, _rows);
+    }
+
+private:
+    std::vector<uint32_t> _docs;
+    std::shared_ptr<LastCalls> _calls;
+    std::optional<uint64_t> _rows;
+};
+
+// A clause read through its scorer that tells how many rows it matches, as a term does.
+class CountedWeight : public MockWeight {
+public:
+    explicit CountedWeight(std::vector<uint32_t> docs) : MockWeight(docs), _rows(docs.size()) {}
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& /*context*/,
+                                           const std::string& /*binding_key*/) const override {
+        return _rows;
+    }
+
+private:
+    uint64_t _rows;
+};
+
+class CountedQuery : public Query {
+public:
+    explicit CountedQuery(std::vector<uint32_t> docs) : _docs(std::move(docs)) {}
+    WeightPtr weight(bool /*enable_scoring*/) override {
+        return std::make_shared<CountedWeight>(_docs);
+    }
+
+private:
+    std::vector<uint32_t> _docs;
+};
+
+roaring::Roaring rows_between(uint32_t from, uint32_t to) {
+    roaring::Roaring rows;
+    rows.addRange(from, to);
+    return rows;
+}
+
+using Clauses = std::vector<std::pair<Occur, QueryPtr>>;
+
+} // namespace
+
+// An unscored OR reads a clause that reads last only on the rows its other clauses did not match.
+TEST_F(OccurBooleanQueryTest, AnOrReadsAClauseReadingLastOnTheRowsTheOthersLeft) {
+    _ctx.segment_num_rows = 100;
+    auto calls = std::make_shared<LastCalls>();
+    const auto weight = [&]() {
+        Clauses clauses;
+        clauses.emplace_back(Occur::SHOULD,
+                             std::make_shared<MockQuery>(generate_range_docs(10, 20)));
+        clauses.emplace_back(Occur::SHOULD,
+                             std::make_shared<LastQuery>(generate_range_docs(15, 40), calls));
+        return OccurBooleanQuery(std::move(clauses)).weight(false);
+    };
+    ASSERT_TRUE(weight()->lists_rows(_ctx, ""));
+    EXPECT_EQ(weight()->listed_rows(_ctx, "", nullptr).true_rows, rows_between(10, 40));
+    ASSERT_EQ(calls->asked.size(), 1);
+    EXPECT_EQ(calls->asked[0], rows_between(0, 100) - rows_between(10, 20));
+
+    const roaring::Roaring candidates = roaring::Roaring::bitmapOf(4, 12, 18, 30, 50);
+    EXPECT_EQ(weight()->listed_rows(_ctx, "", &candidates).true_rows,
+              roaring::Roaring::bitmapOf(3, 12, 18, 30));
+    ASSERT_EQ(calls->asked.size(), 2);
+    EXPECT_EQ(calls->asked[1], roaring::Roaring::bitmapOf(2, 30, 50));
+}
+
+// While the other clauses match no row, the clause is asked about every row, as its scorer read
+// it; once they match every row asked about, it is not read.
+TEST_F(OccurBooleanQueryTest, AnOrAsksAboutEveryRowUntilOneIsDecidedAndNoneOnceAllAre) {
+    _ctx.segment_num_rows = 100;
+    for (const bool decided : {false, true}) {
+        auto calls = std::make_shared<LastCalls>();
+        Clauses clauses;
+        clauses.emplace_back(Occur::SHOULD,
+                             std::make_shared<MockQuery>(decided ? generate_range_docs(0, 100)
+                                                                 : std::vector<uint32_t> {}));
+        clauses.emplace_back(Occur::SHOULD,
+                             std::make_shared<LastQuery>(generate_range_docs(15, 40), calls));
+        EXPECT_EQ(OccurBooleanQuery(std::move(clauses))
+                          .weight(false)
+                          ->listed_rows(_ctx, "", nullptr)
+                          .true_rows,
+                  decided ? rows_between(0, 100) : rows_between(15, 40));
+        if (decided) {
+            // Left unread, it builds its scorer as before, and raises what building it raised.
+            EXPECT_TRUE(calls->asked.empty());
+            EXPECT_EQ(calls->scorers, 1);
+        } else {
+            ASSERT_EQ(calls->asked.size(), 1);
+            EXPECT_FALSE(calls->asked[0].has_value());
+        }
+    }
+}
+
+// An unscored AND reads its clauses from the fewest rows up, each on the rows kept so far: its
+// clauses reading last one by one, and its other clauses together, first while they cannot tell
+// their rows and else before the clauses matching no fewer rows than their rarest.
+TEST_F(OccurBooleanQueryTest, AnAndReadsItsClausesFromTheFewestRowsUp) {
+    _ctx.segment_num_rows = 100;
+    for (const bool counted : {false, true}) {
+        auto many = std::make_shared<LastCalls>();
+        auto few = std::make_shared<LastCalls>();
+        Clauses clauses;
+        clauses.emplace_back(Occur::MUST,
+                             std::make_shared<LastQuery>(generate_range_docs(0, 60), many, 60));
+        clauses.emplace_back(Occur::MUST,
+                             std::make_shared<LastQuery>(generate_range_docs(50, 70), few, 20));
+        // 40 rows: more than `few` matches, fewer than `many`.
+        const auto others = generate_range_docs(40, 80);
+        clauses.emplace_back(Occur::MUST, counted ? QueryPtr(std::make_shared<CountedQuery>(others))
+                                                  : QueryPtr(std::make_shared<MockQuery>(others)));
+        EXPECT_EQ(OccurBooleanQuery(std::move(clauses))
+                          .weight(false)
+                          ->listed_rows(_ctx, "", nullptr)
+                          .true_rows,
+                  rows_between(50, 60));
+        ASSERT_EQ(few->asked.size(), 1);
+        ASSERT_EQ(many->asked.size(), 1);
+        if (counted) {
+            EXPECT_FALSE(few->asked[0].has_value());
+        } else {
+            EXPECT_EQ(few->asked[0], rows_between(40, 80));
+        }
+        EXPECT_EQ(many->asked[0], rows_between(50, 70));
+    }
+}
+
+// An AND left no row builds the scorers of the clauses it does not read, as before.
+TEST_F(OccurBooleanQueryTest, AnAndLeftNoRowBuildsTheScorersOfItsUnreadClauses) {
+    _ctx.segment_num_rows = 100;
+    auto calls = std::make_shared<LastCalls>();
+    Clauses clauses;
+    clauses.emplace_back(Occur::MUST, std::make_shared<MockQuery>(std::vector<uint32_t> {}));
+    clauses.emplace_back(Occur::MUST,
+                         std::make_shared<LastQuery>(generate_range_docs(0, 60), calls, 60));
+    EXPECT_TRUE(OccurBooleanQuery(std::move(clauses))
+                        .weight(false)
+                        ->listed_rows(_ctx, "", nullptr)
+                        .true_rows.isEmpty());
+    EXPECT_TRUE(calls->asked.empty());
+    EXPECT_EQ(calls->scorers, 1);
+}
+
+// A Boolean that is scored, excludes rows, needs two optional clauses or holds no clause reading
+// last keeps its scorer.
+TEST_F(OccurBooleanQueryTest, OtherBooleansKeepTheirScorers) {
+    auto calls = std::make_shared<LastCalls>();
+    const auto clauses = [&](Occur first, Occur second, bool last) {
+        Clauses result;
+        result.emplace_back(first, std::make_shared<MockQuery>(generate_range_docs(0, 10)));
+        if (last) {
+            result.emplace_back(second,
+                                std::make_shared<LastQuery>(generate_range_docs(5, 15), calls));
+        } else {
+            result.emplace_back(second, std::make_shared<MockQuery>(generate_range_docs(5, 15)));
+        }
+        return result;
+    };
+    const auto lists = [&](const WeightPtr& weight) { return weight->lists_rows(_ctx, ""); };
+    EXPECT_TRUE(lists(OccurBooleanQuery(clauses(Occur::MUST, Occur::MUST, true)).weight(false)));
+    EXPECT_FALSE(lists(OccurBooleanQuery(clauses(Occur::MUST, Occur::MUST, true)).weight(true)));
+    EXPECT_FALSE(lists(OccurBooleanQuery(clauses(Occur::MUST, Occur::MUST, false)).weight(false)));
+    EXPECT_FALSE(
+            lists(OccurBooleanQuery(clauses(Occur::MUST, Occur::MUST_NOT, true)).weight(false)));
+    EXPECT_FALSE(lists(OccurBooleanQuery(clauses(Occur::MUST, Occur::SHOULD, true)).weight(false)));
+    EXPECT_FALSE(lists(
+            OccurBooleanQuery(clauses(Occur::SHOULD, Occur::SHOULD, true), {}, 2).weight(false)));
+    EXPECT_TRUE(calls->asked.empty());
+}
+
+// An OR of more clauses than it merges at once lists every clause's rows.
+TEST_F(OccurBooleanQueryTest, AWideOrListsEveryClausesRows) {
+    _ctx.segment_num_rows = 1000;
+    Clauses clauses;
+    clauses.emplace_back(Occur::SHOULD, std::make_shared<MockQuery>(generate_range_docs(0, 3)));
+    for (uint32_t i = 0; i < 200; ++i) {
+        clauses.emplace_back(Occur::SHOULD,
+                             std::make_shared<LastQuery>(generate_range_docs(5 * i, 5 * i + 2),
+                                                         std::make_shared<LastCalls>()));
+    }
+    roaring::Roaring expected = rows_between(0, 3);
+    for (uint32_t i = 0; i < 200; ++i) {
+        expected.addRange(5 * i, 5 * i + 2);
+    }
+    EXPECT_EQ(OccurBooleanQuery(std::move(clauses))
+                      .weight(false)
+                      ->listed_rows(_ctx, "", nullptr)
+                      .true_rows,
+              expected);
+}
+
+// Listed, random ANDs and ORs, nested and not, return the rows their scorers return.
+TEST_F(OccurBooleanQueryTest, ListedRowsAreTheScorersRows) {
+    _ctx.segment_num_rows = 300;
+    std::mt19937 random(17);
+    const auto leaf = [&](bool last) -> QueryPtr {
+        auto docs = generate_random_docs(random() % 200, 300, random());
+        if (last) {
+            return std::make_shared<LastQuery>(
+                    std::move(docs), std::make_shared<LastCalls>(),
+                    random() % 2 == 0 ? std::optional<uint64_t>(docs.size()) : std::nullopt);
+        }
+        if (random() % 2 == 0) {
+            return std::make_shared<CountedQuery>(std::move(docs));
+        }
+        return std::make_shared<MockQuery>(std::move(docs));
+    };
+    for (int round = 0; round < 200; ++round) {
+        const auto boolean = [&](Occur occur, bool nests) {
+            Clauses clauses;
+            const size_t count = 2 + random() % 4;
+            for (size_t i = 0; i < count; ++i) {
+                if (nests && random() % 3 == 0) {
+                    Clauses inner;
+                    inner.emplace_back(Occur::SHOULD, leaf(random() % 2 == 0));
+                    inner.emplace_back(Occur::SHOULD, leaf(true));
+                    clauses.emplace_back(occur,
+                                         std::make_shared<OccurBooleanQuery>(std::move(inner)));
+                } else {
+                    clauses.emplace_back(occur, leaf(i == 0 || random() % 2 == 0));
+                }
+            }
+            return OccurBooleanQuery(std::move(clauses)).weight(false);
+        };
+        const WeightPtr weight = boolean(round % 2 == 0 ? Occur::MUST : Occur::SHOULD, true);
+        ASSERT_TRUE(weight->lists_rows(_ctx, ""));
+        roaring::Roaring expected;
+        for (const uint32_t doc : collect_docs(weight->scorer(_ctx))) {
+            expected.add(doc);
+        }
+        EXPECT_EQ(weight->listed_rows(_ctx, "", nullptr).true_rows, expected) << round;
+        roaring::Roaring candidates;
+        for (const uint32_t doc : generate_random_docs(1 + random() % 150, 300, random())) {
+            candidates.add(doc);
+        }
+        EXPECT_EQ(weight->listed_rows(_ctx, "", &candidates).true_rows, expected & candidates)
+                << round;
     }
 }
 

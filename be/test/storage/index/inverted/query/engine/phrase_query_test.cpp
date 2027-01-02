@@ -1480,4 +1480,36 @@ TEST_F(PhraseQueryV2Test, AListedScoredMultiPhraseScoresLikeTheStreamedOne) {
     }
 }
 
+// A phrase read one document at a time reads last in an unscored Boolean, and lists its rows
+// among the rows asked about, few or many, and the scan's: "quick brown" is exact in docs 0, 1
+// and 8.
+TEST_F(PhraseQueryV2Test, AStreamedPhraseReadsLastAndListsItsRowsAmongTheRowsAsked) {
+    const std::wstring field = L"content";
+    const roaring::Roaring scan = roaring::Roaring::bitmapOf(4, 0, 1, 8, 12);
+    const roaring::Roaring few = roaring::Roaring::bitmapOf(1, 1);
+    roaring::Roaring many;
+    many.addRange(0, 8);
+    for (const bool batches : {false, true}) {
+        auto source = fake_phrase_source(batches);
+        query_v2::QueryExecutionContext exec_ctx;
+        exec_ctx.segment_num_rows = source->doc_count();
+        exec_ctx.field_sources.emplace(field, source);
+        for (const roaring::Roaring* scanned :
+             {static_cast<const roaring::Roaring*>(nullptr), &scan}) {
+            query_v2::PhraseQuery query(std::make_shared<IndexQueryContext>(), field,
+                                        phrase_terms({"quick", "brown"}), {.candidates = scanned});
+            auto weight = query.weight(false);
+            EXPECT_EQ(weight->reads_last(exec_ctx, ""), !batches);
+            EXPECT_EQ(weight->estimated_rows(exec_ctx, ""), 5);
+            EXPECT_EQ(weight->listed_rows(exec_ctx, "", nullptr).true_rows,
+                      roaring::Roaring::bitmapOf(3, 0, 1, 8))
+                    << batches;
+            EXPECT_EQ(weight->listed_rows(exec_ctx, "", &few).true_rows, few) << batches;
+            EXPECT_EQ(weight->listed_rows(exec_ctx, "", &many).true_rows,
+                      roaring::Roaring::bitmapOf(2, 0, 1))
+                    << batches;
+        }
+    }
+}
+
 } // namespace doris::segment_v2

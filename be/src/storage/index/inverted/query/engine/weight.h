@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -95,8 +97,8 @@ public:
     // Whether every row is TRUE or FALSE for the weight, so it never reports UNKNOWN rows.
     virtual bool is_two_valued() const { return false; }
 
-    // Whether the weight lists its rows for a set of candidates itself, without a scorer, so
-    // a conjunction runs it last on the rows the other clauses kept (see listed_rows).
+    // Whether the weight lists its rows for a set of candidates itself, so a conjunction runs
+    // it last on the rows the other clauses kept (see listed_rows).
     virtual bool lists_rows(const QueryExecutionContext& context,
                             const std::string& binding_key) const {
         (void)context;
@@ -105,7 +107,7 @@ public:
     }
 
     // The rows the weight holds TRUE among `candidates` (every row when null) and the rows it
-    // leaves UNKNOWN. Only a weight that lists_rows answers.
+    // leaves UNKNOWN. Only a weight that lists_rows or reads_last answers.
     virtual index_query::TruthSet listed_rows(const QueryExecutionContext& context,
                                               const std::string& binding_key,
                                               const roaring::Roaring* candidates) {
@@ -113,6 +115,25 @@ public:
         (void)binding_key;
         (void)candidates;
         throw Exception(ErrorCode::INTERNAL_ERROR, "this weight does not list its rows");
+    }
+
+    // Whether the weight checks each row it may match on, as a phrase reads the positions of its
+    // words there, so that an unscored AND or OR reads it after its other clauses, only on the
+    // rows they left undecided.
+    virtual bool reads_last(const QueryExecutionContext& context,
+                            const std::string& binding_key) const {
+        (void)context;
+        (void)binding_key;
+        return false;
+    }
+
+    // At most how many rows the weight matches, from the dictionary without reading a posting:
+    // an AND reads its clauses that read last from the fewest up. None when it cannot tell.
+    virtual std::optional<uint64_t> estimated_rows(const QueryExecutionContext& context,
+                                                   const std::string& binding_key) const {
+        (void)context;
+        (void)binding_key;
+        return std::nullopt;
     }
 
 protected:
