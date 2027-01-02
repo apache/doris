@@ -248,6 +248,26 @@ class SuiteContext implements Closeable {
         return DriverManager.getConnection(dbUrl, config.jdbcUser, config.jdbcPassword)
     }
 
+    void withMultiDockerContext(Closure action) {
+        ConnectionInfo original = threadLocalConn.get()
+        threadLocalConn.remove()
+        isMultiDockerClusterRunning = true
+        try {
+            action.call()
+        } finally {
+            isMultiDockerClusterRunning = false
+            ConnectionInfo dockerConnection = threadLocalConn.get()
+            if (dockerConnection != null && !dockerConnection.is(original)) {
+                closeDorisConnection(dockerConnection.conn, "docker cluster connection")
+            }
+            if (original == null) {
+                threadLocalConn.remove()
+            } else {
+                threadLocalConn.set(original)
+            }
+        }
+    }
+
     String getJdbcUrl() {
         if (isMultiDockerClusterRunning) {
             throw new IllegalStateException("In dockers() context, please use connectWithDockerCluster() to setup connection")
