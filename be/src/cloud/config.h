@@ -196,7 +196,12 @@ DECLARE_mDouble(standby_compaction_version_ratio);
 // Compaction read-write separation: only the "last active" cluster (the one that most recently
 // performed load) is allowed to compact a tablet
 DECLARE_mBool(enable_compaction_rw_separation);
-// Timeout in ms for takeover when last active cluster becomes unavailable (default 5 min)
+// Maximum age of the tablet owner cached by the last sync. Scheduling skips a tablet owned by
+// another cluster only while its cached owner is younger, and syncs it otherwise.
+DECLARE_mInt64(compaction_rw_separation_owner_cache_ttl_s);
+// Timeout in ms for takeover when last active cluster becomes unavailable (default 5 min).
+// It only steers scheduling: meta-service decides with its own config of the same name, so keep
+// the two equal.
 DECLARE_mInt64(compaction_cluster_takeover_timeout_ms);
 // Interval in seconds to refresh cluster status cache for compaction read-write separation
 DECLARE_mInt64(cluster_status_cache_refresh_interval_sec);

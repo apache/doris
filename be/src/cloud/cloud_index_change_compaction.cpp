@@ -148,6 +148,9 @@ Status CloudIndexChangeCompaction::request_global_lock(bool& should_skip_err) {
                                   std::to_string(config::heartbeat_service_port));
     compaction_job->set_base_compaction_cnt(_base_compaction_cnt);
     compaction_job->set_cumulative_compaction_cnt(_cumulative_compaction_cnt);
+    // Index change is an explicit DDL routed to the submitting compute group, like schema change,
+    // so it is not subject to compaction read-write separation.
+    compaction_job->set_skip_owner_check(true);
     using namespace std::chrono;
     int64_t now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
     _expiration = now + config::compaction_timeout_seconds;

@@ -1569,9 +1569,24 @@ void scan_tmp_rowset(
     return;
 }
 
+void take_load_writer(RowsetMetaCloudPB& rowset, TabletLoadWriters* writers) {
+    if (!rowset.load_writer_cluster_id().empty() && rowset_has_data_change(rowset)) {
+        (*writers)[rowset.tablet_id()] = rowset.load_writer_cluster_id();
+    }
+    rowset.clear_load_writer_cluster_id();
+}
+
+void set_tablet_last_active_cluster(TabletStatsPB* stats, const std::string& cluster_id,
+                                    int64_t last_active_time_ms) {
+    stats->set_last_active_cluster_id(cluster_id);
+    stats->set_last_active_time_ms(last_active_time_ms);
+    stats->clear_last_active_cluster_status();
+    stats->clear_last_active_cluster_status_mtime_ms();
+}
+
 // Update the last active cluster info for a tablet
 void update_tablet_last_active_cluster(const StatsTabletKeyInfo& info,
-                                       const std::string& cluster_id,
+                                       const std::string& cluster_id, int64_t last_active_time_ms,
                                        std::unique_ptr<Transaction>& txn, MetaServiceCode& code,
                                        std::string& msg) {
     if (cluster_id.empty()) {
@@ -1582,11 +1597,12 @@ void update_tablet_last_active_cluster(const StatsTabletKeyInfo& info,
     stats_tablet_key(info, &key);
     std::string val;
     TxnErrorCode err = txn->get(key, &val);
+    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        // A tablet inherited by a cloned instance has no aggregate stats key in this instance.
+        // Its owner lives only in the versioned load stats.
+        return;
+    }
     if (err != TxnErrorCode::TXN_OK) {
-        // If tablet stats not found, skip (will be created later)
-        if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            return;
-        }
         code = cast_as<ErrCategory::READ>(err);
         msg = fmt::format("failed to get tablet stats for cluster update, err={} tablet_id={}", err,
                           std::get<4>(info));
@@ -1600,12 +1616,14 @@ void update_tablet_last_active_cluster(const StatsTabletKeyInfo& info,
         return;
     }
 
-    stats_pb.set_last_active_cluster_id(cluster_id);
-    stats_pb.set_last_active_time_ms(::time(nullptr) * 1000);
-    // Clear the mtime when updating cluster to allow dynamic filling on next get_rowset
-    stats_pb.clear_last_active_cluster_status_mtime_ms();
+    set_tablet_last_active_cluster(&stats_pb, cluster_id, last_active_time_ms);
 
-    stats_pb.SerializeToString(&val);
+    if (!stats_pb.SerializeToString(&val)) {
+        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+        msg = fmt::format("failed to serialize tablet stats for cluster update, tablet_id={}",
+                          std::get<4>(info));
+        return;
+    }
     txn->put(key, val);
     LOG(INFO) << "update last_active_cluster, key=" << hex(key) << " cluster_id=" << cluster_id
               << " tablet_id=" << std::get<4>(info);
@@ -2192,6 +2210,7 @@ void MetaServiceImpl::commit_txn_immediately(
         int64_t rowsets_visible_ts_ms =
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 
+        TabletLoadWriters load_writers;
         for (auto& [_, i] : tmp_rowsets_meta) {
             int64_t tablet_id = i.tablet_id();
             int64_t partition_id = i.partition_id();
@@ -2229,6 +2248,7 @@ void MetaServiceImpl::commit_txn_immediately(
             stats.num_segs += i.num_segments();
             stats.index_size += i.index_disk_size();
             stats.segment_size += i.data_disk_size();
+            take_load_writer(i, &load_writers);
 
             commit_txn_log.mutable_tablet_to_partition_map()->insert({tablet_id, partition_id});
             commit_txn_log.mutable_partition_version_map()->insert({partition_id, new_version});
@@ -2417,14 +2437,6 @@ void MetaServiceImpl::commit_txn_immediately(
                       << " versioned tablet stats, txn_id=" << txn_id;
         }
 
-        // Get cluster_id for updating last active cluster.
-        // Use load_cluster_id stored in TxnInfoPB by prepare_rowset (called by BE),
-        // because commit_txn is called by FE whose cloud_unique_id resolves to SQL server cluster.
-        std::string requester_cluster_id;
-        if (txn_info.has_load_cluster_id()) {
-            requester_cluster_id = txn_info.load_cluster_id();
-        }
-
         // Update stats of affected tablet
         for (auto& [tablet_id, stats] : tablet_stats) {
             DCHECK(tablet_ids.count(tablet_id));
@@ -2434,17 +2446,25 @@ void MetaServiceImpl::commit_txn_immediately(
             update_tablet_stats(info, stats, txn, code, msg);
             if (code != MetaServiceCode::OK) return;
 
-            // Update last active cluster if load has data
-            if (!requester_cluster_id.empty() && stats.num_segs > 0) {
-                update_tablet_last_active_cluster(info, requester_cluster_id, txn, code, msg);
+            TabletStatsPB versioned_stats;
+            if (is_versioned_write) {
+                versioned_stats = existing_versioned_stats[tablet_id];
+                merge_tablet_stats(versioned_stats, stats);
+            }
+
+            if (auto it = load_writers.find(tablet_id); it != load_writers.end()) {
+                const auto& owner = it->second;
+                update_tablet_last_active_cluster(info, owner, version_update_time_ms, txn, code,
+                                                  msg);
                 if (code != MetaServiceCode::OK) return;
+                if (is_versioned_write) {
+                    set_tablet_last_active_cluster(&versioned_stats, owner, version_update_time_ms);
+                }
             }
 
             if (is_versioned_write) {
-                TabletStatsPB stats_pb = existing_versioned_stats[tablet_id];
-                merge_tablet_stats(stats_pb, stats);
                 std::string stats_key = versioned::tablet_load_stats_key({instance_id, tablet_id});
-                if (!versioned::document_put(txn.get(), stats_key, std::move(stats_pb))) {
+                if (!versioned::document_put(txn.get(), stats_key, std::move(versioned_stats))) {
                     code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
                     msg = "failed to serialize versioned tablet stats";
                     LOG(WARNING) << msg << " tablet_id=" << tablet_id << " txn_id=" << txn_id;
@@ -3467,6 +3487,7 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
         std::unordered_map<int64_t, TabletStats> tablet_stats; // tablet_id -> stats
         std::set<int64_t> changelog_tablet_ids;
         rowsets.reserve(sub_txn_to_tmp_rowsets_meta.size() * 10); // rough estimate
+        TabletLoadWriters load_writers;
         for (const auto& sub_txn_info : sub_txn_infos) {
             auto sub_txn_id = sub_txn_info.sub_txn_id();
             auto tmp_rowsets_meta = sub_txn_to_tmp_rowsets_meta[sub_txn_id];
@@ -3515,6 +3536,7 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
                 stats.num_segs += i.num_segments();
                 stats.index_size += i.index_disk_size();
                 stats.segment_size += i.data_disk_size();
+                take_load_writer(i, &load_writers);
 
                 rowsets.emplace_back(std::make_tuple(tablet_id, i.end_version()), std::move(i));
                 commit_txn_log.mutable_tablet_to_partition_map()->insert({tablet_id, partition_id});
@@ -3702,13 +3724,6 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
                       << " versioned tablet stats, txn_id=" << txn_id;
         }
 
-        // Get cluster_id for updating last active cluster.
-        // Use load_cluster_id stored in TxnInfoPB by prepare_rowset (called by BE).
-        std::string requester_cluster_id_ev;
-        if (txn_info.has_load_cluster_id()) {
-            requester_cluster_id_ev = txn_info.load_cluster_id();
-        }
-
         // Update stats of affected tablet
         for (auto& [tablet_id, stats] : tablet_stats) {
             DCHECK(tablet_ids.count(tablet_id));
@@ -3718,17 +3733,25 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
             update_tablet_stats(info, stats, txn, code, msg);
             if (code != MetaServiceCode::OK) return;
 
-            // Update last active cluster if load has data
-            if (!requester_cluster_id_ev.empty() && stats.num_segs > 0) {
-                update_tablet_last_active_cluster(info, requester_cluster_id_ev, txn, code, msg);
+            TabletStatsPB versioned_stats;
+            if (is_versioned_write) {
+                versioned_stats = existing_versioned_stats[tablet_id];
+                merge_tablet_stats(versioned_stats, stats);
+            }
+
+            if (auto it = load_writers.find(tablet_id); it != load_writers.end()) {
+                const auto& owner = it->second;
+                update_tablet_last_active_cluster(info, owner, version_update_time_ms, txn, code,
+                                                  msg);
                 if (code != MetaServiceCode::OK) return;
+                if (is_versioned_write) {
+                    set_tablet_last_active_cluster(&versioned_stats, owner, version_update_time_ms);
+                }
             }
 
             if (is_versioned_write) {
-                TabletStatsPB stats_pb = existing_versioned_stats[tablet_id];
-                merge_tablet_stats(stats_pb, stats);
                 std::string stats_key = versioned::tablet_load_stats_key({instance_id, tablet_id});
-                if (!versioned::document_put(txn.get(), stats_key, std::move(stats_pb))) {
+                if (!versioned::document_put(txn.get(), stats_key, std::move(versioned_stats))) {
                     code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
                     msg = "failed to serialize versioned tablet stats";
                     LOG(WARNING) << msg << " tablet_id=" << tablet_id << " txn_id=" << txn_id;

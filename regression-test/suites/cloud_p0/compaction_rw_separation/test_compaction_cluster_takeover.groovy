@@ -46,6 +46,10 @@ suite('test_compaction_cluster_takeover', 'docker') {
         'file_cache_enter_disk_resource_limit_mode_percent=99',
         'disable_auto_compaction=true',  // Disable auto compaction initially, enable via HTTP later
     ]
+    // Meta-service makes the final takeover decision with its own timeout.
+    options.msConfigs += [
+        'compaction_cluster_takeover_timeout_ms=10000',
+    ]
     options.cloudMode = true
 
     def getTabletStatus = { ip, port, tablet_id ->

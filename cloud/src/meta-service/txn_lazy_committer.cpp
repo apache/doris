@@ -213,7 +213,8 @@ void convert_tmp_rowsets(
         std::vector<std::pair<std::string, doris::RowsetMetaCloudPB>>& tmp_rowsets_meta,
         std::map<int64_t, TabletIndexPB>& tablet_ids, bool is_versioned_write,
         bool is_versioned_read, Versionstamp versionstamp, ResourceManager* resource_mgr,
-        bool defer_deleting_pending_delete_bitmaps, int64_t commit_tso) {
+        bool defer_deleting_pending_delete_bitmaps, int64_t commit_tso,
+        int64_t last_active_time_ms) {
     std::stringstream ss;
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv->create_txn(&txn);
@@ -231,6 +232,7 @@ void convert_tmp_rowsets(
     std::unordered_map<int64_t, VersionPB> partition_versions;
     // tablet_id -> stats
     std::unordered_map<int64_t, TabletStats> tablet_stats;
+    TabletLoadWriters load_writers;
 
     OperationLogPB op_log;
     if (is_versioned_write) {
@@ -393,6 +395,7 @@ void convert_tmp_rowsets(
         tmp_rowset_pb.mutable_commit_tso()->set_start_tso(commit_tso);
         tmp_rowset_pb.mutable_commit_tso()->set_end_tso(commit_tso);
 
+        take_load_writer(tmp_rowset_pb, &load_writers);
         rowset_val.clear();
         if (!tmp_rowset_pb.SerializeToString(&rowset_val)) {
             code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
@@ -467,9 +470,21 @@ void convert_tmp_rowsets(
         update_tablet_stats(info, stats, txn, code, msg);
         if (code != MetaServiceCode::OK) return;
 
+        auto writer = load_writers.find(tablet_id);
+        if (writer != load_writers.end()) {
+            update_tablet_last_active_cluster(info, writer->second, last_active_time_ms, txn, code,
+                                              msg);
+            if (code != MetaServiceCode::OK) {
+                return;
+            }
+        }
+
         if (is_versioned_write) {
             TabletStatsPB stats_pb = existing_versioned_stats[tablet_id];
             merge_tablet_stats(stats_pb, stats);
+            if (writer != load_writers.end()) {
+                set_tablet_last_active_cluster(&stats_pb, writer->second, last_active_time_ms);
+            }
             std::string stats_key = versioned::tablet_load_stats_key({instance_id, tablet_id});
 
             // put with specified versionstamp
@@ -729,16 +744,19 @@ void TxnLazyCommitTask::commit() {
                 std::shuffle(partition_ids.begin(), partition_ids.end(), rng);
             }
 
+            const int64_t last_active_time_ms =
+                    duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
             if (config::enable_cloud_parallel_txn_lazy_commit) {
                 SyncExecutor<std::pair<MetaServiceCode, std::string>> executor(
                         txn_lazy_committer_->parallel_commit_pool(),
                         fmt::format("txn_{}_parallel_commit", txn_id_));
                 for (int64_t partition_id : partition_ids) {
                     executor.add([&, partition_id, this]() {
-                        return commit_partition(
-                                db_id, partition_id, partition_to_tmp_rowset_metas.at(partition_id),
-                                is_versioned_read, is_versioned_write,
-                                defer_deleting_pending_delete_bitmaps, txn_info.commit_tso());
+                        return commit_partition(db_id, partition_id,
+                                                partition_to_tmp_rowset_metas.at(partition_id),
+                                                is_versioned_read, is_versioned_write,
+                                                defer_deleting_pending_delete_bitmaps,
+                                                txn_info.commit_tso(), last_active_time_ms);
                     });
                 }
                 bool finished = false;
@@ -760,7 +778,8 @@ void TxnLazyCommitTask::commit() {
                     std::tie(code_, msg_) = commit_partition(
                             db_id, partition_id, partition_to_tmp_rowset_metas[partition_id],
                             is_versioned_read, is_versioned_write,
-                            defer_deleting_pending_delete_bitmaps, txn_info.commit_tso());
+                            defer_deleting_pending_delete_bitmaps, txn_info.commit_tso(),
+                            last_active_time_ms);
                     if (code_ != MetaServiceCode::OK) break;
                 }
             }
@@ -780,7 +799,7 @@ std::pair<MetaServiceCode, std::string> TxnLazyCommitTask::commit_partition(
         int64_t db_id, int64_t partition_id,
         const std::vector<std::pair<std::string, doris::RowsetMetaCloudPB>>& tmp_rowset_metas,
         bool is_versioned_read, bool is_versioned_write, bool defer_deleting_pending_delete_bitmaps,
-        int64_t commit_tso) {
+        int64_t commit_tso, int64_t last_active_time_ms) {
     std::stringstream ss;
     CloneChainReader meta_reader(instance_id_, txn_kv_.get(),
                                  txn_lazy_committer_->resource_manager().get());
@@ -854,7 +873,7 @@ std::pair<MetaServiceCode, std::string> TxnLazyCommitTask::commit_partition(
                             sub_partition_tmp_rowset_metas, tablet_ids, is_versioned_write,
                             is_versioned_read, versionstamp,
                             txn_lazy_committer_->resource_manager().get(),
-                            defer_deleting_pending_delete_bitmaps, commit_tso);
+                            defer_deleting_pending_delete_bitmaps, commit_tso, last_active_time_ms);
         if (code != MetaServiceCode::OK) {
             return {code, msg};
         }

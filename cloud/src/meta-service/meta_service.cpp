@@ -2822,6 +2822,10 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
         return;
     }
     RPC_RATE_LIMIT(commit_rowset)
+    // Job output becomes visible without passing through commit_txn.
+    if (!request->tablet_job_id().empty()) {
+        rowset_meta.clear_load_writer_cluster_id();
+    }
 
     int64_t tablet_id = rowset_meta.tablet_id();
     const auto& rowset_id = rowset_meta.rowset_id_v2();
@@ -3086,6 +3090,12 @@ void MetaServiceImpl::update_tmp_rowset(::google::protobuf::RpcController* contr
             code = MetaServiceCode::PROTOBUF_PARSE_ERR;
             msg = fmt::format("malformed rowset meta value. key={}", hex(update_key));
             return;
+        }
+        // A partial update may rewrite the rowset on a different BE. Keep the original writer.
+        if (existed_rowset_meta->has_load_writer_cluster_id()) {
+            rowset_meta.set_load_writer_cluster_id(existed_rowset_meta->load_writer_cluster_id());
+        } else {
+            rowset_meta.clear_load_writer_cluster_id();
         }
     } else if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
         code = MetaServiceCode::ROWSET_META_NOT_FOUND;
@@ -3456,6 +3466,15 @@ void MetaServiceImpl::get_rowset(::google::protobuf::RpcController* controller,
                 LOG(WARNING) << msg;
                 return;
             }
+
+            // The tablet owner is load metadata, kept with the load stats.
+            TabletStatsPB load_stats;
+            internal_get_load_tablet_stats(code, msg, reader, txn.get(), instance_id, idx,
+                                           load_stats);
+            if (code != MetaServiceCode::OK) {
+                return;
+            }
+            copy_last_active_cluster_info(load_stats, tablet_stat);
         }
         VLOG_DEBUG << "tablet_id=" << tablet_id << " stats=" << proto_to_json(tablet_stat);
 

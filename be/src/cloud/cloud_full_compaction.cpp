@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <boost/container_hash/hash.hpp>
 
+#include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
@@ -61,7 +62,8 @@ Status CloudFullCompaction::prepare_compact() {
         return st;
     }
 
-    // always sync latest rowset for full compaction
+    // A manual full compaction must reach MS even if the separately refreshed status cache
+    // still shows a dropped owner as NORMAL. MS checks the owner when registering the job.
     st = cloud_tablet()->sync_rowsets();
     RETURN_IF_ERROR(st);
 
@@ -101,6 +103,14 @@ Status CloudFullCompaction::request_global_lock() {
     compaction_job->set_type(cloud::TabletCompactionJobPB::FULL);
     compaction_job->set_base_compaction_cnt(_base_compaction_cnt);
     compaction_job->set_cumulative_compaction_cnt(_cumulative_compaction_cnt);
+    compaction_job->set_skip_owner_check(CloudClusterInfo::skip_owner_check(cloud_tablet()));
+    // Lets tests commit loads after the job is prepared and before meta-service checks its owner.
+    DBUG_EXECUTE_IF("CloudFullCompaction::request_global_lock.block", {
+        auto target_tablet_id = dp->param<int64_t>("tablet_id", -1);
+        if (target_tablet_id == cloud_tablet()->tablet_id()) {
+            DBUG_BLOCK;
+        }
+    });
     using namespace std::chrono;
     int64_t now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
     _expiration = now + config::compaction_timeout_seconds;
