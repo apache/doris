@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "core/arena.h"
 #include "core/custom_allocator.h"
 #include "exec/operator/analytic_spill.h"
 #include "exec/operator/operator.h"
@@ -96,7 +97,7 @@ private:
     void _init_result_columns();
     template <bool incremental = false>
     void _execute_for_function(int64_t partition_start, int64_t partition_end, int64_t frame_start,
-                               int64_t frame_end);
+                               int64_t frame_end, Arena& arena);
     void _insert_result_info(int64_t start, int64_t end);
     int64_t current_pos_in_block() {
         return _current_row_position + _have_removed_rows -
@@ -170,6 +171,9 @@ private:
     size_t _agg_functions_size = 0;
     bool _agg_functions_created = false;
     AggregateDataPtr _fn_place_ptr = nullptr;
+    // Rebuilt frames can drop their keys after reset. The aggregate states themselves
+    // must survive reset and stay in the shared arena.
+    Arena _frame_arena;
     std::vector<AggFnEvaluator*> _agg_functions;
     std::vector<size_t> _offsets_of_aggregate_states;
     std::vector<bool> _result_column_nullable_flags;

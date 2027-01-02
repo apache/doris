@@ -521,4 +521,16 @@ suite("test_aggregate_window_functions") {
         exception "the sliding time window must be a positive integer"
     }
 
+    // Check the strings after the next frame has reused the previous frame's storage.
+    qt_sliding_collect_set """
+        SELECT /*+ SET_VAR(exec_mem_limit=33554432, enable_reserve_memory=false) */
+               COUNT(*), SUM(SIZE(c)), MAX(SIZE(c)),
+               SUM(IF(ARRAY_JOIN(ARRAY_SORT(c), ',') = CONCAT(REPEAT('a', 2048), '0',
+                      IF(id = 0, '', CONCAT(',', REPEAT('a', 2048), '1'))), 0, 1))
+        FROM (
+            SELECT number AS id, COLLECT_SET(CONCAT(REPEAT('a', 2048), CAST(number % 2 AS STRING)))
+                OVER (ORDER BY number ROWS BETWEEN 127 PRECEDING AND CURRENT ROW) AS c
+            FROM numbers("number"="384")
+        ) win
+    """
 }
