@@ -626,6 +626,57 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         return getTableAndPublishId(finalName);
     }
 
+    public boolean shouldUseCachedSnapshotSysTableResolution() {
+        makeSureInitialized();
+        return tableNames != null && tableNames.isEffectiveEnabled()
+                && !extCatalog.shouldBypassTableNameCache(SessionContext.current());
+    }
+
+    @Nullable
+    public NameCacheValue peekCachedTableNamesSnapshot() {
+        return getTableNamesValue(false);
+    }
+
+    /**
+     * Lookup a table against this database's cached object or table-name snapshot without refreshing
+     * a hot table-name snapshot on a miss. When {@code loadIfCold} is {@code true} and
+     * {@code tableNames} is cold, loads {@code tableNames} once (warming the snapshot without any
+     * invalidation).
+     */
+    @Nullable
+    public T getTableFromSnapshotNullable(String tableName, boolean loadIfCold) {
+        makeSureInitialized();
+        SessionContext sessionContext = SessionContext.current();
+        if (extCatalog.shouldBypassTableNameCache(sessionContext)) {
+            return null;
+        }
+        String finalName = tableName;
+        if (this.isStoredTableNamesLowerCase()) {
+            finalName = tableName.toLowerCase(Locale.ROOT);
+        }
+        NameCacheValue snapshot = getTableNamesValue(false);
+        if (snapshot == null && loadIfCold) {
+            snapshot = getTableNamesValue(true);
+        }
+        if (this.isTableNamesCaseInsensitive()) {
+            if (snapshot == null) {
+                return null;
+            }
+            finalName = snapshot.remoteNameForCaseInsensitiveLookup(tableName);
+            if (finalName == null) {
+                return null;
+            }
+        }
+        if (tables.getIfPresent(finalName) == null) {
+            if (snapshot == null || !snapshot.containsLocalName(finalName)) {
+                return null;
+            }
+        }
+        long expectedTableId = Util.genIdByName(extCatalog.getName(), name, finalName);
+        tableIdNameIndex.checkCanPut(expectedTableId, finalName);
+        return getTableAndPublishId(finalName);
+    }
+
     private T getTableAndPublishId(String finalName) {
         return tables.getAndRunIfCurrent(
                 finalName,

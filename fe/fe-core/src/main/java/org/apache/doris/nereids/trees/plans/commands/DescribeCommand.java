@@ -198,19 +198,27 @@ public class DescribeCommand extends ShowCommand {
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
         List<List<String>> rows = new LinkedList<>();
         TableValuedFunctionRefInfo tvfRef = null;
+        TableIf resolvedFullTable = null;
         if (dbTableName != null) {
             dbTableName.analyze(ctx.getNameSpaceContext());
-            CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
-            DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
-            TableIf fullTable = db.getTableNullable(dbTableName.getTbl());
-            if (fullTable == null) {
-                Pair<String, String> tableNameWithSysTableName
-                        = SysTable.getTableNameWithSysTableName(dbTableName.getTbl());
-                if (!Strings.isNullOrEmpty(tableNameWithSysTableName.second)) {
-                    TableIf table = db.getTableOrDdlException(tableNameWithSysTableName.first);
+            Pair<String, String> tableNameWithSysTableName =
+                    SysTable.getTableNameWithSysTableName(dbTableName.getTbl());
+            if (!Strings.isNullOrEmpty(tableNameWithSysTableName.first)
+                    && !Strings.isNullOrEmpty(tableNameWithSysTableName.second)) {
+                CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr()
+                        .getCatalogOrAnalysisException(dbTableName.getCtl());
+                DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
+                SysTableResolver.ResolvedTable resolved = SysTableResolver.resolveTable(
+                        db, dbTableName.getTbl(), db::getTableOrDdlException);
+                if (!resolved.isSysTableReference()) {
+                    resolvedFullTable = resolved.getTable();
+                } else {
                     Optional<SysTableResolver.SysTableDescribe> sysTableDescribeOpt =
                             SysTableResolver.resolveForDescribe(
-                                    table, dbTableName.getCtl(), dbTableName.getDb(), dbTableName.getTbl());
+                                    resolved.getTable(),
+                                    dbTableName.getCtl(),
+                                    dbTableName.getDb(),
+                                    dbTableName.getTbl());
                     if (!sysTableDescribeOpt.isPresent()) {
                         throw new AnalysisException("sys table not found: " + tableNameWithSysTableName.second);
                     }
@@ -281,7 +289,7 @@ public class DescribeCommand extends ShowCommand {
 
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());
         DatabaseIf db = catalog.getDbOrAnalysisException(dbTableName.getDb());
-        TableIf table = db.getTableOrDdlException(dbTableName.getTbl());
+        TableIf table = resolvedFullTable != null ? resolvedFullTable : db.getTableOrDdlException(dbTableName.getTbl());
         RemoteIndexSchemaProcNode remoteSchema = null;
         table.readLock();
         try {

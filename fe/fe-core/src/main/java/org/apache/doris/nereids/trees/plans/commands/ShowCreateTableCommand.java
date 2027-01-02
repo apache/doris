@@ -44,7 +44,6 @@ import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.StmtExecutor;
 
-import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 
 import java.util.Arrays;
@@ -224,17 +223,14 @@ public class ShowCreateTableCommand extends ShowCommand {
     }
 
     private TableIf resolveShowCreateTarget(DatabaseIf db) throws AnalysisException {
-        TableIf table = db.getTableNullable(tblNameInfo.getTbl());
-        if (table != null) {
-            return table;
+        SysTableResolver.ResolvedTable resolved = SysTableResolver.resolveTable(
+                db, tblNameInfo.getTbl(), db::getTableOrAnalysisException);
+        if (!resolved.isSysTableReference()) {
+            return resolved.getTable();
         }
         Pair<String, String> tableNameWithSysTableName = SysTable.getTableNameWithSysTableName(tblNameInfo.getTbl());
-        if (Strings.isNullOrEmpty(tableNameWithSysTableName.second)) {
-            return db.getTableOrAnalysisException(tblNameInfo.getTbl());
-        }
-        TableIf sourceTable = db.getTableOrAnalysisException(tableNameWithSysTableName.first);
         Optional<SysTableResolver.SysTableDescribe> sysTableDescribeOpt = SysTableResolver.resolveForDescribe(
-                sourceTable, tblNameInfo.getCtl(), tblNameInfo.getDb(), tblNameInfo.getTbl());
+                resolved.getTable(), tblNameInfo.getCtl(), tblNameInfo.getDb(), tblNameInfo.getTbl());
         if (!sysTableDescribeOpt.isPresent()) {
             throw new AnalysisException("sys table not found: " + tableNameWithSysTableName.second);
         }
@@ -242,7 +238,7 @@ public class ShowCreateTableCommand extends ShowCommand {
         if (sysTableDescribe.isNative()) {
             return sysTableDescribe.getSysExternalTable();
         }
-        return sourceTable;
+        return resolved.getTable();
     }
 
 }
