@@ -36,12 +36,14 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "exec/runtime_filter/runtime_filter.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_merger.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
+#include "runtime/memory/scoped_disable_wait_gc.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
@@ -584,11 +586,17 @@ Status RuntimeFilterMergeControllerEntity::merge(std::shared_ptr<QueryContext> q
         if (cnt_val.arrive_id.size() == 1 && cnt_val.runtime_filter_desc.is_broadcast_join) {
             return Status::OK();
         }
+        // Both deserialization and the first merge can allocate a Bloom directory.
+        // IN hash table growth still needs the caller's GC wait policy.
+        ScopedDisableWaitGC no_gc_wait(request->filter_type() == PFilterType::BLOOM_FILTER);
         std::shared_ptr<RuntimeFilterProducer> tmp_filter;
         RETURN_IF_ERROR(RuntimeFilterProducer::create(query_ctx.get(), &cnt_val.runtime_filter_desc,
                                                       &tmp_filter));
 
         RETURN_IF_ERROR(tmp_filter->assign(*request, attach_data));
+#ifdef BE_TEST
+        TEST_SYNC_POINT("RuntimeFilterMergeControllerEntity::merge:after_assign");
+#endif
 
         RETURN_IF_ERROR(cnt_val.merger->merge_from(tmp_filter.get(), &is_ready));
 

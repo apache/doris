@@ -20,19 +20,42 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "core/data_type/data_type_number.h"
+#include "cpp/sync_point.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/hybrid_set.h"
+#include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
+#include "util/mem_info.h"
 
 namespace doris {
 
 class RuntimeFilterMergerTest : public RuntimeFilterTest {
 public:
+    Status init_remote_filter(TRuntimeFilterType::type type,
+                              RuntimeFilterMergeControllerEntity& entity,
+                              std::shared_ptr<RuntimeFilterConsumer>* consumer) {
+        auto desc = TRuntimeFilterDescBuilder()
+                            .set_type(type)
+                            .set_mode(false)
+                            .add_planId_to_target_expr(0)
+                            .build();
+        auto params = TRuntimeFilterParamsBuilder()
+                              .add_rid_to_runtime_filter(0, desc)
+                              .add_runtime_filter_builder_num(0, 2)
+                              .add_rid_to_target_paramv2(0, {TRuntimeFilterTargetParamsV2()})
+                              .build();
+        RETURN_IF_ERROR(entity.init(_query_ctx, params));
+        return RuntimeFilterConsumer::create(_runtime_states[0].get(), &desc, 0, consumer);
+    }
+
     void test_merge_from(RuntimeFilterWrapper::State first_product_state,
                          RuntimeFilterWrapper::State first_expected_state,
                          RuntimeFilterWrapper::State second_product_state,
@@ -100,6 +123,162 @@ public:
         ASSERT_EQ(deserialized_producer->_wrapper->_state, state);
     }
 };
+
+namespace {
+
+// Control both hard-limit inputs independently of the host and prior tests.
+class ScopedRemoteFilterMemoryPressure {
+public:
+    ScopedRemoteFilterMemoryPressure() {
+        recover();
+        _sp->set_call_back(
+                "Allocator::sys_memory_check:wait_gc",
+                [&](auto&&) {
+                    ++waits;
+                    recover();
+                },
+                &_wait_guard);
+        _sp->enable_processing();
+    }
+
+    ~ScopedRemoteFilterMemoryPressure() {
+        if (!_was_enabled) {
+            _sp->disable_processing();
+        }
+        MemInfo::set_mem_limit_for_test(_limit);
+        MemInfo::set_sys_mem_available_for_test(_available);
+        if (_wait_gc) {
+            _memory.enable_wait_gc();
+        } else {
+            _memory.disable_wait_gc();
+        }
+    }
+
+    static void limit_headroom(int64_t headroom) {
+        MemInfo::set_mem_limit_for_test(GlobalMemoryArbitrator::process_memory_usage() + headroom);
+    }
+
+    void apply(int64_t headroom) {
+        limit_headroom(headroom);
+        _memory.enable_wait_gc();
+        waits = 0;
+    }
+
+    static void recover() { MemInfo::set_mem_limit_for_test(kHighLimit); }
+
+    int waits = 0;
+
+private:
+    static constexpr int64_t kHighLimit = std::numeric_limits<int64_t>::max() / 2;
+    ThreadMemTrackerMgr& _memory = *thread_context()->thread_mem_tracker_mgr;
+    const bool _wait_gc = _memory.wait_gc();
+    const int64_t _limit = MemInfo::mem_limit();
+    const int64_t _available = MemInfo::set_sys_mem_available_for_test(kHighLimit);
+    SyncPoint* _sp = SyncPoint::get_instance();
+    const bool _was_enabled = _sp->get_enable();
+    SyncPoint::CallbackGuard _wait_guard;
+};
+
+} // namespace
+
+TEST_F(RuntimeFilterMergerTest, RemoteInPreservesGCWaitOnGrowth) {
+    PMergeFilterRequest merge;
+    merge.set_filter_id(0);
+    merge.set_filter_type(PFilterType::IN_FILTER);
+    merge.mutable_in_filter()->set_column_type(
+            PColumnType::COLUMN_TYPE_BOOL); // Required legacy field.
+    constexpr int count = 128;
+    for (int i = 0; i < count; ++i) {
+        merge.mutable_in_filter()->add_values()->set_intval(i);
+    }
+    PPublishFilterRequestV2 publish;
+    publish.set_filter_type(PFilterType::IN_FILTER);
+    *publish.mutable_in_filter() = merge.in_filter();
+
+    ScopedRemoteFilterMemoryPressure pressure;
+    for (auto type : {TRuntimeFilterType::IN, TRuntimeFilterType::IN_OR_BLOOM}) {
+        SCOPED_TRACE(type);
+        RuntimeFilterMergeControllerEntity entity;
+        std::shared_ptr<RuntimeFilterConsumer> consumer;
+        ASSERT_TRUE(init_remote_filter(type, entity, &consumer).ok());
+
+        pressure.apply(1);
+        ASSERT_TRUE(entity.merge(_query_ctx, &merge, nullptr).ok());
+        EXPECT_EQ(pressure.waits, 1);
+        {
+            SharedLockGuard lock(entity._filter_map_mutex);
+            EXPECT_EQ(entity._filter_map.at(0).merger->_wrapper->hybrid_set()->size(), count);
+        }
+        pressure.apply(1);
+        ASSERT_TRUE(RuntimeFilterConsumer::publish_remote({consumer}, publish, nullptr).ok());
+        EXPECT_EQ(pressure.waits, 1);
+        EXPECT_EQ(consumer->_rf_state.load(), RuntimeFilterConsumer::State::READY);
+        EXPECT_EQ(consumer->_wrapper->hybrid_set()->size(), count);
+        pressure.recover();
+    }
+}
+
+TEST_F(RuntimeFilterMergerTest, RemoteBloomRejectsMemoryPressureWithoutWaitingForGC) {
+    RuntimeFilterMergeControllerEntity entity;
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    ASSERT_TRUE(init_remote_filter(TRuntimeFilterType::BLOOM, entity, &consumer).ok());
+
+    constexpr int bytes = 1 << 20;
+    butil::IOBuf data;
+    ASSERT_EQ(data.append(std::string(bytes, '\0')), 0);
+    PMergeFilterRequest merge;
+    merge.set_filter_id(0);
+    merge.set_filter_type(PFilterType::BLOOM_FILTER);
+    merge.mutable_bloom_filter()->set_filter_length(bytes);
+    PPublishFilterRequestV2 publish;
+    publish.set_filter_type(PFilterType::BLOOM_FILTER);
+    publish.mutable_bloom_filter()->set_filter_length(bytes);
+
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    ScopedRemoteFilterMemoryPressure pressure;
+    // Allow small allocations but reject the Bloom directory in both RPC paths.
+    pressure.apply(4096);
+    butil::IOBufAsZeroCopyInputStream merge_stream(data);
+    auto status = entity.merge(_query_ctx, &merge, &merge_stream);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_EQ(pressure.waits, 0);
+    EXPECT_TRUE(memory.wait_gc());
+
+    // Receive the whole directory, then fail the first non-broadcast merge's private copy.
+    pressure.recover();
+    {
+        SyncPoint::CallbackGuard guard;
+        SyncPoint::get_instance()->set_call_back(
+                "RuntimeFilterMergeControllerEntity::merge:after_assign",
+                [](auto&&) { ScopedRemoteFilterMemoryPressure::limit_headroom(4096); }, &guard);
+        butil::IOBufAsZeroCopyInputStream clone_stream(data);
+        status = entity.merge(_query_ctx, &merge, &clone_stream);
+        EXPECT_EQ(clone_stream.ByteCount(), bytes);
+        EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+        EXPECT_EQ(pressure.waits, 0);
+        EXPECT_TRUE(memory.wait_gc());
+        SharedLockGuard lock(entity._filter_map_mutex);
+        const auto& context = entity._filter_map.at(0);
+        EXPECT_TRUE(context.arrive_id.empty());
+        EXPECT_EQ(context.merger->_received_producer_num, 0);
+    }
+
+    pressure.apply(4096);
+    butil::IOBufAsZeroCopyInputStream publish_stream(data);
+    status = RuntimeFilterConsumer::publish_remote({consumer}, publish, &publish_stream);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_EQ(pressure.waits, 0);
+    EXPECT_TRUE(memory.wait_gc());
+
+    EXPECT_EQ(consumer->_rf_state.load(), RuntimeFilterConsumer::State::NOT_READY);
+    // Retrying with GC waits already disabled must leave them disabled.
+    pressure.recover();
+    memory.disable_wait_gc();
+    butil::IOBufAsZeroCopyInputStream retry(data);
+    ASSERT_TRUE(RuntimeFilterConsumer::publish_remote({consumer}, publish, &retry).ok());
+    EXPECT_FALSE(memory.wait_gc());
+    EXPECT_EQ(consumer->_rf_state.load(), RuntimeFilterConsumer::State::READY);
+}
 
 // Broadcast inputs are complete copies, not local partitions. Pointer identity also
 // protects the optimization: an equal cloned payload would still be correct but wasteful.

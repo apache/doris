@@ -17,14 +17,18 @@
 
 #include "exprs/bloom_filter_func.h"
 
+#include <butil/iobuf.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 
+#include "common/config.h"
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "core/column/column_decimal.h"
@@ -38,6 +42,7 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -106,6 +111,98 @@ TEST_F(BloomFilterFuncTest, TrackBlockBloomFilterMemory) {
     bloom_filter.close();
     thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
     EXPECT_EQ(mem_tracker->consumption(), initial_consumption);
+}
+
+TEST_F(BloomFilterFuncTest, DestroyReceivedDirectoryUnderDifferentLimiter) {
+    constexpr int log_bytes = 12;
+    BlockBloomFilter source;
+    ASSERT_TRUE(source.init(log_bytes, 0).ok());
+    source.insert(42);
+    butil::IOBuf data;
+    ASSERT_EQ(data.append(source.directory().data, source.directory().size), 0);
+    butil::IOBufAsZeroCopyInputStream stream(data);
+
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomOwner");
+    auto other = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomOther");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+    {
+        BlockBloomFilter received;
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+            ASSERT_TRUE(
+                    received.init_from_directory(log_bytes, &stream, data.size(), false, 0).ok());
+        }
+        EXPECT_TRUE(received.find(42));
+        EXPECT_EQ(owner->consumption(), 1 << log_bytes);
+    }
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    memory.flush_untracked_mem();
+    EXPECT_EQ(memory.limiter_mem_tracker(), other.get());
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_EQ(other->consumption(), 0);
+}
+
+TEST_F(BloomFilterFuncTest, DirectoryKeepsOwnerAliveUntilClose) {
+    BlockBloomFilter filter;
+    std::weak_ptr<MemTrackerLimiter> observer;
+    {
+        auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomOwner");
+        observer = owner;
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        ASSERT_TRUE(filter.init(12, 0).ok());
+    }
+    EXPECT_FALSE(observer.expired());
+    filter.close();
+    EXPECT_TRUE(observer.expired());
+}
+
+DORIS_TEST_CONFIG(BloomFilterFuncTest, CloseOnFreshWorkerDoesNotAttachOwner) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST_F(BloomFilterFuncTest, CloseOnFreshWorkerDoesNotAttachOwner) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "BloomOwner");
+    BlockBloomFilter filter;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        ASSERT_TRUE(filter.init(12, 0).ok());
+    }
+    ASSERT_EQ(owner->_address_sanitizers.size(), 1);
+    std::thread worker([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        // The first attachment would allocate storage for a snapshot in the noexcept deleter.
+        ASSERT_EQ(memory._last_attach_snapshots_stack.capacity(), 0);
+        filter.close();
+        EXPECT_EQ(memory._last_attach_snapshots_stack.capacity(), 0);
+    });
+    worker.join();
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_TRUE(owner->_address_sanitizers.empty());
+    EXPECT_TRUE(owner->_error_address_sanitizers.empty());
+}
+
+TEST_F(BloomFilterFuncTest, ReinitializeDirectoryUnderDifferentLimiter) {
+    auto first = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomFirst");
+    auto second = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomSecond");
+    BlockBloomFilter filter;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(first);
+        ASSERT_TRUE(filter.init(12, 0).ok());
+    }
+    EXPECT_EQ(first->consumption(), 4096);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(second);
+        ASSERT_TRUE(filter.init(13, 0).ok());
+    }
+    EXPECT_EQ(first->consumption(), 0);
+    EXPECT_EQ(second->consumption(), 8192);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(first);
+        filter.close();
+    }
+    EXPECT_EQ(first->consumption(), 0);
+    EXPECT_EQ(second->consumption(), 0);
 }
 
 TEST_F(BloomFilterFuncTest, FixedLenToUInt32) {
