@@ -173,6 +173,71 @@ TEST(FunctionMapInnerProductTest, const_map) {
     EXPECT_FLOAT_EQ(result[1], 10.0F);
 }
 
+TEST(FunctionMapInnerProductTest, cached_constant_with_duplicates_and_null_keys) {
+    auto map_type = std::make_shared<DataTypeMap>(nullable_int_type(), nullable_float_type());
+    auto return_type = std::make_shared<DataTypeFloat32>();
+    // Last values win for both key 1 and the NULL key. The empty row must not
+    // disqualify the other rows from using the cached constant.
+    ColumnPtr constant =
+            ColumnConst::create(make_int_float_map({1, 1, std::nullopt, std::nullopt},
+                                                   {std::nullopt, 2.0F, std::nullopt, 3.0F}, {4}),
+                                3);
+    for (bool left : {true, false}) {
+        for (bool tie : {false, true}) {
+            if (tie && !left) {
+                continue;
+            }
+            auto varying =
+                    tie ? make_int_float_map({1, std::nullopt, 2, 3, 1, std::nullopt, 2, 3},
+                                             {4, 5, 0, 0, 6, 7, 0, 0}, {4, 4, 8})
+                        : make_int_float_map({1, std::nullopt, 2, 3, 4, 1, std::nullopt, 2, 3, 4},
+                                             {4, 5, 0, 0, 0, 6, 7, 0, 0, 0}, {5, 5, 10});
+            Block block;
+            block.insert({left ? constant : varying, map_type, "left"});
+            block.insert({left ? varying : constant, map_type, "right"});
+            block.insert({nullptr, return_type, "result"});
+            ASSERT_TRUE(execute_inner_product(block, return_type).ok());
+            const auto& result =
+                    assert_cast<const ColumnFloat32&>(*block.get_by_position(2).column).get_data();
+            ASSERT_EQ(result.size(), 3);
+            EXPECT_FLOAT_EQ(result[0], 23.0F);
+            EXPECT_FLOAT_EQ(result[1], 0.0F);
+            EXPECT_FLOAT_EQ(result[2], 33.0F);
+        }
+    }
+}
+
+TEST(FunctionMapInnerProductTest, mixed_batch_checks_every_row_before_caching) {
+    auto map_type = std::make_shared<DataTypeMap>(nullable_int_type(), nullable_float_type());
+    auto return_type = std::make_shared<DataTypeFloat32>();
+    // The five-key row can probe in reverse order, losing 1 to rounding. The
+    // three-key row must build instead, so the literal probes 3, 2, 1 and returns 1.
+    for (bool small_first : {false, true}) {
+        auto varying = small_first ? make_int_float_map({3, 2, 1, 3, 2, 1, 4, 5},
+                                                        {1073741824, -1073741824, 1, 1073741824,
+                                                         -1073741824, 1, 0, 0},
+                                                        {3, 8})
+                                   : make_int_float_map({3, 2, 1, 4, 5, 3, 2, 1},
+                                                        {1073741824, -1073741824, 1, 0, 0,
+                                                         1073741824, -1073741824, 1},
+                                                        {5, 8});
+        for (bool left : {true, false}) {
+            ColumnPtr constant =
+                    ColumnConst::create(make_int_float_map({1, 2, 3, 4}, {1, 1, 1, 1}, {4}), 2);
+            Block block;
+            block.insert({left ? constant : varying, map_type, "left"});
+            block.insert({left ? varying : constant, map_type, "right"});
+            block.insert({nullptr, return_type, "result"});
+            ASSERT_TRUE(execute_inner_product(block, return_type).ok());
+            const auto& result =
+                    assert_cast<const ColumnFloat32&>(*block.get_by_position(2).column).get_data();
+            ASSERT_EQ(result.size(), 2);
+            EXPECT_FLOAT_EQ(result[small_first ? 0 : 1], 1.0F);
+            EXPECT_FLOAT_EQ(result[small_first ? 1 : 0], 0.0F);
+        }
+    }
+}
+
 TEST(FunctionMapInnerProductTest, reuses_high_cardinality_const_map) {
     constexpr size_t key_count = 1024;
     constexpr size_t row_count = 3;
@@ -406,6 +471,11 @@ TEST(FunctionMapInnerProductTest, rejects_retained_null_values) {
                     second_argument_error);
     expect_rejected(make_int_float_map({2, 3}, {2.0F, 3.0F}, {2}),
                     make_int_float_map({1}, {std::nullopt}, {1}), second_argument_error);
+
+    // A retained NULL must also fail when the constant is cacheable.
+    auto cached = ColumnConst::create(make_int_float_map({1}, {std::nullopt}, {1}), 2);
+    expect_rejected(std::move(cached), make_int_float_map({1, 2, 1, 2}, {1, 2, 3, 4}, {2, 4}),
+                    first_argument_error);
 
     // Empty-map short-circuiting must not hide a retained NULL in the nonempty map.
     expect_rejected(make_int_float_map({1}, {std::nullopt}, {1}), make_int_float_map({}, {}, {0}),

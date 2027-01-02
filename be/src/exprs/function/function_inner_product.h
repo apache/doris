@@ -350,10 +350,15 @@ private:
             const MapRange constant_range =
                     _get_map_range(constant_is_left ? left : right, true, 0);
 
-            // Reuse the constant side only when its scratch space does not exceed the total
-            // varying input. Otherwise the per-row path below keeps memory bounded by the smaller
-            // map in each row.
-            if (constant_range.size <= varying_map.get_keys().size()) {
+            // Changing probe order changes FLOAT cancellation (#72377). Cache only if
+            // the per-row rule also builds the constant side, including ties on the left.
+            bool can_cache = constant_range.size <= varying_map.get_keys().size();
+            for (size_t row = 0; can_cache && row < input_rows_count; ++row) {
+                const size_t size = varying_map.size_at(row);
+                can_cache = size == 0 || constant_range.size < size ||
+                            (constant_is_left && constant_range.size == size);
+            }
+            if (can_cache) {
                 _execute_map_with_cached_constant<KeyTraits>(
                         constant, constant_range, varying, varying_map,
                         constant_is_left ? "Second argument" : "First argument", destination_data,
