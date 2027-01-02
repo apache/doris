@@ -25,6 +25,7 @@
 
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "service/backend_options.h"
 #include "storage/storage_engine.h"
 #include "util/defer_op.h"
 
@@ -205,6 +206,50 @@ TEST(HeartbeatServerTest, TokenSnapshotUsesExistingClusterTokenChecks) {
     master.__set_token("cluster-secret");
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+}
+
+// An address can move from a BE of one cluster to a new BE of another one, for example the IP of a
+// Kubernetes Pod. Until the FE of the first cluster notices, its heartbeats reach the new BE.
+TEST(HeartbeatServerTest, FirstHeartbeatForAnotherHostDoesNotClaimTheBackend) {
+    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
+    ClusterInfo cluster;
+    HeartbeatServer server(&cluster);
+    server.init_cluster_id();
+    ASSERT_EQ(-1, cluster.cluster_id);
+
+    TMasterInfo other;
+    other.__set_cluster_id(8);
+    other.__set_epoch(20);
+    TNetworkAddress address;
+    address.__set_hostname("master-of-another-cluster");
+    address.__set_port(9020);
+    other.__set_network_address(address);
+    other.__set_token("another_cluster_secret");
+    other.__set_backend_ip("be-of-another-cluster.invalid");
+    THeartbeatResult result;
+    server.heartbeat(result, other);
+    EXPECT_NE(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ(-1, cluster.cluster_id);
+    EXPECT_EQ("", cluster.token);
+
+    TMasterInfo own;
+    own.__set_cluster_id(7);
+    own.__set_epoch(10);
+    address.__set_hostname("master-a");
+    own.__set_network_address(address);
+    own.__set_token("cluster_secret");
+    own.__set_backend_ip(BackendOptions::get_localhost());
+    server.heartbeat(result, own);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ(7, cluster.cluster_id);
+    EXPECT_EQ("cluster_secret", cluster.token);
+    EXPECT_EQ("master-a", cluster.master_fe_addr.hostname);
+
+    // From now on the other cluster is rejected by its id.
+    server.heartbeat(result, other);
+    EXPECT_EQ(TStatusCode::INTERNAL_ERROR, result.status.status_code);
+    EXPECT_EQ(7, cluster.cluster_id);
 }
 
 } // namespace doris
