@@ -694,6 +694,58 @@ TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
     EXPECT_EQ(result[0], 1);
 }
 
+TEST(FunctionMatchTest, array_phrase_respects_gap_inside_element) {
+    TQueryOptions query_options;
+    query_options.__set_enable_match_without_inverted_index(true);
+    RuntimeState runtime_state(query_options, TQueryGlobals {});
+    auto context = FunctionContext::create_context(&runtime_state, {}, {});
+
+    segment_v2::inverted_index::Settings tokenizer_settings;
+    tokenizer_settings.set("tokenize_on_chars", "[whitespace]");
+    segment_v2::inverted_index::Settings delimiter_settings;
+    delimiter_settings.set("generate_number_parts", "false");
+    segment_v2::inverted_index::CustomAnalyzerConfig::Builder builder;
+    builder.with_tokenizer_config("char_group", tokenizer_settings);
+    builder.add_token_filter_config("word_delimiter", delimiter_settings);
+    auto provider =
+            std::make_shared<segment_v2::inverted_index::CustomAnalyzerProvider>(builder.build());
+    auto ctx = std::make_unique<InvertedIndexAnalyzerCtx>();
+    ctx->analyzer_name = "word_delimiter_without_numbers";
+    ctx->analyzer_provider = provider;
+    ctx->analyzer = provider->get_analyzer();
+
+    // The filter drops the number and leaves a gap between the two words.
+    auto string_col = ColumnString::create();
+    for (const std::string value : {"hello 123-456 world", "hello world"}) {
+        string_col->insert_data(value.data(), value.size());
+    }
+    ColumnArray::Offsets64 offsets = {1, 2};
+
+    FunctionMatchPhrase match_phrase;
+    int32_t unused_offset = 0;
+    auto tokens = data_tokens_of(match_phrase, "tags", ctx.get(), string_col.get(), 0, nullptr,
+                                 unused_offset);
+    ASSERT_EQ(tokens.size(), 2);
+    EXPECT_EQ(tokens[0].position, 1);
+    EXPECT_EQ(tokens[1].position, 3);
+
+    FunctionMatchPhrasePrefix match_phrase_prefix;
+    FunctionMatchPhraseEdge match_phrase_edge;
+    const std::vector<std::pair<const FunctionMatchBase*, std::string>> cases {
+            {&match_phrase, "hello world"},
+            {&match_phrase_prefix, "hello wor"},
+            {&match_phrase_edge, "llo wor"}};
+    for (const auto& [function, query] : cases) {
+        SCOPED_TRACE(function->get_name() + ": " + query);
+        ColumnUInt8::Container result(2, 0);
+        ASSERT_TRUE(function->execute_match(context.get(), "tags", query, 2, string_col.get(),
+                                            ctx.get(), &offsets, result)
+                            .ok());
+        EXPECT_EQ(result[0], 0);
+        EXPECT_EQ(result[1], 1);
+    }
+}
+
 TEST(FunctionMatchTest, long_unrelated_phrase_miss) {
     TQueryOptions query_options;
     query_options.__set_enable_match_without_inverted_index(true);
