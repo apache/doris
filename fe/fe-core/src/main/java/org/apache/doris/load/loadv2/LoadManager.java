@@ -226,7 +226,7 @@ public class LoadManager implements Writable {
             }
         } else {
             // The jobId received here does not exist in idToLoadJob. This means the InsertLoadJob
-            // that was registered during executor construction (and that accumulated BE-reported
+            // that was registered before execution (and that accumulated BE-reported
             // load statistics via updateJobProgress) is NOT the one we are about to snapshot here.
             // A brand-new InsertLoadJob will be created below with an empty LoadStatistic, so
             // SHOW LOAD's JobDetails (ScannedRows / LoadBytes / All backends) will be all zero.

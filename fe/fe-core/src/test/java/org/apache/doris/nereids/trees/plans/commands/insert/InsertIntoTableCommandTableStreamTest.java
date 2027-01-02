@@ -42,7 +42,11 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.connector.hms.HmsClient;
+import org.apache.doris.load.loadv2.JobState;
+import org.apache.doris.load.loadv2.LoadJob;
+import org.apache.doris.load.loadv2.LoadManager;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -55,6 +59,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
@@ -66,6 +71,8 @@ import org.apache.doris.tso.MasterTsoProvider;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Maps;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.AdditionalAnswers;
@@ -212,6 +219,79 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
     }
 
     @Test
+    public void testPlanOnlyInsertDoesNotRegisterLoadJob() throws Exception {
+        String sql = "insert into test_stream.tbl_target select * from test_stream.tbl_stream_base";
+        LoadManager loads = Env.getCurrentEnv().getLoadManager();
+        long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream").getId();
+        int pending = loads.getLoadJobNum(JobState.PENDING, dbId);
+        resetQueryContext();
+        InsertIntoTableCommand plan = (InsertIntoTableCommand) parser.parseSingle(sql);
+        long taskId = Env.getCurrentEnv().getNextId();
+        plan.setJobId(taskId);
+        AbstractInsertExecutor planned = plan.initPlan(connectContext, new StmtExecutor(connectContext, sql), false);
+        Assertions.assertTrue(plan.getParsedPlan().isPresent());
+        Assertions.assertNull(planned.insertLoadJob);
+        Assertions.assertNull(loads.getLoadJob(taskId));
+        Assertions.assertEquals(pending, loads.getLoadJobNum(JobState.PENDING, dbId));
+
+        // Streaming tasks reuse the ID with a different label when executing the rewritten command.
+        resetQueryContext();
+        InsertIntoTableCommand execution = (InsertIntoTableCommand) parser.parseSingle(sql);
+        execution.setJobId(taskId);
+        execution.setLabelName(Optional.of("streaming_" + taskId));
+        AbstractInsertExecutor executor = execution.initPlan(connectContext, new StmtExecutor(connectContext, sql));
+        try {
+            Assertions.assertNotNull(executor.insertLoadJob);
+            Assertions.assertSame(executor.insertLoadJob, loads.getLoadJob(taskId));
+            Assertions.assertEquals("streaming_" + taskId, executor.insertLoadJob.getLabel());
+            Assertions.assertEquals(pending + 1, loads.getLoadJobNum(JobState.PENDING, dbId));
+            CoordinatorContext context = executor.getCoordinator().getCoordinatorContext();
+            executor.insertLoadJob.updateProgress(context.backends.get().values().iterator().next(),
+                    context.queryId, context.instanceIds.get().iterator().next(), 2L, 14L, true);
+            Assertions.assertEquals(2L, executor.insertLoadJob.getLoadStatistic().getScannedRows());
+            Assertions.assertEquals(14L, executor.insertLoadJob.getLoadStatistic().getLoadBytes());
+        } finally {
+            executor.onFail(new RuntimeException("test cleanup"));
+            resetQueryContext();
+        }
+        Assertions.assertEquals(pending, loads.getLoadJobNum(JobState.PENDING, dbId));
+    }
+
+    @Test
+    public void testBeginTransactionFailureCancelsRegisteredLoadJob() throws Exception {
+        String sql = "insert into test_stream.tbl_target select * from test_stream.tbl_stream_base";
+        resetQueryContext();
+        InsertIntoTableCommand command = (InsertIntoTableCommand) parser.parseSingle(sql);
+        LoadManager loads = Env.getCurrentEnv().getLoadManager();
+        long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream").getId();
+        int pending = loads.getLoadJobNum(JobState.PENDING, dbId);
+        String debugPoint = "OlapInsertExecutor.beginTransaction.failed";
+        boolean oldEnableDebugPoints = Config.enable_debug_points;
+        try {
+            Config.enable_debug_points = true;
+            DebugPointUtil.addDebugPoint(debugPoint);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> command.initPlan(connectContext, new StmtExecutor(connectContext, sql)));
+            Assertions.assertTrue(error.getMessage().contains("begin transaction failed"));
+            LoadJob job = loads.getLoadJob(command.getJobId());
+            Assertions.assertNotNull(job);
+            Assertions.assertEquals(JobState.CANCELLED, job.getState());
+            Assertions.assertEquals(AbstractInsertExecutor.INVALID_TXN_ID, job.getTransactionId());
+            Assertions.assertEquals(error.getMessage(), job.getFailMsg().getMsg());
+            Assertions.assertEquals(pending, loads.getLoadJobNum(JobState.PENDING, dbId));
+            // No fragment was dispatched, so no backend should be waiting to report progress.
+            JsonObject details = JsonParser.parseString(job.getLoadStatistic().toJson()).getAsJsonObject();
+            Assertions.assertEquals(0, details.get("TaskNumber").getAsInt());
+            Assertions.assertEquals(0, details.getAsJsonArray("All backends").size());
+        } finally {
+            DebugPointUtil.removeDebugPoint(debugPoint);
+            Config.enable_debug_points = oldEnableDebugPoints;
+            connectContext.getState().reset();
+            resetQueryContext();
+        }
+    }
+
+    @Test
     public void testEmptyInsertStartsTransactionForStreamOffsetUpdate() throws Exception {
         String sql = "insert into test_stream.tbl_target "
                 + "select * from test_stream.s1 where false";
@@ -244,6 +324,10 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
         Assertions.assertTrue(insertExecutor.getStreamUpdateInfos().isEmpty());
         Assertions.assertFalse(insertExecutor.requiresTransaction());
         Assertions.assertEquals(AbstractInsertExecutor.INVALID_TXN_ID, insertExecutor.getTxnId());
+        Assertions.assertSame(insertExecutor.insertLoadJob,
+                Env.getCurrentEnv().getLoadManager().getLoadJob(command.getJobId()));
+        insertExecutor.onSkipExecution();
+        Assertions.assertEquals(JobState.FINISHED, insertExecutor.insertLoadJob.getState());
     }
 
     @Test
@@ -371,8 +455,10 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
             Assertions.assertFalse(plannerThread.isAlive());
             Assertions.assertNull(failure.get(), () -> String.valueOf(failure.get()));
             Assertions.assertNotNull(plannedExecutor.get());
+            Assertions.assertNull(plannedExecutor.get().insertLoadJob);
             Assertions.assertEquals(changeSchema ? 2 : 1, preloadAttempts.get());
             Assertions.assertEquals(target.getFullSchema(), statement.getInsertTargetSchema());
+            Assertions.assertNull(Env.getCurrentEnv().getLoadManager().getLoadJob(command.getJobId()));
         } finally {
             metastoreReleased.countDown();
             plannerThread.join(30_000);

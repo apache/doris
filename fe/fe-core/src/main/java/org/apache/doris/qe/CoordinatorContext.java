@@ -186,7 +186,9 @@ public class CoordinatorContext {
         this.connectContext = ConnectContext.get();
         this.runtimeFilters = ImmutableList.of();
         this.topnFilters = ImmutableList.of();
-        this.jobProcessor = new LoadProcessor(this, jobId);
+        LoadProcessor loadProcessor = new LoadProcessor(this, jobId);
+        loadProcessor.initJobProgress();
+        this.jobProcessor = loadProcessor;
     }
 
     public void setQueueInfo(QueryQueue queryQueue, QueueToken queueToken) {
