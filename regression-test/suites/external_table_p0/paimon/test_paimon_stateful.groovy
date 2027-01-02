@@ -51,6 +51,15 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                           avro: "'avro.codec'='deflate'", row: "'file.compression'='zstd'"]
             String options = plan.model == "append" ? "'bucket'='-1', 'compaction.min.file-num'='2'" :
                     "'primary-key'='pt,id', 'bucket'='${plan.bucket ?: 2}', 'merge-engine'='${plan.model}'"
+            if (plan.model == "append" && plan.bucket) {
+                options = "'bucket'='${plan.bucket}', 'bucket-key'='id', 'compaction.min.file-num'='2'"
+            }
+            if (plan.bucket == -1) {
+                options += ", 'dynamic-bucket.target-row-num'='2', 'dynamic-bucket.initial-buckets'='1'," +
+                        " 'dynamic-bucket.max-buckets'='4'"
+            }
+            if (plan.sequence) { options += ", 'sequence.field'='n'" }
+            if (plan.tracking) { options += ", 'row-tracking.enabled'='true'" }
             if (plan.model == "aggregation") {
                 options += ", 'fields.v.aggregate-function'='sum', 'fields.n.aggregate-function'='max'"
             }
@@ -75,6 +84,9 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
         }
 
         def execute = { step, state, name, table, progress ->
+            boolean nativeDml = step.executor == "doris"
+            def mutateRows = nativeDml ? doris : spark
+            String target = nativeDml ? name : table
             switch (step.op) {
                 case "insert":
                 case "overwrite":
@@ -96,13 +108,45 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     }
                     progress.cover("writer/${step.writer}")
                     break
+                case "createBranch":
+                    spark "CALL paimon.sys.create_branch('${db}.${name}', 'history_branch', 'saved_state')"
+                    break
+                case "insertBranch":
+                    String values = step.rows.collect { state.schema.values(it, state.schema.writeColumns(false)) }.join(",")
+                    spark "INSERT INTO paimon.${db}.`${name}\$branch_history_branch` VALUES ${values}"
+                    break
+                case "fastForward":
+                    spark "CALL paimon.sys.fast_forward('${db}.${name}', 'history_branch')"
+                    spark "REFRESH TABLE ${table}"
+                    break
+                case "dropPartition":
+                    spark "ALTER TABLE ${table} DROP PARTITION(pt=${step.pt})"
+                    break
+                case "dropBranch":
+                    spark "CALL paimon.sys.delete_branch(table => '${db}.${name}', branch => 'history_branch')"
+                    break
+                case "rejectUpdate":
+                    String expected = state.engine == "append" ? "Paimon UPDATE requires a primary-key table" :
+                            "Paimon UPDATE only supports merge-engine=deduplicate"
+                    test {
+                        sql "UPDATE ${name} SET ${state.valueColumn()}=17 WHERE id=${state.rows.first()[0]}"
+                        exception expected
+                    }
+                    break
+                case "startIncremental":
+                case "readIncremental":
+                case "readBranch":
+                case "readOptimized":
+                case "readAudit":
                 case "read": break
                 case "refresh": spark "REFRESH TABLE ${table}"; break
                 case "merge":
                     def fields = state.schema.writeColumns(false)
                     def mergeRows = step.rows.collect { state.schema.values(it, fields) }.join(",")
                     def v = state.valueColumn()
-                    spark """MERGE INTO ${table} t USING (SELECT * FROM VALUES ${mergeRows} AS batch_rows(${fields.join(',')})) s
+                    String names = fields.join(',')
+                    String mergeSource = "WITH src(${names}) AS (SELECT * FROM (VALUES ${mergeRows}) batch_rows) SELECT * FROM src"
+                    mutateRows """MERGE INTO ${target} t USING (${mergeSource}) s
                             ON t.id=s.id AND t.pt=s.pt WHEN MATCHED THEN UPDATE SET ${v}=s.${v}, n=s.n
                             WHEN NOT MATCHED THEN INSERT (${fields.join(',')}) VALUES (s.id,s.${v},s.n,s.pt)"""
                     break
@@ -111,9 +155,9 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     String value = state.valueColumn()
                     String predicate = RowPredicate.sql(step, value)
                     String column = step.column == "n" ? "n" : value
-                    String stmt = step.op == "delete" ? "DELETE FROM ${table}" :
-                            "UPDATE ${table} SET ${column}=${step.set == null ? 'NULL' : step.set}"
-                    spark "${stmt} WHERE ${predicate}"
+                    String stmt = step.op == "delete" ? "DELETE FROM ${target}" :
+                            "UPDATE ${target} SET ${column}=${step.set == null ? 'NULL' : step.set}"
+                    mutateRows "${stmt} WHERE ${predicate}"
                     progress.cover("${step.op}/${step.predicate ?: 'key'}")
                     break
                 case "truncate":
@@ -180,6 +224,8 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             List prior
             List tagQuery
             def tagSnapshot
+            def incrementalStart
+            List incrementalRows
             Map observedIds = [:]
             Map before
             def mutate = { state, step, progress ->
@@ -206,6 +252,8 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                     progress.cover("${strategy}/${spec ? targets.size() + ' partitions' : 'table'}")
                     return
                 }
+                if (step.op == "startIncremental") { incrementalStart = snapshot }
+                if (step.op == "readIncremental") { incrementalRows = state.sorted(state.delta) }
                 if (step.op == "createTag") {
                     tagSnapshot = snapshot
                     tagQuery = state.query("full", "${name}@tag(saved_state)")
@@ -216,21 +264,41 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
             def verify = { state, step, progress ->
                 String kind = step.query ?: "filter"
                 progress.stage = "snapshot"
-                doris "REFRESH TABLE ${name}"
+                if (step.scope == "catalog") {
+                    doris "REFRESH CATALOG ${catalog}"
+                } else if (step.scope == "database") {
+                    doris "REFRESH DATABASE ${catalog}.${db}"
+                } else {
+                    doris "REFRESH TABLE ${name}"
+                }
                 def latest = doris("SELECT max(snapshot_id) FROM ${name}\$snapshots")[0][0]
                 journal.event([previousVersion: snapshot, currentVersion: latest])
-                if (step.writer || step.op in ["delete", "update", "truncate", "merge"]) {
+                if (step.op in ["rejectUpdate","createBranch","insertBranch","readBranch","dropBranch",
+                                "readAudit","readOptimized","startIncremental","readIncremental"]) {
+                    assertEquals(snapshot, latest)
+                }
+                if (step.writer || (!step.expectNoMatch && step.op in ["delete", "update", "truncate", "merge", "dropPartition"])) {
                     assertTrue(latest != null && (snapshot == null || latest > snapshot), step.toString())
                 }
                 if (step.op == "compact") {
                     progress.stage = "compact-files"
                     PaimonCompaction.verify(progress.resolved[progress.index], before, files(name), snapshot, latest)
                 }
+                if (plan.tracking) {
+                    progress.stage = "row-tracking"
+                    assertEquals([[state.rows.size() as long, state.rows.size() as long]],
+                            doris("SELECT COUNT(DISTINCT _ROW_ID),COUNT(_SEQUENCE_NUMBER) FROM `${name}\$row_tracking`"))
+                }
                 if (step.requireVector) {
                     assertTrue(vectors(name).contains(step.pt))
                 }
                 if (step.op == "rollback") {
                     assertEquals(tagSnapshot, latest)
+                }
+                if (step.op in ["createBranch", "dropBranch"]) {
+                    progress.stage = "branch-metadata"
+                    assertEquals(step.op == "createBranch" ? [["history_branch"]] : [],
+                            doris("SELECT branch_name FROM ${name}\$branches WHERE branch_name='history_branch'"))
                 }
                 if (step.op in ["createTag", "dropTag"]) {
                     assertEquals(step.op == "createTag" ? [[snapshot]] : [],
@@ -245,8 +313,9 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
 
                 progress.stage = "spark"
                 // Spark's raw ROW projection can decode PK values as zeros. Use its key/value decoder.
+                // Audit rows include tombstones. Only after-images belong to the live primary-key view.
                 String reference = plan.format == "row" && plan.model != "append" ?
-                        "paimon.${db}.`${name}\$audit_log`" : table
+                        "(SELECT * FROM paimon.${db}.`${name}\$audit_log` WHERE rowkind IN ('+I','+U')) live_rows" : table
                 def (sparkQuery, expected) = state.query("full", reference, true)
                 def normalize = { values -> values.collect { row -> row.collect { it?.toString() } } }
                 assertEquals(normalize(expected), normalize(spark(sparkQuery)), sparkQuery)
@@ -267,8 +336,28 @@ suite("test_paimon_stateful", "p0,external,paimon,nonConcurrent") {
                         progress.stage = "tag-${mode}"
                         checkQuery(tagQuery[0], tagQuery[1])
                     }
-                    // Rollback removes snapshots newer than the tag.
-                    if (snapshot != null && step.op != "rollback") {
+                    if (state.branch != null) {
+                        progress.stage = "branch-${mode}"
+                        def branch = state.branch.query("full", "${name}@branch(history_branch)")
+                        checkQuery(branch[0], branch[1])
+                    }
+                    if (step.op == "readIncremental") {
+                        progress.stage = "incremental-${mode}"
+                        String window = "${name}@incr('startSnapshotId'=${incrementalStart}, 'endSnapshotId'=${latest}," +
+                                "'incrementalBetweenScanMode'='delta')"
+                        checkQuery(state.query("full", window)[0], incrementalRows)
+                    }
+                    if (step.op == "readAudit") {
+                        progress.stage = "audit-${mode}"
+                        checkQuery(state.query("full", "`${name}\$audit_log`")[0], rows)
+                        checkQuery("SELECT count(*) FROM `${name}\$audit_log` WHERE rowkind <> '+I'", [[0L]])
+                    }
+                    if (step.op == "readOptimized") {
+                        progress.stage = "optimized-${mode}"
+                        checkQuery(state.query("full", "`${name}\$ro`")[0], rows)
+                    }
+                    // Rollback and fast-forward may remove or replace main snapshots newer than the tag.
+                    if (snapshot != null && !(step.op in ["rollback", "fastForward"])) {
                         progress.stage = "history-${mode}"
                         checkQuery("SELECT id,n,pt FROM ${name} FOR VERSION AS OF ${snapshot} ORDER BY id,n NULLS FIRST,pt", prior)
                     }

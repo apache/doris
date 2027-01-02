@@ -1,0 +1,27 @@
+[
+  {
+    "table":{"format":"parquet","hiveDdl":true},"seed":701,
+    "actions":[
+      {"op":"insert","rows":[[1,10,null,0],[2,20,2,1]]},
+      {"op":"addPartition","pt":2},
+      {"op":"hiveOverwrite","rows":[[3,30,3,2]]},
+      {"op":"renamePartition","pt":2,"to":5},
+      {"op":"truncatePartition","pt":1},
+      {"op":"repairPartitions"},
+      {"op":"dropPartition","pt":1},
+      {"op":"hiveInsert","rows":[[4,40,4,1]]}
+    ]
+  },
+  {
+    "table":{"format":"text"},"seed":709,
+    "actions":[
+      {"op":"insert","rows":[[1,10,null,0],[2,20,2,1]]},
+      {"op":"insertNullPartition","rows":[[3,30,3,null]],"query":"point"},
+      {"op":"readPartitions"},
+      {"op":"rejectTransactionalCreate"},
+      {"op":"refresh","scope":"catalog"},
+      {"op":"refresh","scope":"database"},
+      {"op":"overwritePartition","rows":[[4,40,4,1]],"query":"aggregate"}
+    ]
+  }
+]

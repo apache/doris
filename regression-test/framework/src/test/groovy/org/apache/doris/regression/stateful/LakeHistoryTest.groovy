@@ -91,7 +91,10 @@ class LakeHistoryTest {
                 def plan = runner.expand(spec)
                 assert plan == runner.expand(spec)
                 assert plan == runner.expand(mapper.readValue(mapper.writeValueAsString(plan), Map))
-                assert plan.actions*.op.containsAll(weights.keySet())
+                // Rare transitions such as expiry need an earlier rollback and released references.
+                def reached = plan.actions*.op.toSet()
+                [109, 192].each { seed -> reached.addAll(runner.expand(spec + [seed: seed]).actions*.op) }
+                assert reached.containsAll(weights.keySet())
                 assert plan.actions.takeRight(100).every { it.query == 'point' }
             }
         }
@@ -305,5 +308,92 @@ class LakeHistoryTest {
         assert hive.rows.size() == 4
         hive.apply([op:'truncate'])
         assert !hive.rows
+    }
+
+    @Test
+    void hiveMetadataTracksNullAndEmptyPartitionsSeparately() {
+        def state = new LakeHistory('hive', [format:'text', hiveDdl:true])
+        state.apply(START)
+        state.apply([op:'insertNullPartition', rows:[[3,4,5,null]]])
+        state.apply([op:'addPartition', pt:2])
+        state.apply([op:'truncatePartition', pt:0])
+        state.apply([op:'renamePartition', pt:1, to:4])
+        assert state.hivePartitions == [null,0,2,4] as Set
+        assert state.rows == [[2,null,3,4],[3,4,5,null]]
+        assert state.query('point','t') == ['SELECT v,n FROM t WHERE pt IS NULL AND id=3 ORDER BY v NULLS FIRST,n NULLS FIRST', [[4,5]]]
+        state.apply([op:'dropPartition', pt:0])
+        assert state.hivePartitions == [null,2,4] as Set
+        assertThrows(IllegalArgumentException) { state.apply([op:'dropPartition', pt:0]) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'insertNullPartition', rows:[[1,2,3,1]]]) }
+    }
+
+    @Test
+    void icebergEqualityDeleteDefaultsAndBranchesAreIndependent() {
+        def state = new LakeHistory('iceberg', [format:'orc', partition:'none', version:3, equalityDeletes:true])
+        state.apply(START)
+        state.apply([op:'equalityDelete', id:1])
+        assert state.rows == [[2,null,3,1]]
+        state.apply([op:'add', defaultValue:42])
+        state.apply([op:'insertDefault', rows:[[1,2,3,4]]])
+        state.apply([op:'insert', rows:[[1,2,3,4,null]]])
+        assert state.rows*.last() == [42,42,null]
+        state.apply([op:'createTag'])
+        state.apply([op:'createBranch'])
+        state.apply([op:'overwriteBranch', pt:4])
+        state.apply([op:'deleteAll'])
+        assert !state.accepts('fastForward', [:])
+        state.apply([op:'setCurrentSnapshot'])
+        assert state.rows*.last() == [42,null]
+        state.apply([op:'dropBranch'])
+        state.apply([op:'rollback'])
+        assert state.rows*.last() == [42,42,null]
+        assert !state.accepts('expireSnapshot', [:])
+        state.apply([op:'dropTag'])
+        state.apply([op:'expireSnapshot'])
+        assert !state.accepts('expireSnapshot', [:])
+        state.apply([op:'alterPartition', partition:'identity'])
+        assert !state.accepts('equalityDelete', [:])
+    }
+
+    @Test
+    void lanceSearchRequiresCoverageAndRestoresItsCheckpoint() {
+        def state = new LakeHistory('lance', [format:'lance', search:true])
+        state.apply(START)
+        def search = [op:'vectorSearch', key:1, k:2, useIndex:true]
+        assertThrows(IllegalArgumentException) { state.apply(search) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'textSearch',term:'even']) }
+        state.apply([op:'createVectorIndex'])
+        state.apply(search)
+        assertThrows(IllegalArgumentException) { state.apply(search + [k:4]) }
+        state.apply([op:'createIndex',kind:'BITMAP'])
+        state.apply([op:'createTextIndex'])
+        state.apply([op:'checkpoint'])
+        state.apply(START)
+        assert state.textPrefix == 3
+        state.apply([op:'delete',id:1,pt:0])
+        assert state.textPrefix == 1
+        state.apply(START + [op:'overwrite'])
+        assert !state.indexed && !state.searchIndexes
+        state.apply([op:'restore'])
+        assert state.textPrefix == 3
+        assert state.indexKind == 'BITMAP'
+        state.apply([op:'textSearch',term:'even'])
+        state.apply(search)
+    }
+
+    @Test
+    void typedV1DmlBecomesLegalAfterUpgrade() {
+        def state = new TypedHistory('iceberg', [format:'parquet', types:['date'], version:1])
+        state.apply([op:'insert', writer:'doris', batch:1, count:12, offset:0])
+        assertThrows(IllegalArgumentException) { state.apply([op:'delete', batch:1]) }
+        state.apply([op:'upgrade', version:3])
+        state.apply([op:'add'])
+        state.apply([op:'rename'])
+        state.apply([op:'insert', writer:'doris', batch:2, count:12, offset:1])
+        assert state.batches*.extra == [null,2]
+        state.apply([op:'delete', batch:1])
+        state.apply([op:'drop'])
+        assert state.batches*.extra == [null]
+        assert !state.renamed
     }
 }

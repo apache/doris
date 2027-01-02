@@ -32,9 +32,10 @@ class IcebergLayout {
     String mode
     List sort
     final boolean spark
+    final boolean equalityDeletes
 
     IcebergLayout(Map spec) {
-        fields(spec, ['format','version','partition','sort','distribution','mode','spark'])
+        fields(spec, ['format','version','partition','sort','distribution','mode','spark','equalityDeletes'])
         require(integer(spec.getOrDefault('version', 2)) && spec.getOrDefault('version', 2) in 1..3, 'Expected Iceberg v1..3')
         version = spec.getOrDefault('version', 2)
         format = spec.format
@@ -44,6 +45,8 @@ class IcebergLayout {
         require(partition in PARTITIONS && distribution in DISTRIBUTIONS && mode in MODES, 'Invalid Iceberg layout')
         require(spec.getOrDefault('spark', false) instanceof Boolean, 'Expected boolean spark')
         spark = spec.spark == true
+        require(spec.getOrDefault('equalityDeletes', false) instanceof Boolean, 'Expected boolean equalityDeletes')
+        equalityDeletes = spec.equalityDeletes == true
         sort = validateSort(spec.getOrDefault('sort', []))
     }
 
@@ -101,14 +104,15 @@ class IcebergLayout {
             case 'setFormat': return ['parquet','orc'] - format
             case 'setDistribution': return DISTRIBUTIONS - distribution
             case 'setMode': return version == 1 ? [] : MODES - mode
-            case 'setPartition': return !spark || version == 1 ? [] :
+            case 'setPartition':
+            case 'alterPartition': return version == 1 ? [] :
                     (partition == 'none' ? PARTITIONS - 'none' : ['none'])
             default: throw new IllegalArgumentException("Unknown layout operation $op")
         }
     }
 
     static final Map FIELDS = [upgrade:'version', setFormat:'format', setDistribution:'distribution',
-                               setMode:'mode', setPartition:'partition', setSort:'sort']
+                               setMode:'mode', setPartition:'partition', alterPartition:'partition', setSort:'sort']
 
     void apply(Map action) {
         String key = FIELDS[action.op]

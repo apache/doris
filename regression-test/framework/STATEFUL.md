@@ -34,8 +34,8 @@ in the regression configuration to select another JSON file.
 
 | Suite | File property | Prerequisites | Writer |
 | --- | --- | --- | --- |
-| [test_hive_stateful](../suites/external_table_p0/hive/stateful/smoke.json) | `hiveHistoryFile` | `enableHiveTest=true`, Hive 2 HMS and HDFS | Doris |
-| [test_iceberg_stateful](../suites/external_table_p0/iceberg/stateful/smoke.json) | `icebergHistoryFile` | Same Hive fixture, Iceberg v1/v2/v3 via HMS | Doris |
+| [test_hive_stateful](../suites/external_table_p0/hive/stateful/smoke.json) | `hiveHistoryFile` | `enableHiveTest=true`, HMS and HDFS | Doris, optional Hive SQL |
+| [test_iceberg_stateful](../suites/external_table_p0/iceberg/stateful/smoke.json) | `icebergHistoryFile` | Same Hive fixture, Iceberg v1/v2/v3 via HMS | Doris, optional Spark and Java |
 | [test_lance_stateful](../suites/external_table_p0/lance/stateful/smoke.json) | `lanceHistoryFile` | `enableIcebergTest=true`, the shared MinIO fixture and `lanceHistoryPython` | PyLance |
 | [test_paimon_stateful](../suites/external_table_p0/paimon/stateful/README.md) | `paimonHistoryFile` | `enablePaimonTest=true`, Spark and MinIO | Spark, Doris JNI or Rust |
 
@@ -55,13 +55,41 @@ Keep an always-legal choice such as `insert` so a phase can continue after a del
 | Connector | Table fields | More examples |
 | --- | --- | --- |
 | Iceberg | `format` parquet/orc, `version` 1/2/3 (default 2), `partition` identity/none/bucket/truncate, `sort`, `distribution`, `mode`, `spark` | [Fixed](../suites/external_table_p0/iceberg/stateful/extended.json) · [Mixed](../suites/external_table_p0/iceberg/stateful/workload.json) |
-| Hive | `format` parquet/orc, `partition` identity/none, `hiveDdl` | [Fixed](../suites/external_table_p0/hive/stateful/extended.json) · [Mixed](../suites/external_table_p0/hive/stateful/workload.json) |
-| Lance | `"format":"lance"` | [Fixed](../suites/external_table_p0/lance/stateful/extended.json) · [Mixed](../suites/external_table_p0/lance/stateful/workload.json) |
+| Hive | `format` parquet/orc/text, `partition` identity/none, `hiveDdl` | [Fixed](../suites/external_table_p0/hive/stateful/extended.json) · [Mixed](../suites/external_table_p0/hive/stateful/workload.json) |
+| Lance | `"format":"lance"`, `search` | [Fixed](../suites/external_table_p0/lance/stateful/extended.json) · [Mixed](../suites/external_table_p0/lance/stateful/workload.json) |
 | Paimon | See the [Paimon operation reference](../suites/external_table_p0/paimon/stateful/README.md) | [Fixed](../suites/external_table_p0/paimon/stateful/operations.json) · [Mixed](../suites/external_table_p0/paimon/stateful/workload.json) |
+
+### Operation coverage by connector
+
+The counts below are the union of registered operation names across fixture options,
+including aliases. A single history can exercise only the transitions allowed by
+its current schema, layout and references. The examples illustrate selected paths.
+Use `operations()` for the vocabulary, `accepts` for eligibility and `apply` for
+argument validation. Row histories and generated batches use different models.
+
+| Connector and feature examples | Explicit rows | Typed batches | Reference and scope |
+| --- | ---: | ---: | --- |
+| [Hive](../suites/external_table_p0/hive/stateful/features.json) | 19 | 4 | [Partition DDL](https://hive.apache.org/docs/latest/language/languagemanual-ddl/) and [DML](https://hive.apache.org/docs/latest/language/languagemanual-dml/). Nontransactional HMS tables, plus a negative transactional DDL check |
+| [Iceberg](../suites/external_table_p0/iceberg/stateful/features.json) | 45 | 13 | [Snapshot procedures](https://iceberg.apache.org/docs/latest/spark-procedures/) and [delete files](https://iceberg.apache.org/spec/#delete-formats). HMS tables with one live tag and branch per history |
+| [Lance](../suites/external_table_p0/lance/stateful/features.json) | 30 | 10 | [Versions and branches](https://lance.org/guide/tags_and_branches/) and [indexes](https://lance.org/guide/indexing/). Local dataset versions, exact L2 and token matches |
+| [Paimon](../suites/external_table_p0/paimon/stateful/features.json) | 31 | 11 | [Distribution](https://paimon.apache.org/docs/master/primary-key-table/data-distribution/) and [version management](https://paimon.apache.org/docs/master/spark/procedures/versions/). Five merge models and bounded snapshot reads |
+
+These histories model one table and serial operations. They do not certify concurrent
+commits, streaming checkpoints, arbitrary nested schema changes, catalog migrations,
+all storage backends, all index algorithms or every upstream SQL extension. A
+successful query checks observable data and metadata. It does not by itself prove
+the optimizer selected a particular scan path.
+
+For repeated random runs, write a fresh history file per suite invocation. Vary
+the table and seed as well as the weights. Start with a write, add a fixed prefix
+for paths with prerequisites, then sample a random phase. Keep each input alongside
+its log. Count a pass only if all expected `HISTORY_STEP` entries and the final
+`HISTORY_COVERAGE` appear and the suite succeeds. A disabled fixture can return
+without running any steps.
 
 ### Hive, Iceberg and Lance operations
 
-Rows begin as `[id,v,n,pt]` with signed INT values. Only v and n may be null.
+Rows begin as `[id,v,n,pt]` with signed INT values. Only v and n may be null except for Hive `insertNullPartition`.
 Hive and Iceberg default to identity partitions on pt. Lance treats pt as a
 regular column. One action may affect many rows with the same id and pt.
 
@@ -70,13 +98,13 @@ regular column. One action may affect many rows with the same id and pt.
 | `insert`, `overwrite` | Append `rows` or replace the table. Partitioned Hive overwrite replaces only partitions present in the batch | All three |
 | `insertPartition`, `overwritePartition` | Append or replace one static partition. Supply `rows` with a single pt | Hive and Iceberg identity |
 | `copyPartition` | `INSERT INTO ... SELECT` duplicates every row with the given `pt`. At most 10,000 rows before the copy | Hive and Iceberg |
-| `read`, `refresh` | Check an unchanged version with the chosen `query`. Each step already refreshes before reading | All three |
+| `read`, `refresh` | Check an unchanged version with the chosen `query`. Use `scope` table (default), database or catalog on `refresh` | All three |
 | `update`, `delete`, `deleteAll` | Match rows as below. `deleteAll` clears the table without a predicate | Iceberg v2/v3 merge-on-read and Lance |
 | `merge` | Supply `rows` unique on (id,pt). Replace matching rows, preserving multiplicity, and insert missing keys | Iceberg v2/v3 merge-on-read and Lance |
 | `add`, `rename`, `drop`, `widen` | Add a nullable INT x as the fifth cell, rename x to y, drop the fifth column or widen v to BIGINT. Drop a tag or branch or consume a checkpoint before changing the schema | Iceberg and Lance |
 | `compact` | Request a data file rewrite (minimum two input files) or PyLance fragment compaction. Set `"requireRewrite":true` on a fixed explicit-row action to require a physical rewrite | Iceberg and Lance |
 | `checkpoint`, `restore` | Save a version then restore it after writing. Consume the checkpoint. A replay captures its own version ID | Lance |
-| `createIndex`, `dropIndex` | Build, replace or drop a BTREE on id. Check it with PyLance and Doris `SHOW INDEX`. Restoring a checkpoint also checks its index metadata | Lance |
+| `createIndex`, `dropIndex` | Build, replace or drop a scalar index on id (`kind` BTREE or BITMAP, default BTREE). Check it with PyLance and Doris `SHOW INDEX`. Restoring a checkpoint also checks its index metadata | Lance |
 
 Ordinary compaction checks the rows even when the engine skips the rewrite.
 For a required rewrite, put at least two small files in one partition or write
@@ -84,10 +112,42 @@ two Lance fragments. Iceberg must add and remove data files in a new snapshot.
 Lance must report both removed and added fragments. Before that compaction the
 suite reads the same rows with one and three fragments per split.
 
-On Hive, `"hiveDdl":true` also requires the Hive 2 SQL endpoint. It enables
-`hiveInsert` (one static pt on a partitioned table), `dropPartition` (existing pt),
-`truncate` and `add` via Hive SQL. The JSON order remains id,v,n,pt,x even when
-the Hive metastore puts partition columns last.
+### Hive partitions and metadata
+
+Select the Hive fixture with `hiveHistoryVersion` (`hive2` by default, or `hive3`).
+The logical order stays id,v,n,pt,x when the metastore puts partition columns last.
+On identity tables `insertNullPartition` writes rows with a null pt and
+`readPartitions` compares the metastore listing, including empty and null partitions.
+`rejectTransactionalCreate` checks the expected Doris error for transactional table creation.
+
+Set `"hiveDdl":true` with a Hive SQL endpoint to enable `truncate`, `add`,
+`hiveInsert` and `hiveOverwrite` (one static pt per partitioned write).
+For identity tables, use `addPartition` with an unused `pt`, `renamePartition`
+with an existing `pt` and unused `to`, `truncatePartition` to empty an existing
+partition, or `dropPartition` to remove it. `repairPartitions` runs metastore
+repair and compares the partition set. These operations target non-null IDs.
+
+### Lance references and indexes
+
+* Use `createTag`, `readTag`, `replaceTag` (move to current version) and
+  `dropTag` for a frozen version. A checkpoint and a tag share one slot.
+  `createBranch`, `copyToBranch` with a live `pt` and `dropBranch` exercise
+  writes isolated from the main dataset.
+* After `createIndex`, use `optimizeIndex` after appending and `indexLookup`
+  with an integer `id` to compare the point query with the model.
+* Set `"search":true` for a fixed schema with a four-float embedding
+  `[floorMod(id,256),0,0,0]` and body `even` or `odd`. `vectorSearch` takes
+  an integer `key` in 0–255 and `k` from 1 through min(row count, 1000).
+  Run `createVectorIndex` (IVF_FLAT) before `"useIndex":true`. The check
+  accepts ties at the cutoff and validates distances. Use `createTextIndex`
+  then `textSearch` with `term` even or odd for full-text queries. After an
+  append, strict mode must reject incomplete coverage and index-only mode
+  must omit the appended rows. Rebuild after fragment rewrites.
+  Both search operations accept `ref` main (default), tag, branch or checkpoint.
+  The target resolves checkpoints to version numbers in each attempt. Index
+  eligibility, top-k bounds and expected rows follow the selected reference.
+
+### Row predicates
 
 For update/delete, choose `predicate` from `key` (id and pt, default), `id`,
 `partition` (pt), `value` (value including null), `range` (inclusive low/high
@@ -143,11 +203,32 @@ first v3 snapshot assigns row IDs, checked for uniqueness and missing lineage.
 | `rewriteManifests` | Run Iceberg manifest maintenance and check rows and history |
 | `setSort` | Spark changes `sort` and sets range distribution. Use `[]` to clear the order and set distribution to none. Random override `sorts` selects among complete arrays |
 | `setPartition` | Spark adds a field to an unpartitioned v2/v3 table or drops it with `"partition":"none"`. Use identity (pt), bucket (4 buckets on id) or truncate (width 8 on id) |
-| `sparkInsert`, `sparkUpdate`, `sparkDelete` | Use the same fields as the Doris actions. Spark also exercises copy-on-write on v2/v3 |
+| `sparkInsert`, `sparkUpdate`, `sparkDelete`, `sparkMerge` | Use the same fields as the Doris actions. Spark also exercises copy-on-write on v2/v3 |
 
 The last three rows require `"spark":true` and the Iceberg Spark ThriftServer
 with Iceberg SQL extensions and network access to the same Hive metastore
 and HDFS. They use a Spark session catalog named `history_hms`.
+
+Additional Iceberg transitions include the following.
+
+* `alterPartition` uses Doris for the same add/drop transitions as
+  `setPartition`. `dynamicOverwrite` replaces the identity partitions in
+  the supplied rows before spec evolution. `overwriteEmpty` clears the table
+  using an empty source. `mergeDelete` deletes matches on (id,pt).
+* On v3, supply an integer `defaultValue` on `add`. `insertDefault` takes
+  four cells per row and omits the fifth column, distinct from writing NULL.
+* On v2/v3, `overwriteBranch` replaces branch rows with the main rows matching
+  `pt`. After a branch write, `fastForward` advances main from the fork or
+  `setCurrentSnapshot` selects the branch snapshot. After rollback, release
+  both references before `expireSnapshot` to expire the displaced snapshot.
+* For v2 use `requirePositionDelete` on a matching row mutation to require a
+  new position delete file. For [equality deletes](../suites/external_table_p0/iceberg/stateful/equality.json)
+  enable `"equalityDeletes":true` on an unpartitioned v2/v3 table and give
+  `equalityDelete` a live `id`. Set `icebergHistoryClasspath` in the trusted
+  regression configuration to a Java classpath containing Iceberg, Hive and
+  Hadoop client jars (a matching Iceberg Spark fixture's jars work). The JDK
+  launches [WriteEqualityDelete.java](../suites/external_table_p0/iceberg/stateful/WriteEqualityDelete.java)
+  to commit an equality delete file through the same HMS catalog.
 
 Writes use the [same batch options as Paimon](../suites/external_table_p0/paimon/stateful/README.md),
 including `existingPartitionRatio`. The operation selects the writer.
@@ -229,7 +310,10 @@ the old batch, then samples six more operations.
   nullable BIGINT extra column, populated with the batch ID on subsequent
   writes. `drop` removes it. `update` sets n to NULL for a given live batch
   once and `delete` removes that batch. Both require Iceberg v2+ or Paimon
-  or Lance. Iceberg and Lance can request `compact` with two live batches.
+  or Lance. Iceberg, Paimon and Lance support `rename` on the added column
+  and `compact` with two live batches. Paimon also accepts `truncate`.
+  Iceberg accepts `upgrade`, `setFormat` and `setDistribution` as above.
+  Typed Hive supports Parquet and ORC.
 - Random writes sample `counts` (default 4095, 4096, 4097, 65537) and
   `writers` (default all listed for that suite), choose an offset and assign
   an unused batch ID. The replay stores these choices. Generated inputs

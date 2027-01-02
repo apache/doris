@@ -32,14 +32,21 @@ class PaimonModel extends RowHistory {
     static final List WRITERS = ['spark', 'jni', 'rust']
     static final List WRITES = ['insert', 'overwrite', 'overwritePartition', 'insertPartition']
     static final List OPS = WRITES + ['merge', 'read', 'refresh', 'delete', 'update', 'truncate', 'compact', 'schemaEvolution',
-                                     'createTag', 'readTag', 'dropTag', 'rollback'] + PaimonSchema.ALIASES.keySet()
+                                     'createTag', 'readTag', 'dropTag', 'rollback'] + PaimonSchema.ALIASES.keySet() +
+            ['createBranch','insertBranch','readBranch','dropBranch','startIncremental','readIncremental',
+             'readAudit','readOptimized','rejectUpdate','fastForward','dropPartition']
     static final Map PREDICATES = RowPredicate.KEYS
     static final List MODELS = ['append', 'deduplicate', 'partial-update', 'aggregation', 'first-row']
     static final List FORMATS = ['parquet', 'orc', 'avro', 'row']
 
     private boolean started
+    private final Map table
     final String engine
     final boolean dv
+    final boolean sequence
+    final boolean tracking
+    PaimonModel branch
+    List delta
     final PaimonSchema schema = new PaimonSchema()
     private final Set<Integer> recent = [] as Set
     private int revision
@@ -51,12 +58,20 @@ class PaimonModel extends RowHistory {
     private final Map<List, Integer> positions = [:]
 
     PaimonModel(Map spec) {
-        fields(spec, ['model', 'format', 'dv', 'bucket'])
-        require(!spec.containsKey('bucket') || (spec.model != 'append' && integer(spec.bucket) &&
-                spec.bucket in 1..1024), 'Expected fixed primary-key bucket count in 1..1024')
+        fields(spec, ['model', 'format', 'dv', 'bucket', 'sequence', 'tracking'])
+        require(spec.getOrDefault('sequence',false) instanceof Boolean &&
+                (!spec.sequence || spec.model == 'deduplicate'), 'Sequence requires deduplicate')
+        require(spec.getOrDefault('tracking',false) instanceof Boolean &&
+                (!spec.tracking || (spec.model == 'append' && !spec.bucket)), 'Tracking requires bucket-unaware append')
+        sequence = spec.sequence == true
+        tracking = spec.tracking == true
+        require(!spec.containsKey('bucket') || (integer(spec.bucket) &&
+                (spec.bucket in 1..1024 || (spec.bucket == -1 && spec.model == 'deduplicate'))),
+                'Expected 1..1024 buckets or -1 for dynamic deduplication')
         require(spec.model in MODELS && spec.format in FORMATS, 'Invalid model or format')
         require(!spec.containsKey('dv') || (spec.dv instanceof Boolean &&
                 (!spec.dv || (spec.model == 'append' && spec.format in ['parquet', 'orc']))), 'Invalid DV table')
+        table = new LinkedHashMap(spec)
         engine = spec.model
         dv = spec.dv == true
     }
@@ -74,7 +89,15 @@ class PaimonModel extends RowHistory {
     void validateOptions(String op, Map options) {
         List keys = ['queries']
         if (op == null || op in WRITES) { keys += ['writers'] + RowBatch.OPTIONS }
-        if (op == 'merge') { keys += RowBatch.OPTIONS }
+        if (op in ['merge','insertBranch']) { keys += RowBatch.OPTIONS }
+        if (op in ['merge','update','delete']) {
+            keys += 'executors'
+            if (options.containsKey('executors')) {
+                def names = engine == 'deduplicate' ? ['spark','doris'] : ['spark']
+                require(options.executors instanceof Map, 'Expected executor weights')
+                validateWeights(options.executors, names)
+            }
+        }
         if (op == 'update') {
             keys += 'columns'
             def names = options.getOrDefault('columns', ['v'])
@@ -112,10 +135,16 @@ class PaimonModel extends RowHistory {
             choices instanceof Map ? choose(rng, names, choices) : choices[rng.nextInt(choices.size())]
         }
         Map step = [op: op, query: pick(QUERIES, options.getOrDefault('queries', QUERIES))]
-        if (op in WRITES || op == 'merge') {
+        if (op == 'dropPartition') { step.pt = partitions()[rng.nextInt(recent.size())] }
+        if (op == 'refresh') { step.scope = ['table','database','catalog'][rng.nextInt(3)] }
+        if (op in ['merge','update','delete'] && options.executors) {
+            step.executor = choose(rng, ['spark','doris'], options.executors)
+        }
+        if (op in WRITES || op in ['merge','insertBranch']) {
             step.rows = new RowBatch(rng, options).generate(op, rows, wide,
                     schema.slots.drop(4).collect { schema.types[it] }, engine != 'append', engine == 'aggregation')
-            if (op != 'merge') { step.writer = pick(WRITERS, options.getOrDefault('writers', WRITERS)) }
+            if (sequence) { step.rows.each { it[2] = rng.nextInt() } }
+            if (op in WRITES) { step.writer = pick(WRITERS, options.getOrDefault('writers', WRITERS)) }
         } else if (op in ['delete', 'update']) {
             List target = rows[rng.nextInt(rows.size())]
             step += RowPredicate.generate(target, rng, options.predicates)
@@ -132,7 +161,8 @@ class PaimonModel extends RowHistory {
     }
 
     private void validateWrite(Map step) {
-        fields(step, ['op','query','rows'] + (step.op == 'merge' ? [] : ['writer']))
+        fields(step, ['op','query','rows'] + (step.op == 'merge' ? ['executor'] : ['writer']))
+        if (step.op == 'merge') { checkExecutor(step) }
         require(step.op == 'merge' || step.writer in WRITERS, "Invalid writer: $step.writer")
         require(step.rows instanceof List && step.rows.size() in 1..RowBatch.MAX_ROWS,
                 "Expected 1..${RowBatch.MAX_ROWS} rows")
@@ -143,6 +173,7 @@ class PaimonModel extends RowHistory {
                 require((!(i in [0,3]) && value == null) || RowBatch.fits(value, schema.types[schema.slots[i]]),
                         "Invalid integer: $row")
             }
+            if (sequence) { require(row[2] != null, 'Expected non-null sequence n') }
             // Within one distributed statement the order of two versions is unspecified.
             require(engine == 'append' || seen.add([row[0] as int, row[3] as int]), "Duplicate key in one write: $row")
             require(!(step.op in ['overwritePartition','insertPartition']) || row[3] == step.rows[0][3], 'Expected a single partition')
@@ -152,6 +183,9 @@ class PaimonModel extends RowHistory {
     boolean accepts(String op, Map options = [:]) {
         if (!started) { return op in ['insert', 'overwrite', 'insertPartition'] }
         boolean simple = engine in ['append', 'deduplicate']
+        if (delta != null && !(op in ['insert','insertPartition','read','refresh','readIncremental'])) { return false }
+        if (branch != null && op in ['schemaEvolution','add','drop','rename','widen','rollback','dropTag']) { return false }
+        if (sequence && op in ['merge','delete','update']) { return false }
         switch (op) {
             case 'insert':
             case 'overwrite':
@@ -159,6 +193,17 @@ class PaimonModel extends RowHistory {
             case 'refresh':
             case 'insertPartition':
             case 'overwritePartition': return true
+            case 'createBranch': return branch == null && tagged != null && revision == 0 && simple
+            case 'dropPartition': return !recent.isEmpty()
+            case 'fastForward': return branch != null && branch.changed && !changed
+            case 'insertBranch':
+            case 'readBranch':
+            case 'dropBranch': return branch != null
+            case 'startIncremental': return engine == 'append' && rows && !pendingSchema && branch == null
+            case 'readIncremental': return delta != null && !delta.isEmpty()
+            case 'readAudit':
+            case 'readOptimized': return engine == 'append' && !pendingSchema
+            case 'rejectUpdate': return engine != 'deduplicate' && rows
             case 'merge': return engine == 'deduplicate' && width() == 4
             case 'update':
             case 'delete': return simple && !rows.isEmpty()
@@ -200,12 +245,25 @@ class PaimonModel extends RowHistory {
         }
     }
 
+    private void checkExecutor(Map step) {
+        def executor = step.getOrDefault('executor','spark')
+        require(executor == 'spark' || (executor == 'doris' && engine == 'deduplicate'),
+                'Doris mutations require deduplicate')
+    }
+
     private void mutate(Map action) {
+        checkExecutor(action)
+        require(action.getOrDefault('expectNoMatch',false) instanceof Boolean, 'Invalid expectNoMatch')
         def predicate = action.getOrDefault('predicate', 'key')
-        RowPredicate.validate(action, action.op == 'update' ? ['set','column'] : ['requireVector'], wide)
+        RowPredicate.validate(action, ['executor','expectNoMatch'] +
+                (action.op == 'update' ? ['set','column'] : ['requireVector']), wide)
         def vector = action.getOrDefault('requireVector', false)
         require(vector instanceof Boolean && (!vector || (dv && predicate == 'key')), 'Invalid requireVector')
         def matches = { row -> RowPredicate.matches(action, row) }
+        if (action.expectNoMatch) {
+            require(!vector && !rows.any(matches), 'Expected an unmatched predicate')
+            if (action.op == 'delete') { return }
+        }
         if (action.op == 'delete') {
             require(rows.removeAll(matches), 'Missing delete target')
             reindex()
@@ -215,7 +273,7 @@ class PaimonModel extends RowHistory {
             require(column in ['v','n'] && action.containsKey('set') && (action.set == null ||
                     RowBatch.fits(action.set, schema.types[schema.slots[index]])), 'Invalid update value')
             List targets = rows.findAll(matches)
-            require(targets.any { it[index] != action.set }, 'Update must change at least one value')
+            require(action.expectNoMatch || targets.any { it[index] != action.set }, 'Update must change at least one value')
             targets.each { row ->
                 row[index] = action.set
                 // Spark rewrites the matched row, filling defaults even for untouched historical fields.
@@ -229,6 +287,16 @@ class PaimonModel extends RowHistory {
         require(accepts(action.op), "Cannot apply ${action.op} to $engine (${projection()})")
         require(!action.containsKey('query') || action.query in QUERIES, "Invalid query: $action.query")
         started = true
+        if (action.op == 'refresh') {
+            fields(action, ['op','query','scope'])
+            require(action.getOrDefault('scope','table') in ['table','database','catalog'], 'Invalid refresh scope')
+            return
+        }
+        if (action.op == 'insertBranch') {
+            fields(action, ['op','rows','query'])
+            branch.apply([op:'insert',rows:action.rows,writer:'spark'])
+            return
+        }
         if (action.op in WRITES || action.op == 'merge') {
             validateWrite(action)
             if (action.op == 'overwrite') {
@@ -243,15 +311,42 @@ class PaimonModel extends RowHistory {
                 applyDefaults(row)
                 touch(row[3])
                 write(row)
+                if (delta != null) { delta << new ArrayList(row) }
             }
         } else if (action.op in ['update', 'delete']) {
             mutate(action)
+            if (action.expectNoMatch) { return }
+        } else if (action.op == 'dropPartition') {
+            fields(action, ['op','pt','query'])
+            require(RowBatch.fits(action.pt, 'INT') && rows.removeAll { it[3] == action.pt }, 'Missing partition')
+            reindex()
         } else if (action.op == 'compact') {
             PaimonCompaction.validate(action, partitions(), dv)
             return
         } else {
             if (action.op != 'schemaEvolution') { fields(action, ['op', 'query']) }
             switch (action.op) {
+                case 'startIncremental': delta = []; return
+                case 'readIncremental': delta = null; return
+                case 'createBranch':
+                    branch = new PaimonModel(table)
+                    branch.recent.addAll(taggedPartitions)
+                    branch.rows = tagged.collect { new ArrayList(it) }
+                    branch.reindex()
+                    return
+                case 'fastForward':
+                    // Publish the fork without sharing mutable rows or the partition recency set.
+                    rows = branch.rows.collect { new ArrayList(it) }
+                    recent.clear()
+                    recent.addAll(branch.partitions())
+                    reindex()
+                    changed = true
+                    return
+                case 'dropBranch': branch = null; return
+                case 'readBranch':
+                case 'readAudit':
+                case 'readOptimized':
+                case 'rejectUpdate': return
                 case 'createTag':
                     tagged = rows.collect { new ArrayList(it) }
                     taggedPartitions = partitions()
@@ -260,7 +355,6 @@ class PaimonModel extends RowHistory {
                     return
                 case 'dropTag': tagged = null; return
                 case 'read':
-                case 'refresh':
                 case 'readTag': return
                 case 'rollback':
                     rows = tagged.collect { new ArrayList(it) }
@@ -299,7 +393,8 @@ class PaimonModel extends RowHistory {
         }
         def old = rows[index]
         if (engine == 'deduplicate') {
-            rows[index] = row
+            // Sequence ordering is per primary key and independent of commit order.
+            if (!sequence || row[2] >= old[2]) { rows[index] = row }
         } else if (engine == 'partial-update') {
             [1, 2].each { i -> if (row[i] != null) { old[i] = row[i] } }
         } else if (engine == 'aggregation') {

@@ -73,7 +73,8 @@ abstract class RowHistory implements HistoryModel {
                         "n DESC NULLS LAST,pt DESC LIMIT 3", sorted().reverse().take(3).collect { it.take(4) }]
             case 'point':
                 def key = rows ? rows.last() : [0,null,null,0]
-                return ["SELECT $v,n FROM $table WHERE pt=${key[3]} AND id=${key[0]} ORDER BY $v NULLS FIRST,n NULLS FIRST",
+                String partition = key[3] == null ? 'pt IS NULL' : "pt=${key[3]}"
+                return ["SELECT $v,n FROM $table WHERE $partition AND id=${key[0]} ORDER BY $v NULLS FIRST,n NULLS FIRST",
                         sorted().findAll { it[3] == key[3] && it[0] == key[0] }.collect { [it[1],it[2]] }]
             case 'window':
                 def counts = rows.countBy { it[3] }

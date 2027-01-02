@@ -114,4 +114,27 @@ class TypedHistoryTest {
         actual[0][5] = 1
         assertThrows(AssertionError) { verify() }
     }
+
+    @Test
+    void everyTypeHasEightSerializablePatternsWithStableProjection() {
+        def mapper = new ObjectMapper()
+        TypedValues.TYPES.keySet().each { type ->
+            def columns = []
+            TypedValues.project(type, 'c', null, columns)
+            8.times { slot ->
+                def sample = TypedValues.sample(type, slot)
+                assert (sample == null) == (slot == 0)
+                def decoded = mapper.readValue(mapper.writeValueAsString(sample), Object)
+                def expressions = []
+                def values = TypedValues.project(type, 'c', decoded, expressions)
+                assert expressions == columns && values.size() == columns.size()
+                [false,true].each { spark ->
+                    assert TypedValues.literal(type, decoded, spark).endsWith(" AS ${TypedValues.ddl(type, spark)})")
+                }
+                if (slot && type == 'decimal') { assert new BigDecimal(decoded).scale() == 6 }
+                if (slot && type == 'date') { assert java.time.LocalDate.parse(decoded) }
+                if (slot && type == 'timestamp') { assert java.sql.Timestamp.valueOf(decoded).nanos == 123456000 }
+            }
+        }
+    }
 }

@@ -22,6 +22,6 @@ suite("test_hive_stateful", "p0,external,hive,nonConcurrent") {
     if (!"true".equalsIgnoreCase(config.get("enableHiveTest"))) {
         return
     }
-    setHivePrefix("hive2")
+    setHivePrefix(config.getOrDefault("hiveHistoryVersion", "hive2"))
     LakeSuite.run("hive", context, { sql(it) }, { logger.info(it.toString()) }, { hive_docker(it) })
 }

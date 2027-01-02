@@ -108,14 +108,26 @@ class TypedTarget implements HistoryTarget<TypedHistory> {
             other(name.tokenize('.').last(), request, journal)
             return
         }
+        String extraColumn = state.renamed ? 'renamed_extra' : 'extra'
         switch (action.op) {
+            case 'truncate': run("TRUNCATE TABLE $table"); break
+            case 'rename': run("ALTER TABLE $table RENAME COLUMN extra TO renamed_extra"); break
+            case 'upgrade': sql("ALTER TABLE $name SET ('format-version'='$action.version')"); break
+            case 'setFormat': sql("ALTER TABLE $name SET ('write.format.default'='$action.format')"); break
+            case 'setDistribution': sql("ALTER TABLE $name SET ('write.distribution-mode'='$action.distribution')"); break
             case 'read': break
             case 'refresh': if (paimon) { other("REFRESH TABLE $remote") }; break
             case 'update': run("UPDATE $table SET n=NULL WHERE v=${action.batch}"); break
             case 'delete': run("DELETE FROM $table WHERE v=${action.batch}"); break
             case 'add': run("ALTER TABLE $table " + (paimon ? 'ADD COLUMNS (extra BIGINT)' : 'ADD COLUMN extra BIGINT NULL')); break
-            case 'drop': run("ALTER TABLE $table DROP COLUMN extra"); break
-            case 'compact': sql("ALTER TABLE $name EXECUTE rewrite_data_files('min-input-files'='2')"); break
+            case 'drop': run("ALTER TABLE $table DROP COLUMN $extraColumn"); break
+            case 'compact':
+                if (paimon) {
+                    other("CALL paimon.sys.compact(table => '${table.substring(table.indexOf('.') + 1)}')")
+                } else {
+                    sql("ALTER TABLE $name EXECUTE rewrite_data_files('min-input-files'='2')")
+                }
+                break
             default: throw new IllegalArgumentException("Unknown action $action")
         }
     }
@@ -124,7 +136,7 @@ class TypedTarget implements HistoryTarget<TypedHistory> {
     // endpoints prove there are no gaps. Total count additionally rules out duplicates.
     List checkQuery(TypedHistory state) {
         int period = 8 * state.partitions
-        def keys = ['v',"id % $period",'pt','n'] + (state.extra ? ['extra'] : []) + expressions
+        def keys = ['v',"id % $period",'pt','n'] + (state.extra ? [state.renamed ? 'renamed_extra' : 'extra'] : []) + expressions
         String token = "concat('r-',cast(id as string),'-',cast(v as string))"
         String statement = "SELECT ${keys.join(',')},count(*),min(id),max(id)," +
                 "sum(if(row_token <=> $token,0,1)) FROM $name " +
@@ -152,9 +164,22 @@ class TypedTarget implements HistoryTarget<TypedHistory> {
             matrix(step, statement, rows, unique, sizes)
         } else {
             def normalize = { result -> result.collect { row -> row.collect { it?.toString() } } }
+            if (state.layout?.version == 3 && action.op in TypedHistory.WRITES) {
+                // An upgrade keeps the old snapshot. Row lineage becomes observable on the next write.
+                def count = state.batches.sum(0L) { it.count as long }
+                def lineage = sql("SELECT count(DISTINCT _row_id),count(_last_updated_sequence_number) FROM $name")
+                Assertions.assertEquals([[count,count]], lineage)
+            }
+            if (action.op in ['setFormat','setDistribution']) {
+                def key = [setFormat:'write.format.default',setDistribution:'write.distribution-mode'][action.op]
+                String value = action[IcebergLayout.FIELDS[action.op]]
+                String ddl = sql("SHOW CREATE TABLE $name")[0][1]
+                Assertions.assertTrue(ddl.contains('"' + key + '" = "' + value + '"'), ddl)
+            }
             [false,true].each { lazy ->
                 step.stage = "typed-lazy-$lazy"
-                sql("SET enable_${state.table.format}_lazy_materialization=$lazy")
+                def formats = state.layout ? LakeHistory.FORMATS.iceberg : [state.table.format]
+                formats.each { sql("SET enable_${it}_lazy_materialization=$lazy") }
                 Assertions.assertEquals(normalize(sizes), normalize(sql(unique)), unique)
                 Assertions.assertEquals(normalize(rows), normalize(sql(statement)), statement)
             }

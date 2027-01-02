@@ -30,12 +30,13 @@ class TypedHistory implements HistoryModel {
     final List batches = []
     final List writers
     boolean extra
+    boolean renamed
 
     TypedHistory(String connector, Map table) {
         require(connector in ['paimon','hive','lance','iceberg'], 'Unknown connector')
         this.connector = connector
         this.table = table
-        def formats = connector == 'paimon' ? ['parquet','orc','avro','row'] : LakeHistory.FORMATS[connector]
+        def formats = connector == 'paimon' ? ['parquet','orc','avro','row'] : LakeHistory.FORMATS[connector] - 'text'
         require(table.format in formats, 'Invalid format')
         require(table.types instanceof List && table.types && TypedValues.TYPES.keySet().containsAll(table.types)
                 && table.types.toSet().size() == table.types.size(), 'Expected distinct supported types')
@@ -60,10 +61,10 @@ class TypedHistory implements HistoryModel {
     List<String> operations() {
         def ops = WRITES + ['read','refresh']
         if (connector != 'hive') {
-            ops += ['add','drop']
-            if (layout?.version != 1) { ops += ['update','delete'] }
+            ops += ['add','drop','update','delete','compact','rename']
         }
-        if (connector in ['iceberg','lance']) { ops += 'compact' }
+        if (connector == 'paimon') { ops += 'truncate' }
+        if (layout) { ops += ['upgrade','setFormat','setDistribution'] }
         ops
     }
 
@@ -73,6 +74,10 @@ class TypedHistory implements HistoryModel {
         }
         if (op in WRITES) { return true }
         if (!batches) { return false }
+        // A v1 history may enable DML with an upgrade within the same random phase.
+        if (layout?.version == 1 && op in ['update','delete']) { return false }
+        if (IcebergLayout.FIELDS.containsKey(op)) { return layout.choices(op) as boolean }
+        if (op == 'rename') { return extra && !renamed }
         if (op == 'add') { return !extra }
         if (op == 'drop') { return extra }
         if (op == 'compact') { return batches.size() >= 2 }
@@ -103,6 +108,7 @@ class TypedHistory implements HistoryModel {
             return [op:op, count:pick(sizes), batch:batch,
                     offset:rng.nextInt(8), writer:pick(options.writers ?: writers)]
         }
+        if (IcebergLayout.FIELDS.containsKey(op)) { return [op:op] + layout.generate(op, rng, options) }
         if (op == 'update') { return [op:op, batch:pick(batches.findAll { it.n != null }).batch] }
         if (op == 'delete') { return [op:op, batch:pick(batches).batch] }
         [op:op]
@@ -136,10 +142,15 @@ class TypedHistory implements HistoryModel {
                 require(batch.n != null, 'Already updated')
                 batch.n = null
             }
+        } else if (IcebergLayout.FIELDS.containsKey(op)) {
+            layout.apply(action)
         } else {
             fields(action, ['op'])
+            if (op == 'truncate') { batches.clear() }
+            if (op == 'rename') { renamed = true }
             if (op == 'add') { extra = true }
             if (op == 'drop') {
+                renamed = false
                 extra = false
                 batches.each { it.extra = null }
             }

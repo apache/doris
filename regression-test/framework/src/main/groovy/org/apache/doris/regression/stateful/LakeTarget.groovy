@@ -25,16 +25,20 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
     private final String table
     private final Closure sql
     private final Closure externalWrite
+    private final Closure equalityWriter
     private final HistoryJournal journal
     private final String remote
     private final String format
     private final Set<Long> legacySnapshots = [] as Set
     private Long version
+    private Long orphanVersion
     private Long branchVersion
     private Long savedVersion
     private List previous
 
-    LakeTarget(LakeHistory initial, String table, String format, HistoryJournal journal, Closure sql, Closure externalWrite) {
+    LakeTarget(LakeHistory initial, String table, String format, HistoryJournal journal, Closure sql,
+               Closure externalWrite, Closure equalityWriter = null) {
+        this.equalityWriter = equalityWriter
         this.connector = initial.connector
         this.table = table
         this.format = format
@@ -46,7 +50,13 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         if (connector == 'hive') {
             ddl = (initial.hivePartitioned ? ' PARTITION BY LIST(pt) ()' : '') + " PROPERTIES ('file_format'='$format')"
         }
-        sql("CREATE TABLE $table (id INT, v INT, n INT, pt INT) ENGINE=$connector$ddl")
+        if (initial.search) {
+            // PyArrow preserves fixed-size lists, which SQL ARRAY does not express.
+            externalWrite(table.tokenize('.').last(), [op:'initSearch'], journal)
+            sql("REFRESH DATABASE ${table.substring(0,table.lastIndexOf('.'))}")
+        } else {
+            sql("CREATE TABLE $table (id INT, v INT, n INT, pt INT) ENGINE=$connector$ddl")
+        }
     }
 
     private void icebergChange(IcebergLayout layout, Map action) {
@@ -56,6 +66,11 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             case 'setFormat': sql("$prefix SET ('write.format.default'='${action.format}')"); break
             case 'setDistribution': sql("$prefix SET ('write.distribution-mode'='${action.distribution}')"); break
             case 'setMode': sql("$prefix SET (${IcebergLayout.modes(action.mode)})"); break
+            case 'alterPartition':
+                String edit = action.partition == 'none' ? "DROP PARTITION KEY ${IcebergLayout.partitionField(layout.partition)}" :
+                        "ADD PARTITION KEY ${IcebergLayout.partitionField(action.partition)}"
+                sql("$prefix $edit")
+                break
             case 'setSort':
             case 'setPartition':
                 String name = "history_hms.$remote"
@@ -78,27 +93,43 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         def columns = state.columns
         if (state.hivePartitioned) { columns = (columns - 'pt') + 'pt' }
         boolean scoped = action.op in ['insertPartition','overwritePartition'] ||
-                (action.op == 'hiveInsert' && state.hivePartitioned)
+                (action.op in ['hiveInsert','hiveOverwrite'] && state.hivePartitioned)
         if (scoped) { columns = columns - 'pt' }
+        if (action.op == 'insertDefault') { columns = columns.take(4) }
         String values = action.rows.collect { row ->
             '(' + columns.collect { key ->
                 def cell = row[state.columns.indexOf(key)]
                 cell == null ? 'NULL' : cell
             }.join(',') + ')'
         }.join(',')
-        if (action.op == 'merge') {
+        if (action.op in ['merge','mergeDelete','sparkMerge']) {
             String updates = (columns - ['id','pt']).collect { "$it=s.$it" }.join(',')
             String names = columns.join(',')
-            sql("MERGE INTO $table t USING (WITH src($names) AS (SELECT * FROM (VALUES $values) batch_rows) " +
-                    "SELECT * FROM src) s ON t.id=s.id AND t.pt=s.pt " +
+            boolean spark = action.op == 'sparkMerge'
+            String target = spark ? "history_hms.$remote" : table
+            String clauses = action.op == 'mergeDelete' ? 'WHEN MATCHED THEN DELETE' :
                     "WHEN MATCHED THEN UPDATE SET $updates WHEN NOT MATCHED THEN INSERT ($names) " +
-                    "VALUES (${columns.collect { 's.' + it }.join(',')})")
+                    "VALUES (${columns.collect { 's.' + it }.join(',')})"
+            def run = spark ? externalWrite : sql
+            run("MERGE INTO $target t USING (WITH src($names) AS (SELECT * FROM (VALUES $values) batch_rows) " +
+                    "SELECT * FROM src) s ON t.id=s.id AND t.pt=s.pt $clauses")
             return
         }
-        def verb = action.op in ['insert','insertPartition'] ? 'INSERT INTO' : 'INSERT OVERWRITE TABLE'
+        def verb = action.op in ['insert','insertPartition','insertNullPartition'] ? 'INSERT INTO' : 'INSERT OVERWRITE TABLE'
         String partition = scoped ? " PARTITION(pt=${action.rows[0][3]})" : ''
-        if (action.op == 'hiveInsert') {
-            externalWrite("INSERT INTO TABLE $remote$partition VALUES $values")
+        if (action.op in ['hiveInsert','hiveOverwrite']) {
+            String mode = action.op == 'hiveInsert' ? 'INTO' : 'OVERWRITE'
+            externalWrite("INSERT $mode TABLE $remote$partition VALUES $values")
+        } else if (action.op == 'insertDefault') {
+            sql("INSERT INTO $table (id,v,n,pt) VALUES $values")
+        } else if (action.op == 'dynamicOverwrite') {
+            def old = sql('SELECT @@iceberg_partition_overwrite_mode')[0][0]
+            try {
+                sql("SET iceberg_partition_overwrite_mode='dynamic'")
+                sql("INSERT OVERWRITE TABLE $table VALUES $values")
+            } finally {
+                sql("SET iceberg_partition_overwrite_mode='$old'")
+            }
         } else if (action.op == 'sparkInsert') {
             externalWrite("INSERT INTO history_hms.$remote VALUES $values")
         } else {
@@ -123,9 +154,11 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             }
             step.stage = 'execute'
         }
-        if (action.op in ['createTag','checkpoint']) { savedVersion = version }
+        if (action.op in ['createTag','replaceTag','checkpoint']) { savedVersion = version }
         if (connector == 'lance' && action.op in ['insert','overwrite','delete','update','deleteAll',
-                                                  'merge','compact','createIndex','dropIndex','restore']) {
+                                                  'merge','compact','createIndex','dropIndex','restore','optimizeIndex',
+                                                  'createVectorIndex','createTextIndex',
+                                                  'createTag','replaceTag','dropTag','createBranch','copyToBranch','dropBranch']) {
             def request = action
             if (action.op in ['update','delete']) { request = action + [where: RowPredicate.sql(action, 'v')] }
             if (action.op == 'restore') { request = action + [version: savedVersion] }
@@ -140,7 +173,7 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             icebergChange(state.layout, action)
             return
         }
-        if (action.op in ['sparkInsert','sparkUpdate','sparkDelete']) {
+        if (action.op in ['sparkInsert','sparkUpdate','sparkDelete','sparkMerge']) {
             externalWrite("REFRESH TABLE history_hms.$remote")
         }
         if (action.op in LakeHistory.WRITES) {
@@ -148,12 +181,32 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
             return
         }
         switch (action.op) {
+            case 'equalityDelete': equalityWriter(remote, action.id, journal); break
+            case 'overwriteEmpty': sql("INSERT OVERWRITE TABLE $table SELECT * FROM $table WHERE FALSE"); break
+            case 'fastForward':
+                sql("ALTER TABLE $table EXECUTE fast_forward('branch'='main','to'='history_branch')")
+                break
+            case 'setCurrentSnapshot':
+                sql("ALTER TABLE $table EXECUTE set_current_snapshot('ref'='history_branch')")
+                break
+            case 'expireSnapshot':
+                sql("ALTER TABLE $table EXECUTE expire_snapshots('snapshot_ids'='$orphanVersion')")
+                break
+            case 'overwriteBranch':
+                sql("INSERT OVERWRITE TABLE ${table}@branch(history_branch) SELECT * FROM $table WHERE pt=$action.pt")
+                break
             case 'createBranch': sql("ALTER TABLE $table CREATE BRANCH history_branch"); break
             case 'copyToBranch':
                 sql("INSERT INTO ${table}@branch(history_branch) SELECT * FROM $table WHERE pt=$action.pt")
                 break
             case 'dropBranch': sql("ALTER TABLE $table DROP BRANCH history_branch"); break
             case 'copyPartition': sql("INSERT INTO $table SELECT * FROM $table WHERE pt=$action.pt"); break
+            case 'addPartition': externalWrite("ALTER TABLE $remote ADD PARTITION (pt=$action.pt)"); break
+            case 'renamePartition':
+                externalWrite("ALTER TABLE $remote PARTITION (pt=$action.pt) RENAME TO PARTITION (pt=$action.to)")
+                break
+            case 'truncatePartition': externalWrite("TRUNCATE TABLE $remote PARTITION (pt=$action.pt)"); break
+            case 'repairPartitions': externalWrite("MSCK REPAIR TABLE $remote"); break
             case 'dropPartition': externalWrite("ALTER TABLE $remote DROP PARTITION (pt=$action.pt)"); break
             case 'truncate': externalWrite("TRUNCATE TABLE $remote"); break
             case 'deleteAll': sql("DELETE FROM $table"); break
@@ -168,6 +221,14 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
                 def executeDml = spark ? externalWrite : sql
                 executeDml("$dml WHERE ${RowPredicate.sql(action, 'v')}")
                 break
+            case 'rejectTransactionalCreate':
+                try {
+                    sql("CREATE TABLE ${table}_txn (id INT) ENGINE=hive PROPERTIES ('file_format'='orc','transactional'='true')")
+                    Assertions.fail('Unexpected support for Hive transactional DDL')
+                } catch (java.sql.SQLException e) {
+                    if (!e.message.contains('Not support create hive transactional table')) { throw e }
+                }
+                break
             case 'rejectUpdate':
                 try {
                     sql("UPDATE $table SET v=1 WHERE id=${state.rows.first()[0]}")
@@ -176,19 +237,28 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
                     if (!e.message.contains('does not support UPDATE on Iceberg copy-on-write')) { throw e }
                 }
                 break
+            case 'readPartitions':
+            case 'textSearch':
+            case 'vectorSearch':
+            case 'indexLookup':
             case 'read':
             case 'checkpoint':
             case 'readTag':
             case 'refresh': break
             case 'createTag': sql("ALTER TABLE $table CREATE TAG saved_state"); break
             case 'dropTag': sql("ALTER TABLE $table DROP TAG saved_state"); break
-            case 'rollback': sql("ALTER TABLE $table EXECUTE rollback_to_snapshot('snapshot_id'='$savedVersion')"); break
+            case 'rollback':
+                orphanVersion = version
+                sql("ALTER TABLE $table EXECUTE rollback_to_snapshot('snapshot_id'='$savedVersion')")
+                break
             case 'rewriteManifests': sql("ALTER TABLE $table EXECUTE rewrite_manifests()"); break
             case 'compact': sql("ALTER TABLE $table EXECUTE rewrite_data_files('min-input-files'='2')"); break
             case 'widen': sql("ALTER TABLE $table MODIFY COLUMN v BIGINT NULL"); break
             case 'add':
                 if (connector == 'hive') { externalWrite("ALTER TABLE $remote ADD COLUMNS (x INT)") }
-                else { sql("ALTER TABLE $table ADD COLUMN x INT NULL") }
+                else if (action.containsKey('defaultValue')) {
+                    sql("ALTER TABLE $table ADD COLUMN x INT DEFAULT $action.defaultValue")
+                } else { sql("ALTER TABLE $table ADD COLUMN x INT NULL") }
                 break
             case 'rename': sql("ALTER TABLE $table RENAME COLUMN x TO y"); break
             case 'drop': sql("ALTER TABLE $table DROP COLUMN ${state.columns.last()}"); break
@@ -241,17 +311,37 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         if (state.branchRows != null || action.op == 'dropBranch') {
             step.stage = 'branch-ref'
             def ref = sql("SELECT snapshot_id FROM $table\$refs WHERE name='history_branch' AND type='BRANCH'")
-            if (action.op in ['createBranch','copyToBranch','dropBranch']) {
+            if (action.op in ['createBranch','copyToBranch','overwriteBranch','dropBranch']) {
                 Assertions.assertEquals(version, latest, 'Branch operation moved main')
             }
             if (action.op == 'createBranch') { branchVersion = version }
-            if (action.op == 'copyToBranch') {
+            if (action.op in ['copyToBranch','overwriteBranch']) {
                 Assertions.assertEquals(1, ref.size())
                 Assertions.assertNotEquals(branchVersion, ref[0][0] as long)
                 branchVersion = ref[0][0] as long
             }
             if (action.op == 'dropBranch') { branchVersion = null }
             Assertions.assertEquals(branchVersion == null ? [] : [[branchVersion]], ref)
+        }
+        if (action.op in ['fastForward','setCurrentSnapshot']) {
+            Assertions.assertEquals(branchVersion, latest, 'Published the wrong branch snapshot')
+        }
+        if (action.op == 'expireSnapshot') {
+            Assertions.assertEquals(version, latest)
+            check(["SELECT count(*) FROM $table\$snapshots WHERE snapshot_id=$orphanVersion", [[0]]])
+        }
+        if (action.op == 'equalityDelete') {
+            step.stage = 'equality-delete'
+            Assertions.assertNotEquals(version, latest)
+            check(["SELECT count(*) FROM $table\$entries WHERE snapshot_id=$latest AND status=1 " +
+                   "AND struct_element(data_file,'content')=2", [[1]]])
+        }
+        if (action.requirePositionDelete) {
+            step.stage = 'position-delete'
+            Assertions.assertNotEquals(version, latest)
+            def count = sql("SELECT count(*) FROM $table\$entries WHERE snapshot_id=$latest AND status=1 " +
+                    "AND struct_element(data_file,'content')=1 AND struct_element(data_file,'file_format') IN ('ORC','PARQUET')")
+            Assertions.assertTrue(count[0][0] > 0, 'Missing position delete file')
         }
         if (action.requireRewrite) {
             step.stage = 'rewrite-files'
@@ -269,7 +359,11 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         }
         // A metadata-only upgrade leaves the old snapshot untouched. The first v3
         // manifest list assigns row IDs, and rollback can revisit a pre-upgrade snapshot.
-        if (layout.version < 3 && latest != null) { legacySnapshots.add(latest) }
+        if (layout.version < 3) {
+            if (latest != null) { legacySnapshots.add(latest) }
+            // A branch written before the upgrade can be published on main afterwards.
+            if (branchVersion != null) { legacySnapshots.add(branchVersion) }
+        }
         if (layout.version == 3 && state.rows) {
             step.stage = 'row-lineage'
             int count = legacySnapshots.contains(latest) ? 0 : state.rows.size()
@@ -278,11 +372,12 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         }
         if (action.requireVector) {
             step.stage = 'deletion-vector'
+            Assertions.assertNotEquals(version, latest)
             def vectors = sql("SELECT count(*) FROM $table\$entries WHERE snapshot_id=$latest AND status=1 " +
                     "AND struct_element(data_file,'content')=1 AND struct_element(data_file,'file_format')='PUFFIN'")
             Assertions.assertTrue(vectors[0][0] > 0, 'No new deletion vector in this snapshot')
         }
-        if (!(action.op in LakeHistory.WRITES + 'copyPartition')) { return }
+        if (action.op == 'mergeDelete' || !(action.op in LakeHistory.WRITES + 'copyPartition')) { return }
         step.stage = 'write-order'
         String order = IcebergLayout.render(layout.sort, true)
         // Old files retain their former order and format after evolution. Inspect only this commit.
@@ -290,7 +385,7 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
                 "sequence_number,struct_element(data_file,'file_path') FROM $table\$entries WHERE snapshot_id=$latest AND status=1 " +
                 "AND struct_element(data_file,'content')=0")
         Assertions.assertFalse(added.isEmpty(), 'No new data files')
-        // Iceberg row-level sinks do not run the write sort. MERGE must label its replacements unsorted.
+        // Only the Doris MERGE sink skips the write sort. Spark can produce sorted replacement files.
         boolean ordered = layout.sort && action.op != 'merge'
         added.each { entry ->
             Assertions.assertEquals(layout.format, entry[1].toString().toLowerCase(Locale.ROOT))
@@ -311,39 +406,127 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
         step.cover(ordered ? order : 'unordered')
     }
 
+    private void verifySearch(LakeHistory state, Map action) {
+        // Preserve quoting of the default namespace when the TVF parses the table name.
+        String name = table
+        def ref = action.getOrDefault('ref','main')
+        def view = state.searchView(ref)
+        String selector = [main:'', branch:', "branch"="history_branch"', tag:', "tag"="saved_state"',
+                           checkpoint:", \"version\"=\"$savedVersion\""][ref]
+        if (action.op == 'textSearch') {
+            def statement = { mode ->
+                """SELECT id FROM full_text_search("table"="$name","column"="body",
+                    "query"="$action.term","top_k"="${view.rows.size()}","coverage_mode"="$mode"$selector) ORDER BY id"""
+            }
+            def matches = view.rows.take(view.textPrefix).findAll { (it[0] % 2 == 0) == (action.term == 'even') }
+            def expected = matches.collect { [it[0]] }.sort { it[0] }
+            if (view.textPrefix == view.rows.size()) {
+                check([statement('strict'), expected])
+            } else {
+                try {
+                    sql(statement('strict'))
+                    Assertions.fail('Strict text search accepted an unindexed fragment')
+                } catch (java.sql.SQLException e) {
+                    if (!e.message.contains('unindexed fragments')) { throw e }
+                }
+            }
+            check([statement('index_only'), expected])
+            return
+        }
+        def result = sql("""SELECT id,_distance FROM vector_search("table"="$name","column"="embedding",
+                "query_vector"="[$action.key,0,0,0]","metric"="l2","top_k"="$action.k",
+                "use_index"="${action.useIndex ?: false}"$selector) ORDER BY _distance,id""")
+        // Tied vectors can be returned in any order at the top-k boundary.
+        def distance = { id ->
+            int d = Math.floorMod(id as int, 256) - (action.key as int)
+            d * d
+        }
+        def available = view.rows.countBy { it[0] as int }
+        def expected = view.rows.collect { distance(it[0]) }.sort().take(action.k as int)
+        Assertions.assertEquals(expected.size(), result.size())
+        result.eachWithIndex { row, i ->
+            int id = row[0]
+            Assertions.assertTrue((available[id] ?: 0) > 0, "Unexpected search result $id")
+            available[id]--
+            Assertions.assertEquals(expected[i], distance(id))
+            Assertions.assertEquals(expected[i] as double, row[1] as double, 0.0d)
+        }
+    }
+
     void verify(LakeHistory state, Map action, HistoryStep step) {
         step.stage = 'refresh'
-        sql("REFRESH TABLE $table")
+        if (action.scope == 'catalog') {
+            sql("REFRESH CATALOG ${table.tokenize('.').first()}")
+        } else if (action.scope == 'database') {
+            sql("REFRESH DATABASE ${table.substring(0,table.lastIndexOf('.'))}")
+        } else {
+            sql("REFRESH TABLE $table")
+        }
+        if (state.hivePartitioned && (state.hiveDdl || action.op == 'readPartitions')) {
+            step.stage = 'partition-metadata'
+            def actual = sql("SHOW PARTITIONS FROM $table").collect { it[0].toString() }.sort()
+            def expected = state.hivePartitions.collect { it == null ? 'pt=__HIVE_DEFAULT_PARTITION__' : "pt=$it".toString() }
+            Assertions.assertEquals(expected.sort(), actual)
+            if (action.op == 'readPartitions') {
+                check(["SELECT pt FROM $table\$partitions ORDER BY pt NULLS FIRST",
+                        state.hivePartitions.toList().sort().collect { [it] }])
+                check(["SELECT id FROM $table WHERE pt IS NULL ORDER BY id",
+                        state.rows.findAll { it[3] == null }.collect { it[0] }.sort().collect { [it] }])
+            }
+        }
+        if (action.op == 'rejectTransactionalCreate') {
+            String db = table.substring(0,table.lastIndexOf('.'))
+            String probe = table.tokenize('.').last() + '_txn'
+            sql("REFRESH DATABASE $db")
+            Assertions.assertFalse(sql("SHOW TABLES FROM $db").any { it[0] == probe })
+        }
         step.stage = 'schema'
         List schema = sql("DESC $table")
         def names = state.hivePartitioned ? (state.columns - 'pt') + 'pt' : state.columns
+        if (state.search) { names = names + ['embedding','body'] }
         Assertions.assertEquals(names, schema.collect { it[0] })
         Assertions.assertEquals(state.wide ? 'bigint' : 'int', schema[1][1].toString().toLowerCase(Locale.ROOT))
         step.stage = 'version'
         Long latest = currentVersion()
         journal.event([previousVersion: version, currentVersion: latest])
-        if (version != null && action.op in ['read','refresh','readTag','checkpoint']) {
+        if (version != null && action.op in ['read','refresh','readTag','checkpoint','indexLookup','vectorSearch','textSearch']) {
             Assertions.assertEquals(version, latest, 'Read-only step changed the version')
         }
         if (connector != 'hive' && (action.op in LakeHistory.WRITES || action.op == 'copyPartition')) {
             Assertions.assertTrue(latest != null && latest != version, 'Write did not advance version')
         }
         if (state.layout) { verifyIceberg(state, action, step, latest) }
-        if (connector == 'lance' && action.op in ['createIndex','dropIndex','restore']) {
+        if (connector == 'lance' && action.op in ['createIndex','dropIndex','restore','optimizeIndex','indexLookup']) {
             step.stage = 'index-metadata'
-            def indexes = sql("SHOW INDEX FROM $table").collect { [it[4], it[10].toString().toUpperCase(Locale.ROOT)] }
-            Assertions.assertEquals(state.indexed ? [['id','BTREE']] : [], indexes)
+            def indexes = sql("SHOW INDEX FROM $table").findAll { it[4] == 'id' }.collect {
+                [it[4], it[10].toString().toUpperCase(Locale.ROOT)]
+            }
+            Assertions.assertEquals(state.indexed ? [['id',state.indexKind]] : [], indexes)
         }
-        def settings = (state.layout ? ['orc','parquet'] : [format]).collect { "enable_${it}_lazy_materialization" }
+        def settings = (state.layout ? ['orc','parquet'] : ([format] - 'text')).collect { "enable_${it}_lazy_materialization" }
         def full = state.query('full', table)
         def extra = state.query(action.query ?: 'filter', table)
-        [false, true].each { enabled ->
+        def modes = settings ? [false,true] : ['text']
+        modes.each { enabled ->
             step.stage = "session-$enabled"
             settings.each { sql("SET $it=$enabled") }
             step.stage = "current-$enabled"
             check(full)
             step.stage = "query-$enabled"
             check(extra)
+            if (action.op in ['textSearch','vectorSearch']) {
+                step.stage = "search-$enabled"
+                verifySearch(state, action)
+                step.cover("search/${action.ref ?: 'main'}")
+            }
+            if (action.op == 'indexLookup' || (action.op == 'restore' && state.indexed)) {
+                int lookup = action.op == 'restore' ? state.rows.first()[0] : action.id
+                step.stage = "index-lookup-$enabled"
+                def fields = state.projection(false)
+                def order = (1..state.width()).collect { "$it NULLS FIRST" }.join(',')
+                check(["SELECT $fields FROM $table WHERE id=$lookup ORDER BY $order",
+                       state.sorted().findAll { it[0] == lookup }])
+            }
             if (version != null) {
                 step.stage = "history-$enabled"
                 check(["SELECT id,v,n,pt FROM $table FOR VERSION AS OF $version " +
@@ -353,7 +536,7 @@ class LakeTarget implements HistoryTarget<LakeHistory> {
                 step.stage = "branch-$enabled"
                 check([state.query('full', "${table}@branch(history_branch)")[0], state.sorted(state.branchRows)])
             }
-            if (action.op in ['createTag','readTag']) {
+            if (action.op in ['createTag','readTag','replaceTag']) {
                 step.stage = "tag-$enabled"
                 check(["SELECT id,v,n,pt FROM $table@tag(saved_state) ORDER BY id,v NULLS FIRST,n NULLS FIRST,pt",
                        state.saved.collect { it.take(4) }.sort { a, b ->

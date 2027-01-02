@@ -66,7 +66,11 @@ actions from that state. No SQL, Groovy or expected result files are needed.
 * Choose `append` (duplicates preserved), `deduplicate` (last row), `partial-update`
   (last non-null field), `aggregation` (sum of v and max of n) or `first-row`.
   Primary keys are (pt, id). Formats are `parquet`, `orc`, `avro` and `row`.
-* Set optional `bucket` on primary-key tables (1–1024, default 2).
+* Use `bucket` 1–1024 for fixed buckets (default 2 on primary-key tables).
+  Deduplicate accepts -1 for dynamic buckets. Bucket-unaware append tables
+  can set `tracking` to true for row tracking. On deduplicate, `sequence:true`
+  uses non-null n as the sequence field. A lower sequence cannot replace
+  a higher one. Sequence histories exclude update, delete and merge.
   Begin with `insert`, `insertPartition` or `overwrite` (replace the whole table). Supply a writer
   and 1–10000 rows of integers in order `[id, v, n, pt]`. Only v and n can be null.
   Use separate operations for different versions of a primary key.
@@ -126,7 +130,7 @@ Overrides replace individual phase options, including the entire writer or query
 distribution. Lists sample uniformly. Weight maps use relative integer weights
 from 0 to 10000. At least one eligible choice must have positive weight.
 All operations can override `queries`. `insert`, `insertPartition`, `overwrite` and `overwritePartition` accept writer and batch options.
-Spark `merge` accepts batch options only. One statement uses one writer, chosen independently for each step.
+`merge` and `insertBranch` accept batch options. One statement uses one writer, chosen independently for each step.
 
 | Write option | Default | Meaning |
 | --- | --- | --- |
@@ -251,10 +255,29 @@ for scoped compaction. Append fixtures set the minimum file count to two.
 
 ## Change rows and revisit snapshots
 
-See [fixed actions](operations.json) and the [two-phase workload](workload.json).
+See [fixed actions](operations.json), [branch, delta and DML examples](features.json)
+and the [two-phase workload](workload.json).
+
+* `refresh` takes `scope` table (default), database or catalog.
+* On deduplicate, `update`, `delete` and `merge` accept `executor` spark
+  (default) or doris. Random overrides take `"executors":{"spark":1,"doris":1}`.
+  Set `expectNoMatch:true` on a fixed update or delete with a predicate
+  that matches nothing. Other models support `rejectUpdate` to require the
+  expected Doris rejection and verify the rows.
+* Before any schema changes on append or deduplicate, `createTag` then
+  `createBranch` forks at the tag. `insertBranch` takes rows and uses Spark.
+  `readBranch` reads the fork. Each step checks the branch separately from
+  main. After writing to the branch, use `fastForward` to publish it if main
+  has not changed since the tag. Use `dropBranch` before dropping the tag,
+  rollback or schema changes. The suite checks the branch listing on creation
+  and removal. `dropPartition` takes a live integer `pt` and drops it via Spark.
+* For append tables, `startIncremental` saves the current snapshot. Append
+  with `insert` or `insertPartition` and call `readIncremental` to check the
+  delta in (start, end]. `readAudit` checks the audit log and +I row kinds.
+  `readOptimized` compares the read-optimized view with the append rows.
 
 * `read` rechecks current and previous data. `refresh` also refreshes Spark.
-* `merge` uses Spark on a deduplicate table with the four base fields. Supply
+* `merge` defaults to Spark on a deduplicate table with the four base fields. Supply
   `rows` with unique keys and no writer. Matching keys replace v and n,
   including NULL. Missing keys are inserted.
 * `insertPartition` appends to a static partition. `overwritePartition` replaces it.

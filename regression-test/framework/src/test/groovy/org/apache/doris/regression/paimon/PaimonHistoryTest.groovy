@@ -377,4 +377,61 @@ class PaimonHistoryTest {
             state.apply([op:'insertPartition',writer:'spark',rows:[[1,1,1,0],[2,1,1,1]]])
         }
     }
+
+    @Test
+    void branchUsesTheTaggedStateAndSequenceAcrossCommits() {
+        def state = new PaimonModel([model:'deduplicate', format:'orc', bucket:-1, sequence:true])
+        state.apply(insert([1,10,4,0]))
+        state.apply([op:'createTag'])
+        state.apply(insert([1,12,6,0]))
+        state.apply([op:'createBranch'])
+        state.apply([op:'insertBranch', rows:[[1,20,5,0]]])
+        state.apply(insert([1,7,3,0]))
+        assert state.rows == [[1,12,6,0]]
+        assert state.branch.rows == [[1,20,5,0]]
+        assert state.tagged == [[1,10,4,0]]
+        assertThrows(IllegalArgumentException) { state.apply([op:'dropTag']) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'rename']) }
+        assertThrows(IllegalArgumentException) { state.apply(insert([1,9,null,0])) }
+        state.apply([op:'dropBranch'])
+        state.apply([op:'rollback'])
+        assert state.rows == [[1,10,4,0]]
+    }
+
+    @Test
+    void appendWindowPreservesDuplicateInsertsAndBlocksOverwrites() {
+        def state = new PaimonModel([model:'append', format:'parquet', tracking:true])
+        def row = insert([1,9,5,0])
+        state.apply(row)
+        state.apply([op:'startIncremental'])
+        assertThrows(IllegalArgumentException) { state.apply([op:'readIncremental']) }
+        assertThrows(IllegalArgumentException) { state.apply(row + [op:'overwrite']) }
+        state.apply(row)
+        state.apply(row + [op:'insertPartition'])
+        assert state.delta == [[1,9,5,0],[1,9,5,0]]
+        state.apply([op:'readIncremental'])
+        assert state.delta == null
+        assertThrows(IllegalArgumentException) { state.apply([op:'delete',executor:'doris',id:1,pt:0]) }
+        assertThrows(IllegalArgumentException) { state.apply([op:'delete',id:1,pt:0,expectNoMatch:true]) }
+        state.apply([op:'delete',id:2,pt:0,expectNoMatch:true])
+        assert state.rows.size() == 3
+    }
+
+    @Test
+    void publishingABranchKeepsItsPartitionsIndependentOfMain() {
+        def state = new PaimonModel([model:'append',format:'parquet'])
+        state.apply(insert([1,10,2,0]))
+        state.apply([op:'createTag'])
+        state.apply([op:'createBranch'])
+        assert !state.accepts('fastForward')
+        state.apply([op:'insertBranch', rows:[[2,20,4,1]]])
+        state.apply([op:'fastForward'])
+        assert state.partitions() == [0,1]
+        state.apply([op:'dropPartition',pt:0])
+        assert state.rows == [[2,20,4,1]]
+        assert state.branch.rows.size() == 2
+        assert state.branch.partitions() == [0,1]
+        assert !state.accepts('fastForward')
+        assertThrows(IllegalArgumentException) { state.apply([op:'dropPartition',pt:0]) }
+    }
 }
