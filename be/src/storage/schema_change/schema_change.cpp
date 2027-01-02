@@ -45,6 +45,8 @@
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/data_type/primitive_type.h"
+#include "core/data_type/storage_field_type.h"
 #include "exec/common/util.hpp"
 #include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -1385,6 +1387,26 @@ Status SchemaChangeJob::_convert_historical_rowsets(const SchemaChangeParams& sc
 
 static const std::string WHERE_SIGN_LOWER = to_lower("__DORIS_WHERE_SIGN__");
 
+static bool preserves_key_order(const TabletColumn& source, const TabletColumn& target,
+                                bool require_strict) {
+    const bool preserves_scale = !require_strict || target.frac() >= source.frac();
+    if (field_is_decimal_type(source.type()) && field_is_decimal_type(target.type())) {
+        return target.precision() - target.frac() >= source.precision() - source.frac() &&
+               preserves_scale;
+    }
+    if (source.type() == target.type()) {
+        return preserves_scale;
+    }
+    const auto from = storage_field_type_to_primitive_type(source.type());
+    const auto to = storage_field_type_to_primitive_type(target.type());
+    if (is_date_type(from) && is_date_type(to)) {
+        return !require_strict || from == TYPE_DATE || from == TYPE_DATEV2 ||
+               ((to == TYPE_DATETIME || to == TYPE_DATETIMEV2) && preserves_scale);
+    }
+    return is_int(from) && is_int(to) &&
+           field_type_size(target.type()) > field_type_size(source.type());
+}
+
 // @static
 // Analyze the mapping of the column and the mapping of the filter key
 Status SchemaChangeJob::parse_request(const SchemaChangeParams& sc_params,
@@ -1456,7 +1478,8 @@ Status SchemaChangeJob::parse_request(const SchemaChangeParams& sc_params,
         changer->set_where_expr(materialized_function_map.find(WHERE_SIGN_LOWER)->second.expr);
     }
 
-    // If the reference sequence of the Key column is out of order, it needs to be reordered
+    // Collapsing distinct timestamps to one date can reverse suffix order, e.g. (01:00, 2),
+    // (02:00, 1). Only the last DUP_KEYS column may introduce ties without sorting or merging.
     int num_default_value = 0;
 
     for (int i = 0, new_schema_size = cast_set<int>(new_tablet_schema->num_key_columns());
@@ -1469,6 +1492,14 @@ Status SchemaChangeJob::parse_request(const SchemaChangeParams& sc_params,
         }
 
         if (column_mapping->ref_column_idx != i - num_default_value) {
+            *sc_sorting = true;
+            return Status::OK();
+        }
+
+        const bool require_strict =
+                i + 1 < new_schema_size || new_tablet_schema->keys_type() != KeysType::DUP_KEYS;
+        if (!preserves_key_order(base_tablet_schema->column(column_mapping->ref_column_idx),
+                                 *column_mapping->new_column, require_strict)) {
             *sc_sorting = true;
             return Status::OK();
         }
