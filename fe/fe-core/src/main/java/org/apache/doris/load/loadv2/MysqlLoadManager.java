@@ -32,6 +32,7 @@ import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.ByteBufferNetworkInputStream;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.httpv2.client.InternalHttpClientProvider;
@@ -80,6 +81,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -378,18 +380,15 @@ public class MysqlLoadManager {
     private String getColumns(MysqlDataDescription desc) {
         List<String> fields = desc.getColumns();
         if (!fields.isEmpty()) {
-            StringBuilder fieldString = new StringBuilder();
-            fieldString.append(Joiner.on(",").join(fields));
-
-            if (!desc.getColumnMappingList().isEmpty()) {
-                fieldString.append(",");
-                List<String> mappings = new ArrayList<>();
-                for (Expression expression : desc.getColumnMappingList()) {
-                    mappings.add(expression.toSql().replaceAll("`", ""));
-                }
-                fieldString.append(Joiner.on(",").join(mappings));
+            // Stream Load parses this header as SQL, so each input field must remain one identifier.
+            StringJoiner columns = new StringJoiner(",");
+            for (String field : fields) {
+                columns.add(SqlUtils.getIdentSql(field));
             }
-            return fieldString.toString();
+            for (Expression expression : desc.getColumnMappingList()) {
+                columns.add(expression.toSql().replaceAll("`", ""));
+            }
+            return columns.toString();
         }
         return null;
     }
