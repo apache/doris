@@ -91,6 +91,30 @@ suite("test_regexp_position") {
     order_qt_table_const_pattern "SELECT id, regexp_position(source, '[0-9]') AS pos FROM test_table_for_regexp_position ORDER BY id;"
     order_qt_table_const_pattern_start "SELECT id, regexp_position(source, '[0-9]', 4) AS pos FROM test_table_for_regexp_position ORDER BY id;"
 
+    // `.` does not match a newline by default, matching Trino's RE2J defaults.
+    qt_newline_const_dot "SELECT regexp_position('\na', '.');"
+    qt_newline_const_dot_occ2 "SELECT regexp_position('\na', '.', 1, 2);"
+    qt_newline_const_dot_all "SELECT regexp_position('\na', '(?s).');"
+    qt_newline_const_dot_all_occ2 "SELECT regexp_position('\na', '(?s).', 1, 2);"
+    qt_newline_const_no_dot_all "SELECT regexp_position('\na', '(?-s).');"
+
+    sql """DROP TABLE IF EXISTS `test_table_for_regexp_position_newline`;"""
+    sql """CREATE TABLE test_table_for_regexp_position_newline (
+        id INT,
+        source VARCHAR(100),
+        pattern VARCHAR(100)
+    ) PROPERTIES ("replication_num"="1");"""
+
+    sql """INSERT INTO test_table_for_regexp_position_newline VALUES
+    (1, '\na', '.'),
+    (2, '\na', '(?s).'),
+    (3, '\na', '(?-s).');
+    """
+
+    order_qt_newline_table "SELECT id, regexp_position(source, pattern) AS pos FROM test_table_for_regexp_position_newline ORDER BY id;"
+    order_qt_newline_table_occ2 "SELECT id, regexp_position(source, pattern, 1, 2) AS pos FROM test_table_for_regexp_position_newline ORDER BY id;"
+    order_qt_newline_table_const_dot "SELECT id, regexp_position(source, '.') AS pos FROM test_table_for_regexp_position_newline ORDER BY id;"
+
     test {
         sql """SELECT regexp_position('abc', 'b', 0);"""
         check { result, exception, startTime, endTime ->

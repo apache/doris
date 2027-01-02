@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -486,11 +487,36 @@ struct RegexpPositionFourParamTypes {
     }
 };
 
+// Compile a pattern for regexp_position with Trino's RE2J default options: `.` does not match a
+// newline unless the pattern enables it with `(?s)`. The shared StringFunctions::compile_regex
+// keeps dot_nl(true) for existing regexp functions, so regexp_position compiles with its own
+// options. Example: with dot_nl disabled, `.` on "\na" matches 'a' at position 2 instead of the
+// newline at position 1.
+static bool compile_regexp_position(const StringRef& pattern, std::string* error_str,
+                                    std::unique_ptr<re2::RE2>& re) {
+    re2::RE2::Options options;
+    options.set_log_errors(false);
+    options.set_dot_nl(false);
+    re2::StringPiece pattern_sp(pattern.data, pattern.size);
+    re.reset(new re2::RE2(pattern_sp, options));
+    if (!re->ok()) {
+        std::stringstream ss;
+        ss << "Could not compile regexp pattern: " << std::string(pattern.data, pattern.size)
+           << std::endl
+           << "Error: " << re->error();
+        *error_str = ss.str();
+        re.reset();
+        return false;
+    }
+    return true;
+}
+
 // Trino semantics (Re2JRegexpFunctions.regexpPosition):
 // - positions are 1-based UTF-8 character positions; -1 when not found or start > character count
 // - start < 1 or occurrence < 1 is an invalid argument error
 // - matches searched from `start` (inclusive); occurrence counts non-overlapping matches
 // - an empty pattern matches at every character position, including the end of the string
+// - `.` does not match a newline by default; `(?s)` enables dot-all and `(?-s)` disables it
 struct RegexpPositionImpl {
     static int32_t execute_row(FunctionContext* context, const StringRef& source,
                                const StringRef& pattern, int32_t start, int32_t occurrence) {
@@ -506,8 +532,7 @@ struct RegexpPositionImpl {
         std::unique_ptr<re2::RE2> scoped_re;
         if (re == nullptr) {
             std::string error_str;
-            if (!StringFunctions::compile_regex(pattern, &error_str, StringRef(), StringRef(),
-                                                scoped_re)) {
+            if (!compile_regexp_position(pattern, &error_str, scoped_re)) {
                 context->add_warning(error_str.c_str());
                 throw Exception(Status::InvalidArgument(error_str));
             }
@@ -578,8 +603,7 @@ public:
 
                 std::string error_str;
                 std::unique_ptr<re2::RE2> scoped_re;
-                bool st = StringFunctions::compile_regex(pattern, &error_str, StringRef(),
-                                                         StringRef(), scoped_re);
+                bool st = compile_regexp_position(pattern, &error_str, scoped_re);
                 if (!st) {
                     context->set_error(error_str.c_str());
                     return Status::InvalidArgument(error_str);

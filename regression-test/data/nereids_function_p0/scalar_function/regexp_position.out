@@ -180,3 +180,33 @@
 8	-1
 9	-1
 
+-- !newline_const_dot --
+2
+
+-- !newline_const_dot_occ2 --
+-1
+
+-- !newline_const_dot_all --
+1
+
+-- !newline_const_dot_all_occ2 --
+2
+
+-- !newline_const_no_dot_all --
+2
+
+-- !newline_table --
+1	2
+2	1
+3	2
+
+-- !newline_table_occ2 --
+1	-1
+2	2
+3	-1
+
+-- !newline_table_const_dot --
+1	2
+2	2
+3	2
+

@@ -239,6 +239,63 @@ TEST(FunctionRegexpPositionTest, invalid_arguments) {
                  "Could not compile regexp pattern");
 }
 
+TEST(FunctionRegexpPositionTest, dot_does_not_match_newline_by_default) {
+    // Trino RE2J leaves DOT_NL off: `.` skips a literal '\n' unless the pattern enables it with `(?s)`.
+    const std::string source = "\na";
+    const std::string dot = ".";
+    const std::string dot_all = "(?s).";
+    const std::string no_dot_all = "(?-s).";
+
+    const InputTypeSet const_pattern = {{PrimitiveType::TYPE_VARCHAR},
+                                        {Consted {PrimitiveType::TYPE_VARCHAR}}};
+    EXPECT_TRUE((check_function<DataTypeInt32, true>("regexp_position", const_pattern,
+                                                     {{{source, dot}, int32_t(2)}})
+                         .ok()));
+    EXPECT_TRUE((check_function<DataTypeInt32, true>("regexp_position", const_pattern,
+                                                     {{{source, dot_all}, int32_t(1)}})
+                         .ok()));
+    EXPECT_TRUE((check_function<DataTypeInt32, true>("regexp_position", const_pattern,
+                                                     {{{source, no_dot_all}, int32_t(2)}})
+                         .ok()));
+
+    const InputTypeSet const_pattern_four_args = {{PrimitiveType::TYPE_VARCHAR},
+                                                  {Consted {PrimitiveType::TYPE_VARCHAR}},
+                                                  {PrimitiveType::TYPE_INT},
+                                                  {PrimitiveType::TYPE_INT}};
+    EXPECT_TRUE((check_function<DataTypeInt32, true>(
+                         "regexp_position", const_pattern_four_args,
+                         {{{source, dot, int32_t(1), int32_t(2)}, int32_t(-1)}})
+                         .ok()));
+    EXPECT_TRUE((check_function<DataTypeInt32, true>(
+                         "regexp_position", const_pattern_four_args,
+                         {{{source, dot_all, int32_t(1), int32_t(2)}, int32_t(2)}})
+                         .ok()));
+    EXPECT_TRUE((check_function<DataTypeInt32, true>(
+                         "regexp_position", const_pattern_four_args,
+                         {{{source, no_dot_all, int32_t(1), int32_t(2)}, int32_t(-1)}})
+                         .ok()));
+
+    // Column pattern path: patterns come from a non-constant column and are compiled per row.
+    const InputTypeSet column_pattern = {{Notnull {PrimitiveType::TYPE_VARCHAR}},
+                                         {Notnull {PrimitiveType::TYPE_VARCHAR}}};
+    EXPECT_TRUE((check_function<DataTypeInt32, false>("regexp_position", column_pattern,
+                                                      {{{source, dot}, int32_t(2)},
+                                                       {{source, dot_all}, int32_t(1)},
+                                                       {{source, no_dot_all}, int32_t(2)}})
+                         .ok()));
+
+    const InputTypeSet column_pattern_four_args = {{Notnull {PrimitiveType::TYPE_VARCHAR}},
+                                                   {Notnull {PrimitiveType::TYPE_VARCHAR}},
+                                                   {Notnull {PrimitiveType::TYPE_INT}},
+                                                   {Notnull {PrimitiveType::TYPE_INT}}};
+    EXPECT_TRUE((check_function<DataTypeInt32, false>(
+                         "regexp_position", column_pattern_four_args,
+                         {{{source, dot, int32_t(1), int32_t(2)}, int32_t(-1)},
+                          {{source, dot_all, int32_t(1), int32_t(2)}, int32_t(2)},
+                          {{source, no_dot_all, int32_t(1), int32_t(2)}, int32_t(-1)}})
+                         .ok()));
+}
+
 TEST(FunctionRegexpPositionTest, per_block_const_pattern_not_cached) {
     const auto type = make_nullable(std::make_shared<DataTypeString>());
     const auto ret_type = make_nullable(std::make_shared<DataTypeInt32>());
