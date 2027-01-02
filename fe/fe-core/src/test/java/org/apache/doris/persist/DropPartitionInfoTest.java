@@ -41,7 +41,8 @@ public class DropPartitionInfoTest {
         file.createNewFile();
         DataOutputStream dos = new DataOutputStream(new FileOutputStream(file));
 
-        DropPartitionInfo info1 = new DropPartitionInfo(1L, 2L, 3L, "test_partition", false, true, 0, 0L, 0L);
+        DropPartitionInfo info1 = new DropPartitionInfo(1L, 2L, 3L, "test_partition",
+                false, true, 0, 0L, 0L, 7L);
         info1.write(dos);
 
         dos.flush();
@@ -58,15 +59,24 @@ public class DropPartitionInfoTest {
         Assertions.assertEquals("test_partition", rInfo1.getPartitionName());
         Assertions.assertFalse(rInfo1.isTempPartition());
         Assertions.assertTrue(rInfo1.isForceDrop());
+        Assertions.assertEquals(7L, rInfo1.getRemovedRows());
 
         Assertions.assertEquals(rInfo1, info1);
         Assertions.assertNotEquals(rInfo1, this);
-        Assertions.assertNotEquals(info1, new DropPartitionInfo(-1L, 2L, 3L, "test_partition", false, true, 0, 0L, 0L));
-        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, -2L, 3L, "test_partition", false, true, 0, 0L, 0L));
-        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition1", false, true, 0, 0L, 0L));
-        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition", true, true, 0, 0L, 0L));
-        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition", false, false, 0, 0L, 0L));
-        Assertions.assertEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition", false, true, 0, 0L, 0L));
+        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition",
+                false, true, 0, 0L, 0L, 6L));
+        Assertions.assertNotEquals(info1, new DropPartitionInfo(-1L, 2L, 3L, "test_partition",
+                false, true, 0, 0L, 0L, 7L));
+        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, -2L, 3L, "test_partition",
+                false, true, 0, 0L, 0L, 7L));
+        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition1",
+                false, true, 0, 0L, 0L, 7L));
+        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition",
+                true, true, 0, 0L, 0L, 7L));
+        Assertions.assertNotEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition",
+                false, false, 0, 0L, 0L, 7L));
+        Assertions.assertEquals(info1, new DropPartitionInfo(1L, 2L, 3L, "test_partition",
+                false, true, 0, 0L, 0L, 7L));
 
         // 3. delete files
         dis.close();

@@ -187,6 +187,44 @@ class TableStatsMetaTest {
     }
 
     @Test
+    void testAnalyzedTableRemovesThenLoadsRows() {
+        OlapTable table = mockOlapTable();
+        TableStatsMeta meta = new TableStatsMeta();
+        meta.updatedRows.set(4);
+        meta.update(analyzeJob(4), table);
+
+        meta.updatedRows.addAndGet(-2);
+        meta.updatedRows.addAndGet(1);
+
+        Assertions.assertEquals(-1, meta.getBaseIndexDeltaRowCount(table));
+        Assertions.assertEquals(3, meta.getRowCountWithDeltaRows(table, BASE_INDEX_ID));
+    }
+
+    @Test
+    void testNeverAnalyzedTableRemovesThenLoadsRows() {
+        OlapTable table = mockOlapTable();
+        TableStatsMeta meta = new TableStatsMeta(table);
+        meta.updatedRows.addAndGet(4);
+        meta.updatedRows.addAndGet(-2);
+        meta.updatedRows.addAndGet(1);
+
+        Assertions.assertEquals(3, meta.getBaseIndexDeltaRowCount(table));
+        Assertions.assertEquals(3, meta.getRowCountWithDeltaRows(table, BASE_INDEX_ID));
+    }
+
+    @Test
+    void testEstimateIsClampedWhenRemovedRowsExceedCollectedRows() {
+        OlapTable table = mockOlapTable();
+        TableStatsMeta meta = new TableStatsMeta();
+        meta.updatedRows.set(4);
+        meta.update(analyzeJob(4), table);
+        meta.updatedRows.addAndGet(-6);
+
+        Assertions.assertEquals(-6, meta.getBaseIndexDeltaRowCount(table));
+        Assertions.assertEquals(0, meta.getRowCountWithDeltaRows(table, BASE_INDEX_ID));
+    }
+
+    @Test
     void testDeltaRowCountKeptAfterColumnStatsDropped() {
         OlapTable table = mockOlapTable();
         TableStatsMeta meta = new TableStatsMeta();

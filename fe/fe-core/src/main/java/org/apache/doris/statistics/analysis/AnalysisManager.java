@@ -1348,6 +1348,16 @@ public class AnalysisManager implements Writable {
         }
     }
 
+    public void updateRemovedRows(long tableId, long removedRows) {
+        if (removedRows <= 0) {
+            return;
+        }
+        TableStatsMeta statsStatus = idToTblStats.get(tableId);
+        if (statsStatus != null) {
+            statsStatus.updatedRows.addAndGet(-removedRows);
+        }
+    }
+
     // Invoke this for cloud version load.
     public void updateUpdatedRows(Map<Long, Long> updatedRows, long dbId) {
         updateUpdatedRows(updatedRows, dbId, Collections.emptyMap());
@@ -1581,18 +1591,19 @@ public class AnalysisManager implements Writable {
 
         // Handle truncate table. A partition truncation is not a load: the rows it reports are the rows it
         // removed, so it must not create a record for a table which has none, and it can only be accumulated
-        // into a record which was created by a load or an analyze.
+        // into a record which was created by a load or an analyze. The row count is a signed net balance:
+        // removals subtract from it so that the delta stays relative to the collected row count.
         if (event.getPartitionToUpdateRows() != null && event.getTableId() > 0) {
             Map<Long, Long> partRows = event.getPartitionToUpdateRows();
             long totalRows = partRows.values().stream().mapToLong(rows -> rows).sum();
             TableStatsMeta statsStatus = idToTblStats.get(event.getTableId());
             if (statsStatus != null) {
-                statsStatus.updatedRows.addAndGet(totalRows);
+                statsStatus.updatedRows.addAndGet(-totalRows);
                 if (StatisticsUtil.enablePartitionAnalyze()) {
                     for (Entry<Long, Long> entry : partRows.entrySet()) {
                         statsStatus.partitionUpdateRows.computeIfPresent(entry.getKey(),
-                                (id, rows) -> rows += entry.getValue());
-                        statsStatus.partitionUpdateRows.putIfAbsent(entry.getKey(), entry.getValue());
+                                (id, rows) -> rows -= entry.getValue());
+                        statsStatus.partitionUpdateRows.putIfAbsent(entry.getKey(), -entry.getValue());
                     }
                 }
             }
