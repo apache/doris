@@ -33,8 +33,8 @@
 #include "runtime/runtime_predicate.h"
 #include "runtime/thread_context.h"
 #include "storage/index/zone_map/zone_map_index.h"
+#include "storage/olap_tuple.h"
 #include "storage/predicate/block_column_predicate.h"
-#include "storage/row_cursor.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/segment/test_segment_writer.h"
@@ -87,10 +87,9 @@ protected:
         TestVerticalSegmentWriter writer(file.get(), 7, _tablet_schema, nullptr, nullptr, options,
                                          nullptr);
         ASSERT_TRUE(writer.init().ok());
-        RowCursor row;
-        ASSERT_TRUE(row.init_scan_key(_tablet_schema, {Field::create_field<TYPE_INT>(0)}).ok());
+        OlapTuple row({Field::create_field<TYPE_INT>(0)});
         for (int rid = 0; rid < kRows; ++rid) {
-            row.mutable_field(0) = Field::create_field<TYPE_INT>(rid);
+            row.get_field(0) = Field::create_field<TYPE_INT>(rid);
             ASSERT_TRUE(writer.append_row(row).ok());
         }
         uint64_t index_size = 0;

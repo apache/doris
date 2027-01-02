@@ -286,7 +286,7 @@ TEST_F(KeyCoderTest, test_decimal) {
 }
 
 // Encode an ascending sequence of compute-layer values via
-// full_encode_field_as_key<FT> -- the same helper RowCursor::encode_key and
+// full_encode_field_as_key<FT> -- the same helper OlapTuple::encode_key and
 // the BKD inverted-index reader use -- and assert the byte order matches.
 //
 // Locks in the contract that StorageLayout<FT>::to_storage + KeyCoder together

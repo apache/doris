@@ -227,6 +227,13 @@ struct StringRef {
     static constexpr char MIN_CHAR = 0;
     static constexpr char MAX_CHAR = char(
             UCHAR_MAX); // We will convert char to uchar and compare, so we define max_char to unsigned char max.
+    // Finite upper-bound sentinel for string ColumnValueRange / MinMax / InList initialization:
+    // 16 consecutive 0xFF bytes covers all valid UTF-8 strings, all <= 16-byte binary values,
+    // and any longer value whose leading 16 bytes are not all 0xFF.
+    static constexpr size_t MAX_STRING_VAL_LENGTH = 16;
+    static constexpr char MAX_STRING_VAL[MAX_STRING_VAL_LENGTH] = {
+            MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR,
+            MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR, MAX_CHAR};
     static StringRef min_string_val();
     static StringRef max_string_val();
 

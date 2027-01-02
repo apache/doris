@@ -80,7 +80,6 @@ using ReadSource = TabletReadSource;
 
 OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& params)
         : Scanner(params.state, parent, params.limit, params.profile),
-          _key_ranges(std::move(params.key_ranges)),
           _tablet_reader_params({.tablet = std::move(params.tablet),
                                  .tablet_schema {},
                                  .reader_type = ReaderType::READER_QUERY,
@@ -88,8 +87,7 @@ OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& param
                                  .read_changelog = params.read_changelog,
                                  .aggregation = params.aggregation,
                                  .version = {0, params.version},
-                                 .start_key {},
-                                 .end_key {},
+                                 .key_ranges = std::move(params.key_ranges),
                                  .predicates {},
                                  .delete_predicates {},
                                  .target_cast_type_for_variants {},
@@ -279,8 +277,7 @@ Status OlapScanner::_prepare_impl() {
         }
 
         // Initialize tablet_reader_params
-        RETURN_IF_ERROR(
-                _init_tablet_reader_params(_key_ranges, local_state->_slot_id_to_predicates));
+        RETURN_IF_ERROR(_init_tablet_reader_params(local_state->_slot_id_to_predicates));
     }
 
     // Add the read schema in profile.
@@ -392,7 +389,6 @@ Status OlapScanner::_init_tso_predicates() {
 
 // it will be called under tablet read lock because capture rs readers need
 Status OlapScanner::_init_tablet_reader_params(
-        const std::vector<OlapScanRange*>& key_ranges,
         const phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>>&
                 slot_to_predicates) {
     // if the table with rowset [0-x] or [0-1] [2-y], and [0-1] is empty
@@ -442,21 +438,6 @@ Status OlapScanner::_init_tablet_reader_params(
             _tablet_reader_params.predicates.push_back(predicate->clone(predicate->column_id()));
         }
     }
-    // Push key ranges to the tablet reader.
-    // Skip the "full scan" placeholder (has_lower_bound == false) — when no key
-    // predicates exist, start_key/end_key remain empty and the reader does a full scan.
-    for (auto* key_range : key_ranges) {
-        if (!key_range->has_lower_bound) {
-            continue;
-        }
-
-        _tablet_reader_params.start_key_include = key_range->begin_include;
-        _tablet_reader_params.end_key_include = key_range->end_include;
-
-        _tablet_reader_params.start_key.push_back(key_range->begin_scan_range);
-        _tablet_reader_params.end_key.push_back(key_range->end_scan_range);
-    }
-
     _tablet_reader_params.profile = _local_state->custom_profile();
     _tablet_reader_params.runtime_state = _state;
     auto& io_ctx = _tablet_reader_params.io_ctx;

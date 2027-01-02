@@ -47,7 +47,6 @@
 #include "storage/olap_tuple.h"
 #include "storage/options.h"
 #include "storage/predicate/block_column_predicate.h"
-#include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
 #include "storage/schema.h"

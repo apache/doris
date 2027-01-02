@@ -53,8 +53,8 @@
 #include "storage/data_dir.h"
 #include "storage/iterators.h"
 #include "storage/olap_define.h"
+#include "storage/olap_tuple.h"
 #include "storage/options.h"
-#include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
@@ -387,15 +387,11 @@ TEST_F(SegmentCacheTest, vec_sequence_col) {
         sync_point->disable_processing();
     });
 
-    RowCursor key_cursor;
-    ASSERT_TRUE(key_cursor
-                        .init_scan_key(tablet->tablet_schema(),
-                                       {Field::create_field<TYPE_TINYINT>(int8_t {123}),
-                                        Field::create_field<TYPE_SMALLINT>(int16_t {456})})
-                        .ok());
+    OlapTuple key_tuple({Field::create_field<TYPE_TINYINT>(int8_t {123}),
+                         Field::create_field<TYPE_SMALLINT>(int16_t {456})});
     std::string encoded_key;
-    key_cursor.encode_key_with_padding<true>(&encoded_key,
-                                             tablet->tablet_schema()->num_key_columns(), true);
+    key_tuple.encode_key_with_padding<true>(*tablet->tablet_schema(), &encoded_key,
+                                            tablet->tablet_schema()->num_key_columns(), true);
 
     std::vector<RowsetSharedPtr> specified_rowsets {rowset};
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());

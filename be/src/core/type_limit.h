@@ -40,8 +40,10 @@ struct type_limit<StringRef> {
 
 template <>
 struct type_limit<std::string> {
-    static std::string min() { return std::string((char*)(&StringRef::MIN_CHAR), 0); }
-    static std::string max() { return std::string((char*)(&StringRef::MAX_CHAR), 1); }
+    static std::string min() { return std::string(); }
+    static std::string max() {
+        return std::string(StringRef::MAX_STRING_VAL_LENGTH, StringRef::MAX_CHAR);
+    }
 };
 
 template <>
