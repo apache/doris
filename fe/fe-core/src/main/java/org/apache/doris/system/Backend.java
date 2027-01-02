@@ -24,6 +24,7 @@ import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.LogUtils;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.DatasourcePrintableMap;
@@ -911,11 +912,22 @@ public class Backend implements Writable {
                 == backend.bePort) && (isAlive.get() == backend.isAlive.get());
     }
 
+    private Map<String, String> getTagMapForLog() {
+        Map<String, String> tags = tagMap;
+        String cloudUniqueId = tags.get(Tag.CLOUD_UNIQUE_ID);
+        if (cloudUniqueId == null || cloudUniqueId.isEmpty()) {
+            return tags;
+        }
+        Map<String, String> masked = Maps.newHashMap(tags);
+        masked.put(Tag.CLOUD_UNIQUE_ID, LogUtils.CLOUD_UNIQUE_ID_MASK);
+        return masked;
+    }
+
     @Override
     public String toString() {
         return "Backend [id=" + id + ", host=" + host + ", heartbeatPort=" + heartbeatPort + ", alive=" + isAlive.get()
                 + ", lastStartTime=" + TimeUtils.longToTimeString(lastStartTime) + ", process epoch=" + lastStartTime
-                + ", isDecommissioned=" + isDecommissioned + ", tags: " + tagMap + "]"
+                + ", isDecommissioned=" + isDecommissioned + ", tags: " + getTagMapForLog() + "]"
                 + ", backendStatus: " + backendStatus;
     }
 

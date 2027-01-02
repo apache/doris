@@ -451,7 +451,8 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     // Check if the startup mode has been modified
     RETURN_IF_ERROR(_check_deploy_mode());
     if (config::is_cloud_mode()) {
-        std::cout << "start BE in cloud mode, cloud_unique_id: " << config::cloud_unique_id
+        std::cout << "start BE in cloud mode, cloud_unique_id: "
+                  << (config::cloud_unique_id.empty() ? "" : "******")
                   << ", meta_service_endpoint: " << config::meta_service_endpoint << std::endl;
         auto cloud_engine = std::make_unique<CloudStorageEngine>(options);
         // Wire both RPC services before open() or any background worker can use the meta manager.
