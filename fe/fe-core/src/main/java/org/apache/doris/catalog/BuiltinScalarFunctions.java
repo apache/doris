@@ -506,6 +506,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.StDisjoint;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDistance;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StDistanceSphere;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StEquals;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeoHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeogFromWKB;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeomFromWKB;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometries;
@@ -516,9 +517,11 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeometryfro
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StGeomfromtext;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StIntersects;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StIsClosed;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StLatFromGeoHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StLength;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StLinefromtext;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StLinestringfromtext;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.StLongFromGeoHash;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNumGeometries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StNumPoints;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.StOverlaps;
@@ -1150,6 +1153,9 @@ public class BuiltinScalarFunctions implements FunctionHelper {
             scalar(StGeogFromWKB.class, "st_geogfromwkb"),
             scalar(StLinefromtext.class, "st_linefromtext"),
             scalar(StLinestringfromtext.class, "st_linestringfromtext"),
+            scalar(StGeoHash.class, "st_geohash"),
+            scalar(StLatFromGeoHash.class, "st_latfromgeohash"),
+            scalar(StLongFromGeoHash.class, "st_longfromgeohash"),
             scalar(StPoint.class, "st_point"),
             scalar(H3CellToBoundary.class, "h3_cell_to_boundary"),
             scalar(H3CellToLatLng.class, "h3_cell_to_lat_lng"),
