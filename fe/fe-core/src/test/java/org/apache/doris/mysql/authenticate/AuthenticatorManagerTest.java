@@ -203,7 +203,7 @@ class AuthenticatorManagerTest {
         AuthenticationPluginManager plugins = Mockito.mock(AuthenticationPluginManager.class);
         AuthenticationPlugin plugin = Mockito.mock(AuthenticationPlugin.class);
         Mockito.when(plugins.hasFactory("aws_iam")).thenReturn(true);
-        Mockito.when(plugins.getPlugin(Mockito.any())).thenReturn(plugin);
+        Mockito.when(plugins.createPlugin(Mockito.any())).thenReturn(plugin);
         Mockito.when(plugin.supports(Mockito.any())).thenReturn(true);
         Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(new AuthenticationIntegrationRuntime(plugins));
         return plugin;
