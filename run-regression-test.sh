@@ -37,48 +37,64 @@ java_major_version() {
     echo "${spec_version%%.*}"
 }
 
-is_jdk17_home() {
+ORIGINAL_JAVA_HOME="${JAVA_HOME:-}"
+
+is_jdk_home() {
     local java_home="$1"
+    local major="$2"
     [[ -n "${java_home}" ]] && [[ -x "${java_home}/bin/java" ]] \
         && [[ -x "${java_home}/bin/javac" ]] \
-        && [[ "$(java_major_version "${java_home}/bin/java")" == "17" ]]
+        && [[ "$(java_major_version "${java_home}/bin/java")" == "${major}" ]]
 }
 
-find_jdk17_home() {
+find_jdk_home() {
+    local major="$1"
+    local configured="JDK_${major}"
     local candidate
 
-    for candidate in "${JAVA_HOME:-}" "${JDK_17:-}"; do
-        if is_jdk17_home "${candidate}"; then
+    for candidate in "${ORIGINAL_JAVA_HOME}" "${!configured:-}"; do
+        if is_jdk_home "${candidate}" "${major}"; then
             echo "${candidate}"
             return 0
         fi
     done
 
     if [[ "$(uname -s)" == "Darwin" ]] && [[ -x /usr/libexec/java_home ]]; then
-        candidate="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
-        if is_jdk17_home "${candidate}"; then
+        candidate="$(/usr/libexec/java_home -v "${major}" 2>/dev/null || true)"
+        if is_jdk_home "${candidate}" "${major}"; then
             echo "${candidate}"
             return 0
         fi
     elif [[ -d /usr/lib/jvm ]]; then
         while IFS= read -r candidate; do
-            if is_jdk17_home "${candidate}"; then
+            if is_jdk_home "${candidate}" "${major}"; then
                 echo "${candidate}"
                 return 0
             fi
         done < <(find /usr/lib/jvm -mindepth 1 -maxdepth 1 \( -type d -o -type l \) 2>/dev/null | sort)
     fi
 
-    echo "Error: JDK 17 is required. Set JAVA_HOME or JDK_17, or install JDK 17." >&2
     return 1
 }
 
-JAVA_HOME="$(find_jdk17_home)"
+# Keep the framework JVM on JDK 17 when available and fall back to JDK 21.
+if ! JAVA_HOME="$(find_jdk_home 17)" && ! JAVA_HOME="$(find_jdk_home 21)"; then
+    echo "Error: JDK 17 or JDK 21 is required. Set JAVA_HOME, JDK_17 or JDK_21, or install JDK 17 or JDK 21." >&2
+    exit 1
+fi
 export JAVA_HOME
 export PATH="${JAVA_HOME}/bin:${PATH}"
 export JAVA="${JAVA_HOME}/bin/java"
 JAVA_MAJOR_VERSION="$(java_major_version "${JAVA}")"
 echo "Using JDK ${JAVA_MAJOR_VERSION}: ${JAVA_HOME}"
+
+# Fixture child processes that require JDK 21 use DORIS_JDK_21 even when the
+# framework itself runs on JDK 17.
+if [[ -z "${DORIS_JDK_21:-}" ]] && [[ -z "${JDK_21:-}" ]]; then
+    if jdk21_home="$(find_jdk_home 21)"; then
+        export DORIS_JDK_21="${jdk21_home}"
+    fi
+fi
 
 # Check args
 usage() {
@@ -292,7 +308,7 @@ if ! test -f ${RUN_JAR:+${RUN_JAR}}; then
     mkdir -p "${DORIS_HOME}"/regression-test/suites/javaudf_p0/jars
     cd "${DORIS_HOME}"/regression-test/java-udf-src || { echo "Failed to change directory to java-udf-src"; exit 1; }
 
-    # Build the UDF test jar with the same JDK 17 used by the regression framework.
+    # Build the UDF test jar with the same JDK used by the regression framework.
     if ! execute_maven_with_retry "${MVN_CMD} clean package -B -DskipTests=true -Dmaven.javadoc.skip=true"; then
         echo "Failed to build UDF package"
         exit 1

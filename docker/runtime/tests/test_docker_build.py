@@ -188,6 +188,17 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
             self.assertIn("JAVA_VERSION=21", args)
         self.assertIn("apache/doris:base-8.0-ubuntu26.04-jdk21", builds[0])
 
+    def test_manual_image_builds_default_to_java21(self):
+        for relative in ["fe/Dockerfile", "be/Dockerfile", "ms/Dockerfile",
+                         "base-image/Dockerfile_base", "base-image/Dockerfile_base_slim"]:
+            with self.subTest(dockerfile=relative):
+                text = (RUNTIME / relative).read_text()
+                self.assertIn("ARG JAVA_VERSION=21", text)
+                if relative.endswith("Dockerfile_base"):
+                    self.assertIn("FROM jdk-${RUNTIME_DISTRO}-${JAVA_VERSION}", text)
+                else:
+                    self.assertIn("apache/doris:base-8.0-ubuntu26.04-jdk${JAVA_VERSION}", text)
+
     def test_ubi9_keeps_java8_and_custom_tags_and_forwards_pinned_inputs(self):
         archive, digest = self.archive("2.1.9", "x64-noavx2", include_ms=False)
         inputs = {key: f"registry.example/{key.lower()}@sha256:" + "a" * 64

@@ -20,13 +20,13 @@
 # when build youself image.
 # 1. pull binary from official website and decompress into resource directory that the level equals with this Dockerfile.
 # 2. untar xxxx.tar.gz in resource/{arch} directory, makesure your doris package real version and target arch.
-# 3. run commad docker build -t xxx.doris.be:xx -f Dockerfile --build-arg DORIS_VERSION=2.1.2
+# 3. run commad docker build -t xxx.doris.be:xx -f Dockerfile --build-arg DORIS_VERSION=2.1.2 --build-arg JAVA_VERSION=8
 
 # we have support buildx for amd64 and arm64 architecture image build.
 # get the binary from doris github and utar into resource, update the directory as apache-`version(example:2.0.1)`-bin-`architecture(amd64/arm64)` mode.
 
 # choose a base image
-ARG JAVA_VERSION=17
+ARG JAVA_VERSION=21
 ARG BASE_IMAGE=apache/doris:base-8.0-ubuntu26.04-jdk${JAVA_VERSION}
 FROM ${BASE_IMAGE}
 

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import os
 from pathlib import Path
 import socket
@@ -25,6 +26,8 @@ import unittest
 from unittest.mock import patch
 
 from private_rpc_tls_fixture import Fixture, PORTS, engine_environment, package_root, reserve_ports
+
+LAUNCHER = Path(__file__).resolve().parents[3] / "run-regression-test.sh"
 
 
 @patch.dict(os.environ, {"DORIS_JDK_21": "/test/jdk21"})
@@ -43,6 +46,112 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
             (parent / role / "lib").mkdir()
             (parent / role / "lib" / ("doris-fe.jar" if role == "fe" else "doris_be")).touch()
         return parent
+
+    def jdk_home(self, name, major):
+        home = self.root / name
+        java = home / "bin/java"
+        java.parent.mkdir(parents=True)
+        java.write_text(f"#!{sys.executable}\nimport sys\n"
+                        f"print('    java.specification.version = {major}', file=sys.stderr)\n")
+        java.chmod(0o755)
+        javac = home / "bin/javac"
+        javac.write_text(f"#!{sys.executable}\n")
+        javac.chmod(0o755)
+        (home / "release").write_text(f'JAVA_VERSION="{major}.0.1"\n')
+        return home
+
+    def run_launcher(self, jvm_dirs=(), **overrides):
+        workspace = self.root / f"launcher-{len(list(self.root.glob('launcher-*')))}"
+        bin_dir = workspace / "bin"
+        bin_dir.mkdir(parents=True)
+        script = workspace / "run-regression-test.sh"
+        script.write_text(LAUNCHER.read_text())
+        uname = bin_dir / "uname"
+        uname.write_text("#!/bin/sh\necho Linux\n")
+        uname.chmod(0o755)
+        find = bin_dir / "find"
+        find.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                        "if '/usr/lib/jvm' in sys.argv:\n"
+                        "    for path in filter(None, os.environ.get('FAKE_JVM_DIRS', '').splitlines()):\n"
+                        "        print(path)\n")
+        find.chmod(0o755)
+        dump = workspace / "launcher-env.json"
+        mvn = bin_dir / "mvn"
+        mvn.write_text(f"#!{sys.executable}\nimport json, os\n"
+                       "with open(os.environ['LAUNCHER_ENV_DUMP'], 'w') as output:\n"
+                       "    json.dump(dict(os.environ), output)\n"
+                       "raise SystemExit(1)\n")
+        mvn.chmod(0o755)
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "FAKE_JVM_DIRS": "\n".join(str(path) for path in jvm_dirs),
+            "LAUNCHER_ENV_DUMP": str(dump),
+        }
+        env.update({key: str(value) for key, value in overrides.items() if value is not None})
+        result = subprocess.run(["bash", str(script)], env=env, cwd=workspace,
+                                text=True, capture_output=True, timeout=30, check=False)
+        captured = json.loads(dump.read_text()) if dump.is_file() else None
+        return result, captured
+
+    def fixture_engine_java_home(self, launcher_env):
+        with patch.dict(os.environ, {key: launcher_env[key] for key in
+                                     ("JAVA_HOME", "DORIS_JDK_21", "JDK_21", "PATH")
+                                     if key in launcher_env}, clear=True):
+            return engine_environment()["JAVA_HOME"]
+
+    def test_launcher_falls_back_to_jdk21_when_only_jdk21_is_installed(self):
+        jdk21 = self.jdk_home("only-jdk21", 21)
+        result, env = self.run_launcher(JAVA_HOME=jdk21)
+        self.assertIn(f"Using JDK 21: {jdk21}", result.stdout, result.stderr)
+        self.assertEqual(str(jdk21), env["JAVA_HOME"])
+        self.assertEqual(str(jdk21), self.fixture_engine_java_home(env))
+
+    def test_launcher_prefers_jdk17_and_exports_jdk21_from_the_runner_java_home(self):
+        jdk17 = self.jdk_home("both-jdk17", 17)
+        jdk21 = self.jdk_home("both-jdk21", 21)
+        result, env = self.run_launcher(JAVA_HOME=jdk21, JDK_17=jdk17)
+        self.assertIn(f"Using JDK 17: {jdk17}", result.stdout, result.stderr)
+        self.assertEqual(str(jdk17), env["JAVA_HOME"])
+        self.assertEqual(str(jdk21), env.get("DORIS_JDK_21"))
+        self.assertEqual(str(jdk21), self.fixture_engine_java_home(env))
+
+    @unittest.skipUnless(Path("/usr/lib/jvm").is_dir(), "system JDK discovery uses /usr/lib/jvm on Linux")
+    def test_launcher_discovers_jdk21_when_jdk17_is_the_runner_java_home(self):
+        jdk17 = self.jdk_home("discover-jdk17", 17)
+        jdk21 = self.jdk_home("discover-jdk21", 21)
+        result, env = self.run_launcher(JAVA_HOME=jdk17, jvm_dirs=[jdk17, jdk21])
+        self.assertIn(f"Using JDK 17: {jdk17}", result.stdout, result.stderr)
+        self.assertEqual(str(jdk17), env["JAVA_HOME"])
+        self.assertEqual(str(jdk21), env.get("DORIS_JDK_21"))
+        self.assertEqual(str(jdk21), self.fixture_engine_java_home(env))
+
+    def test_launcher_keeps_jdk17_only_when_only_jdk17_is_installed(self):
+        jdk17 = self.jdk_home("only-jdk17", 17)
+        result, env = self.run_launcher(JAVA_HOME=jdk17)
+        self.assertIn(f"Using JDK 17: {jdk17}", result.stdout, result.stderr)
+        self.assertEqual(str(jdk17), env["JAVA_HOME"])
+        self.assertNotIn("DORIS_JDK_21", env)
+        with self.assertRaisesRegex(RuntimeError, "requires JDK 21"):
+            self.fixture_engine_java_home(env)
+
+    def test_launcher_preserves_explicit_jdk21_overrides(self):
+        jdk17 = self.jdk_home("override-jdk17", 17)
+        jdk21 = self.jdk_home("override-jdk21", 21)
+        result, env = self.run_launcher(JAVA_HOME=jdk17, JDK_21=jdk21)
+        self.assertIn(f"Using JDK 17: {jdk17}", result.stdout, result.stderr)
+        self.assertEqual(str(jdk21), env["JDK_21"])
+        self.assertNotIn("DORIS_JDK_21", env)
+        self.assertEqual(str(jdk21), self.fixture_engine_java_home(env))
+        result, env = self.run_launcher(JAVA_HOME=jdk17, DORIS_JDK_21=jdk21)
+        self.assertEqual(str(jdk21), env["DORIS_JDK_21"])
+        self.assertEqual(str(jdk21), self.fixture_engine_java_home(env))
+
+    def test_launcher_reports_when_no_supported_jdk_is_installed(self):
+        jdk11 = self.jdk_home("unsupported-jdk11", 11)
+        result, env = self.run_launcher(JAVA_HOME=jdk11, jvm_dirs=[jdk11])
+        self.assertEqual(1, result.returncode)
+        self.assertIn("JDK 17 or JDK 21 is required", result.stderr)
+        self.assertIsNone(env)
 
     def test_installed_and_checkout_package_layouts(self):
         installed = self.package(self.root / "installed")
