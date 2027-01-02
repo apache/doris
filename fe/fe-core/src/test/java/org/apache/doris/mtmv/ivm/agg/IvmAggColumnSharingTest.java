@@ -21,10 +21,14 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BoolAnd;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BoolOr;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.IntegerType;
 
 import com.google.common.collect.ImmutableList;
@@ -45,6 +49,48 @@ import java.util.Set;
  */
 class IvmAggColumnSharingTest extends IvmAggProcessorTestBase {
     private final IvmAggFunctionRegistry registry = IvmAggFunctionRegistry.INSTANCE;
+
+    @Test
+    void testBooleanAggregatesReuseVisibleCount() {
+        Slot flag = slot("flag", BooleanType.INSTANCE);
+        Map<IvmAggColumnKey, Slot> pool = new LinkedHashMap<>();
+        pool.put(IvmAggColumnKey.of(IvmAggFunctionKind.COUNT, flag), slot("cnt", BigIntType.INSTANCE));
+        List<NamedExpression> hidden = new ArrayList<>();
+        IvmAggTarget andTarget = booleanTarget(0, new BoolAnd(flag), pool, hidden);
+        IvmAggTarget orTarget = booleanTarget(1, new BoolOr(flag), pool, hidden);
+        Assertions.assertEquals(1, hidden.size());
+        for (IvmAggTarget target : List.of(andTarget, orTarget)) {
+            Assertions.assertEquals("cnt", target.stateColumnName(IvmAggStateKey.COUNT));
+            Assertions.assertEquals(hidden.get(0).getName(), target.stateColumnName(IvmAggStateKey.TRUE_COUNT));
+        }
+    }
+
+    @Test
+    void testBooleanCountsSharedOnlyForMatchingArguments() {
+        Slot flag = slot("flag", BooleanType.INSTANCE);
+        Slot other = slot("other", BooleanType.INSTANCE);
+        Map<IvmAggColumnKey, Slot> pool = new LinkedHashMap<>();
+        List<NamedExpression> hidden = new ArrayList<>();
+        List<NamedExpression> deltas = new ArrayList<>();
+        Set<String> emitted = new HashSet<>();
+        IvmAggTarget andTarget = booleanTarget(0, new BoolAnd(flag), pool, hidden);
+        IvmAggTarget orTarget = booleanTarget(1, new BoolOr(flag), pool, hidden);
+        Assertions.assertEquals(2, hidden.size());
+        for (IvmAggTarget target : List.of(andTarget, orTarget)) {
+            registry.appendDeltaAggregateOutputs(target, dmlFactor, deltas, IvmAggExpressionBuilder.INSTANCE, emitted);
+        }
+        assertTwoSumDeltaOutputs(deltas);
+        IvmAggTarget otherTarget = booleanTarget(2, new BoolOr(other), pool, hidden);
+        registry.appendDeltaAggregateOutputs(otherTarget, dmlFactor, deltas, IvmAggExpressionBuilder.INSTANCE, emitted);
+        Assertions.assertEquals(4, hidden.size());
+        Assertions.assertEquals(4, deltas.size());
+    }
+
+    private IvmAggTarget booleanTarget(int ordinal, AggregateFunction function,
+            Map<IvmAggColumnKey, Slot> pool, List<NamedExpression> hidden) {
+        return registry.buildTargetSpec(ordinal, function, new Alias(function, "result_" + ordinal),
+                pool, hidden, new ArrayList<>(), IvmUtil.DEFAULT_MINMAX_TOP_K).toPlaceholderTarget();
+    }
 
     // ---------------------------------------------------------
     // Normalize: hidden state columns are shared from the pool.

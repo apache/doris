@@ -22,6 +22,7 @@ import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
@@ -29,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -70,9 +72,16 @@ public class IvmAggExpressionBuilder {
         return new LessThan(dmlFactorSlot, new TinyIntLiteral((byte) 0));
     }
 
-    /** Returns {@code dml_factor} for non-NULL input values and zero for NULL input values. */
-    Expression nonNullDeltaCountValue(Expression expr, Slot dmlFactorSlot) {
-        return new If(new IsNull(expr), new TinyIntLiteral((byte) 0), dmlFactorSlot);
+    Alias nonNullDeltaCount(IvmAggTarget target, Slot dmlFactorSlot) {
+        Expression arg = target.getExprArgs().get(0);
+        Expression signedCount = new If(new IsNull(arg), new TinyIntLiteral((byte) 0), dmlFactorSlot);
+        return new Alias(new Sum(signedCount), deltaColumnName(target, IvmAggFunctionKind.COUNT));
+    }
+
+    Alias trueDeltaCount(IvmAggTarget target, Slot dmlFactorSlot) {
+        Expression arg = target.getExprArgs().get(0);
+        Expression signedCount = new If(arg, dmlFactorSlot, new TinyIntLiteral((byte) 0));
+        return new Alias(new Sum(signedCount), deltaColumnName(target, IvmAggFunctionKind.TRUE_COUNT));
     }
 
     /** Guards a count-like expression from going negative while keeping an expression-typed result. */
@@ -141,9 +150,9 @@ public class IvmAggExpressionBuilder {
     String deltaColumnName(IvmAggTarget target, IvmAggFunctionKind slotKind) {
         switch (slotKind) {
             case COUNT:
-                return target.stateColumnName(IvmAggStateKey.COUNT);
+            case TRUE_COUNT:
             case SUM:
-                return target.stateColumnName(IvmAggStateKey.SUM);
+                return target.stateColumnName(IvmAggStateKey.valueOf(slotKind.name()));
             case MIN:
             case MAX:
             case BITMAP_UNION:
