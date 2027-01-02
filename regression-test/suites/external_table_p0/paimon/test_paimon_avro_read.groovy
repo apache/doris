@@ -82,7 +82,7 @@ suite("test_paimon_avro_read", "p0,external,paimon") {
         }
         String updated = "SELECT score, item, region FROM avro_tracked"
         assertRoute(true, updated)
-        assertEquals([[25, 7, 2]], sql(updated))
+        order_qt_tracked updated
         for (String zone : ["+00:00", "+08:00"]) {
             sql "SET time_zone = '${zone}'"
             sql "SET force_jni_scanner = true"

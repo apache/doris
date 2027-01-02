@@ -2834,6 +2834,7 @@ TEST_F(AvroReaderTest, PaimonNullableRecordRootKeepsWriterBranchAndFieldOrdinals
         {"name":"ignored","type":"int"},{"name":"payload","type":["null","int"]},
         {"name":"revision","type":"long"}]})";
     for (bool null_first : {true, false}) {
+        path = (temp.path() / (null_first ? "null_first.avro" : "null_last.avro")).string();
         const auto json = null_first ? R"(["null",)" + record + "]" : "[" + record + R"(,"null"])";
         const uint8_t branch = null_first ? 2 : 0;
         // Each row starts with its union tag. Project a field beyond both union ordinals.
@@ -2850,6 +2851,30 @@ TEST_F(AvroReaderTest, PaimonNullableRecordRootKeepsWriterBranchAndFieldOrdinals
         ASSERT_TRUE(input->close().ok());
         auto plain = reader();
         EXPECT_FALSE(initialize(plain.get()).ok());
+    }
+}
+
+TEST_F(AvroReaderTest, PaimonRowPositionsSkipUnrequestedNullableRootFields) {
+    const std::string record = R"({"type":"record","name":"event","fields":[
+        {"name":"ignored","type":{"type":"array","items":"null"}}]})";
+    for (bool null_first : {true, false}) {
+        path = (temp.path() / (null_first ? "null_first.avro" : "null_last.avro")).string();
+        const auto json = null_first ? R"(["null",)" + record + "]" : "[" + record + R"(,"null"])";
+        const uint8_t branch = null_first ? 2 : 0;
+        // A block of 2^20 nulls costs four count bytes but exceeds the budget if materialized.
+        write_header_json(json, std::vector<uint8_t> {branch, 0x80, 0x80, 0x80, 1, 0, branch, 0},
+                          2);
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "avro_paimon_positions", 8 * 1024 * 1024);
+        SCOPED_ATTACH_TASK(tracker);
+        auto input = dialect_reader(SchemaInterpretation::PAIMON);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({ROW_POSITION_COLUMN_ID}, request.get());
+        ASSERT_TRUE(input->open(request).ok());
+        EXPECT_EQ(read_all(input.get(), block),
+                  (std::vector<std::vector<std::string>> {{"0"}, {"1"}}));
+        EXPECT_TRUE(input->close().ok());
     }
 }
 
