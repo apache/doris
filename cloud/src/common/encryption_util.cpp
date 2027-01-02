@@ -23,11 +23,11 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ossl_typ.h>
+#include <openssl/rand.h>
 #include <sys/types.h>
 
 #include <cstring>
 #include <memory>
-#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -631,12 +631,12 @@ static int generate_random_root_key(TxnKv* txn_kv, KmsClient* kms_client, std::s
     }
 
     // 3. otherwise, generate a random data key in memory
-    std::mt19937 rnd(time(nullptr));
-    std::uniform_int_distribution<short> dist(std::numeric_limits<char>::min(),
-                                              std::numeric_limits<char>::max());
     std::string root_key_plaintext(32, '0');
-    for (char& i : root_key_plaintext) {
-        i = (char)dist(rnd);
+    if (RAND_bytes((unsigned char*)root_key_plaintext.data(),
+                   static_cast<int>(root_key_plaintext.length())) != 1) {
+        LOG_WARNING("failed to generate random root key")
+                .tag("err", ERR_error_string(ERR_get_error(), nullptr));
+        return -1;
     }
 
     // encode in base64
@@ -740,7 +740,13 @@ static int get_current_root_keys(TxnKv* txn_kv, std::map<int64_t, std::string>* 
                 return -1;
             }
 
-            LOG_INFO("get server encryption_root_key").tag("key_info", proto_to_json(key_info));
+            // Without KMS, the key is saved in plaintext, so do not log it
+            EncryptionKeyInfoPB key_info_for_log = key_info;
+            for (auto& item : *key_info_for_log.mutable_items()) {
+                item.clear_key();
+            }
+            LOG_INFO("get server encryption_root_key")
+                    .tag("key_info", proto_to_json(key_info_for_log));
 
             for (const auto& item : key_info.items()) {
                 std::string encoded_root_key_plaintext;
@@ -812,9 +818,7 @@ static int get_current_root_keys(TxnKv* txn_kv, std::map<int64_t, std::string>* 
             return -1;
         }
         txn->put(key, val);
-        LOG_INFO("put server encryption_key")
-                .tag("encryption_key", encoded_root_key_ciphertext)
-                .tag("key_id", new_key_id);
+        LOG_INFO("put server encryption_key").tag("key_id", new_key_id);
         err = txn->commit();
         if (err == TxnErrorCode::TXN_CONFLICT) {
             LOG_WARNING("commit encryption_key is conflicted, retry it later");
