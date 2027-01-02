@@ -40,9 +40,8 @@ each of which produces a green build that proved nothing:
   `fe-extension-spi: The packaging for this project did not assign a file to the
   build artifact` — a restored module has no artifact file to install. Use
   `package`, or `install -Dmaven.build.cache.enabled=false`.
-- It is **mandatory** to disable the cache when you bump the plugin API
-  version — see obligation 2 — and worth disabling when validating deletions or
-  refactors, where a cached artifact can mask a stale one.
+- It is worth disabling when validating deletions or refactors, where a cached
+  artifact can mask a stale one.
 
 And three about the modules themselves:
 
@@ -93,17 +92,13 @@ And three about the modules themselves:
    or a type parameter changed shows up in this baseline alone. Until those
    renderers match this one, treat a shared-type change as a five-family bump by
    reading the change, not by waiting for four more red tests.
-2. **The version property and the build cache.** The version reaches a jar
-   through a filtered resource whose *source text* is the literal `${...}`
-   placeholder, and maven-build-cache-extension (enabled in `fe/.mvn`) hashes a
-   module from `src/**`, its dependencies and its `<build><plugins>` — never
-   from `<properties>`. The `maven-jar-plugin` `<manifestEntries>` block in
-   `fe/fe-authorization/pom.xml` exists solely to put the value inside
-   `<build><plugins>`; do not remove it. Verify any bump with
-   `-Dmaven.build.cache.enabled=false`, or the cached jar ships the old number
-   in `META-INF/doris/authorization-plugin-api-version.properties` and the FE
-   serves a contract nobody declared. This was reproduced in
-   `fe/fe-authentication/pom.xml`.
+2. **The version property.** The version reaches a jar twice: in
+   `META-INF/doris/authorization-plugin-api-version.properties`, a filtered
+   resource, and in the manifest, through the `maven-jar-plugin`
+   `<manifestEntries>` block in `fe/fe-authorization/pom.xml`. The FE reads the
+   manifest of each plugin and refuses one without a compatible version, so do
+   not remove the block. A bump rebuilds the modules with the build cache on,
+   too: the POMs are part of its key.
 3. **The behaviour baseline.** `AccessControlBehaviorBaselineTest` (fe-core)
    records every decision the manager makes over (resource kind × action ×
    source × caller) into

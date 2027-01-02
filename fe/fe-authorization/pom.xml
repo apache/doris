@@ -55,15 +55,7 @@ under the License.
               plugins/authorization/ (see build.sh), and DirectoryPluginRuntimeManager refuses a plugin
               directory whose jar does not declare a compatible one. Deleting this block therefore does not
               merely leave a stale version in the manifest - it makes the two Ranger sources shipped with the
-              release fail the gate and disappear. The block is also mandatory for a second, less obvious
-              reason:
-              maven-build-cache-extension (enabled in fe/.mvn) hashes a module from its src/** files, its
-              dependencies and its <build><plugins>, and NOT from <properties>. The filtered resource's
-              source text is the literal ${...} placeholder, whose hash never moves. Without the value
-              appearing somewhere inside <build><plugins>, bumping the property alone leaves the module
-              checksum unchanged, so `mvn clean package` restores the cached jar and ships the OLD version in
-              META-INF/doris/authorization-plugin-api-version.properties - the FE would then serve a contract
-              nobody declared. See fe/fe-authentication/pom.xml, where this was reproduced.
+              release fail the gate and disappear.
             -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

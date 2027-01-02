@@ -45,6 +45,18 @@ under the License.
                 <include glob="*.thrift" recursive="true">../../gensrc/thrift</include>
                 <include glob="*.proto" recursive="true">../../gensrc/proto</include>
                 <include glob="{*.sh,*.py,Makefile}" recursive="true">../../gensrc/script</include>
+                <!-- The POM of the module and of each of its parents. By itself, the cache key has only
+                     a module's direct dependencies and plugins: not the versions that a POM manages for
+                     the libraries behind them, and not <properties>. Upgrading such a version would
+                     restore the old package, with the old jar inside. The price is that a change to
+                     fe/pom.xml rebuilds every module.
+                     Paths are relative to the module, and one that does not exist is skipped, so the
+                     list must reach fe/pom.xml from the deepest module (MavenBuildCacheConfigTest).
+                     See: https://github.com/apache/maven-build-cache-extension/issues/579 -->
+                <include>pom.xml</include>
+                <include>../pom.xml</include>
+                <include>../../pom.xml</include>
+                <include>../../../pom.xml</include>
             </includes>
         </global>
         <plugins>
