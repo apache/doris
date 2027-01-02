@@ -269,23 +269,54 @@ Status TabletStream::add_segment(const PStreamHeader& header, butil::IOBuf* data
 }
 
 Status TabletStream::_run_in_heavy_work_pool(std::function<Status()> fn) {
-    bthread::Mutex mu;
-    std::unique_lock<bthread::Mutex> lock(mu);
-    bthread::ConditionVariable cv;
-    auto st = Status::OK();
-    auto func = [this, &mu, &cv, &st, &fn] {
+    // Execute inline if already running on a heavy_work_pool worker to prevent re-entrant
+    // self-deadlock (e.g., on_accept_failed -> clear_load -> ~LoadStream -> wait_for_flush_tasks)
+    // when all pool threads are occupied.
+    if (_load_stream_mgr->is_current_thread_in_heavy_work_pool()) {
         signal::set_signal_task_id(_load_id);
-        st = fn();
-        std::lock_guard<bthread::Mutex> lock(mu);
-        cv.notify_one();
+        return fn();
+    }
+    struct SyncState {
+        bthread::Mutex mu;
+        bthread::ConditionVariable cv;
+        Status st = Status::OK();
+        bool done = false;
     };
-    bool ret = _load_stream_mgr->heavy_work_pool()->try_offer(func);
-    if (!ret) {
+    struct CompletionGuard {
+        std::shared_ptr<SyncState> state;
+        bool executed = false;
+        explicit CompletionGuard(std::shared_ptr<SyncState> s) : state(std::move(s)) {}
+        ~CompletionGuard() {
+            if (!executed) {
+                std::lock_guard<bthread::Mutex> lock(state->mu);
+                state->st = Status::Error<ErrorCode::INTERNAL_ERROR>(
+                        "heavy work pool task cancelled before execution");
+                state->done = true;
+                state->cv.notify_one();
+            }
+        }
+    };
+    auto state = std::make_shared<SyncState>();
+    auto guard = std::make_shared<CompletionGuard>(state);
+    PUniqueId load_id = _load_id;
+    auto func = [load_id, fn = std::move(fn), state, guard = std::move(guard)]() {
+        signal::set_signal_task_id(load_id);
+        Status st = fn();
+        std::lock_guard<bthread::Mutex> lock(state->mu);
+        guard->executed = true;
+        state->st = std::move(st);
+        state->done = true;
+        state->cv.notify_one();
+    };
+    if (!_load_stream_mgr->try_offer_heavy_work(std::move(func))) {
         return Status::Error<ErrorCode::INTERNAL_ERROR>(
                 "there is not enough thread resource for close load");
     }
-    cv.wait(lock);
-    return st;
+    std::unique_lock<bthread::Mutex> lock(state->mu);
+    while (!state->done) {
+        state->cv.wait(lock);
+    }
+    return state->st;
 }
 
 void TabletStream::wait_for_flush_tasks() {
@@ -482,8 +513,9 @@ LoadStream::~LoadStream() {
 
 Status LoadStream::init(const POpenLoadStreamRequest* request) {
     _txn_id = request->txn_id();
-    _total_streams = static_cast<int32_t>(request->total_streams());
-    _is_incremental = (_total_streams == 0);
+    int32_t total_streams = static_cast<int32_t>(request->total_streams());
+    _total_streams.store(total_streams, std::memory_order_release);
+    _is_incremental = (total_streams == 0);
 
     _schema = std::make_shared<OlapTableSchemaParam>();
     RETURN_IF_ERROR(_schema->init(request->schema()));
@@ -501,18 +533,24 @@ bool LoadStream::close(int64_t src_id, const std::vector<PTabletID>& tablets_to_
     SCOPED_TIMER(_close_wait_timer);
 
     // we do nothing until recv CLOSE_LOAD from all stream to ensure all data are handled before ack
-    _open_streams[src_id]--;
-    if (_open_streams[src_id] == 0) {
-        _open_streams.erase(src_id);
+    {
+        std::lock_guard<std::mutex> source_lock(_open_streams_lock);
+        auto it = _open_streams.find(src_id);
+        // Guard find() against concurrent/duplicate CLOSE_LOAD or rollback after decoupling
+        // _open_streams_lock so missing src_id never inserts -1 via operator[].
+        if (it != _open_streams.end() && --it->second == 0) {
+            _open_streams.erase(it);
+        }
     }
-    _close_load_cnt++;
+    int32_t close_load_cnt = _close_load_cnt.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int32_t total_streams = _total_streams.load(std::memory_order_acquire);
     LOG(INFO) << "received CLOSE_LOAD from sender " << src_id << ", remaining "
-              << _total_streams - _close_load_cnt << " senders, " << *this;
+              << total_streams - close_load_cnt << " senders, " << *this;
 
     _tablets_to_commit.insert(_tablets_to_commit.end(), tablets_to_commit.begin(),
                               tablets_to_commit.end());
 
-    if (_close_load_cnt < _total_streams) {
+    if (close_load_cnt < total_streams) {
         // do not return commit info if there is remaining streams.
         return false;
     }
@@ -546,7 +584,8 @@ std::vector<int64_t> LoadStream::mark_eos_sent_and_collect(int64_t stream_id, bo
     // close(). Latch it so that any thread reaching here afterwards also drains the
     // parked incremental streams, guaranteeing none is left un-closed regardless of
     // thread interleaving (fixes the split-lock leak race).
-    if (_close_load_cnt >= _total_streams) {
+    if (_close_load_cnt.load(std::memory_order_acquire) >=
+        _total_streams.load(std::memory_order_acquire)) {
         _all_close_load_received = true;
     }
     if (_all_close_load_received) {
@@ -576,7 +615,8 @@ void LoadStream::_report_result(StreamId stream, const Status& status,
         st.to_protobuf(pb->mutable_status());
     }
 
-    if (_enable_profile && _close_load_cnt == _total_streams) {
+    if (_enable_profile && _close_load_cnt.load(std::memory_order_acquire) ==
+                                   _total_streams.load(std::memory_order_acquire)) {
         TRuntimeProfileTree tprofile;
         ThriftSerializer ser(false, 4096);
         uint8_t* profile_buf = nullptr;
@@ -761,14 +801,16 @@ void LoadStream::_dispatch(StreamId id, const PStreamHeader& hdr, butil::IOBuf* 
         return;
     }
 
+    bool has_open_stream = false;
     {
-        std::lock_guard lock_guard(_lock);
-        if (!_open_streams.contains(hdr.src_id())) {
-            Status st = Status::Error<ErrorCode::INVALID_ARGUMENT>("no open stream from source {}",
-                                                                   hdr.src_id());
-            _report_failure(id, st, hdr);
-            return;
-        }
+        std::lock_guard<std::mutex> source_lock(_open_streams_lock);
+        has_open_stream = _open_streams.contains(hdr.src_id());
+    }
+    if (!has_open_stream) {
+        Status st = Status::Error<ErrorCode::INVALID_ARGUMENT>("no open stream from source {}",
+                                                               hdr.src_id());
+        _report_failure(id, st, hdr);
+        return;
     }
 
     switch (hdr.opcode()) {
@@ -801,14 +843,15 @@ void LoadStream::_dispatch(StreamId id, const PStreamHeader& hdr, butil::IOBuf* 
                     bool single_source = false;
                     {
                         std::lock_guard lock_guard(_lock);
+                        std::lock_guard<std::mutex> source_lock(_open_streams_lock);
                         if (_debug_last_close_src_id < 0) {
-                            int opened_streams = _close_load_cnt;
+                            int opened_streams = _close_load_cnt.load(std::memory_order_acquire);
                             for (const auto& [_, count] : _open_streams) {
                                 opened_streams += count;
                             }
                             // Wait for every source to open before selecting a stable
                             // min/max source ID. No CLOSE_LOAD is counted before selection.
-                            if (opened_streams == _total_streams) {
+                            if (opened_streams == _total_streams.load(std::memory_order_acquire)) {
                                 single_source = _open_streams.size() < 2;
                                 if (!single_source) {
                                     const bool pick_max = dp->param<bool>("pick_max", true);
@@ -899,16 +942,35 @@ void LoadStream::on_idle_timeout(StreamId id) {
     brpc::StreamClose(id);
 }
 
+void LoadStream::on_accept_failed(int64_t src_id) {
+    UniqueId load_id(_load_id);
+    LoadStreamMgr* load_stream_mgr = _load_stream_mgr;
+    // Record non-incremental accept failure before rollback_source() drops _active_streams so
+    // any concurrent on_closed()->clear_load()->can_release() sees it via _active_streams
+    // release/acquire. Keep _total_streams unchanged so close() cannot commit partial senders.
+    if (!_is_incremental) {
+        _failed_accept_cnt.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (rollback_source(src_id)) {
+        load_stream_mgr->clear_load(load_id);
+    }
+}
+
 void LoadStream::on_closed(StreamId id) {
-    // `this` may be freed by other threads after increasing `_close_rpc_cnt`,
-    // format string first to prevent use-after-free
+    // `this` may be freed by other threads once `_active_streams` drops to 0,
+    // so read all needed members before decrementing `_active_streams`.
     std::stringstream ss;
     ss << *this;
-    auto remaining_streams = _total_streams - _close_rpc_cnt.fetch_add(1) - 1;
-    LOG(INFO) << "stream " << id << " on_closed, remaining streams = " << remaining_streams << ", "
-              << ss.str();
-    if (remaining_streams == 0) {
-        _load_stream_mgr->clear_load(_load_id);
+    UniqueId load_id(_load_id);
+    LoadStreamMgr* load_stream_mgr = _load_stream_mgr;
+    int32_t closed_streams = _close_rpc_cnt.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int32_t total_streams = _total_streams.load(std::memory_order_acquire);
+    int32_t remaining_streams = total_streams - closed_streams;
+    int32_t remaining_active = _active_streams.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    LOG(INFO) << "stream " << id << " on_closed, remaining streams = " << remaining_streams
+              << ", active streams = " << remaining_active << ", " << ss.str();
+    if (remaining_active <= 0) {
+        load_stream_mgr->clear_load(load_id);
     }
 }
 

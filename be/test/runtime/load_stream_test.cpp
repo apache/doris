@@ -30,11 +30,18 @@
 #include <gtest/gtest-test-part.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "common/config.h"
 #include "common/status.h"
+#include "exec/sink/load_stream_stub.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
 #include "load/channel/load_stream_mgr.h"
@@ -50,6 +57,7 @@
 #include "storage/tablet_info.h"
 #include "storage/txn/txn_manager.h"
 #include "testutil/test_config.h"
+#include "util/brpc_client_cache.h"
 #include "util/debug/leakcheck_disabler.h"
 
 using namespace brpc;
@@ -379,15 +387,21 @@ public:
                 tablet->tablet_schema()->to_schema_pb(resp->mutable_tablet_schema());
             }
 
-            LoadStream* load_stream;
+            LoadStream* load_stream = nullptr;
             LOG(INFO) << "total streams: " << request->total_streams();
-            EXPECT_GT(request->total_streams(), 0);
+            EXPECT_GE(request->total_streams(), 0);
             auto st = _load_stream_mgr->open_load_stream(request, load_stream);
+            if (!st.ok()) {
+                st.to_protobuf(response->mutable_status());
+                cntl->SetFailed(st.to_string());
+                return;
+            }
 
             stream_options.handler = load_stream;
 
-            StreamId streamid;
+            StreamId streamid = brpc::INVALID_STREAM_ID;
             if (brpc::StreamAccept(&streamid, *cntl, &stream_options) != 0) {
+                load_stream->on_accept_failed(request->src_id());
                 cntl->SetFailed("Fail to accept stream");
                 status->set_status_code(TStatusCode::CANCELLED);
                 response->set_allocated_status(status.get());
@@ -464,15 +478,21 @@ public:
             if (_cntl.Failed()) {
                 std::cerr << "open_load_stream failed" << std::endl;
                 LOG(ERROR) << "Fail to open load stream " << _cntl.ErrorText();
+                brpc::StreamClose(_stream);
+                _stream = brpc::INVALID_STREAM_ID;
                 return Status::InternalError("Fail to open load stream");
             }
 
             return Status::OK();
         }
 
-        void disconnect() const {
+        void disconnect() {
+            if (_stream == brpc::INVALID_STREAM_ID) {
+                return;
+            }
             std::cerr << "disconnect" << std::endl;
             CHECK_EQ(0, brpc::StreamClose(_stream));
+            _stream = brpc::INVALID_STREAM_ID;
         }
 
         Status send(butil::IOBuf* buf) {
@@ -488,7 +508,7 @@ public:
         Status close() { return Status::OK(); }
 
     private:
-        brpc::StreamId _stream;
+        brpc::StreamId _stream = brpc::INVALID_STREAM_ID;
         brpc::Controller _cntl;
         brpc::StreamOptions _stream_options;
         Handler _handler;
@@ -635,6 +655,10 @@ public:
         _server->Stop(0);
         CHECK_EQ(0, _server->Join());
         SAFE_DELETE(_server);
+        if (_load_stream_mgr != nullptr) {
+            _load_stream_mgr->clear_heavy_work_pool(&_heavy_work_pool);
+            _load_stream_mgr.reset();
+        }
         engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
     }
@@ -666,6 +690,101 @@ public:
         }
         return std::string();
     }
+
+    POpenLoadStreamRequest make_open_request(const UniqueId& load_id,
+                                             int64_t sender_id = NORMAL_SENDER_ID,
+                                             int total_streams = 1) {
+        POpenLoadStreamRequest req;
+        auto param = std::make_shared<OlapTableSchemaParam>();
+        construct_schema(param.get());
+        *req.mutable_schema() = *param->to_protobuf();
+        req.mutable_load_id()->set_hi(load_id.hi);
+        req.mutable_load_id()->set_lo(load_id.lo);
+        req.set_txn_id(NORMAL_TXN_ID);
+        req.set_src_id(sender_id);
+        req.set_total_streams(total_streams);
+        auto* ptablet = req.add_tablets();
+        ptablet->set_tablet_id(NORMAL_TABLET_ID);
+        ptablet->set_index_id(NORMAL_INDEX_ID);
+        return req;
+    }
+
+    struct HeavyPoolGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        int ready = 0;
+        int offered = 0;
+        int finished = 0;
+        bool release = false;
+
+        ~HeavyPoolGate() {
+            release_all();
+            EXPECT_TRUE(wait_all_finished(std::chrono::seconds(30)));
+        }
+
+        bool offer_worker(FifoThreadPool& pool, std::function<void()> after_release = {}) {
+            bool ok = pool.try_offer([this, fn = std::move(after_release)]() {
+                {
+                    std::unique_lock<std::mutex> lock(mu);
+                    ++ready;
+                    cv.notify_all();
+                    cv.wait(lock, [this] { return release; });
+                }
+                if (fn) {
+                    fn();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    ++finished;
+                    // Notify under mu so wait_all_finished() cannot return and destroy cv first.
+                    cv.notify_all();
+                }
+            });
+            if (ok) {
+                std::lock_guard<std::mutex> lock(mu);
+                ++offered;
+            }
+            return ok;
+        }
+
+        bool wait_all_ready(int expected, std::chrono::seconds timeout = std::chrono::seconds(10)) {
+            std::unique_lock<std::mutex> lock(mu);
+            return cv.wait_for(lock, timeout, [&] { return ready == expected; });
+        }
+
+        void release_all() {
+            std::lock_guard<std::mutex> lock(mu);
+            release = true;
+            cv.notify_all();
+        }
+
+        bool wait_all_finished(std::chrono::seconds timeout = std::chrono::seconds(30)) {
+            std::unique_lock<std::mutex> lock(mu);
+            return cv.wait_for(lock, timeout, [this] { return finished == offered; });
+        }
+    };
+
+    struct StreamCleanupGuard {
+        LoadStreamMgr* mgr = nullptr;
+        std::vector<std::pair<LoadStream*, int64_t>>* handles = nullptr;
+        ~StreamCleanupGuard() {
+            if (mgr == nullptr) {
+                return;
+            }
+            if (handles != nullptr) {
+                for (auto& [ls, src_id] : *handles) {
+                    if (ls != nullptr) {
+                        ls->on_accept_failed(src_id);
+                        ls = nullptr;
+                    }
+                }
+            }
+            for (int i = 0; i < 10000 && mgr->get_load_stream_num() != 0; ++i) {
+                bthread_usleep(1000);
+            }
+            EXPECT_EQ(mgr->get_load_stream_num(), 0);
+        }
+    };
 
     ExecEnv* _env;
     brpc::Server* _server;
@@ -1428,6 +1547,822 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
                             << "remaining=" << remaining;
 
     debug_points->remove(debug_point_name);
+}
+
+TEST_F(LoadStreamMgrTest, abnormal_close_does_not_deadlock_when_heavy_pool_waits_on_lock) {
+    constexpr int kHeavyThreads = 4;
+    std::vector<POpenLoadStreamRequest> open_reqs;
+    open_reqs.reserve(kHeavyThreads);
+    for (int i = 0; i < kHeavyThreads; ++i) {
+        UniqueId uid(100, i + 1);
+        open_reqs.push_back(make_open_request(uid));
+    }
+
+    std::vector<Status> open_statuses(kHeavyThreads);
+    std::vector<std::pair<LoadStream*, int64_t>> opened_handles(kHeavyThreads,
+                                                                {nullptr, NORMAL_SENDER_ID});
+    StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+    HeavyPoolGate gate;
+
+    {
+        MockSinkClient victim;
+        ASSERT_TRUE(victim.connect_stream(NORMAL_SENDER_ID, 1).ok());
+        write_normal(victim);
+
+        for (int i = 0; i < kHeavyThreads; ++i) {
+            ASSERT_TRUE(gate.offer_worker(_heavy_work_pool, [&, i]() {
+                LoadStream* ls = nullptr;
+                open_statuses[i] = _load_stream_mgr->open_load_stream(&open_reqs[i], ls);
+                opened_handles[i].first = ls;
+            }));
+        }
+
+        ASSERT_TRUE(gate.wait_all_ready(kHeavyThreads));
+        // ~MockSinkClient() calls disconnect() once, triggering on_closed -> clear_load
+        // without CLOSE_LOAD.
+    }
+
+    for (int i = 0; i < 10000 && (_heavy_work_pool.get_queue_size() != 1 ||
+                                  _heavy_work_pool.get_active_threads() != kHeavyThreads);
+         ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(_heavy_work_pool.get_queue_size(), 1);
+    ASSERT_EQ(_heavy_work_pool.get_active_threads(), kHeavyThreads);
+
+    gate.release_all();
+    ASSERT_TRUE(gate.wait_all_finished(std::chrono::seconds(15)))
+            << "active_threads=" << _heavy_work_pool.get_active_threads() << "/" << kHeavyThreads
+            << ", queue_size=" << _heavy_work_pool.get_queue_size();
+
+    for (int i = 0; i < kHeavyThreads; ++i) {
+        EXPECT_TRUE(open_statuses[i].ok()) << open_statuses[i];
+        EXPECT_NE(opened_handles[i].first, nullptr);
+    }
+
+    for (int i = 0; i < 10000 && (_heavy_work_pool.get_queue_size() != 0 ||
+                                  _load_stream_mgr->get_load_stream_num() != kHeavyThreads);
+         ++i) {
+        bthread_usleep(1000);
+    }
+    EXPECT_EQ(_heavy_work_pool.get_queue_size(), 0);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), kHeavyThreads);
+
+    for (auto& [ls, src_id] : opened_handles) {
+        if (ls != nullptr) {
+            ls->on_accept_failed(src_id);
+            ls = nullptr;
+        }
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, reopen_same_load_id_while_closing_rejected) {
+    constexpr int kHeavyThreads = 4;
+    std::vector<std::pair<LoadStream*, int64_t>> opened_handles;
+    StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+    HeavyPoolGate gate;
+
+    {
+        MockSinkClient victim;
+        ASSERT_TRUE(victim.connect_stream(NORMAL_SENDER_ID, 1).ok());
+        write_normal(victim);
+
+        for (int i = 0; i < kHeavyThreads; ++i) {
+            ASSERT_TRUE(gate.offer_worker(_heavy_work_pool));
+        }
+
+        ASSERT_TRUE(gate.wait_all_ready(kHeavyThreads));
+        // ~MockSinkClient() disconnects once, triggering on_closed -> clear_load(NORMAL_LOAD_ID)
+        // which blocks outside _lock while waiting on the flush-wait task in _heavy_work_pool.
+    }
+
+    for (int i = 0; i < 10000 && (_heavy_work_pool.get_queue_size() != 1 ||
+                                  _heavy_work_pool.get_active_threads() != kHeavyThreads);
+         ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(_heavy_work_pool.get_queue_size(), 1);
+    ASSERT_EQ(_heavy_work_pool.get_active_threads(), kHeavyThreads);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    auto ids = _load_stream_mgr->get_all_load_stream_ids();
+    ASSERT_EQ(ids.size(), 1);
+    EXPECT_EQ(ids[0], NORMAL_LOAD_ID.to_string());
+
+    // Duplicate clear_load while NORMAL_LOAD_ID is already in _closing_loads must be a no-op.
+    _load_stream_mgr->clear_load(NORMAL_LOAD_ID);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    // Reject at RPC level as well while closing.
+    {
+        MockSinkClient rejected_client;
+        EXPECT_FALSE(rejected_client.connect_stream(NORMAL_SENDER_ID, 1).ok());
+    }
+
+    auto reopen_req = make_open_request(NORMAL_LOAD_ID);
+    LoadStream* ls = nullptr;
+    auto st = _load_stream_mgr->open_load_stream(&reopen_req, ls);
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(ls, nullptr);
+    EXPECT_NE(st.to_string().find("is closing"), std::string::npos) << st;
+
+    gate.release_all();
+    ASSERT_TRUE(gate.wait_all_finished(std::chrono::seconds(15)));
+
+    for (int i = 0; i < 10000 && _load_stream_mgr->get_load_stream_num() != 0; ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    EXPECT_EQ(_heavy_work_pool.get_queue_size(), 0);
+
+    LoadStream* reopened = nullptr;
+    auto reopen_st = _load_stream_mgr->open_load_stream(&reopen_req, reopened);
+    EXPECT_TRUE(reopen_st.ok()) << reopen_st;
+    EXPECT_NE(reopened, nullptr);
+    opened_handles.emplace_back(reopened, NORMAL_SENDER_ID);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    reopened->on_accept_failed(NORMAL_SENDER_ID);
+    opened_handles.clear();
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, destructor_waits_for_in_flight_clear_load) {
+    constexpr int kHeavyThreads = 4;
+    std::mutex dtor_mu;
+    std::condition_variable dtor_cv;
+    bool dtor_started = false;
+    bool dtor_finished = false;
+    std::thread dtor_thread;
+    struct TeardownGuard {
+        std::thread& t;
+        std::unique_ptr<LoadStreamMgr>& mgr;
+        ~TeardownGuard() {
+            if (t.joinable()) {
+                t.join();
+            }
+            // Ensure _load_stream_mgr (and any in-flight clear_load) finishes before
+            // TearDown() destroys StorageEngine on an early ASSERT failure.
+            mgr.reset();
+        }
+    } teardown_guard {dtor_thread, _load_stream_mgr};
+
+    HeavyPoolGate gate;
+
+    {
+        MockSinkClient victim;
+        ASSERT_TRUE(victim.connect_stream(NORMAL_SENDER_ID, 1).ok());
+        write_normal(victim);
+
+        for (int i = 0; i < kHeavyThreads; ++i) {
+            ASSERT_TRUE(gate.offer_worker(_heavy_work_pool));
+        }
+
+        ASSERT_TRUE(gate.wait_all_ready(kHeavyThreads));
+    }
+
+    for (int i = 0; i < 10000 && (_heavy_work_pool.get_queue_size() != 1 ||
+                                  _heavy_work_pool.get_active_threads() != kHeavyThreads);
+         ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(_heavy_work_pool.get_queue_size(), 1);
+    ASSERT_EQ(_heavy_work_pool.get_active_threads(), kHeavyThreads);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    UniqueId active_uid(200, 1);
+    auto active_req = make_open_request(active_uid);
+    LoadStream* active_ls = nullptr;
+    ASSERT_TRUE(_load_stream_mgr->open_load_stream(&active_req, active_ls).ok());
+    ASSERT_NE(active_ls, nullptr);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 2);
+
+    // Capture raw pointer before dtor_thread calls _load_stream_mgr.reset() (which sets the
+    // unique_ptr to null before ~LoadStreamMgr() runs). Safe to inspect only while gate blocks
+    // victim in _closing_loads so ~LoadStreamMgr() stays parked in _closing_cv.wait_for().
+    LoadStreamMgr* raw_mgr = _load_stream_mgr.get();
+    dtor_thread = std::thread([&]() {
+        {
+            std::lock_guard<std::mutex> lock(dtor_mu);
+            dtor_started = true;
+            dtor_cv.notify_all();
+        }
+        _load_stream_mgr.reset();
+        {
+            std::lock_guard<std::mutex> lock(dtor_mu);
+            dtor_finished = true;
+            dtor_cv.notify_all();
+        }
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(dtor_mu);
+        ASSERT_TRUE(dtor_cv.wait_for(lock, std::chrono::seconds(10), [&] { return dtor_started; }));
+    }
+    auto closing_entered = [&]() {
+        std::lock_guard<std::mutex> lock(raw_mgr->_lock);
+        return raw_mgr->_is_closing;
+    };
+    for (int i = 0; i < 10000 && !closing_entered(); ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_TRUE(closing_entered());
+    EXPECT_EQ(raw_mgr->get_load_stream_num(), 2);
+
+    // New opens while ~LoadStreamMgr() is closing must be rejected cleanly.
+    UniqueId rejected_uid(200, 2);
+    auto rejected_req = make_open_request(rejected_uid);
+    LoadStream* rejected_ls = nullptr;
+    Status rejected_st = raw_mgr->open_load_stream(&rejected_req, rejected_ls);
+    EXPECT_FALSE(rejected_st.ok());
+    EXPECT_EQ(rejected_ls, nullptr);
+    EXPECT_NE(rejected_st.to_string().find("manager is closing"), std::string::npos) << rejected_st;
+
+    {
+        std::unique_lock<std::mutex> lock(dtor_mu);
+        // ~LoadStreamMgr() must remain blocked on _closing_cv while victim's clear_load() is in flight.
+        EXPECT_FALSE(dtor_cv.wait_for(lock, std::chrono::milliseconds(100),
+                                      [&] { return dtor_finished; }));
+    }
+    EXPECT_EQ(_heavy_work_pool.get_queue_size(), 1);
+
+    gate.release_all();
+    ASSERT_TRUE(gate.wait_all_finished(std::chrono::seconds(15)));
+
+    {
+        std::unique_lock<std::mutex> lock(dtor_mu);
+        ASSERT_TRUE(
+                dtor_cv.wait_for(lock, std::chrono::seconds(15), [&] { return dtor_finished; }));
+    }
+    dtor_thread.join();
+    EXPECT_EQ(_heavy_work_pool.get_queue_size(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, clear_heavy_work_pool_drains_and_falls_back_cleanly) {
+    auto local_pool = std::make_unique<FifoThreadPool>(2, 16, "test_drain_pool");
+    _load_stream_mgr->set_heavy_work_pool(local_pool.get());
+    struct PoolRestoreGuard {
+        LoadStreamMgr* mgr;
+        FifoThreadPool* fallback_pool;
+        FifoThreadPool* local;
+        ~PoolRestoreGuard() {
+            mgr->clear_heavy_work_pool(local);
+            mgr->set_heavy_work_pool(fallback_pool);
+        }
+    } restore_guard {_load_stream_mgr.get(), &_heavy_work_pool, local_pool.get()};
+    HeavyPoolGate gate;
+
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(gate.offer_worker(*local_pool));
+    }
+    ASSERT_TRUE(gate.wait_all_ready(2));
+
+    {
+        MockSinkClient victim1;
+        ASSERT_TRUE(victim1.connect_stream(NORMAL_SENDER_ID, 1).ok());
+        write_normal(victim1);
+    }
+
+    for (int i = 0; i < 5000 && local_pool->get_queue_size() != 1; ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(local_pool->get_queue_size(), 1);
+
+    gate.release_all();
+    _load_stream_mgr->clear_heavy_work_pool(local_pool.get());
+    local_pool->drain_and_shutdown();
+    local_pool.reset();
+
+    for (int i = 0; i < 5000 && _load_stream_mgr->get_load_stream_num() != 0; ++i) {
+        bthread_usleep(1000);
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    EXPECT_TRUE(_load_stream_mgr->get_all_load_stream_ids().empty());
+
+    // After the pool is detached and freed, closing a load stream falls back cleanly
+    // to _flush_token->shutdown() without touching the freed pool or hanging.
+    {
+        MockSinkClient victim2;
+        ASSERT_TRUE(victim2.connect_stream(NORMAL_SENDER_ID, 1).ok());
+        write_normal(victim2);
+    }
+
+    for (int i = 0; i < 5000 && _load_stream_mgr->get_load_stream_num() != 0; ++i) {
+        bthread_usleep(1000);
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, open_load_stream_init_failure_cleans_up_without_inserting) {
+    POpenLoadStreamRequest req;
+    req.mutable_load_id()->set_hi(5001);
+    req.mutable_load_id()->set_lo(5002);
+    req.set_txn_id(NORMAL_TXN_ID);
+    req.set_src_id(NORMAL_SENDER_ID);
+    req.set_total_streams(1);
+    req.mutable_schema()->set_unique_key_update_mode(UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS);
+    req.mutable_schema()->set_auto_increment_column("id");
+    req.mutable_schema()->set_auto_increment_column_unique_id(-1);
+
+    LoadStream* out = nullptr;
+    Status st = _load_stream_mgr->open_load_stream(&req, out);
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(out, nullptr);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    {
+        std::lock_guard<std::mutex> lock(_load_stream_mgr->_lock);
+        EXPECT_TRUE(_load_stream_mgr->_load_streams_map.empty());
+    }
+
+    // Concurrent openers sharing a failing LoadStreamEntry: all observe failure and only the last
+    // opener erases the entry from _load_streams_map.
+    constexpr int kOpeners = 4;
+    req.mutable_load_id()->set_hi(5001);
+    req.mutable_load_id()->set_lo(5003);
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    int ready = 0;
+    bool go = false;
+    std::vector<Status> statuses(kOpeners);
+    std::vector<LoadStream*> outs(kOpeners, nullptr);
+    std::vector<std::thread> threads;
+    threads.reserve(kOpeners);
+    for (int i = 0; i < kOpeners; ++i) {
+        threads.emplace_back([&, i]() {
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                ++ready;
+                start_cv.notify_all();
+                start_cv.wait(lk, [&] { return go; });
+            }
+            POpenLoadStreamRequest thread_req = req;
+            thread_req.set_src_id(NORMAL_SENDER_ID + i);
+            statuses[i] = _load_stream_mgr->open_load_stream(&thread_req, outs[i]);
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lk(start_mu);
+        ASSERT_TRUE(
+                start_cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready == kOpeners; }));
+        go = true;
+        start_cv.notify_all();
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    for (int i = 0; i < kOpeners; ++i) {
+        EXPECT_FALSE(statuses[i].ok());
+        EXPECT_EQ(outs[i], nullptr);
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    {
+        std::lock_guard<std::mutex> lock(_load_stream_mgr->_lock);
+        EXPECT_TRUE(_load_stream_mgr->_load_streams_map.empty());
+    }
+}
+
+TEST_F(LoadStreamMgrTest, clear_load_skips_erase_when_incremental_source_added) {
+    UniqueId load_id(6001, 6002);
+    auto req1 = make_open_request(load_id, NORMAL_SENDER_ID, 0);
+    LoadStream* ls1 = nullptr;
+    ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req1, ls1).ok());
+    ASSERT_NE(ls1, nullptr);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    auto req2 = make_open_request(load_id, NORMAL_SENDER_ID + 1, 0);
+    LoadStream* ls2 = nullptr;
+    ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req2, ls2).ok());
+    EXPECT_EQ(ls2, ls1);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    ls1->on_closed(1);
+    // Simulate a stale clear_load racing after the second incremental add_source:
+    // clear_load must re-check under _lock and keep the active LoadStream.
+    _load_stream_mgr->clear_load(load_id);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+    ls1->on_closed(2);
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, open_during_close_does_not_block_global_lock) {
+    std::vector<std::pair<LoadStream*, int64_t>> opened_handles;
+    StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+    HeavyPoolGate gate;
+
+    MockSinkClient client_a;
+    ASSERT_TRUE(client_a.connect_stream(NORMAL_SENDER_ID, 1).ok());
+    write_normal(client_a);
+
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(gate.offer_worker(_heavy_work_pool));
+    }
+    ASSERT_TRUE(gate.wait_all_ready(4));
+
+    PTabletID tablet;
+    tablet.set_partition_id(NORMAL_PARTITION_ID);
+    tablet.set_index_id(NORMAL_INDEX_ID);
+    tablet.set_tablet_id(NORMAL_TABLET_ID);
+    tablet.set_num_segments(1);
+    close_load(client_a, {tablet}, NORMAL_SENDER_ID);
+
+    for (int i = 0; i < 5000 && _heavy_work_pool.get_queue_size() != 1; ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(_heavy_work_pool.get_queue_size(), 1);
+
+    // Load A is currently holding LoadStream::_lock inside LoadStream::close() waiting on
+    // _heavy_work_pool. Opening another stream for Load A, opening an unrelated Load B, and
+    // listing load streams must all complete without blocking on LoadStream::_lock.
+    auto req_a_extra = make_open_request(NORMAL_LOAD_ID, NORMAL_SENDER_ID + 1, 1);
+    LoadStream* ls_a_extra = nullptr;
+    ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req_a_extra, ls_a_extra).ok());
+    ASSERT_NE(ls_a_extra, nullptr);
+    opened_handles.emplace_back(ls_a_extra, NORMAL_SENDER_ID + 1);
+
+    auto req_b = make_open_request(UniqueId(8001, 1), NORMAL_SENDER_ID, 1);
+    LoadStream* ls_b = nullptr;
+    ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req_b, ls_b).ok());
+    ASSERT_NE(ls_b, nullptr);
+    opened_handles.emplace_back(ls_b, NORMAL_SENDER_ID);
+
+    auto ids = _load_stream_mgr->get_all_load_stream_ids();
+    EXPECT_EQ(ids.size(), 2);
+
+    gate.release_all();
+    ASSERT_TRUE(gate.wait_all_finished(std::chrono::seconds(15)));
+
+    ls_a_extra->on_accept_failed(NORMAL_SENDER_ID + 1);
+    ls_b->on_accept_failed(NORMAL_SENDER_ID);
+    opened_handles.clear();
+
+    for (int i = 0; i < 5000 && _load_stream_mgr->get_load_stream_num() != 0; ++i) {
+        bthread_usleep(1000);
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, stream_accept_failure_rolls_back_and_protects_active_openers) {
+    // 1. RPC without StreamCreate fails brpc::StreamAccept and rolls back LoadStream without leak.
+    {
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(_server_addr, nullptr));
+        PBackendService_Stub stub(&channel);
+
+        brpc::Controller cntl;
+        auto req = make_open_request(UniqueId(8002, 1), NORMAL_SENDER_ID, 1);
+        POpenLoadStreamResponse resp;
+
+        stub.open_load_stream(&cntl, &req, &resp, nullptr);
+        EXPECT_TRUE(cntl.Failed());
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    }
+
+    // 2. Active stream lease keeps LoadStream alive while a second opener still holds it.
+    //    With total_streams = 2, partial on_accept_failed must neither keep the LoadStream
+    //    leaked after the accepted stream closes nor release before the other stream closes.
+    // (a) Both open -> stream 1 closes -> stream 2 fails accept.
+    {
+        std::vector<std::pair<LoadStream*, int64_t>> opened_handles;
+        StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+
+        auto req1 = make_open_request(UniqueId(8002, 2), 1, 2);
+        LoadStream* ls1 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req1, ls1).ok());
+        ASSERT_NE(ls1, nullptr);
+        opened_handles.emplace_back(ls1, 1);
+
+        auto req2 = make_open_request(UniqueId(8002, 2), 2, 2);
+        LoadStream* ls2 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req2, ls2).ok());
+        ASSERT_EQ(ls1, ls2);
+        opened_handles.emplace_back(ls2, 2);
+
+        ls1->on_closed(1);
+        opened_handles[0].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+        ls2->on_accept_failed(2);
+        opened_handles[1].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    }
+
+    // (b) Both open -> stream 2 fails accept -> stream 1 closes.
+    {
+        std::vector<std::pair<LoadStream*, int64_t>> opened_handles;
+        StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+
+        auto req1 = make_open_request(UniqueId(8002, 3), 1, 2);
+        LoadStream* ls1 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req1, ls1).ok());
+        ASSERT_NE(ls1, nullptr);
+        opened_handles.emplace_back(ls1, 1);
+
+        auto req2 = make_open_request(UniqueId(8002, 3), 2, 2);
+        LoadStream* ls2 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req2, ls2).ok());
+        ASSERT_EQ(ls1, ls2);
+        opened_handles.emplace_back(ls2, 2);
+
+        ls2->on_accept_failed(2);
+        opened_handles[1].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+        ls1->on_closed(1);
+        opened_handles[0].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    }
+
+    // (c) Stream 1 opens and closes -> stream 2 opens and fails accept.
+    {
+        std::vector<std::pair<LoadStream*, int64_t>> opened_handles;
+        StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+
+        auto req1 = make_open_request(UniqueId(8002, 4), 1, 2);
+        LoadStream* ls1 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req1, ls1).ok());
+        ASSERT_NE(ls1, nullptr);
+        opened_handles.emplace_back(ls1, 1);
+
+        ls1->on_closed(1);
+        opened_handles[0].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+        auto req2 = make_open_request(UniqueId(8002, 4), 2, 2);
+        LoadStream* ls2 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req2, ls2).ok());
+        ASSERT_EQ(ls1, ls2);
+        opened_handles.emplace_back(ls2, 2);
+
+        ls2->on_accept_failed(2);
+        opened_handles[1].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    }
+
+    // (d) Stream 1 opens and fails accept -> must stay alive so stream 2 opening and closing
+    //     still sees failed_accept == 1 and releases cleanly (no LoadStream #2 leak).
+    {
+        std::vector<std::pair<LoadStream*, int64_t>> opened_handles;
+        StreamCleanupGuard cleanup {_load_stream_mgr.get(), &opened_handles};
+
+        auto req1 = make_open_request(UniqueId(8002, 5), 1, 2);
+        LoadStream* ls1 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req1, ls1).ok());
+        ASSERT_NE(ls1, nullptr);
+        opened_handles.emplace_back(ls1, 1);
+
+        ls1->on_accept_failed(1);
+        opened_handles[0].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 1);
+
+        auto req2 = make_open_request(UniqueId(8002, 5), 2, 2);
+        LoadStream* ls2 = nullptr;
+        ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req2, ls2).ok());
+        ASSERT_EQ(ls2, ls1);
+        opened_handles.emplace_back(ls2, 2);
+
+        ls2->on_closed(2);
+        opened_handles[1].first = nullptr;
+        EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+    }
+}
+
+TEST_F(LoadStreamMgrTest, reentrant_cleanup_inside_single_thread_heavy_pool_does_not_deadlock) {
+    // Declare synchronization locals before restore_guard so ~PoolRestoreGuard() drains and joins
+    // single_pool before these locals go out of scope if cv.wait_for() times out.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+
+    auto single_pool = std::make_unique<FifoThreadPool>(1, 16, "single_heavy");
+    _load_stream_mgr->set_heavy_work_pool(single_pool.get());
+    struct PoolRestoreGuard {
+        LoadStreamMgr* mgr;
+        FifoThreadPool* fallback_pool;
+        FifoThreadPool* local_pool;
+        ~PoolRestoreGuard() {
+            mgr->clear_heavy_work_pool(local_pool);
+            local_pool->drain_and_shutdown();
+            mgr->set_heavy_work_pool(fallback_pool);
+        }
+    } restore_guard {_load_stream_mgr.get(), &_heavy_work_pool, single_pool.get()};
+
+    MockSinkClient victim;
+    ASSERT_TRUE(victim.connect_stream(NORMAL_SENDER_ID, 1).ok());
+    write_normal(victim);
+
+    auto req = make_open_request(NORMAL_LOAD_ID, NORMAL_SENDER_ID + 1, 1);
+    LoadStream* extra = nullptr;
+    ASSERT_TRUE(_load_stream_mgr->open_load_stream(&req, extra).ok());
+    ASSERT_NE(extra, nullptr);
+
+    victim.disconnect();
+    for (int i = 0; i < 5000 && extra->active_streams() != 1; ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(extra->active_streams(), 1);
+
+    ASSERT_TRUE(single_pool->try_offer([&, extra]() {
+        extra->on_accept_failed(NORMAL_SENDER_ID + 1);
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+        cv.notify_all();
+    }));
+
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return done; }));
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST_F(LoadStreamMgrTest, dropped_heavy_work_pool_task_unblocks_waiter_via_fallback) {
+    auto local_pool = std::make_unique<FifoThreadPool>(1, 16, "drop_pool");
+    _load_stream_mgr->set_heavy_work_pool(local_pool.get());
+    struct PoolRestoreGuard {
+        LoadStreamMgr* mgr;
+        FifoThreadPool* fallback_pool;
+        FifoThreadPool* local;
+        ~PoolRestoreGuard() {
+            mgr->clear_heavy_work_pool(local);
+            mgr->set_heavy_work_pool(fallback_pool);
+        }
+    } restore_guard {_load_stream_mgr.get(), &_heavy_work_pool, local_pool.get()};
+    HeavyPoolGate gate;
+
+    ASSERT_TRUE(gate.offer_worker(*local_pool));
+    ASSERT_TRUE(gate.wait_all_ready(1));
+
+    {
+        MockSinkClient victim;
+        ASSERT_TRUE(victim.connect_stream(NORMAL_SENDER_ID, 1).ok());
+        write_normal(victim);
+    }
+
+    for (int i = 0; i < 5000 && local_pool->get_queue_size() != 1; ++i) {
+        bthread_usleep(1000);
+    }
+    ASSERT_EQ(local_pool->get_queue_size(), 1);
+
+    _load_stream_mgr->clear_heavy_work_pool(local_pool.get());
+    // Intentionally shutdown without draining so the queued flush-wait task is dropped
+    // when local_pool is destroyed, verifying ~CompletionGuard unblocks the waiter.
+    local_pool->shutdown();
+    gate.release_all();
+    ASSERT_TRUE(gate.wait_all_finished(std::chrono::seconds(5)));
+    local_pool.reset();
+
+    for (int i = 0; i < 5000 && _load_stream_mgr->get_load_stream_num() != 0; ++i) {
+        bthread_usleep(1000);
+    }
+    EXPECT_EQ(_load_stream_mgr->get_load_stream_num(), 0);
+}
+
+TEST(LoadStreamStubOpenTest, failure_paths_close_stream_and_check_response_status) {
+    class TestLoadStreamStub : public LoadStreamStub {
+    public:
+        using LoadStreamStub::LoadStreamStub;
+        bool is_closed() const { return _is_closed.load(); }
+    };
+
+    class DummyHandler : public brpc::StreamInputHandler {
+    public:
+        int on_received_messages(StreamId id, butil::IOBuf* const messages[],
+                                 size_t size) override {
+            return 0;
+        }
+        void on_idle_timeout(StreamId id) override {}
+        void on_closed(StreamId id) override { closed.store(true); }
+        std::atomic<bool> closed {false};
+    };
+
+    class MockOpenBackendService : public PBackendService {
+    public:
+        bool set_failed = false;
+        DummyHandler handler;
+        brpc::StreamId accepted_sid = brpc::INVALID_STREAM_ID;
+
+        void open_load_stream(google::protobuf::RpcController* controller,
+                              const POpenLoadStreamRequest* request,
+                              POpenLoadStreamResponse* response,
+                              google::protobuf::Closure* done) override {
+            brpc::ClosureGuard done_guard(done);
+            auto* cntl = static_cast<brpc::Controller*>(controller);
+            Status st = Status::InternalError("load stream is closing");
+            st.to_protobuf(response->mutable_status());
+            if (set_failed) {
+                cntl->SetFailed(st.to_string());
+            } else {
+                // Without StreamAccept, brpc automatically fails the RPC with E1003.
+                // Accept the stream so cntl->Failed() is false and the client exercises
+                // the response.status() check branch.
+                brpc::StreamOptions opt;
+                opt.handler = &handler;
+                brpc::StreamAccept(&accepted_sid, *cntl, &opt);
+            }
+        }
+    };
+
+    auto wait_closed = [](const std::shared_ptr<TestLoadStreamStub>& stub) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stub->is_closed() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return stub->is_closed();
+    };
+
+    MockOpenBackendService service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    brpc::ServerOptions server_options;
+    {
+        debug::ScopedLeakCheckDisabler disable_lsan;
+        ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
+    }
+    struct ServerStopGuard {
+        brpc::Server& s;
+        ~ServerStopGuard() {
+            s.Stop(0);
+            s.Join();
+        }
+    } server_guard {server};
+    int port = server.listen_address().port;
+
+    auto schema = std::make_shared<OlapTableSchemaParam>();
+    construct_schema(schema.get());
+    auto schema_map = std::make_shared<IndexToTabletSchema>();
+    auto mow_map = std::make_shared<IndexToEnableMoW>();
+    BrpcClientCache<PBackendService_Stub> client_cache;
+
+    NodeInfo valid_node;
+    valid_node.id = 1;
+    valid_node.option = 0;
+    valid_node.host = "127.0.0.1";
+    valid_node.brpc_port = port;
+
+    // 1. Non-incremental total_streams <= 0 closes created stream.
+    {
+        auto stub = std::make_shared<TestLoadStreamStub>(UniqueId(7001, 1), 1, schema_map, mow_map,
+                                                         false);
+        Status st =
+                stub->open(&client_cache, valid_node, NORMAL_TXN_ID, *schema, {}, 0, 10000, false);
+        EXPECT_FALSE(st.ok());
+        EXPECT_FALSE(stub->is_open());
+        EXPECT_TRUE(wait_closed(stub));
+    }
+
+    // 2. get_client returning nullptr closes created stream and records _status.
+    {
+        NodeInfo invalid_node;
+        invalid_node.id = 2;
+        invalid_node.option = 0;
+        invalid_node.host = "127.0.0.1";
+        invalid_node.brpc_port = -1;
+        auto stub = std::make_shared<TestLoadStreamStub>(UniqueId(7001, 2), 1, schema_map, mow_map,
+                                                         false);
+        Status st1 = stub->open(&client_cache, invalid_node, NORMAL_TXN_ID, *schema, {}, 1, 10000,
+                                false);
+        EXPECT_FALSE(st1.ok());
+        EXPECT_FALSE(stub->is_open());
+        EXPECT_TRUE(wait_closed(stub));
+        Status st2 = stub->open(&client_cache, invalid_node, NORMAL_TXN_ID, *schema, {}, 1, 10000,
+                                false);
+        EXPECT_FALSE(st2.ok());
+    }
+
+    // 3. Old-server response.status-only error (no cntl->SetFailed).
+    {
+        service.set_failed = false;
+        auto stub = std::make_shared<TestLoadStreamStub>(UniqueId(7001, 3), 1, schema_map, mow_map,
+                                                         false);
+        Status st =
+                stub->open(&client_cache, valid_node, NORMAL_TXN_ID, *schema, {}, 1, 10000, false);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("is closing"), std::string::npos) << st;
+        EXPECT_FALSE(stub->is_open());
+        EXPECT_TRUE(wait_closed(stub));
+        if (service.accepted_sid != brpc::INVALID_STREAM_ID) {
+            brpc::StreamClose(service.accepted_sid);
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!service.handler.closed.load() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            EXPECT_TRUE(service.handler.closed.load());
+        }
+    }
+
+    // 4. New-server cntl->SetFailed error.
+    {
+        service.set_failed = true;
+        auto stub = std::make_shared<TestLoadStreamStub>(UniqueId(7001, 4), 1, schema_map, mow_map,
+                                                         false);
+        Status st =
+                stub->open(&client_cache, valid_node, NORMAL_TXN_ID, *schema, {}, 1, 10000, false);
+        EXPECT_FALSE(st.ok());
+        EXPECT_FALSE(stub->is_open());
+        EXPECT_TRUE(wait_closed(stub));
+    }
 }
 
 } // namespace doris

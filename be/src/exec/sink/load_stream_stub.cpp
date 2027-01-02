@@ -24,6 +24,7 @@
 #include "storage/rowset/rowset_writer.h"
 #include "util/brpc_client_cache.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/network_util.h"
 #include "util/thrift_util.h"
 #include "util/uid_util.h"
@@ -188,6 +189,13 @@ Status LoadStreamStub::open(BrpcClientCache<PBackendService_Stub>* client_cache,
         _status = Status::Error<true>(ret, "Failed to create stream");
         return _status;
     }
+    // Close the newly created stream on any early return (invalid total_streams, null client stub,
+    // RPC failure, or server error status) before _is_open becomes true, preventing stream leaks.
+    Defer close_stream_on_error {[this]() {
+        if (!_is_open.load()) {
+            brpc::StreamClose(_stream_id);
+        }
+    }};
     cntl.set_timeout_ms(config::open_load_stream_timeout_ms);
     POpenLoadStreamRequest request;
     *request.mutable_load_id() = _load_id;
@@ -215,10 +223,22 @@ Status LoadStreamStub::open(BrpcClientCache<PBackendService_Stub>* client_cache,
                                      remote_endpoint ? client::RpcPurpose::EXTERNAL_SERVICE
                                                      : client::RpcPurpose::INTERNAL_RPC);
     if (stub == nullptr) {
-        return Status::InternalError("failed to init brpc client to {}:{}", node_info.host,
-                                     node_info.brpc_port);
+        _status = Status::InternalError("failed to init brpc client to {}:{}", node_info.host,
+                                        node_info.brpc_port);
+        return _status;
     }
     stub->open_load_stream(&cntl, &request, &response, nullptr);
+    if (cntl.Failed()) {
+        _status = Status::InternalError("Failed to connect to backend {}: {}", _dst_id,
+                                        cntl.ErrorText());
+        return _status;
+    }
+    // Also check response.status() before parsing payload so older servers that return an error
+    // status without failing the brpc controller are still rejected and cleaned up.
+    if (response.has_status() && response.status().status_code() != TStatusCode::OK) {
+        _status = Status::create<false>(response.status());
+        return _status;
+    }
     for (const auto& resp : response.tablet_schemas()) {
         auto tablet_schema = std::make_unique<TabletSchema>();
         tablet_schema->init_from_pb(resp.tablet_schema());
@@ -228,12 +248,6 @@ Status LoadStreamStub::open(BrpcClientCache<PBackendService_Stub>* client_cache,
     }
     if (response.tablet_load_rowset_num_infos_size() > 0) {
         _refresh_back_pressure_version_wait_time(response.tablet_load_rowset_num_infos());
-    }
-    if (cntl.Failed()) {
-        brpc::StreamClose(_stream_id);
-        _status = Status::InternalError("Failed to connect to backend {}: {}", _dst_id,
-                                        cntl.ErrorText());
-        return _status;
     }
     LOG(INFO) << "open load stream to host=" << node_info.host << ", port=" << node_info.brpc_port
               << ", " << *this;
