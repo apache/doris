@@ -168,7 +168,7 @@ public class RewriteDataFilePlannerTest {
             int minInputFiles, boolean rewriteAll, long maxGroupSize, int deleteFileThreshold,
             double deleteRatioThreshold, ConnectorPredicate where) {
         return new RewriteDataFilePlanner.Parameters(TARGET, minFileSize, maxFileSize, minInputFiles, rewriteAll,
-                maxGroupSize, deleteFileThreshold, deleteRatioThreshold, /* outputSpecId (dead) */ 2L, where);
+                maxGroupSize, deleteFileThreshold, deleteRatioThreshold, where);
     }
 
     private static RewriteDataFilePlanner.Parameters rewriteAll(long maxGroupSize, ConnectorPredicate where) {
@@ -517,7 +517,7 @@ public class RewriteDataFilePlannerTest {
         // hasEnoughContent fires alone (count > 1 && size 200 > target 150); size 200 <= max file size.
         List<RewriteDataGroup> groups = new RewriteDataFilePlanner(
                 new RewriteDataFilePlanner.Parameters(150L, 200L, 1000L, 100, false, 1_000_000L,
-                        Integer.MAX_VALUE, 0.3, 2L, null), ZoneOffset.UTC).planAndOrganizeTasks(t);
+                        Integer.MAX_VALUE, 0.3, null), ZoneOffset.UTC).planAndOrganizeTasks(t);
 
         Assertions.assertEquals(1, groups.size());
         Assertions.assertEquals(2, totalFiles(groups));

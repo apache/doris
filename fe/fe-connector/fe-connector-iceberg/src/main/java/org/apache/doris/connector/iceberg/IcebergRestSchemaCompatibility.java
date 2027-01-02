@@ -75,9 +75,14 @@ final class IcebergRestSchemaCompatibility {
 
     static void commitWithFormatFence(TableOperations operations, TableMetadata base, TableMetadata updated,
             int admittedFormat) {
+        commitWithFormatFence(operations, base, updated, admittedFormat, false);
+    }
+
+    static void commitWithFormatFence(TableOperations operations, TableMetadata base, TableMetadata updated,
+            int admittedFormat, boolean requireDefaultSpec) {
         WriteFormat previous = WRITE_FORMAT.get();
         // The SDK serializes REST requests synchronously on this committing thread.
-        WRITE_FORMAT.set(new WriteFormat(base.uuid(), admittedFormat));
+        WRITE_FORMAT.set(new WriteFormat(base, admittedFormat, requireDefaultSpec));
         try {
             operations.commit(base, updated);
         } finally {
@@ -89,11 +94,23 @@ final class IcebergRestSchemaCompatibility {
         }
     }
 
-    private static UpdateTableRequest withWriteFormat(UpdateTableRequest request) {
+    private static UpdateTableRequest withWriteFormat(UpdateTableRequest request, boolean formatVersionFenceEnabled) {
         WriteFormat format = WRITE_FORMAT.get();
         if (format == null || request.requirements().stream().noneMatch(requirement ->
-                requirement instanceof UpdateRequirement.AssertTableUUID
-                        && ((UpdateRequirement.AssertTableUUID) requirement).uuid().equalsIgnoreCase(format.uuid))) {
+                requirement instanceof UpdateRequirement.AssertTableUUID uuid
+                        && uuid.uuid().equalsIgnoreCase(format.base.uuid()))) {
+            return request;
+        }
+        if (format.requireDefaultSpec) {
+            // A rewrite may be the first snapshot using a new default. Protect it in the same REST POST
+            // as the snapshot ref, without requiring a metadata mutation or DDL privileges.
+            List<UpdateRequirement> requirements = new ArrayList<>(request.requirements());
+            requirements.add(new UpdateRequirement.AssertDefaultSpecID(format.base.defaultSpecId()));
+            requirements.add(new UpdateRequirement.AssertLastAssignedPartitionId(
+                    format.base.lastAssignedPartitionId()));
+            request = UpdateTableRequest.create(request.identifier(), requirements, request.updates());
+        }
+        if (!formatVersionFenceEnabled) {
             return request;
         }
         for (MetadataUpdate update : request.updates()) {
@@ -114,11 +131,13 @@ final class IcebergRestSchemaCompatibility {
     }
 
     private static final class WriteFormat {
-        private final String uuid;
+        private final TableMetadata base;
+        private final boolean requireDefaultSpec;
         private final int version;
 
-        private WriteFormat(String uuid, int version) {
-            this.uuid = uuid;
+        private WriteFormat(TableMetadata base, int version, boolean requireDefaultSpec) {
+            this.base = base;
+            this.requireDefaultSpec = requireDefaultSpec;
             this.version = version;
         }
     }
@@ -126,9 +145,7 @@ final class IcebergRestSchemaCompatibility {
     private static void writeUpdate(UpdateTableRequest request, JsonGenerator generator,
             boolean formatVersionFenceEnabled) throws IOException {
         // Same-version upgrades can require DDL privileges; ordinary data writers must explicitly opt in.
-        if (formatVersionFenceEnabled) {
-            request = withWriteFormat(request);
-        }
+        request = withWriteFormat(request, formatVersionFenceEnabled);
         List<MetadataUpdate> updates = request.updates();
         boolean addsSchema = updates.stream().anyMatch(update -> update instanceof MetadataUpdate.AddSchema);
         if (!addsSchema) {

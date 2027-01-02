@@ -28,6 +28,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.foundation.util.ArgumentParsers;
 
 import com.google.common.collect.ImmutableList;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
 
 import java.util.List;
@@ -125,8 +126,8 @@ public class IcebergRewriteDataFilesAction extends BaseIcebergAction {
         // Output specification argument
         namedArguments.registerOptionalArgument(OUTPUT_SPEC_ID,
                 "Partition specification ID for output files",
-                2L,
-                ArgumentParsers.positiveLong(OUTPUT_SPEC_ID));
+                null,
+                ArgumentParsers.intRange(OUTPUT_SPEC_ID, 0, Integer.MAX_VALUE));
     }
 
     @Override
@@ -150,6 +151,18 @@ public class IcebergRewriteDataFilesAction extends BaseIcebergAction {
         validateNoPartitions();
     }
 
+    public PartitionSpec resolveOutputSpec(Table table) {
+        Integer id = namedArguments.getInt(OUTPUT_SPEC_ID);
+        if (id == null) {
+            return table.spec();
+        }
+        PartitionSpec spec = table.specs().get(id);
+        if (spec == null) {
+            throw new DorisConnectorException("Unknown output partition spec ID: " + id);
+        }
+        return spec;
+    }
+
     /**
      * Builds the neutral planner parameters from the validated arguments. Must be called after
      * {@link #validate()} (which resolves the min/max file-size defaults). Mirrors the legacy
@@ -166,7 +179,6 @@ public class IcebergRewriteDataFilesAction extends BaseIcebergAction {
                 namedArguments.getLong(MAX_FILE_GROUP_SIZE_BYTES),
                 namedArguments.getInt(DELETE_FILE_THRESHOLD),
                 namedArguments.getDouble(DELETE_RATIO_THRESHOLD),
-                namedArguments.getLong(OUTPUT_SPEC_ID),
                 whereCondition);
     }
 
