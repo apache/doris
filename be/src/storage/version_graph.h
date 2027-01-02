@@ -174,7 +174,7 @@ using PathVersionListSharedPtr = std::shared_ptr<TimestampedVersionPathContainer
 /// after the path is expired.
 class TimestampedVersionTracker {
 public:
-    /// Construct rowsets version tracker by main path rowset meta.
+    /// Rebuild from active rowsets only. An empty range clears the graph and stale paths.
     void construct_versioned_tracker(RowsetMetaSPtrRange auto&& rs_metas);
     void construct_versioned_tracker(const RowsetMetaMapContainer& rs_metas);
 
@@ -358,10 +358,7 @@ void TimestampedVersionTracker::_construct_versioned_tracker(RowsetMetaSPtrRange
 }
 
 void TimestampedVersionTracker::construct_versioned_tracker(RowsetMetaSPtrRange auto&& rs_metas) {
-    if (std::ranges::empty(rs_metas)) {
-        VLOG_NOTICE << "there is no version in the header.";
-        return;
-    }
+    // Schema change can remove every active rowset while old compaction edges still exist.
     _stale_version_path_map.clear();
     _next_path_id = 1;
     _construct_versioned_tracker(rs_metas);
