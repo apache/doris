@@ -99,6 +99,7 @@ public class FunctionToThriftConverter {
             tfn.setRuntimeVersion(fn.getRuntimeVersion());
             tfn.setPoolSize(fn.getPoolSize());
             tfn.setAutoSuspend(fn.getAutoSuspend());
+            tfn.setPythonPackages(fn.getResolvedPythonPackages());
         }
         if (fn.getDictFunction() != null) {
             tfn.setDictFunction(fn.getDictFunction());
@@ -148,6 +149,7 @@ public class FunctionToThriftConverter {
             tfn.setRuntimeVersion(fn.getRuntimeVersion());
             tfn.setPoolSize(fn.getPoolSize());
             tfn.setAutoSuspend(fn.getAutoSuspend());
+            tfn.setPythonPackages(fn.getResolvedPythonPackages());
         }
 
         return tfn;

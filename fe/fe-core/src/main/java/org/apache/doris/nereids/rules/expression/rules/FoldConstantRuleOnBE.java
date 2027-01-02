@@ -51,6 +51,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Score;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Sleep;
+import org.apache.doris.nereids.trees.expressions.functions.udf.PythonUdf;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
@@ -319,6 +320,12 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         // This kind of function is often used to change the attributes of columns.
         // Folding will make it impossible to construct columns such as nullable(1).
         if (expr instanceof Nullable || expr instanceof NonNullable) {
+            return true;
+        }
+
+        // Package-backed Python UDFs may run cold pip install on first execution, which exceeds
+        // the BE constant-folding RPC timeout and blocks shared light RPC worker threads.
+        if (expr instanceof PythonUdf && ((PythonUdf) expr).hasPackages()) {
             return true;
         }
 

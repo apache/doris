@@ -31,6 +31,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.Function.NullableMode;
 import org.apache.doris.catalog.FunctionName;
+import org.apache.doris.catalog.FunctionSearchDesc;
 import org.apache.doris.catalog.FunctionUtil;
 import org.apache.doris.catalog.FunctionVolatility;
 import org.apache.doris.catalog.MapType;
@@ -41,11 +42,13 @@ import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.EnvUtils;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.plugin.CloudPluginDownloader;
 import org.apache.doris.common.util.URI;
 import org.apache.doris.common.util.Util;
@@ -89,10 +92,20 @@ import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsRequest;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsResponse;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSortedMap;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import io.grpc.ManagedChannel;
 import io.grpc.netty.NettyChannelBuilder;
 import org.apache.commons.codec.binary.Hex;
@@ -100,9 +113,11 @@ import org.apache.commons.collections4.map.CaseInsensitiveMap;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.thrift.transport.TTransportException;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Parameter;
@@ -113,6 +128,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -155,9 +171,21 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     public static final String EXPIRATION_TIME = "expiration_time";
     public static final String RUNTIME_VERSION = "runtime_version";
     public static final String POOL_SIZE = "pool_size";
+    public static final String PACKAGE = "package";
     public static final String AUTO_SUSPEND = "auto_suspend";
     public static final String VOLATILITY = "volatility";
 
+    private static final String PYTHON_PACKAGE_VERSION_SPEC =
+            "(?:===|==|!=|~=|<=|>=|<|>)[ \\t]*[A-Za-z0-9][A-Za-z0-9.*+!_-]*";
+    private static final String PYTHON_PACKAGE_VERSION_LIST = PYTHON_PACKAGE_VERSION_SPEC
+            + "(?:[ \\t]*,[ \\t]*" + PYTHON_PACKAGE_VERSION_SPEC + ")*[ \\t]*,?";
+    private static final Pattern PYTHON_PACKAGE_PATTERN = Pattern.compile(
+            "[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+                    + "(?:[ \\t]*(?:" + PYTHON_PACKAGE_VERSION_LIST
+                    + "|\\([ \\t]*" + PYTHON_PACKAGE_VERSION_LIST + "[ \\t]*\\)))?");
+    private static final Pattern PYTHON_PACKAGE_ARCHIVE_PATTERN = Pattern.compile(
+            ".*\\.(?:whl|zip|tar|tar\\.gz|tgz|tar\\.bz2|tbz|tar\\.xz|txz|tlz|tar\\.lz|tar\\.lzma)",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern PYTHON_VERSION_PATTERN = Pattern.compile("^3\\.\\d{1,2}(?:\\.\\d{1,2})?$");
     private static final Logger LOG = LogManager.getLogger(CreateFunctionCommand.class);
 
@@ -192,7 +220,10 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     private String runtimeVersion;
     private int poolSize = 3;
     private long autoSuspend = Function.DEFAULT_AUTO_SUSPEND_SECONDS;
+    private List<String> pythonPackages = ImmutableList.of();
     private String functionCode;
+    private PackageResolver resolver = (version, packages) -> getSpecificPythonPackageVersions(
+            version, packages, Env.getCurrentSystemInfo(), ClientPool.backendPool);
 
     /**
      * CreateFunctionCommand
@@ -228,16 +259,21 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         analyze(ctx);
+        if (setType != SetType.GLOBAL && functionName.getDb() == null) {
+            functionName.setDb(ctx.getDatabase());
+        }
+        // Never hold the analysis or catalog lock across a potentially slow pip resolution.
+        if (!pythonPackages.isEmpty()) {
+            if (ifNotExists && functionExists()) {
+                return;
+            }
+            function.setResolvedPythonPackages(resolver.resolve(runtimeVersion, pythonPackages));
+        }
         if (SetType.GLOBAL.equals(setType)) {
             // TODO: Register global table functions as normal/_outer pairs when global UDTFs are supported.
             Env.getCurrentEnv().getGlobalFunctionMgr().addFunction(function, ifNotExists);
         } else {
-            String dbName = functionName.getDb();
-            if (dbName == null) {
-                dbName = ctx.getDatabase();
-                functionName.setDb(dbName);
-            }
-            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(dbName);
+            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(functionName.getDb());
             if (function.isUDTFunction()) {
                 db.addTableFunction(function, ifNotExists);
             } else {
@@ -254,6 +290,98 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     @Override
     public StmtType stmtType() {
         return StmtType.CREATE;
+    }
+
+    private boolean functionExists() throws Exception {
+        Database db = setType == SetType.GLOBAL ? null
+                : Env.getCurrentInternalCatalog().getDbOrDdlException(functionName.getDb());
+        if (functionExists(db, functionName)) {
+            return true;
+        }
+        return db != null && function.isUDTFunction()
+                && functionExists(db, new FunctionName(functionName.getDb(), functionName.getFunction() + "_outer"));
+    }
+
+    private boolean functionExists(Database db, FunctionName name) {
+        FunctionSearchDesc desc = new FunctionSearchDesc(name, function.getArgs(), function.hasVarArgs());
+        try {
+            return db == null ? Env.getCurrentEnv().getGlobalFunctionMgr().getFunction(desc) != null
+                    : db.getFunction(desc) != null;
+        } catch (AnalysisException unknownFunction) {
+            // addFunctionImpl repeats the signature check atomically after resolution.
+            return false;
+        }
+    }
+
+    /** Resolves a declaration once, when executing CREATE FUNCTION. */
+    @FunctionalInterface
+    public interface PackageResolver {
+        List<String> resolve(String version, List<String> packages) throws Exception;
+    }
+
+    @VisibleForTesting
+    public void setPackageResolverForTest(PackageResolver resolver) {
+        this.resolver = resolver;
+    }
+
+    /** Resolve declared Python package specs to exact versions via an alive BE. */
+    @VisibleForTesting
+    public static List<String> getSpecificPythonPackageVersions(String version, List<String> packages,
+            SystemInfoService systemInfo, GenericPool<BackendService.Client> pool) throws Exception {
+        List<Long> ids = new ArrayList<>(systemInfo.getAllBackendIds(true));
+        Collections.shuffle(ids);
+        TGetSpecificPythonPackageVersionsRequest request = new TGetSpecificPythonPackageVersionsRequest();
+        request.setRuntimeVersion(version);
+        request.setPackages(packages);
+        int attempts = 0;
+        AnalysisException lastRetryableError = null;
+        for (long id : ids) {
+            Backend backend = systemInfo.getBackend(id);
+            if (backend == null || !backend.isAlive()) {
+                continue;
+            }
+            TNetworkAddress address = new TNetworkAddress(backend.getHost(), backend.getBePort());
+            BackendService.Client client = null;
+            boolean received = false;
+            attempts++;
+            try {
+                client = pool.borrowObject(address, Config.backend_rpc_timeout_ms);
+                TGetSpecificPythonPackageVersionsResponse result =
+                        client.getSpecificPythonPackageVersions(request);
+                received = true;
+                if (!result.isSetStatus()) {
+                    throw new AnalysisException("Failed to resolve Python packages on "
+                            + address + ": missing status");
+                }
+                TStatusCode code = result.getStatus().getStatusCode();
+                if (code == TStatusCode.OK) {
+                    return result.isSetSpecificPackages()
+                            ? result.getSpecificPackages() : ImmutableList.of();
+                }
+                AnalysisException error = new AnalysisException(
+                        "Failed to resolve Python packages on " + address + ": " + result.getStatus());
+                if (code != TStatusCode.TOO_MANY_TASKS || attempts >= 2) {
+                    throw error;
+                }
+                lastRetryableError = error;
+            } catch (TTransportException e) {
+                lastRetryableError = new AnalysisException(
+                        "Python package resolver transport failure: " + e.getMessage(), e);
+                if (attempts >= 2) {
+                    break;
+                }
+            } finally {
+                if (received) {
+                    pool.returnObject(address, client);
+                } else if (client != null) {
+                    pool.invalidateObject(address, client);
+                }
+            }
+        }
+        if (lastRetryableError != null) {
+            throw lastRetryableError;
+        }
+        throw new AnalysisException("No alive backend available to resolve Python packages");
     }
 
     private void analyze(ConnectContext ctx) throws Exception {
@@ -331,6 +459,9 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
                     + "please use JAVA_UDF or RPC instead");
         }
         if (binaryType != Function.BinaryType.PYTHON_UDF) {
+            if (properties.containsKey(PACKAGE)) {
+                throw new AnalysisException("package property only supports PYTHON_UDF");
+            }
             if (properties.containsKey(POOL_SIZE)) {
                 throw new AnalysisException("pool_size property only supports PYTHON_UDF");
             }
@@ -371,9 +502,12 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             } else if (!validatePythonRuntimeVersion(runtimeVersionString)) {
                 throw new AnalysisException(
                     String.format("Invalid Python runtime version: '%s'. Expected format:"
-                        + "'3.X.X' or '3.XX.XX' (e.g. '3.10.2').", runtimeVersionString));
+                        + " '3.X' or '3.X.X' (e.g. '3.11' or '3.11.17').", runtimeVersionString));
             }
             runtimeVersion = runtimeVersionString;
+            if (properties.containsKey(PACKAGE)) {
+                pythonPackages = analyzePythonPackages(properties.get(PACKAGE));
+            }
             if (properties.containsKey(AUTO_SUSPEND)) {
                 try {
                     autoSuspend = Long.parseLong(properties.get(AUTO_SUSPEND));
@@ -417,6 +551,48 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
 
     private FunctionVolatility defaultVolatility() {
         return isAggregate || isTableFunction ? FunctionVolatility.IMMUTABLE : FunctionVolatility.VOLATILE;
+    }
+
+    private static List<String> analyzePythonPackages(String value) throws AnalysisException {
+        if (value.length() > 16384) {
+            throw new AnalysisException("Python UDF package JSON exceeds 16384 characters");
+        }
+        try (JsonReader reader = new JsonReader(new StringReader(value))) {
+            reader.setLenient(false);
+            if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                throw new AnalysisException("Python UDF package must be a JSON array of non-empty strings");
+            }
+            List<String> packages = new ArrayList<>();
+            reader.beginArray();
+            while (reader.hasNext()) {
+                if (reader.peek() != JsonToken.STRING) {
+                    throw new AnalysisException("Python UDF package must be a JSON array of non-empty strings");
+                }
+                String requirement = reader.nextString().trim();
+                if (requirement.length() > 256 || packages.size() >= 64) {
+                    throw new AnalysisException("Python UDF package supports up to 64 items of 256 characters each");
+                }
+                if (requirement.isEmpty()) {
+                    throw new AnalysisException("Python UDF package must be a JSON array of non-empty strings");
+                }
+                // pip also accepts archive paths and installer options. This property only
+                // declares named packages from the operator-configured package index.
+                if (!PYTHON_PACKAGE_PATTERN.matcher(requirement).matches()
+                        || PYTHON_PACKAGE_ARCHIVE_PATTERN.matcher(requirement).matches()) {
+                    throw new AnalysisException("Invalid Python UDF package '" + requirement
+                            + "': expected a package name with optional version constraints; "
+                            + "extras, URLs and local paths are not supported");
+                }
+                packages.add(requirement);
+            }
+            reader.endArray();
+            if (reader.peek() != JsonToken.END_DOCUMENT) {
+                throw new AnalysisException("Invalid Python UDF package JSON: unexpected trailing content");
+            }
+            return packages;
+        } catch (IOException | IllegalStateException e) {
+            throw new AnalysisException("Invalid Python UDF package JSON: " + e.getMessage());
+        }
     }
 
     private FunctionVolatility analyzeVolatility(FunctionVolatility defaultVolatility) throws AnalysisException {
@@ -574,16 +750,8 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
                 functionName, argsDef.getArgTypes(),
                 ((ArrayType) (returnType.toCatalogDataType())).getItemType(), false,
                 location, symbol, null, null);
-        function.setChecksum(checksum);
-        function.setNullableMode(returnNullMode);
-        function.setStaticLoad(isStaticLoad);
-        function.setExpirationTime(expirationTime);
         function.setUDTFunction(true);
-        function.setRuntimeVersion(runtimeVersion);
-        function.setPoolSize(poolSize);
-        function.setAutoSuspend(autoSuspend);
-        function.setFunctionCode(functionCode);
-        function.setVolatility(volatility);
+        applyCommonProperties(function);
         // Todo: maybe in create tables function, need register two function, one is
         // normal and one is outer as those have different result when result is NULL.
     }
@@ -652,15 +820,7 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
                 .getValueFnSymbol(getValueFnSymbol).removeFnSymbol(removeFnSymbol).symbolName(symbol).build();
         function.setLocation(location);
         function.setBinaryType(binaryType);
-        function.setChecksum(checksum);
-        function.setNullableMode(returnNullMode);
-        function.setStaticLoad(isStaticLoad);
-        function.setExpirationTime(expirationTime);
-        function.setRuntimeVersion(runtimeVersion);
-        function.setPoolSize(poolSize);
-        function.setAutoSuspend(autoSuspend);
-        function.setFunctionCode(functionCode);
-        function.setVolatility(volatility);
+        applyCommonProperties(function);
     }
 
     private void analyzeUdf() throws AnalysisException {
@@ -692,15 +852,20 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
                 functionName, argsDef.getArgTypes(),
                 returnType.toCatalogDataType(), false,
                 location, symbol, prepareFnSymbol, closeFnSymbol);
-        function.setChecksum(checksum);
-        function.setNullableMode(returnNullMode);
-        function.setStaticLoad(isStaticLoad);
-        function.setExpirationTime(expirationTime);
-        function.setRuntimeVersion(runtimeVersion);
-        function.setPoolSize(poolSize);
-        function.setAutoSuspend(autoSuspend);
-        function.setFunctionCode(functionCode);
-        function.setVolatility(volatility);
+        applyCommonProperties(function);
+    }
+
+    private void applyCommonProperties(Function fn) {
+        fn.setChecksum(checksum);
+        fn.setNullableMode(returnNullMode);
+        fn.setStaticLoad(isStaticLoad);
+        fn.setExpirationTime(expirationTime);
+        fn.setRuntimeVersion(runtimeVersion);
+        fn.setPoolSize(poolSize);
+        fn.setAutoSuspend(autoSuspend);
+        fn.setPythonPackages(pythonPackages);
+        fn.setFunctionCode(functionCode);
+        fn.setVolatility(volatility);
     }
 
     private void analyzeJavaUdaf(String clazz) throws AnalysisException {

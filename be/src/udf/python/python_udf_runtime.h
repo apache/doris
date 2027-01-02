@@ -149,7 +149,8 @@ using ProcessPtr = std::shared_ptr<PythonUDFProcess>;
 
 class PythonUDFProcess {
 public:
-    static Status create(const PythonVersion& version, ProcessPermit permit, ProcessPtr* process);
+    static Status create(const PythonVersion& version, ProcessPermit permit, ProcessPtr* process,
+                         const std::string& package_dir = "");
 
     PythonUDFProcess(boost::process::child child, boost::process::ipstream output_stream,
                      ProcessPermit permit = {})

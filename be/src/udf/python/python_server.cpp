@@ -37,6 +37,7 @@
 #include "cpp/sync_point.h"
 #include "runtime/thread_context.h"
 #include "runtime/user_function_cache.h"
+#include "udf/python/python_package_manager.h"
 #include "udf/python/python_udaf_client.h"
 #include "udf/python/python_udf_client.h"
 #include "udf/python/python_udtf_client.h"
@@ -90,12 +91,24 @@ PythonFunctionRuntime::PythonFunctionRuntime(
           _function_id(meta.id),
           _pool_size(std::min(meta.pool_size, std::max(1, CpuInfo::num_cores()))),
           _auto_suspend(meta.auto_suspend),
-          _package_cache_entry(std::move(package_cache_entry)),
-          _quota(std::move(quota)) {}
+          _has_packages(!meta.packages.empty()),
+          _quota(std::move(quota)),
+          _package_cache_entry(std::move(package_cache_entry)) {}
+
+PythonFunctionRuntime::~PythonFunctionRuntime() {
+    if (_dropped && _has_packages && _function_id > 0) {
+        PythonPackageManager::instance().purge(_function_id);
+    }
+}
 
 bool PythonFunctionRuntime::is_stopped() const {
     std::scoped_lock lock(_mutex);
     return _state == State::STOPPED;
+}
+
+bool PythonFunctionRuntime::is_active() const {
+    std::scoped_lock lock(_mutex);
+    return _state == State::ACTIVE && !_dropped;
 }
 
 bool PythonFunctionRuntime::is_empty() const {
@@ -305,7 +318,15 @@ Status PythonFunctionRuntime::acquire_process(
     }
 
     ProcessPtr new_process;
-    Status create_status = PythonUDFProcess::create(_version, std::move(*permit), &new_process);
+    std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
+    std::string package_dir;
+    {
+        std::lock_guard lock(_mutex);
+        package_cache_entry = _package_cache_entry;
+        package_dir = _package_dir;
+    }
+    Status create_status =
+            PythonUDFProcess::create(_version, std::move(*permit), &new_process, package_dir);
     if (!create_status.ok()) {
         if (!is_cold_start) {
             // Re-probe outside _mutex so any worker that died during expansion is removed first.
@@ -325,7 +346,7 @@ Status PythonFunctionRuntime::acquire_process(
         return create_status;
     }
 
-    new_process->set_package_cache_entry(_package_cache_entry);
+    new_process->set_package_cache_entry(std::move(package_cache_entry));
     {
         std::unique_lock<std::mutex> lock(_mutex);
         if (_state == State::STOPPED || (_quota && _quota->is_closed())) {
@@ -373,11 +394,105 @@ void PythonFunctionRuntime::release_process(ProcessPtr process) {
     _shutdown_detached_process(std::move(detached));
 }
 
+Status PythonFunctionRuntime::_check_bindable_locked(bool already_bound) const {
+    if (_state == State::STOPPED) {
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python UDF function {} was dropped or stopped", _function_id);
+    }
+    if (already_bound) {
+        return Status::OK();
+    }
+    if (_state != State::ACTIVE || _dropped) {
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python UDF function {} was dropped or stopped", _function_id);
+    }
+    return Status::OK();
+}
+
+Status PythonFunctionRuntime::load_module_if_unloaded(const PythonUDFMeta& meta,
+                                                      UserFunctionCache* cache) {
+    if (meta.type != PythonUDFLoadType::MODULE) {
+        return Status::OK();
+    }
+    {
+        std::lock_guard lock(_mutex);
+        RETURN_IF_ERROR(_check_bindable_locked(_package_cache_entry != nullptr));
+        if (_package_cache_entry) {
+            return Status::OK();
+        }
+    }
+    if (!cache) {
+        return Status::InternalError("UserFunctionCache is not initialized");
+    }
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("PythonFunctionRuntime::load_module_if_unloaded:before_get_pypath",
+                             &_function_id);
+#endif
+    std::string local_path;
+    std::shared_ptr<UserFunctionCacheEntry> entry;
+    RETURN_IF_ERROR(cache->get_pypath(meta.id, meta.location, meta.checksum, &local_path, &entry));
+    std::unique_lock lock(_mutex);
+    const bool already_bound = (_package_cache_entry != nullptr);
+    Status st = _check_bindable_locked(false);
+    if (!st.ok() || (entry && UserFunctionCache::is_pending_deletion(*entry))) {
+        lock.unlock();
+        if (!already_bound) {
+            cache->drop_function_cache(_function_id);
+        }
+        return !st.ok() ? st
+                        : Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                                  "Python UDF function {} was dropped or stopped", _function_id);
+    }
+    if (!already_bound) {
+        _package_cache_entry = std::move(entry);
+        _resolved_location = std::move(local_path);
+    }
+    return Status::OK();
+}
+
+Status PythonFunctionRuntime::_prepare_pip_packages(const PythonUDFMeta& meta,
+                                                    const std::function<bool()>& cancel_checker) {
+    {
+        std::lock_guard lock(_mutex);
+        RETURN_IF_ERROR(_check_bindable_locked(_packages_ready));
+        if (_packages_ready) {
+            return Status::OK();
+        }
+    }
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("PythonFunctionRuntime::_prepare_pip_packages:before_install",
+                             &_function_id);
+#endif
+    // Installation consumes neither a process permit nor the pool's cold-start budget.
+    std::string package_dir;
+    Status st = PythonPackageManager::instance().install_if_needed(
+            _function_id, _version, meta.packages,
+            [this, &cancel_checker] {
+                return !is_active() || (cancel_checker && cancel_checker());
+            },
+            &package_dir);
+    std::lock_guard lock(_mutex);
+    if (!st.ok()) {
+        Status bind_st = _check_bindable_locked(false);
+        return bind_st.ok() ? st : bind_st;
+    }
+    RETURN_IF_ERROR(_check_bindable_locked(_packages_ready));
+    if (!_packages_ready) {
+        _package_dir = std::move(package_dir);
+        _packages_ready = true;
+    }
+    return Status::OK();
+}
+
 template <typename ClientType>
 Status PythonFunctionRuntime::create_client(const PythonUDFMeta& func_meta,
                                             std::shared_ptr<ClientType>* client,
                                             const std::shared_ptr<arrow::Schema>& data_schema,
-                                            const ColdStartSlotAcquirer& acquire_cold_start_slot) {
+                                            const ColdStartSlotAcquirer& acquire_cold_start_slot,
+                                            const std::function<bool()>& cancel_checker) {
+    if (!func_meta.packages.empty()) {
+        RETURN_IF_ERROR(_prepare_pip_packages(func_meta, cancel_checker));
+    }
     ProcessPtr process;
     RETURN_IF_ERROR(acquire_process(&process, acquire_cold_start_slot));
 
@@ -388,10 +503,23 @@ Status PythonFunctionRuntime::create_client(const PythonUDFMeta& func_meta,
         }
     });
 
+    std::string resolved_location;
+    if (func_meta.type == PythonUDFLoadType::MODULE) {
+        std::lock_guard lock(_mutex);
+        resolved_location = _resolved_location;
+    }
+    const PythonUDFMeta* client_meta = &func_meta;
+    PythonUDFMeta localized_meta;
+    if (!resolved_location.empty()) {
+        localized_meta = func_meta;
+        localized_meta.location = std::move(resolved_location);
+        client_meta = &localized_meta;
+    }
+
     if constexpr (std::is_same_v<ClientType, PythonUDAFClient>) {
-        RETURN_IF_ERROR(ClientType::create(func_meta, process, data_schema, client));
+        RETURN_IF_ERROR(ClientType::create(*client_meta, process, data_schema, client));
     } else {
-        RETURN_IF_ERROR(ClientType::create(func_meta, process, client));
+        RETURN_IF_ERROR(ClientType::create(*client_meta, process, client));
     }
 
     (*client)->attach_runtime(shared_from_this());
@@ -544,6 +672,7 @@ void PythonFunctionRuntime::retire() {
         ProcessPtr detached;
         {
             std::scoped_lock lock(_mutex);
+            _dropped = true;
             if (_state == State::STOPPED) {
                 return;
             }
@@ -622,35 +751,56 @@ void PythonFunctionRuntime::stop_and_detach_for_shutdown() {
     drain_all_slots();
 }
 
+PythonServerManager::PythonServerManager() : _quota(ProcessQuota::create()) {
+    // Ensure PythonPackageManager is constructed first so ~PythonServerManager runs first.
+    (void)PythonPackageManager::instance();
+}
+
 Result<std::shared_ptr<PythonFunctionRuntime>> PythonServerManager::get_runtime(
         const PythonUDFMeta& meta, const PythonVersion& version,
         std::shared_ptr<UserFunctionCacheEntry> package_cache_entry) {
 #ifdef BE_TEST
     TEST_SYNC_POINT_CALLBACK("PythonServerManager::get_runtime:before_register");
 #endif
-    std::scoped_lock lock(_pools_mutex);
-    if (_shutdown_flag.load(std::memory_order_acquire)) {
-        return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                "Python server manager is shutting down"));
+    const bool load_module = (meta.type == PythonUDFLoadType::MODULE && !package_cache_entry);
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    {
+        std::scoped_lock lock(_pools_mutex);
+        if (_shutdown_flag.load(std::memory_order_acquire)) {
+            return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                    "Python server manager is shutting down"));
+        }
+        if (meta.pool_size <= 0) {
+            return ResultError(
+                    Status::InvalidArgument("Python UDF pool_size must be a positive integer"));
+        }
+        if (meta.auto_suspend < -1) {
+            return ResultError(Status::InvalidArgument(
+                    "Python UDF auto_suspend must be -1 or a non-negative integer"));
+        }
+        // Active draining checks run first, followed by historical dropped-function lookup.
+        if (package_cache_entry && UserFunctionCache::is_pending_deletion(*package_cache_entry)) {
+            return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                    "Python UDF function {} is being deleted", meta.id));
+        }
+        if (auto dit = _dropped_functions.find(meta.id); dit != _dropped_functions.end()) {
+            if (!dit->second.expired()) {
+                return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                        "Python UDF function {} is being deleted", meta.id));
+            }
+            return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                    "Python UDF function {} was dropped", meta.id));
+        }
+        auto& slot = _process_pools[meta.id];
+        if (!slot) {
+            slot = std::make_shared<PythonFunctionRuntime>(meta, version,
+                                                           std::move(package_cache_entry), _quota);
+            _start_health_check_thread();
+        }
+        pool = slot;
     }
-    if (meta.pool_size <= 0) {
-        return ResultError(
-                Status::InvalidArgument("Python UDF pool_size must be a positive integer"));
-    }
-    if (meta.auto_suspend < -1) {
-        return ResultError(Status::InvalidArgument(
-                "Python UDF auto_suspend must be -1 or a non-negative integer"));
-    }
-    // Check deletion before inserting so DROP racing with get_runtime never leaves a dead pool.
-    if (package_cache_entry && UserFunctionCache::is_pending_deletion(*package_cache_entry)) {
-        return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                "Python UDF function {} is being deleted", meta.id));
-    }
-    auto& pool = _process_pools[meta.id];
-    if (!pool) {
-        pool = std::make_shared<PythonFunctionRuntime>(meta, version,
-                                                       std::move(package_cache_entry), _quota);
-        _start_health_check_thread();
+    if (load_module) {
+        RETURN_IF_ERROR_RESULT(pool->load_module_if_unloaded(meta, UserFunctionCache::instance()));
     }
     return pool;
 }
@@ -659,36 +809,36 @@ std::vector<std::shared_ptr<PythonFunctionRuntime>> PythonServerManager::_snapsh
         bool include_dropped) {
     std::scoped_lock lock(_pools_mutex);
     std::vector<std::shared_ptr<PythonFunctionRuntime>> snapshot;
-    snapshot.reserve(_process_pools.size() + (include_dropped ? _dropped_pools.size() : 0));
+    snapshot.reserve(_process_pools.size() + (include_dropped ? _dropped_functions.size() : 0));
     for (const auto& [function_id, pool] : _process_pools) {
         snapshot.emplace_back(pool);
     }
     if (include_dropped) {
-        std::erase_if(_dropped_pools, [&snapshot](const auto& weak_pool) {
+        for (const auto& [function_id, weak_pool] : _dropped_functions) {
             if (auto pool = weak_pool.lock()) {
                 snapshot.emplace_back(std::move(pool));
-                return false;
             }
-            return true;
-        });
+        }
     }
     return snapshot;
 }
 
 template <typename ClientType>
-Status PythonServerManager::get_client(
-        const PythonUDFMeta& func_meta, const PythonVersion& version,
-        std::shared_ptr<ClientType>* client, const std::shared_ptr<arrow::Schema>& data_schema,
-        std::shared_ptr<UserFunctionCacheEntry> package_cache_entry) {
+Status PythonServerManager::get_client(const PythonUDFMeta& func_meta, const PythonVersion& version,
+                                       std::shared_ptr<ClientType>* client,
+                                       const std::shared_ptr<arrow::Schema>& data_schema,
+                                       std::shared_ptr<UserFunctionCacheEntry> package_cache_entry,
+                                       const std::function<bool()>& cancel_checker) {
     auto runtime = DORIS_TRY(get_runtime(func_meta, version, std::move(package_cache_entry)));
-    return get_client(runtime, func_meta, client, data_schema);
+    return get_client(runtime, func_meta, client, data_schema, cancel_checker);
 }
 
 template <typename ClientType>
 Status PythonServerManager::get_client(const std::shared_ptr<PythonFunctionRuntime>& runtime,
                                        const PythonUDFMeta& func_meta,
                                        std::shared_ptr<ClientType>* client,
-                                       const std::shared_ptr<arrow::Schema>& data_schema) {
+                                       const std::shared_ptr<arrow::Schema>& data_schema,
+                                       const std::function<bool()>& cancel_checker) {
     if (!runtime) {
         return Status::InternalError("Python function runtime is null");
     }
@@ -699,11 +849,13 @@ Status PythonServerManager::get_client(const std::shared_ptr<PythonFunctionRunti
         return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
                 "Python server manager is shutting down");
     }
-    return runtime->create_client(func_meta, client, data_schema,
-                                  [this](const PythonFunctionRuntime* requester,
-                                         std::chrono::steady_clock::time_point deadline) {
-                                      return _acquire_slot_for_cold_start(requester, deadline);
-                                  });
+    return runtime->create_client(
+            func_meta, client, data_schema,
+            [this](const PythonFunctionRuntime* requester,
+                   std::chrono::steady_clock::time_point deadline) {
+                return _acquire_slot_for_cold_start(requester, deadline);
+            },
+            cancel_checker);
 }
 
 bool PythonServerManager::_evict_one_idle_pool_process(const PythonFunctionRuntime* exclude) {
@@ -979,19 +1131,50 @@ void PythonServerManager::_start_health_check_thread() {
 }
 
 void PythonServerManager::drop_function(int64_t function_id) {
+    if (function_id <= 0) {
+        return;
+    }
     std::shared_ptr<PythonFunctionRuntime> pool;
+    bool should_purge_now = false;
     {
         std::scoped_lock lock(_pools_mutex);
         auto iter = _process_pools.find(function_id);
-        if (iter == _process_pools.end()) {
+        if (iter != _process_pools.end()) {
+            _dropped_functions[function_id] = iter->second;
+            _dropped_order.push_back(function_id);
+            pool = std::move(iter->second);
+            _process_pools.erase(iter);
+        } else if (_dropped_functions.contains(function_id)) {
             return;
+        } else {
+            _dropped_functions.emplace(function_id, std::weak_ptr<PythonFunctionRuntime> {});
+            _dropped_order.push_back(function_id);
+            should_purge_now = true;
         }
-        pool = iter->second;
-        std::erase_if(_dropped_pools, [](const auto& wp) { return wp.expired(); });
-        _dropped_pools.emplace_back(pool);
-        _process_pools.erase(iter);
+        const size_t limit = _dropped_order.size();
+        for (size_t scanned = 0;
+             _dropped_functions.size() > MAX_DROPPED_FUNCTIONS && scanned < limit; ++scanned) {
+            const int64_t oldest_id = _dropped_order.front();
+            _dropped_order.pop_front();
+            auto dit = _dropped_functions.find(oldest_id);
+            if (dit == _dropped_functions.end()) {
+                continue;
+            }
+            if (dit->second.expired()) {
+                _dropped_functions.erase(dit);
+            } else {
+                _dropped_order.push_back(oldest_id);
+            }
+        }
     }
-    pool->retire();
+    if (pool) {
+        pool->retire();
+        if (pool->has_packages()) {
+            PythonPackageManager::instance().cancel_install(function_id);
+        }
+    } else if (should_purge_now) {
+        PythonPackageManager::instance().purge(function_id);
+    }
 }
 
 void PythonServerManager::shutdown() {
@@ -1017,7 +1200,8 @@ void PythonServerManager::shutdown() {
         {
             std::scoped_lock lock(_pools_mutex);
             _process_pools.clear();
-            _dropped_pools.clear();
+            _dropped_functions.clear();
+            _dropped_order.clear();
         }
 
         std::unique_ptr<std::thread> health_check_thread;
@@ -1029,44 +1213,56 @@ void PythonServerManager::shutdown() {
         if (health_check_thread && health_check_thread->joinable()) {
             health_check_thread->join();
         }
+        if (this == &PythonServerManager::instance()) {
+            PythonPackageManager::instance().shutdown();
+        }
     });
 }
 
 // Explicit template instantiation for UDF, UDAF and UDTF clients
 template Status PythonFunctionRuntime::create_client<PythonUDFClient>(
         const PythonUDFMeta&, std::shared_ptr<PythonUDFClient>*,
-        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&,
+        const std::function<bool()>&);
 
 template Status PythonFunctionRuntime::create_client<PythonUDAFClient>(
         const PythonUDFMeta&, std::shared_ptr<PythonUDAFClient>*,
-        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&,
+        const std::function<bool()>&);
 
 template Status PythonFunctionRuntime::create_client<PythonUDTFClient>(
         const PythonUDFMeta&, std::shared_ptr<PythonUDTFClient>*,
-        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&,
+        const std::function<bool()>&);
 
 template Status PythonServerManager::get_client<PythonUDFClient>(
         const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDFClient>*,
-        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>,
+        const std::function<bool()>&);
 
 template Status PythonServerManager::get_client<PythonUDAFClient>(
         const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDAFClient>*,
-        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>,
+        const std::function<bool()>&);
 
 template Status PythonServerManager::get_client<PythonUDTFClient>(
         const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDTFClient>*,
-        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>,
+        const std::function<bool()>&);
 
 template Status PythonServerManager::get_client<PythonUDFClient>(
         const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
-        std::shared_ptr<PythonUDFClient>*, const std::shared_ptr<arrow::Schema>&);
+        std::shared_ptr<PythonUDFClient>*, const std::shared_ptr<arrow::Schema>&,
+        const std::function<bool()>&);
 
 template Status PythonServerManager::get_client<PythonUDAFClient>(
         const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
-        std::shared_ptr<PythonUDAFClient>*, const std::shared_ptr<arrow::Schema>&);
+        std::shared_ptr<PythonUDAFClient>*, const std::shared_ptr<arrow::Schema>&,
+        const std::function<bool()>&);
 
 template Status PythonServerManager::get_client<PythonUDTFClient>(
         const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
-        std::shared_ptr<PythonUDTFClient>*, const std::shared_ptr<arrow::Schema>&);
+        std::shared_ptr<PythonUDTFClient>*, const std::shared_ptr<arrow::Schema>&,
+        const std::function<bool()>&);
 
 } // namespace doris

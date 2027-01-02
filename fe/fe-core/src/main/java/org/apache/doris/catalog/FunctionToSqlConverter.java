@@ -86,6 +86,7 @@ public class FunctionToSqlConverter {
             sb.append(",\n  \"RUNTIME_VERSION\"=").append("\"" + Strings.nullToEmpty(fn.getRuntimeVersion()) + "\"");
             sb.append(",\n  \"POOL_SIZE\"=\"").append(fn.getPoolSize()).append("\"");
             sb.append(",\n  \"AUTO_SUSPEND\"=\"").append(fn.getAutoSuspend()).append("\"");
+            appendPythonPackages(sb, fn, true);
             appendExpirationTimeIfNeeded(sb, fn);
             sb.append(",\n  \"VOLATILITY\"=").append("\"" + fn.getVolatility().toSql() + "\"");
         } else {
@@ -112,6 +113,16 @@ public class FunctionToSqlConverter {
     private static void appendExpirationTimeIfNeeded(StringBuilder sb, Function fn) {
         if (fn.getExpirationTime() != DEFAULT_EXPIRATION_TIME) {
             sb.append(",\n  \"EXPIRATION_TIME\"=").append("\"" + fn.getExpirationTime() + "\"");
+        }
+    }
+
+    private static void appendPythonPackages(StringBuilder sb, Function fn, boolean leadingComma) {
+        if (!fn.getPythonPackages().isEmpty()) {
+            sb.append(leadingComma ? ",\n" : "\n")
+                    .append("  \"PACKAGE\"='").append(fn.formatPythonPackagesJson()).append("'");
+            if (!leadingComma) {
+                sb.append(",");
+            }
         }
     }
 
@@ -177,6 +188,7 @@ public class FunctionToSqlConverter {
                     .append("\"" + Strings.nullToEmpty(fn.getRuntimeVersion()) + "\",");
             sb.append("\n  \"POOL_SIZE\"=\"").append(fn.getPoolSize()).append("\",");
             sb.append("\n  \"AUTO_SUSPEND\"=\"").append(fn.getAutoSuspend()).append("\",");
+            appendPythonPackages(sb, fn, false);
             if (fn.getExpirationTime() != DEFAULT_EXPIRATION_TIME) {
                 sb.append("\n  \"EXPIRATION_TIME\"=").append("\"" + fn.getExpirationTime() + "\",");
             }

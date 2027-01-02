@@ -227,9 +227,18 @@ size_t ProcessQuota::limit() const {
 }
 
 Status PythonUDFProcess::create(const PythonVersion& version, ProcessPermit permit,
-                                ProcessPtr* process) {
+                                ProcessPtr* process, const std::string& package_dir) {
     std::vector<std::string> args = {"-u", get_fight_server_path(), get_base_unix_socket_path()};
     boost::process::environment env = boost::this_process::environment();
+    // Python imports this function's installed dependencies before the inherited PYTHONPATH.
+    if (!package_dir.empty()) {
+        std::string merged_path = package_dir;
+        const std::string inherited_path = env["PYTHONPATH"].to_string();
+        if (!inherited_path.empty()) {
+            merged_path += ":" + inherited_path;
+        }
+        env["PYTHONPATH"] = merged_path;
+    }
     boost::process::ipstream child_output;
     // Test synchronization precedes child creation so it cannot consume readiness timeout.
 #ifdef BE_TEST

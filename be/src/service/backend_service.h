@@ -118,6 +118,10 @@ public:
     void get_python_packages(std::vector<TPythonPackageInfo>& result,
                              const std::string& python_version) override;
 
+    void get_specific_python_package_versions(
+            TGetSpecificPythonPackageVersionsResponse& result,
+            const TGetSpecificPythonPackageVersionsRequest& request) override;
+
     ////////////////////////////////////////////////////////////////////////////
     // begin cloud backend functions
     ////////////////////////////////////////////////////////////////////////////

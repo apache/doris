@@ -46,6 +46,8 @@ import org.apache.doris.thrift.TDropTabletReq;
 import org.apache.doris.thrift.TFinishTaskRequest;
 import org.apache.doris.thrift.TGetRealtimeExecStatusRequest;
 import org.apache.doris.thrift.TGetRealtimeExecStatusResponse;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsRequest;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsResponse;
 import org.apache.doris.thrift.TGetTopNHotPartitionsRequest;
 import org.apache.doris.thrift.TGetTopNHotPartitionsResponse;
 import org.apache.doris.thrift.THeartbeatResult;
@@ -464,6 +466,12 @@ public class MockedBackendFactory {
         @Override
         public java.util.List<TPythonEnvInfo> getPythonEnvs() throws TException {
             return java.util.Collections.emptyList();
+        }
+
+        @Override
+        public TGetSpecificPythonPackageVersionsResponse getSpecificPythonPackageVersions(
+                TGetSpecificPythonPackageVersionsRequest request) throws TException {
+            throw new TException("Python package resolution is not configured for this mock backend");
         }
 
         @Override

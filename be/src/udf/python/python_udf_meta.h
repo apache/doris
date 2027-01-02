@@ -30,6 +30,7 @@
 namespace doris {
 
 class TFunction;
+struct PythonVersion;
 
 enum class PythonUDFLoadType : uint8_t { INLINE = 0, MODULE = 1, UNKNOWN = 2 };
 
@@ -41,6 +42,7 @@ struct PythonUDFMeta {
     int64_t id = 0;
     int32_t pool_size = 3;
     int64_t auto_suspend = DEFAULT_AUTO_SUSPEND_SECONDS;
+    std::vector<std::string> packages;
     std::string name;
     std::string symbol;
     std::string location;
@@ -56,6 +58,11 @@ struct PythonUDFMeta {
     PythonClientType client_type = PythonClientType::UNKNOWN;
 
     static bool uses_naive_datetime(const TFunction& fn);
+
+    static Status from_thrift(const TFunction& fn, PythonClientType client_type,
+                              const DataTypes& input_types, const DataTypePtr& return_type,
+                              const std::string& timezone, PythonUDFMeta* meta,
+                              PythonVersion* version);
 
     static Status convert_types_to_schema(const DataTypes& types, const std::string& timezone,
                                           std::shared_ptr<arrow::Schema>* schema,

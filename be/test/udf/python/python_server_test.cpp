@@ -803,7 +803,7 @@ TEST_F(PythonServerTest, FunctionsShareManagerWithIndependentOnDemandPools) {
 // Function drop, package cache retention & retirement tests
 // ============================================================================
 
-TEST_F(PythonServerTest, DroppedInlineRuntimeAllowsFreshRuntimeAndRetainedQueriesFinish) {
+TEST_F(PythonServerTest, DroppedInlineRuntimeRejectsSameIdAndRetainedQueriesFinish) {
     auto version = fake_socket_version();
     PythonServerManager mgr;
     auto meta = make_meta(test_meta(version).id, 1, -1);
@@ -816,7 +816,12 @@ TEST_F(PythonServerTest, DroppedInlineRuntimeAllowsFreshRuntimeAndRetainedQuerie
     EXPECT_TRUE(mgr._process_pools.empty());
     EXPECT_EQ(PythonFunctionRuntime::State::RETIRED, runtime->_state);
 
-    // Retained runtime still serves new groups while fresh query gets a distinct ACTIVE runtime.
+    // Late query for the dropped id is rejected while the retained runtime is still alive.
+    auto rejected_draining = mgr.get_runtime(meta, version, nullptr);
+    ASSERT_FALSE(rejected_draining.has_value());
+    EXPECT_NE(std::string::npos, rejected_draining.error().to_string().find("is being deleted"));
+
+    // Retained runtime still serves new groups until all in-flight queries finish.
     ProcessPtr group2_proc;
     ASSERT_TRUE(acquire_test_process(mgr, runtime, &group2_proc).ok());
     EXPECT_EQ(retained_proc, group2_proc);
@@ -824,13 +829,84 @@ TEST_F(PythonServerTest, DroppedInlineRuntimeAllowsFreshRuntimeAndRetainedQuerie
     release_test_process(runtime, &retained_proc);
     EXPECT_EQ(0, used_process_count(mgr));
 
-    auto recovered = mgr.get_runtime(meta, version, nullptr).value();
-    EXPECT_NE(runtime, recovered);
-    EXPECT_EQ(PythonFunctionRuntime::State::ACTIVE, recovered->_state);
+    // After the retained runtime is released, the dropped id still cannot resurrect an ACTIVE pool.
+    runtime.reset();
+    auto rejected_after_drain = mgr.get_runtime(meta, version, nullptr);
+    ASSERT_FALSE(rejected_after_drain.has_value());
+    EXPECT_NE(std::string::npos, rejected_after_drain.error().to_string().find("was dropped"));
+    EXPECT_TRUE(mgr._process_pools.empty());
+
+    // Recreating a function allocates a new function_id, which gets a fresh ACTIVE runtime.
+    auto recreated_meta = make_meta(meta.id + 1, 1, -1);
+    recreated_meta.type = PythonUDFLoadType::INLINE;
+    auto recreated = mgr.get_runtime(recreated_meta, version, nullptr).value();
+    EXPECT_EQ(PythonFunctionRuntime::State::ACTIVE, recreated->_state);
 
     mgr.shutdown();
     expect_all_client_types_rejected(
-            [&](auto* client) { return mgr.get_client(runtime, meta, client); }, "stopped");
+            [&](auto* client) { return mgr.get_client(recreated, recreated_meta, client); },
+            "stopped");
+}
+
+TEST_F(PythonServerTest, DropBeforeFirstGetRuntimeBlocksResurrection) {
+    auto version = unused_version();
+    PythonServerManager mgr;
+    auto meta = make_meta(4201, 1, -1);
+    meta.type = PythonUDFLoadType::INLINE;
+
+    // Non-positive ids are ignored and never poison the dropped table.
+    mgr.drop_function(0);
+    mgr.drop_function(-1);
+    EXPECT_TRUE(mgr._dropped_functions.empty());
+
+    mgr.drop_function(meta.id);
+    mgr.drop_function(meta.id);
+    auto rejected = mgr.get_runtime(meta, version, nullptr);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_NE(std::string::npos, rejected.error().to_string().find("was dropped"));
+    EXPECT_TRUE(mgr._process_pools.empty());
+}
+
+TEST_F(PythonServerTest, LoadModuleIfUnloadedSelfCleansWhenDroppedMidDownload) {
+    UserFunctionCache cache;
+    ASSERT_TRUE(cache.init(test_dir_ + "/module_cache").ok());
+    const std::string zip_path = test_dir_ + "/self_clean.zip";
+    {
+        zipFile archive = zipOpen(zip_path.c_str(), APPEND_STATUS_CREATE);
+        ASSERT_NE(nullptr, archive);
+        Defer close_archive {[&]() { EXPECT_EQ(ZIP_OK, zipClose(archive, nullptr)); }};
+        zip_fileinfo info {};
+        ASSERT_EQ(ZIP_OK, zipOpenNewFileInZip(archive, "entry.py", &info, nullptr, 0, nullptr, 0,
+                                              nullptr, Z_DEFLATED, Z_DEFAULT_COMPRESSION));
+        const std::string source = "def evaluate(x): return x\n";
+        ASSERT_EQ(ZIP_OK, zipWriteInFileInZip(archive, source.data(), source.size()));
+        ASSERT_EQ(ZIP_OK, zipCloseFileInZip(archive));
+    }
+    std::ifstream input(zip_path, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(input)),
+                            std::istreambuf_iterator<char>());
+    Md5Digest digest;
+    digest.update(bytes.data(), bytes.size());
+    digest.digest();
+
+    auto version = unused_version();
+    auto meta = make_meta(4202);
+    meta.type = PythonUDFLoadType::MODULE;
+    meta.location = "file://" + zip_path;
+    meta.checksum = digest.hex();
+
+    auto runtime = std::make_shared<PythonFunctionRuntime>(meta, version, nullptr, nullptr);
+    ScopedSyncPoints syncs;
+    syncs.on("PythonFunctionRuntime::load_module_if_unloaded:before_get_pypath", [&](auto&& args) {
+        if (*std::any_cast<const int64_t*>(args.at(0)) == meta.id) {
+            runtime->retire();
+            cache.drop_function_cache(meta.id);
+        }
+    });
+    auto status = runtime->load_module_if_unloaded(meta, &cache);
+    ASSERT_TRUE(status.is<ErrorCode::SERVICE_UNAVAILABLE>()) << status.to_string();
+    EXPECT_EQ(nullptr, runtime->_package_cache_entry);
+    EXPECT_TRUE(cache._entry_map.empty());
 }
 
 TEST_F(PythonServerTest, ConcurrentQueriesShareOneRuntimeAndDropRetiresEveryReference) {

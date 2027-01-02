@@ -100,6 +100,8 @@ public:
     bool is_udf_function() const override { return true; }
 
 private:
+    Status _create_python_udf_client(FunctionContext* context) const;
+
     const TFunction& _fn;
     const DataTypes _argument_types;
     const DataTypePtr _return_type {nullptr};

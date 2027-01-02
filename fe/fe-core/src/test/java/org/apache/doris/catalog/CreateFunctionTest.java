@@ -23,6 +23,7 @@ import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.URI;
 import org.apache.doris.journal.JournalEntity;
@@ -46,6 +47,13 @@ import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.BackendService;
+import org.apache.doris.thrift.TGetSpecificPythonPackageVersionsResponse;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TStatus;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.utframe.DorisAssert;
 import org.apache.doris.utframe.TestWithFeService;
 import org.apache.doris.utframe.UtFrameUtils;
@@ -55,6 +63,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.stub.StreamObserver;
+import org.apache.thrift.transport.TTransportException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -76,6 +85,10 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 
 public class CreateFunctionTest extends TestWithFeService {
+    private CreateFunctionCommand.PackageResolver resolver = (version, packages) -> {
+        Assertions.assertFalse(Thread.holdsLock(CreateFunctionCommand.class));
+        return ImmutableList.of("packaging==24.2", "six==1.17.0");
+    };
 
     private DorisAssert dorisAssert;
 
@@ -180,6 +193,124 @@ public class CreateFunctionTest extends TestWithFeService {
                 + "'volatility'='stable');";
         createFunction(stableUdtfSql, ctx);
         Assertions.assertEquals(FunctionVolatility.STABLE, findFunction(db, "py_table_stable").getVolatility());
+    }
+
+    @Test
+    public void testPythonRuntimeVersions() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database python_runtime_version_db;");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("python_runtime_version_db");
+        for (String runtime : new String[]{"3.11", "3.11.17"}) {
+            for (String kind : new String[]{"", "aggregate ", "tables "}) {
+                String name = "runtime_" + runtime.replace('.', '_') + "_" + kind.trim();
+                String ret = kind.equals("tables ") ? "array<int>" : "int";
+                createFunction("create " + kind + "function python_runtime_version_db." + name
+                        + "(int) returns " + ret + " properties('type'='PYTHON_UDF', "
+                        + "'symbol'='evaluate', 'runtime_version'='" + runtime + "');", ctx);
+                Function fn = findFunction(db, name);
+                Assertions.assertEquals(runtime, fn.getRuntimeVersion());
+                Assertions.assertEquals(runtime, FunctionToThriftConverter.toThrift(
+                        fn, fn.getReturnType(), fn.getArgs(), new Boolean[]{true}).getRuntimeVersion());
+            }
+        }
+        for (String invalid : new String[]{"3", "3.11.", "3.11.17.1", "3.11x", "2.7"}) {
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function python_runtime_version_db.invalid_fn(int) returns int "
+                            + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                            + "'runtime_version'='" + invalid + "');",
+                    "Invalid Python runtime version");
+        }
+    }
+
+    @Test
+    public void testPythonPackageValidation() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database python_package_validation_db;");
+        for (String invalid : new String[]{"null", "{}", "[1]", "[null]", "[\"\"]", "not json",
+                "[\"" + "a".repeat(257) + "\"]", "[" + "\"p\",".repeat(64) + "\"p\"]",
+                "[\"" + "a".repeat(16384) + "\"]", "[packaging]", "[\"packaging\",]", "[\"packaging\"] trailing",
+                "[\"pkg[extra]\"]", "[\"https://example.com/pkg.whl\"]", "[\"../pkg\"]",
+                "[\"pkg @ https://example.com/pkg.whl\"]", "[\"--index-url=example.com\"]",
+                "[\"pkg.whl\"]", "[\"pkg.WHL\"]", "[\"pkg.tar\"]", "[\"pkg.tar.xz\"]",
+                "[\"pkg; python_version>3\"]"}) {
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function python_package_validation_db.invalid_fn(int) returns int "
+                            + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                            + "'runtime_version'='3.12.11', 'package'='" + invalid + "');",
+                    "package");
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("python_package_validation_db");
+        String[] valid = {"packaging", "pkg>=1.0,<2", "pkg~=1.4", "pkg==1.*",
+                "pkg!=1.0,<=2.0", "pkg>1.0", "pkg===1.2", "pkg (>=1.0, <2.0)",
+                "my_pkg-name.test==1!2.0rc1+local"};
+        for (int i = 0; i < valid.length; i++) {
+            createFunction("create function python_package_validation_db.valid_fn_" + i + "(int) returns int "
+                    + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                    + "'runtime_version'='3.12.11', 'package'='[\"" + valid[i] + "\"]');", ctx);
+            Assertions.assertEquals(ImmutableList.of(valid[i]), findFunction(db, "valid_fn_" + i).getPythonPackages());
+        }
+    }
+
+    @Test
+    public void testPythonPackageMetadata() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database python_package_db;");
+        ctx.setDatabase("python_package_db");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("python_package_db");
+        List<String> expected = ImmutableList.of("packaging>=24");
+        List<String> locked = ImmutableList.of("packaging==24.2", "six==1.17.0");
+        for (String kind : new String[]{"", "aggregate ", "tables "}) {
+            String name = kind.isEmpty() ? "scalar_fn" : kind.trim() + "_fn";
+            String ret = kind.equals("tables ") ? "array<int>" : "int";
+            createFunction("create " + kind + "function python_package_db." + name
+                    + "(int) returns " + ret + " properties('type'='PYTHON_UDF', "
+                    + "'symbol'='evaluate', 'runtime_version'='3.12.11', "
+                    + "'package'='[\"packaging>=24\"]');", ctx);
+            Function fn = findFunction(db, name);
+            Assertions.assertEquals(expected, fn.getPythonPackages());
+            Assertions.assertEquals(expected, fn.clone().getPythonPackages());
+            Assertions.assertEquals(locked, FunctionToThriftConverter.toThrift(
+                    fn, fn.getReturnType(), fn.getArgs(), new Boolean[]{true}).getPythonPackages());
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            fn.write(new DataOutputStream(bytes));
+            Function restored = Function.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+            Assertions.assertEquals(expected, restored.getPythonPackages());
+            String ddl = FunctionToSqlConverter.toSql(fn, false);
+            Assertions.assertTrue(ddl.contains("packaging>=24"), ddl);
+            Assertions.assertFalse(ddl.contains("six=="), ddl);
+            Assertions.assertEquals(locked, restored.getResolvedPythonPackages());
+            Assertions.assertEquals(locked, fn.clone().getResolvedPythonPackages());
+            createFunction(ddl.replace(name + "(", name + "_copy("), ctx);
+            Assertions.assertEquals(expected, findFunction(db, name + "_copy").getPythonPackages());
+            if (kind.equals("tables ")) {
+                Assertions.assertEquals(expected, findFunction(db, name + "_outer").getPythonPackages());
+                Assertions.assertEquals(locked, findFunction(db, name + "_outer").getResolvedPythonPackages());
+                restored.getFunctionName().setFn("replayed_packages");
+                JournalEntity journal = new JournalEntity();
+                journal.setOpCode(OperationType.OP_ADD_FUNCTIONS);
+                journal.setData(new CreateFunctionInfo(ImmutableList.of(restored, createOuterTableFunction(restored))));
+                bytes.reset();
+                journal.write(new DataOutputStream(bytes));
+                JournalEntity replay = new JournalEntity();
+                replay.readFields(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+                EditLog.loadJournal(Env.getCurrentEnv(), 0L, replay);
+                Assertions.assertEquals(locked, findFunction(db, "replayed_packages").getResolvedPythonPackages());
+                Assertions.assertEquals(locked,
+                        findFunction(db, "replayed_packages_outer").getResolvedPythonPackages());
+            }
+        }
+        createFunction("create function python_package_db.no_packages(int) returns int "
+                + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.12.11');", ctx);
+        Assertions.assertTrue(findFunction(db, "no_packages").getPythonPackages().isEmpty());
+        createFunction("create function python_package_db.empty_packages(int) returns int "
+                + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.12.11', "
+                + "'package'='[]');", ctx);
+        Assertions.assertTrue(findFunction(db, "empty_packages").getPythonPackages().isEmpty());
+        assertCreateFunctionAnalysisException(ctx,
+                "create function python_package_db.java_fn(timestamp_ns) returns timestamp_ns "
+                        + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf', "
+                        + "'package'='[\"packaging\"]');",
+                "package property only supports PYTHON_UDF");
     }
 
     @Test
@@ -840,18 +971,177 @@ public class CreateFunctionTest extends TestWithFeService {
         System.out.println(Env.getCurrentInternalCatalog().getDbNames());
     }
 
+    private static class ResolverFixture {
+        final SystemInfoService system = Mockito.mock(SystemInfoService.class);
+        @SuppressWarnings("unchecked")
+        final GenericPool<BackendService.Client> pool = Mockito.mock(GenericPool.class);
+        final BackendService.Client first = Mockito.mock(BackendService.Client.class);
+        final BackendService.Client second = Mockito.mock(BackendService.Client.class);
+        final Backend alternate = Mockito.mock(Backend.class);
+
+        ResolverFixture() throws Exception {
+            Backend primary = Mockito.mock(Backend.class);
+            Mockito.when(primary.isAlive()).thenReturn(true);
+            Mockito.when(primary.getHost()).thenReturn("first");
+            Mockito.when(alternate.isAlive()).thenReturn(true);
+            Mockito.when(alternate.getHost()).thenReturn("second");
+            Mockito.when(system.getAllBackendIds(true)).thenReturn(ImmutableList.of(1L, 2L));
+            // Respond in lookup order so the random shuffle cannot change which backend goes offline.
+            Mockito.when(system.getBackend(Mockito.anyLong())).thenReturn(primary, alternate);
+            Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class), Mockito.anyInt()))
+                    .thenReturn(first, second);
+        }
+
+        List<String> resolve() throws Exception {
+            return CreateFunctionCommand.getSpecificPythonPackageVersions(
+                    "3.12", ImmutableList.of("six>=1"), system, pool);
+        }
+    }
+
+    @Test
+    public void testResolverRetriesTransportFailureAndServiceUnavailable() throws Exception {
+        ResolverFixture transportFixture = new ResolverFixture();
+        Mockito.when(transportFixture.first.getSpecificPythonPackageVersions(Mockito.any()))
+                .thenThrow(new TTransportException("disconnected"));
+        List<String> pins = ImmutableList.of("six==1.17.0");
+        Mockito.when(transportFixture.second.getSpecificPythonPackageVersions(Mockito.any())).thenReturn(
+                new TGetSpecificPythonPackageVersionsResponse()
+                        .setStatus(new TStatus(TStatusCode.OK))
+                        .setSpecificPackages(pins));
+        Assertions.assertEquals(pins, transportFixture.resolve());
+        Mockito.verify(transportFixture.pool).invalidateObject(Mockito.any(), Mockito.same(transportFixture.first));
+        Mockito.verify(transportFixture.pool).returnObject(Mockito.any(), Mockito.same(transportFixture.second));
+        Mockito.verify(transportFixture.pool, Mockito.times(2)).borrowObject(Mockito.any(), Mockito.anyInt());
+
+        ResolverFixture busyFixture = new ResolverFixture();
+        Mockito.when(busyFixture.first.getSpecificPythonPackageVersions(Mockito.any())).thenReturn(
+                new TGetSpecificPythonPackageVersionsResponse()
+                        .setStatus(new TStatus(TStatusCode.TOO_MANY_TASKS)));
+        Mockito.when(busyFixture.second.getSpecificPythonPackageVersions(Mockito.any())).thenReturn(
+                new TGetSpecificPythonPackageVersionsResponse()
+                        .setStatus(new TStatus(TStatusCode.OK))
+                        .setSpecificPackages(ImmutableList.of()));
+        Assertions.assertEquals(ImmutableList.of(), busyFixture.resolve());
+        Mockito.verify(busyFixture.pool).returnObject(Mockito.any(), Mockito.same(busyFixture.first));
+        Mockito.verify(busyFixture.pool).returnObject(Mockito.any(), Mockito.same(busyFixture.second));
+    }
+
+    @Test
+    public void testResolverDoesNotRetryNotInitializedOrConflict() throws Exception {
+        for (TStatusCode code : new TStatusCode[]{TStatusCode.UNINITIALIZED, TStatusCode.INTERNAL_ERROR}) {
+            ResolverFixture fixture = new ResolverFixture();
+            Mockito.when(fixture.first.getSpecificPythonPackageVersions(Mockito.any())).thenReturn(
+                    new TGetSpecificPythonPackageVersionsResponse().setStatus(new TStatus(code)));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, fixture::resolve);
+            Assertions.assertTrue(error.getMessage().contains("Failed to resolve Python packages"));
+            Mockito.verify(fixture.pool).borrowObject(Mockito.any(), Mockito.anyInt());
+            Mockito.verifyNoInteractions(fixture.second);
+        }
+    }
+
+    @Test
+    public void testCoreOnlyPackageDeclarationPersistsEmptySpecificList() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database core_only_pkg_db;");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("core_only_pkg_db");
+        CreateFunctionCommand.PackageResolver saved = resolver;
+        try {
+            resolver = (version, packages) -> ImmutableList.of();
+            createFunction("create function core_only_pkg_db.core_fn(int) returns int "
+                    + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.12', "
+                    + "'package'='[\"numpy==1.26.4\"]');", ctx);
+            Function fn = findFunction(db, "core_fn");
+            Assertions.assertEquals(ImmutableList.of("numpy==1.26.4"), fn.getPythonPackages());
+            Assertions.assertTrue(fn.getResolvedPythonPackages().isEmpty());
+            Assertions.assertTrue(FunctionToThriftConverter.toThrift(
+                    fn, fn.getReturnType(), fn.getArgs(), new Boolean[]{true}).getPythonPackages().isEmpty());
+        } finally {
+            resolver = saved;
+        }
+    }
+
+    @Test
+    public void testResolverRetainsTransportCauseWhenAlternateGoesOffline() throws Exception {
+        ResolverFixture fixture = new ResolverFixture();
+        TTransportException cause = new TTransportException("first backend disconnected");
+        Mockito.when(fixture.first.getSpecificPythonPackageVersions(Mockito.any())).thenThrow(cause);
+        Mockito.when(fixture.alternate.isAlive()).thenReturn(false);
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, fixture::resolve);
+        Assertions.assertSame(cause, error.getCause());
+        Assertions.assertTrue(error.getMessage().contains(cause.getMessage()));
+        Mockito.verify(fixture.pool).borrowObject(Mockito.any(), Mockito.anyInt());
+    }
+
+    @Test
+    public void testResolveOnlyOnCreate() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database package_once;");
+        ctx.setDatabase("package_once");
+        String ddl = "create function if not exists once_fn(int) returns int "
+                + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                + "'runtime_version'='3.12', 'package'='[\"six>=1\"]');";
+        String global = ddl.replace("create function", "create global function");
+        createFunction(ddl, ctx);
+        createFunction(global, ctx);
+        CreateFunctionCommand.PackageResolver saved = resolver;
+        try {
+            resolver = (version, packages) -> {
+                throw new org.apache.doris.common.AnalysisException("package conflict");
+            };
+            createFunction(ddl, ctx);
+            createFunction(global, ctx);
+            assertCreateFunctionAnalysisException(ctx, ddl.replace("if not exists ", ""), "package conflict");
+            assertCreateFunctionAnalysisException(ctx, ddl.replace("once_fn", "conflict_fn"), "package conflict");
+            resolver = null;
+            try (MockedStatic<Env> env = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                env.when(Env::getCurrentSystemInfo).thenReturn(Mockito.mock(SystemInfoService.class));
+                assertCreateFunctionAnalysisException(ctx, ddl.replace("once_fn", "missing_fn"), "No alive backend");
+            }
+        } finally {
+            resolver = saved;
+        }
+    }
+
+    @Test
+    public void testSkipPackageResolutionForExistingOuterFunction() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database package_outer_db;");
+        ctx.setDatabase("package_outer_db");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("package_outer_db");
+        createFunction("create function expand_fn_outer(int) returns int "
+                + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.12');", ctx);
+        Function outer = findFunction(db, "expand_fn_outer");
+        CreateFunctionCommand.PackageResolver saved = resolver;
+        try {
+            resolver = (version, packages) -> {
+                throw new AssertionError("Unexpected package resolution for an existing outer function");
+            };
+            createFunction("create tables function if not exists expand_fn(int) returns array<int> "
+                    + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.12', "
+                    + "'package'='[\"six>=1\"]');", ctx);
+        } finally {
+            resolver = saved;
+        }
+        Assertions.assertSame(outer, findFunction(db, "expand_fn_outer"));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> db.getFunction(searchDesc("package_outer_db", "expand_fn", Type.INT)));
+    }
+
     private void createFunction(String sql, ConnectContext connectContext) throws Exception {
         NereidsParser nereidsParser = new NereidsParser();
         LogicalPlan parsed = nereidsParser.parseSingle(sql);
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, sql);
         connectContext.setStatementContext(new StatementContext());
         if (parsed instanceof CreateFunctionCommand) {
+            if (resolver != null) {
+                ((CreateFunctionCommand) parsed).setPackageResolverForTest(resolver);
+            }
             ((CreateFunctionCommand) parsed).run(connectContext, stmtExecutor);
         }
     }
 
     private void assertCreateFunctionAnalysisException(ConnectContext ctx, String sql, String message) {
-        Exception exception = Assertions.assertThrows(Exception.class, () -> createFunction(sql, ctx));
+        Exception exception = Assertions.assertThrows(Exception.class, () -> createFunction(sql, ctx), sql);
         Assertions.assertTrue(exception.getMessage().contains(message),
                 "Expected error to contain: " + message + ", actual: " + exception.getMessage());
     }
