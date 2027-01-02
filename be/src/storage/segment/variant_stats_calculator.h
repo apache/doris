@@ -39,7 +39,12 @@ public:
     // Calculate variant statistics for the given column and block
     Status calculate_variant_stats(const Block* block, size_t row_pos, size_t num_rows);
 
+    bool has_non_null_values(size_t i) const { return _has_value[i]; }
+
 private:
+    // Typed paths do not persist non-NULL counts. Keep presence local to this group.
+    std::vector<uint8_t> _has_value;
+
     // Map from column path to footer column index for fast lookup
     std::unordered_map<int32_t, std::unordered_map<std::string, int>> _path_to_footer_index;
 

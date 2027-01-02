@@ -72,6 +72,7 @@
 #include "storage/segment/variant/variant_compaction_paths.h"
 #include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
+#include "storage/segment/variant/variant_writer_helpers.h"
 #include "storage/segment/variant_stats_calculator.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
@@ -740,6 +741,12 @@ Status VerticalSegmentWriter::finalize_columns(uint64_t* index_size) {
     RETURN_IF_ERROR(_set_row_count());
     // write the group's data pages unless write_block already did
     if (!_columns_data_flushed) {
+        if (_opts.write_type == DataWriteType::TYPE_COMPACTION &&
+            _tablet_schema->num_variant_columns() > 0) {
+            variant_writer_helpers::prune_empty_subcolumns(_opts.rowset_ctx, *_tablet_schema,
+                                                           *_variant_stats_calculator,
+                                                           _column_writers, _footer);
+        }
         RETURN_IF_ERROR(_finalize_columns_data());
     }
 

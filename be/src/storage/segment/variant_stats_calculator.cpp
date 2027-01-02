@@ -22,6 +22,7 @@
 #include "common/logging.h"
 #include "core/column/column_nullable.h"
 #include "exec/common/variant_util.h"
+#include "storage/types.h"
 #include "util/simd/bits.h"
 
 namespace doris::segment_v2 {
@@ -30,7 +31,10 @@ VariantStatsCaculator::VariantStatsCaculator(SegmentFooterPB* footer,
                                              TabletSchemaSPtr tablet_schema,
                                              const std::vector<uint32_t>& column_ids,
                                              int footer_column_offset)
-        : _footer(footer), _tablet_schema(tablet_schema), _column_ids(column_ids) {
+        : _has_value(column_ids.size(), 0),
+          _footer(footer),
+          _tablet_schema(tablet_schema),
+          _column_ids(column_ids) {
     // Only walk this init()'s slice of footer entries; earlier init() calls (vertical compaction's previous
     // column groups) are not addressable via `column_ids` and would only inflate this scan.
     for (int i = footer_column_offset; i < _footer->columns_size(); ++i) {
@@ -78,7 +82,16 @@ Status VariantStatsCaculator::calculate_variant_stats(const Block* block, size_t
             } else {
                 // This is a sub column from variant column
                 _calculate_sub_column_stats(*column, column_meta, row_pos, num_rows);
+                _has_value[i] = column_meta->none_null_size() != 0;
             }
+        } else if (!_has_value[i] && tablet_column.is_extracted_column() &&
+                   tablet_column.is_nullable() &&
+                   (is_scalar_type(tablet_column.type()) ||
+                    tablet_column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY)) {
+            // Typed paths have no persisted count. An empty ARRAY still has a non-NULL outer row.
+            const uint8_t* nulls = nullptr;
+            peel_nullable(*block->get_by_position(i).column, row_pos, &nulls);
+            _has_value[i] = !nulls || simd::contain_zero(nulls, num_rows);
         }
     }
     return Status::OK();

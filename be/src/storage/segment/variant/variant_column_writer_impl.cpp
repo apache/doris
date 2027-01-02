@@ -690,6 +690,13 @@ uint64_t VariantSubcolumnWriter::estimate_buffer_size() {
     return bytes;
 }
 
+bool VariantSubcolumnWriter::has_non_null_values() const {
+    DCHECK(!is_finalized());
+    return (_v2_builder && _v2_builder->non_null_rows() != 0) ||
+           std::ranges::any_of(
+                   _chunks, [](const auto& chunk) { return chunk.builder->non_null_rows() != 0; });
+}
+
 bool VariantSubcolumnWriter::is_finalized() const {
     return _is_finalized;
 }

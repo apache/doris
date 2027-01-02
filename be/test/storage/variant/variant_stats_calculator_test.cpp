@@ -222,6 +222,30 @@ TEST_F(VariantStatsCalculatorTest, CalculateVariantStatsWithSubColumn) {
     EXPECT_EQ(column_meta.none_null_size(), 2); // 2 non-null values
 }
 
+TEST_F(VariantStatsCalculatorTest, PresenceAcrossBatchesRespectsTypedPathMetadata) {
+    Block block;
+    for (bool typed : {false, true}) {
+        const std::string path = typed ? "v.typed" : "v.dynamic";
+        add_footer_column_with_path(1, path, typed);
+        auto column = create_variant_column(typed ? 3 : 2, path, 1, path);
+        column.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+        column.set_is_nullable(true);
+        column.set_path_info(PathInData(path, typed));
+        _tablet_schema->append_column(column);
+        block.insert({create_nullable_column({true, false, true}, {"", "x", ""}),
+                      std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>()),
+                      path});
+    }
+    VariantStatsCaculator stats(_footer.get(), _tablet_schema, {0, 1});
+    for (size_t row = 0; row < 3; ++row) {
+        ASSERT_TRUE(stats.calculate_variant_stats(&block, row, 1).ok());
+        EXPECT_EQ(stats.has_non_null_values(0), row != 0);
+        EXPECT_EQ(stats.has_non_null_values(1), row != 0);
+        EXPECT_EQ(_footer->columns(0).none_null_size(), row == 0 ? 0 : 1);
+        EXPECT_FALSE(_footer->columns(1).has_none_null_size());
+    }
+}
+
 TEST_F(VariantStatsCalculatorTest, CalculateVariantStatsWithSparseColumn) {
     // Setup footer with sparse column
     add_footer_column_with_path(-1, "sparse_col");

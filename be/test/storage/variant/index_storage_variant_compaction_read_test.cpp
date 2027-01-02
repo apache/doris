@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <initializer_list>
 
 #include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
@@ -34,6 +35,7 @@
 #include "storage/merger.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
+#include "storage/segment/column_writer.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/variant/index_storage_variant_test_base.h"
 #include "testutil/mock/mock_slot_ref.h"
@@ -76,6 +78,8 @@ static Result<std::vector<uint32_t>> values_term_postings(const RowsetSharedPtr&
 
 class IndexStorageVariantCompactionReadTest : public IndexStorageTestFixture {
 protected:
+    void compact_deleted_row(const IndexTabletOptions& options, const std::string& deleted,
+                             std::initializer_list<const char*> paths, IndexRowsetProbe* layout);
     void run_deep_sparse_variant_lifecycle(bool external_segment_meta, int64_t tablet_id);
     void run_nested_group_variant_lifecycle(bool external_segment_meta, int64_t tablet_id);
 };
@@ -451,6 +455,129 @@ TEST_F(IndexStorageVariantCompactionReadTest,
     auto hello = values_term_postings(compaction._output_rowset, 2, "hello");
     ASSERT_TRUE(hello.has_value()) << hello.error();
     EXPECT_EQ(*hello, (std::vector<uint32_t> {0}));
+}
+
+void IndexStorageVariantCompactionReadTest::compact_deleted_row(
+        const IndexTabletOptions& options, const std::string& deleted,
+        std::initializer_list<const char*> paths, IndexRowsetProbe* layout) {
+    ASSERT_TRUE(create_tablet(options).ok());
+    // Cluster-key compaction consumes the delete bitmap when merging rows.
+    tablet_schema()->_cluster_key_uids = {1};
+    tablet()->tablet_meta()->set_tablet_state(TabletState::TABLET_RUNNING);
+    IndexRowsetSpec spec;
+    spec.batches.push_back(IndexBatch::single_variant({deleted, R"({"live":1})", R"({"live":2})"}));
+    auto source = write_rowset(spec);
+    ASSERT_TRUE(source.has_value()) << source.error();
+    auto before = probe_rowset(*source);
+    ASSERT_TRUE(before.has_value()) << before.error();
+    for (const auto* path : paths) {
+        ASSERT_TRUE(has_variant_layout(*before, 2, path)) << path;
+    }
+    tablet()->tablet_meta()->delete_bitmap().add(
+            {(*source)->rowset_id(), (*source)->segment(0).id(), 0}, 0);
+
+    FullCompaction compaction(*storage_engine(), tablet());
+    compaction._input_rowsets = {*source};
+    ASSERT_TRUE(compaction.build_basic_info().ok());
+    ASSERT_TRUE(compaction.merge_input_rowsets().ok());
+    const auto output = compaction._output_rowset;
+    auto after = probe_rowset(output);
+    ASSERT_TRUE(after.has_value()) << after.error();
+    ASSERT_EQ(after->segments.size(), 1);
+    EXPECT_EQ(after->segments.front().num_rows, 2);
+    EXPECT_FALSE(has_variant_layout(*after, 2, "typed"));
+    IndexReadOptions read;
+    read.collect_variant_values = true;
+    auto rows = read_rowsets({output}, read);
+    ASSERT_TRUE(rows.has_value()) << rows.error();
+    EXPECT_EQ(canonical_variant_values(rows->variant_values_by_uid.at(2)),
+              canonical_variant_values({R"({"live":1})", R"({"live":2})"}));
+    *layout = std::move(*after);
+}
+
+TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyExtractedPathsAfterMowMerge) {
+    IndexTabletOptions options;
+    options.tablet_id = 120302;
+    options.enable_unique_key_merge_on_write = true;
+    VariantColumnSpec variant;
+    variant.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    variant.predefined_paths = {{.path = "typed", .array_item_type = {}},
+                                {.path = "indexed", .array_item_type = {}}};
+    options.variant_columns = {variant};
+    options.inverted_indexes = {IndexSpec::column_index(
+            75, "idx", 2, {{"field_pattern", "indexed"}, {"parser", "english"}})};
+    IndexRowsetProbe after;
+    ASSERT_NO_FATAL_FAILURE(
+            compact_deleted_row(options, R"({"gone":7,"typed":"old","indexed":"old","arr":[1]})",
+                                {"typed", "gone", "indexed", "arr"}, &after));
+    EXPECT_FALSE(has_variant_layout(after, 2, "gone"));
+    EXPECT_FALSE(has_variant_layout(after, 2, "arr"));
+    EXPECT_TRUE(has_variant_layout(after, 2, "indexed"));
+    const auto& columns = after.segments.front().variant_columns;
+    const auto live = std::ranges::find(columns, "v.live", &IndexColumnLayout::full_path);
+    ASSERT_NE(live, columns.end());
+    EXPECT_EQ(live->parent_unique_id, 2);
+    EXPECT_EQ(live->none_null_size, 2);
+}
+
+TEST_F(IndexStorageVariantCompactionReadTest, PruneEmptyTopLevelLeafWhenSparseStatisticsAreCapped) {
+    IndexTabletOptions options;
+    options.tablet_id = 120303;
+    options.external_segment_meta = false;
+    options.enable_unique_key_merge_on_write = true;
+    VariantColumnSpec variant;
+    variant.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    variant.predefined_paths = {{.path = "typed", .array_item_type = {}}};
+    variant.max_subcolumns_count = 0;
+    variant.max_sparse_column_statistics_size = 1;
+    variant.sparse_hash_shard_count = 4;
+    options.variant_columns = {variant};
+    IndexRowsetProbe after;
+    ASSERT_NO_FATAL_FAILURE(compact_deleted_row(options, R"({"typed":"old"})", {"typed"}, &after));
+    EXPECT_TRUE(has_sparse_path_stat(after, "live"));
+}
+
+TEST_F(IndexStorageVariantCompactionReadTest, KeepSealedValuesBeforeNullTailDuringPruning) {
+    IndexTabletOptions options;
+    options.tablet_id = 120304;
+    VariantColumnSpec variant;
+    variant.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    variant.max_subcolumns_count = 1;
+    options.variant_columns = {variant};
+    ASSERT_TRUE(create_tablet(options).ok());
+
+    // The second rowset stores p in sparse data. Its three values across both rowsets
+    // win the only extracted slot, so compaction must infer its type while writing.
+    IndexRowsetSpec first;
+    first.batches.push_back(IndexBatch::single_variant({R"({"p":1})", R"({"p":2})"}));
+    IndexRowsetSpec second;
+    second.version = 1;
+    second.batches.push_back(IndexBatch::single_variant({R"({"p":3,"q":4})", R"({"q":5})"}, 2));
+    auto inputs = write_rowsets({first, second});
+    ASSERT_TRUE(inputs.has_value()) << inputs.error();
+    auto before = probe_rowset(inputs->back());
+    ASSERT_TRUE(before.has_value()) << before.error();
+    ASSERT_TRUE(has_sparse_path_stat(*before, "p"));
+
+    // Seal p after the third row. The last batch only adds NULL to its active builder.
+    test::set_config(config::enable_ordered_data_compaction, false);
+    test::set_config(config::compaction_batch_size, 1);
+    segment_v2::VariantSubcolumnWriter::set_chunk_values_for_test(3);
+    DEFER({ segment_v2::VariantSubcolumnWriter::set_chunk_values_for_test(0); });
+    auto output = compact_rowsets(IndexCompactionKind::CUMULATIVE, *inputs);
+    ASSERT_TRUE(output.has_value()) << output.error();
+    auto after = probe_rowset(*output);
+    ASSERT_TRUE(after.has_value()) << after.error();
+    ASSERT_EQ(after->num_segments, 1);
+    EXPECT_TRUE(has_variant_layout(*after, 2, "p"));
+
+    IndexReadOptions read;
+    read.collect_variant_values = true;
+    auto rows = read_rowsets({*output}, read);
+    ASSERT_TRUE(rows.has_value()) << rows.error();
+    EXPECT_EQ(canonical_variant_values(rows->variant_values_by_uid.at(2)),
+              canonical_variant_values(
+                      {R"({"p":1})", R"({"p":2})", R"({"p":3,"q":4})", R"({"q":5})"}));
 }
 
 TEST_F(IndexStorageVariantCompactionReadTest, MowClusterKeyNativeValuesMergeRemovesDeletedRows) {
