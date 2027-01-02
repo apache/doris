@@ -59,6 +59,9 @@ public:
     PipelineFragmentContext(TUniqueId query_id, const TPipelineFragmentParams& request,
                             std::shared_ptr<QueryContext> query_ctx, ExecEnv* exec_env,
                             const std::function<void(RuntimeState*, Status*)>& call_back);
+    PipelineFragmentContext(TUniqueId query_id, TPipelineFragmentParams&& request,
+                            std::shared_ptr<QueryContext> query_ctx, ExecEnv* exec_env,
+                            const std::function<void(RuntimeState*, Status*)>& call_back);
 
     ~PipelineFragmentContext() override;
 

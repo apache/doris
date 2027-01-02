@@ -642,20 +642,14 @@ Status PInternalService::_exec_plan_fragment_impl(
             t_request.__set_runtime_filter_info(runtime_filter_info);
         }
 
-        for (const TPipelineFragmentParams& fragment : fragment_list) {
-            if (cb) {
-                RETURN_IF_ERROR(_exec_env->fragment_mgr()->exec_plan_fragment(
-                        fragment, QuerySource::INTERNAL_FRONTEND, cb, t_request));
-            } else {
-                RETURN_IF_ERROR(_exec_env->fragment_mgr()->exec_plan_fragment(
-                        fragment, QuerySource::INTERNAL_FRONTEND, t_request));
-            }
-        }
+        const auto query_id = fragment_list.front().query_id;
+        const auto num_fragments = fragment_list.size();
+        RETURN_IF_ERROR(_exec_env->fragment_mgr()->exec_plan_fragments(std::move(t_request), cb));
         timer.stop();
         double cost_secs = static_cast<double>(timer.elapsed_time()) / 1000000000ULL;
         if (cost_secs > 5) {
             LOG_WARNING("Prepare {} fragments of query {} costs {} seconds, it costs too much",
-                        fragment_list.size(), print_id(fragment_list.front().query_id), cost_secs);
+                        num_fragments, print_id(query_id), cost_secs);
         }
 
         return Status::OK();

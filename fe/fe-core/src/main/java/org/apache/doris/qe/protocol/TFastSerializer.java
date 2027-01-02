@@ -17,6 +17,8 @@
 
 package org.apache.doris.qe.protocol;
 
+import org.apache.doris.common.io.FastByteArrayOutputStream;
+
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
 import org.apache.thrift.TBase;
@@ -128,5 +130,13 @@ public class TFastSerializer {
     public String toString(TBase base) throws TException {
         return new String(serialize(base).toByteArray());
     }
-}
 
+    // A request owns its buffer. Never reuse the backing array after publishing the ByteString.
+    public static ByteString serializeOnce(TBase<?, ?> base, int capacity, TProtocolFactory factory)
+            throws TException {
+        FastByteArrayOutputStream buffer = new FastByteArrayOutputStream(capacity);
+        TIOStreamTransport stream = new TIOStreamTransport(new TConfiguration(), buffer);
+        base.write(factory.getProtocol(stream));
+        return UnsafeByteOperations.unsafeWrap(buffer.getByteArray(), 0, buffer.getSize());
+    }
+}
