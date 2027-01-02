@@ -17,7 +17,9 @@
 
 package org.apache.doris.datasource.split;
 
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.spi.Split;
@@ -41,6 +43,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -50,6 +53,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class SplitAssignment {
     private static final Logger LOG = LogManager.getLogger(SplitAssignment.class);
+    // Cleanup can wait on remote I/O. Keep deadline notifications independent of those workers.
+    private static final Executor FIRST_SPLIT_TIMEOUT = ThreadPoolManager.newDaemonFixedThreadPool(
+            1, Integer.MAX_VALUE, "first-split-timeout", true);
+
     private final Set<Long> sources = new HashSet<>();
     private final FederationBackendPolicy backendPolicy;
     private final SplitGenerator splitGenerator;
@@ -71,7 +78,10 @@ public class SplitAssignment {
     private int liveProducers;
     private boolean starting;
     private long enumerationStartNanos;
-    private long sampleReadyNanos;
+    private long firstReadyNanos;
+    private long deferredTimeoutMillis;
+    private volatile boolean requiresNativeAvro;
+    private CompletableFuture<Void> firstSplitDeadline;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
 
@@ -279,6 +289,20 @@ public class SplitAssignment {
     }
 
     public void init(long timeoutMillis) throws UserException {
+        startSplitGeneration(timeoutMillis, null);
+        awaitFirstSplit(timeoutMillis, false);
+    }
+
+    public void start(long timeoutMillis) throws UserException {
+        start(timeoutMillis, null);
+    }
+
+    public void start(long timeoutMillis, Executor submit) throws UserException {
+        deferredTimeoutMillis = timeoutMillis;
+        startSplitGeneration(timeoutMillis, submit);
+    }
+
+    private void startSplitGeneration(long timeoutMillis, Executor submit) throws UserException {
         Preconditions.checkArgument(timeoutMillis > 0, "First split wait timeout must be positive");
         try {
             synchronized (readinessLock) {
@@ -286,7 +310,11 @@ public class SplitAssignment {
             }
             try {
                 if (needMoreSplit()) {
-                    splitGenerator.startSplit(backendPolicy.numBackends());
+                    if (submit == null) {
+                        splitGenerator.startSplit(backendPolicy.numBackends());
+                    } else {
+                        splitGenerator.startSplit(backendPolicy.numBackends(), submit);
+                    }
                 }
             } finally {
                 synchronized (readinessLock) {
@@ -294,6 +322,33 @@ public class SplitAssignment {
                 }
                 completeTerminationIfReady();
             }
+        } catch (UserException e) {
+            setException(e);
+        } catch (RuntimeException e) {
+            setException(new UserException(e.getMessage(), e));
+        }
+        if (exception != null) {
+            throw exception;
+        }
+    }
+
+    // A mixed-format stream can encounter its first Avro file before or after ordered publication.
+    public void requireNativeAvro() throws UserException {
+        if (deferredTimeoutMillis > 0 && !requiresNativeAvro) {
+            requiresNativeAvro = true;
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
+    }
+
+    public void awaitFirstSplit(long timeoutMillis) throws UserException {
+        awaitFirstSplit(timeoutMillis, true);
+        if (requiresNativeAvro) {
+            ConnectorBackendCapabilities.requireNativeAvro(backendPolicy.getBackends());
+        }
+    }
+
+    private void awaitFirstSplit(long timeoutMillis, boolean deferred) throws UserException {
+        try {
             synchronized (readinessLock) {
                 if (enumerationStartNanos == 0) {
                     enumerationStartNanos = System.nanoTime();
@@ -309,7 +364,9 @@ public class SplitAssignment {
                 if (exception != null) {
                     throw exception;
                 }
-                if (sampleSplit != null && sampleReadyNanos - enumerationStartNanos > timeoutNanos) {
+                // An overlapping scan may already have returned an empty result when its turn comes.
+                boolean ready = sampleSplit != null || (deferred && scheduleFinished.get() && !isStop());
+                if (ready && firstReadyNanos - enumerationStartNanos > timeoutNanos) {
                     throw firstSplitTimeout(timeoutMillis);
                 }
             }
@@ -335,7 +392,46 @@ public class SplitAssignment {
     public void startEnumeration() {
         synchronized (readinessLock) {
             enumerationStartNanos = System.nanoTime();
+            if (deferredTimeoutMillis > 0 && needMoreSplit()) {
+                // The planner may still be waiting for an earlier scan.
+                firstSplitDeadline = new CompletableFuture<>();
+                firstSplitDeadline.orTimeout(deferredTimeoutMillis, TimeUnit.MILLISECONDS)
+                        .exceptionallyAsync(timeout -> {
+                            checkFirstSplitDeadline();
+                            return null;
+                        }, FIRST_SPLIT_TIMEOUT);
+            }
         }
+    }
+
+    // Check on admission too, in case the timeout callback is still queued.
+    void checkFirstSplitDeadline() {
+        if (firstSplitDeadline == null || sampleSplit != null) {
+            return;
+        }
+        synchronized (readinessLock) {
+            if (!expireFirstSplit(System.nanoTime())) {
+                return;
+            }
+        }
+        stop();
+    }
+
+    // Called under readinessLock. Decide the winner before publishing a result or a later failure.
+    private boolean expireFirstSplit(long now) {
+        if (firstSplitDeadline == null || sampleSplit != null || !needMoreSplit()
+                || now - enumerationStartNanos < TimeUnit.MILLISECONDS.toNanos(deferredTimeoutMillis)) {
+            return false;
+        }
+        exception = firstSplitTimeout(deferredTimeoutMillis);
+        return true;
+    }
+
+    private void signalFirstResult() {
+        if (firstSplitDeadline != null) {
+            firstSplitDeadline.complete(null);
+        }
+        readinessLock.notifyAll();
     }
 
     public ConnectorScanContext getScanContext() {
@@ -422,13 +518,18 @@ public class SplitAssignment {
         }
         // Publish readiness after conversion and byte validation initialize the scan-level parameters.
         synchronized (readinessLock) {
-            if (sampleSplit == null && needMoreSplit()) {
+            if (sampleSplit != null || !needMoreSplit()) {
+                return locations;
+            }
+            firstReadyNanos = System.nanoTime();
+            if (!expireFirstSplit(firstReadyNanos)) {
                 sampleSplit = splits.iterator().next();
-                sampleReadyNanos = System.nanoTime();
-                readinessLock.notifyAll();
+                signalFirstResult();
+                return locations;
             }
         }
-        return locations;
+        stop();
+        throw exception;
     }
 
     int offerBatch(Backend backend, List<TScanRangeLocations> locations, int offset, Runnable resume) {
@@ -572,6 +673,7 @@ public class SplitAssignment {
             if (isStopped.get() && exception == null) {
                 return;
             }
+            expireFirstSplit(System.nanoTime());
             if (exception == null) {
                 exception = e;
             } else if (exception != e) {
@@ -582,9 +684,17 @@ public class SplitAssignment {
     }
 
     public void finishSchedule() {
+        boolean expired = false;
         synchronized (readinessLock) {
+            if (sampleSplit == null && needMoreSplit()) {
+                firstReadyNanos = System.nanoTime();
+                expired = expireFirstSplit(firstReadyNanos);
+            }
             scheduleFinished.set(true);
-            readinessLock.notifyAll();
+            signalFirstResult();
+        }
+        if (expired) {
+            stop();
         }
         notifyAssignment();
         completeTerminationIfReady();
@@ -606,10 +716,22 @@ public class SplitAssignment {
             sampleSplit = null;
             resources = new ArrayList<>(closeableResources);
             closeableResources.clear();
-            readinessLock.notifyAll();
+            signalFirstResult();
         }
         resources.forEach(this::closeResource);
         completeTerminationIfReady();
+    }
+
+    // A producer can fail between queue lookup and the EOF decision. The failure is
+    // published before stop, so read the stop flag first and preserve the original error.
+    boolean isStoppedForFetch() throws UserException {
+        if (!isStop()) {
+            return false;
+        }
+        if (exception != null) {
+            throw exception;
+        }
+        return true;
     }
 
     public boolean isStop() {

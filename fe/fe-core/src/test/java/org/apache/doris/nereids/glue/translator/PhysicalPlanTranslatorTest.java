@@ -41,6 +41,9 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.datasource.scan.FileQueryScanNode;
+import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.properties.DataTrait;
@@ -881,5 +884,72 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         }
         Assertions.assertEquals(1, nodes.size());
         return nodes.iterator().next();
+    }
+
+    @Test
+    public void testSingleIcebergScanKeepsSynchronousPlanning() throws Exception {
+        PluginDrivenScanNode only = Mockito.mock(PluginDrivenScanNode.class);
+        PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(only));
+        Mockito.verify(only).finalizeForNereids();
+        Mockito.verifyNoMoreInteractions(only);
+    }
+
+    @Test
+    public void testIcebergCleanupAfterOverlappingFailures() throws Exception {
+        PluginDrivenScanNode first = Mockito.mock(PluginDrivenScanNode.class);
+        PluginDrivenScanNode second = Mockito.mock(PluginDrivenScanNode.class);
+        PluginDrivenScanNode untouched = Mockito.mock(PluginDrivenScanNode.class);
+        UserException failure = new UserException("first scan");
+        Mockito.when(first.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenReturn(() -> {
+            throw failure;
+        });
+        Mockito.when(second.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenThrow(new UserException("second scan"));
+        Mockito.doThrow(new IllegalStateException("cleanup")).when(first).stop();
+        RuntimeException err = Assertions.assertThrows(RuntimeException.class, () ->
+                PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, untouched)));
+        Assertions.assertSame(failure, err.getCause());
+        Assertions.assertEquals(1, failure.getSuppressed().length);
+        Mockito.verify(first).stop();
+        Mockito.verify(second).stop();
+        Mockito.verifyNoInteractions(untouched);
+    }
+
+    @Test
+    public void testIcebergStartsBeforeWaitAndFinishesInOrder() throws Exception {
+        PluginDrivenScanNode first = Mockito.mock(PluginDrivenScanNode.class);
+        PluginDrivenScanNode second = Mockito.mock(PluginDrivenScanNode.class);
+        ScanNode other = Mockito.mock(ScanNode.class);
+        List<String> events = new ArrayList<>();
+        Mockito.when(first.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenAnswer(call -> {
+            events.add("prepare1");
+            List<Runnable> starts = call.getArgument(0);
+            starts.add(() -> events.add("start1"));
+            return (FileQueryScanNode.ScanFinalizer) () -> events.add("finish1");
+        });
+        Mockito.when(second.prepareFinalizeForNereids(Mockito.any(), Mockito.any())).thenAnswer(call -> {
+            events.add("prepare2");
+            List<Runnable> starts = call.getArgument(0);
+            starts.add(() -> events.add("start2"));
+            return (FileQueryScanNode.ScanFinalizer) () -> events.add("finish2");
+        });
+        Mockito.doAnswer(call -> {
+            events.add("other");
+            return null;
+        }).when(other).finalizeForNereids();
+        SummaryProfile profile = Mockito.mock(SummaryProfile.class);
+        Mockito.doAnswer(call -> {
+            events.add("finalize");
+            return null;
+        }).when(profile).setFinalizeScanNodeStartTime();
+        Mockito.doAnswer(call -> {
+            events.add("timer");
+            return null;
+        }).when(profile).setGetSplitsStartTime();
+        try (MockedStatic<SummaryProfile> profiles = Mockito.mockStatic(SummaryProfile.class)) {
+            profiles.when(() -> SummaryProfile.getSummaryProfile(Mockito.any())).thenReturn(profile);
+            PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, other));
+        }
+        Assertions.assertEquals(ImmutableList.of("finalize", "timer", "prepare1", "prepare2",
+                "start1", "start2", "finish1", "finish2", "other"), events);
     }
 }

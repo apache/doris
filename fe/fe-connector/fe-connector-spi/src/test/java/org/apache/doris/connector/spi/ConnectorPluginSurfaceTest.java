@@ -99,8 +99,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 56 adds per-range partition predicate proofs.
-        Assertions.assertEquals("56.0", version.getProperty("api.version"));
+        // Major 57 adds opt-in concurrent split planning.
+        Assertions.assertEquals("57.0", version.getProperty("api.version"));
     }
 
     @Test

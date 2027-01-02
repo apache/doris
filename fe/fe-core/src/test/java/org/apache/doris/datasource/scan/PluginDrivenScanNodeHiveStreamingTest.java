@@ -45,6 +45,7 @@ import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.datasource.split.PluginDrivenSplit;
 import org.apache.doris.datasource.split.SplitAssignment;
 import org.apache.doris.datasource.split.SplitGenerator;
+import org.apache.doris.datasource.split.SplitProducer;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.datasource.split.SplitSourceManager;
 import org.apache.doris.filesystem.FileEntry;
@@ -156,6 +157,21 @@ class PluginDrivenScanNodeHiveStreamingTest {
             }
         }
         return expected;
+    }
+
+    @Test
+    void cancellationClosesPreparedPartitionSources() throws Exception {
+        try (Fixture fixture = new Fixture(Collections.emptySet())) {
+            SplitProducer.BatchSource source = Mockito.mock(SplitProducer.BatchSource.class);
+            Mockito.doAnswer(call -> {
+                fixture.assignment.stop();
+                return List.of(source);
+            }).when(fixture.node).createPartitionBatchSources(Mockito.any(), Mockito.any(), Mockito.anyList(),
+                    Mockito.anyInt(), Mockito.anyInt());
+            fixture.start();
+            Mockito.verify(source).close();
+            Mockito.verifyNoMoreInteractions(source);
+        }
     }
 
     @Test

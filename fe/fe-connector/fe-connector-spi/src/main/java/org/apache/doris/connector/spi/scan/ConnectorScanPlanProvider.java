@@ -434,6 +434,16 @@ public interface ConnectorScanPlanProvider {
     }
 
     /**
+     * Whether this streaming scan can enumerate its first batch alongside other scans.
+     * Called on the planner thread with the pinned handle. Only opt in when enumeration
+     * is independent and cannot wait on another scan's producers or consumers.
+     */
+    default boolean supportsConcurrentSplitPlanning(ConnectorSession session, ConnectorTableHandle handle,
+            List<ConnectorColumnHandle> columns) {
+        return false;
+    }
+
+    /**
      * Decides whether this scan should use streaming (lazy) split generation and, if so, estimates
      * the number of splits it will produce. This is the file-count counterpart of the partition-count
      * batch gate ({@link #supportsBatchScan}), and echoes Trino's lazy {@code ConnectorSplitSource}

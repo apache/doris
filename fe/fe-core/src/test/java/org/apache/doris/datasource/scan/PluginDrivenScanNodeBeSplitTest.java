@@ -469,6 +469,27 @@ public class PluginDrivenScanNodeBeSplitTest {
     }
 
     @Test
+    void avroAdmissionUsesTheFormatOfTheIndividualRange() throws Exception {
+        try (Fixture fixture = new Fixture(new SessionVariable())) {
+            TFileScanRangeParams params = Deencapsulation.getField(fixture.node, "params");
+            params.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            SplitAssignment assignment = Deencapsulation.getField(fixture.node, "splitAssignment");
+            for (TFileFormatType format : List.of(TFileFormatType.FORMAT_PARQUET, TFileFormatType.FORMAT_AVRO)) {
+                ConnectorScanRange range = Mockito.mock(ConnectorScanRange.class, Mockito.CALLS_REAL_METHODS);
+                Mockito.when(range.getPath()).thenReturn(Optional.of("file:///tmp/mixed"));
+                Mockito.doAnswer(call -> {
+                    call.<TFileRangeDesc>getArgument(1).setFormatType(format);
+                    return null;
+                }).when(range).populateRangeParams(Mockito.any(), Mockito.any());
+                Deencapsulation.invoke(fixture.node, "splitToScanRange", new Backend(1, "127.0.0.1", 9050),
+                        Collections.emptyMap(), new PluginDrivenSplit(range), Collections.emptyList(), true);
+                Mockito.verify(assignment, Mockito.times(format == TFileFormatType.FORMAT_AVRO ? 1 : 0))
+                        .requireNativeAvro();
+            }
+        }
+    }
+
+    @Test
     public void finalConnectorFormatAndCapabilityControlTheCoalescingTarget() throws Exception {
         try (Fixture fixture = new Fixture(new SessionVariable())) {
             TFileScanRangeParams params = new TFileScanRangeParams();

@@ -87,9 +87,14 @@
 #include "format_v2/table/iceberg_reader.h"
 #include "format_v2/table/load_reader.h"
 #include "format_v2/table/paimon_reader.h"
+#include "io/cache/block_file_cache_profile.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/thread_context.h"
+#include "runtime/workload_management/io_context.h"
+#include "runtime/workload_management/resource_context.h"
 #include "storage/id_manager.h"
+#include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
@@ -3210,18 +3215,62 @@ TEST(FileScannerV2Test, RealtimeCounterDeltasDoNotChargeLocalFileFallbackAsRemot
 }
 
 TEST(FileScannerV2Test, FileCacheStatisticsArePublishedToScannerProfile) {
-    RuntimeProfile profile("file_scanner_v2");
-    io::FileCacheStatistics file_cache_statistics;
-    file_cache_statistics.num_local_io_total = 3;
-    file_cache_statistics.num_remote_io_total = 5;
-    file_cache_statistics.num_peer_io_total = 7;
-    file_cache_statistics.bytes_read_from_local = 11;
-    file_cache_statistics.bytes_read_from_remote = 13;
-    file_cache_statistics.bytes_read_from_peer = 17;
-    file_cache_statistics.bytes_write_into_cache = 19;
-    file_cache_statistics.peer_hosts = {"peer-a", "peer-b"};
+    test::set_config(config::enable_file_cache, true);
+    MockRuntimeState state;
+    ObjectPool pool;
+    DescriptorTblBuilder builder(&pool);
+    builder.declare_tuple() << TupleDescBuilder::SlotType {std::make_shared<DataTypeInt32>(), "k"};
+    auto* descriptors = builder.build();
+    state.set_desc_tbl(descriptors);
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_row_tuples({0});
+    plan.__set_nullable_tuples({false});
+    plan.file_scan_node.__set_tuple_id(0);
+    plan.__isset.file_scan_node = true;
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    FileScanLocalState local(&state, &parent);
+    local._custom_profile = std::make_unique<RuntimeProfile>("scan");
+    ASSERT_TRUE(local._init_profile().ok());
+    auto& profile = *local.scanner_profile();
+    local._max_scanners = 2;
+    state.get_query_ctx()->file_scan_range_params_map[local.parent_id()].__set_src_tuple_id(-1);
+    auto source = std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 2);
+    FileScannerV2 first(&state, &local, -1, source, &profile, nullptr, nullptr);
+    FileScannerV2 second(&state, &local, -1, source, &profile, nullptr, nullptr);
+    ASSERT_TRUE(first.init(&state).ok());
+    ASSERT_TRUE(second.init(&state).ok());
+    auto& stats = *first._file_cache_statistics;
+    stats.peer_hosts = {"peer-a", "peer-b"};
+    stats.num_local_io_total = 3;
+    stats.num_remote_io_total = 5;
+    stats.num_peer_io_total = 7;
+    stats.bytes_read_from_local = 11;
+    second._file_cache_statistics->bytes_read_from_remote = 13;
+    second._file_cache_statistics->bytes_read_from_peer = 17;
+    stats.bytes_write_into_cache = 5;
+    second._file_cache_statistics->bytes_write_into_cache = 14;
 
-    FileScannerV2::TEST_report_file_cache_profile(&profile, file_cache_statistics);
+    auto options = state.query_options();
+    options.__set_enable_file_cache(false);
+    state.set_query_options(options);
+    first._collect_profile_before_close();
+    EXPECT_EQ(nullptr, local._file_cache_profile_reporter);
+    options.__set_enable_file_cache(true);
+    state.set_query_options(options);
+    std::thread worker([&] {
+        SCOPED_ATTACH_TASK(&state);
+        first._collect_profile_before_close();
+    });
+    second._collect_profile_before_close();
+    worker.join();
+    auto* reporter = local._file_cache_profile_reporter.get();
+    ASSERT_NE(nullptr, reporter);
+    first._collect_profile_before_close();
+    second._collect_profile_before_close();
+    EXPECT_EQ(reporter, local._file_cache_profile_reporter.get());
+    EXPECT_EQ(19, state.get_query_ctx()->resource_ctx()->io_context()->bytes_write_into_cache());
 
     ASSERT_NE(profile.get_counter("FileCache"), nullptr);
     EXPECT_EQ(profile.get_counter("NumLocalIOTotal")->value(), 3);
@@ -3528,8 +3577,15 @@ void expect_generated_splits_keep_source_alive(SplitSourceConnector* connector) 
         auto status = connector->get_next_split(&waiter_has_next, &split);
         return std::make_tuple(status, waiter_has_next, std::move(split));
     });
-    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    // Wait for raw EOF while the source split can still publish children.
+    {
+        std::unique_lock lock(connector->_split_lock);
+        EXPECT_TRUE(connector->_split_ready.wait_for(lock, std::chrono::seconds(2),
+                                                     [&] { return connector->_source_exhausted; }));
+    }
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
 
+    EXPECT_FALSE(connector->exhausted());
     FileScanSplit child;
     child.range = source.range;
     child.range.__set_start_offset(101);
@@ -3547,6 +3603,7 @@ void expect_generated_splits_keep_source_alive(SplitSourceConnector* connector) 
     FileScanSplit end;
     ASSERT_TRUE(connector->get_next_split(&has_next, &end).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_TRUE(connector->exhausted());
 }
 
 TEST(FileScannerV2Test, LocalSplitSourceWaitsForGeneratedRowGroupSplits) {
@@ -3631,8 +3688,11 @@ TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
     child.range = source.range;
     child.range.__set_start_offset(101);
     child.range.__set_size(17);
-    ASSERT_TRUE(connector.finish_source_split(source, {child}).ok());
+    auto second = child;
+    second.range.__set_start_offset(118);
+    auto published = connector.finish_source_split(source, {child, second});
     connector.release_fetch();
+    ASSERT_TRUE(published.ok());
 
     ASSERT_EQ(remote_fetch.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     auto [fetch_status, fetch_has_next, generated] = remote_fetch.get();
@@ -3641,9 +3701,17 @@ TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
     EXPECT_EQ(generated.range.start_offset, 101);
     EXPECT_EQ(generated.range.size, 17);
 
+    // Raw EOF is final and no producer remains, but one child is still queued.
+    EXPECT_FALSE(connector.exhausted());
+    ASSERT_TRUE(connector.get_next_split(&has_next, &generated).ok());
+    ASSERT_TRUE(has_next);
+    EXPECT_EQ(generated.range.start_offset, 118);
+    EXPECT_TRUE(connector.exhausted());
+
     FileScanSplit end;
     ASSERT_TRUE(connector.get_next_split(&has_next, &end).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_TRUE(connector.exhausted());
 }
 
 TEST(FileScannerV2Test, RawSourceClearsGeneratedChildEnvelope) {
@@ -3686,6 +3754,7 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     FileScannerV2 scanner(&state, &profile, nullptr);
     scanner._split_source = std::move(split_source);
     scanner._params = &params;
+    EXPECT_FALSE(scanner.can_skip_open());
 
     bool has_next = false;
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
@@ -3693,6 +3762,7 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     ASSERT_TRUE(scanner._split_source->finish_source_split(scanner._current_split, {}).ok());
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_TRUE(scanner.can_skip_open());
     EXPECT_TRUE(scanner._current_range.__isset.file_type);
     EXPECT_EQ(scanner._current_range.file_type, TFileType::FILE_S3);
     EXPECT_EQ(scanner._uncached_reader_bytes_storage(scanner._current_range.file_type),
@@ -3709,6 +3779,9 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
     EXPECT_FALSE(has_next);
     EXPECT_TRUE(scanner._should_update_load_counters());
+
+    scanner._is_load = true;
+    EXPECT_FALSE(scanner.can_skip_open());
 }
 
 TEST(FileScannerV2Test, GeneratedChildrenCompleteSourceProgressOnlyOnce) {

@@ -215,6 +215,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // Populated from ConnectorScanPlanProvider.getScanNodePropertiesResult()
     private ScanNodePropertiesResult cachedPropertiesResult;
+    private List<ConnectorColumnHandle> propertyColumns;
     private Map<String, String> scanNodeProperties;
     // Maps filtered conjunct indices (after CAST removal) back to original conjunct indices
     private List<Integer> filteredToOriginalIndex;
@@ -1312,14 +1313,15 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * query for e.g. {@code select count(*) from tbl} while the scan itself read one column.</p>
      */
     @Override
-    protected void doFinalize() throws UserException {
+    protected void beginFinalize(boolean grouped) throws UserException {
         scanNodeProperties = null;
         cachedPropertiesResult = null;
+        propertyColumns = null;
         materializeDeferredSelectedPartitions();
         // Nereids prunes scan slots between init and finalize; fencing the init-time table-wide
         // tuple would reject old backends even when the executable scan no longer carries Variant.
         checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
-        super.doFinalize();
+        super.beginFinalize(grouped);
     }
 
     private void materializeDeferredSelectedPartitions() throws UserException {
@@ -1486,6 +1488,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     private void invalidatePredicateCaches() {
         scanNodeProperties = null;
         cachedPropertiesResult = null;
+        propertyColumns = null;
         filteredToOriginalIndex = null;
     }
 
@@ -2389,6 +2392,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      */
     @Override
     public void startSplit(int numBackends) {
+        startSplit(numBackends, Runnable::run);
+    }
+
+    @Override
+    public void startSplit(int numBackends, Executor submit) {
         // EXPLAIN also initializes batch scans, but has no BE to drain their bounded queues.
         QeProcessorImpl.INSTANCE.registerQueryFinishCallback(connectorSession.getQueryId(), this::stop);
         QueryFinishCleanup queryFinishCleanup = registerQueryFinishCleanup(connectorSession);
@@ -2441,8 +2449,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     new ArrayList<>(selectedPartitions.selectedPartitions.keySet()),
                     batchSize, Config.external_scan_split_threads);
         }
-        startSplitProducers(scanProvider, sources,
-                summaryProfile == null ? null : summaryProfile.getExecutionSummary());
+        RuntimeProfile summary = summaryProfile == null ? null : summaryProfile.getExecutionSummary();
+        submit.execute(() -> startSplitProducers(scanProvider, sources, summary));
     }
 
     private ConnectorScanRequest prepareBatchScan(QueryFinishCleanup queryFinishCleanup) throws UserException {
@@ -2490,6 +2498,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // Admission does no connector I/O and remains owned by the planning thread.
         int startedSources = 0;
         try {
+            // Even a cancelled scan must close prepared partition sources in finally.
+            if (splitAssignment.isStop()) {
+                return;
+            }
             splitAssignment.startEnumeration();
             Executor scheduleExecutor = connectorSession.getTaskScheduler(ConnectorTaskScheduler.Stage.SPLIT);
             for (SplitProducer.BatchSource source : sources) {
@@ -2802,6 +2814,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     @Override
     public void createScanRangeLocations() throws UserException {
+        checkRequiredBackendSemantics();
+        super.createScanRangeLocations();
+        pruneConjunctsFromNodeProperties();
+    }
+
+    private void checkRequiredBackendSemantics() throws UserException {
         String requiredSemantics =
                 getOrLoadScanNodeProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS);
         if (requiredSemantics != null) {
@@ -2812,8 +2830,44 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 }
             }
         }
-        super.createScanRangeLocations();
-        pruneConjunctsFromNodeProperties();
+    }
+
+    // Only the existing producers run off-thread. Drain earlier scans before starting
+    // synchronous planning or publishing ranges to the coordinator.
+    public ScanFinalizer prepareFinalizeForNereids(List<Runnable> starts, ScanFinalizer drain)
+            throws UserException {
+        beginFinalize(true);
+        checkRequiredBackendSemantics();
+        if (!canOverlapSplitPlanning()) {
+            drain.finish();
+            checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
+            // The group timer already includes the streaming estimate, even on fallback.
+            checkRequiredBackendSemantics();
+            startScanRangeLocations(null).finish();
+            pruneConjunctsFromNodeProperties();
+            finishFinalize();
+            return null;
+        }
+        ScanFinalizer ranges = startScanRangeLocations(starts);
+        return () -> {
+            checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
+            checkRequiredBackendSemantics();
+            ranges.finish();
+            pruneConjunctsFromNodeProperties();
+            finishFinalize();
+        };
+    }
+
+    private boolean canOverlapSplitPlanning() throws UserException {
+        if (!isBatchMode() || !streamingBatch || isTableLevelCountStarPushdown()
+                || hasTopnLazyMaterializeSlot(desc.getSlots())
+                || backendPolicy.getBackends().stream().anyMatch(Backend::isSmoothUpgradeSrc)) {
+            return false;
+        }
+        ConnectorScanPlanProvider provider = resolveScanProvider();
+        // Backend compatibility already loaded these handles for this scan's pinned properties.
+        return readMetadata(() -> onPluginClassLoader(provider,
+                () -> provider.supportsConcurrentSplitPlanning(connectorSession, currentHandle, propertyColumns)));
     }
 
     @Override
@@ -3035,6 +3089,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 // rebuilds it over the full schema (no-op for every non-lazy-mat read / every connector
                 // without a pruned dictionary).
                 pinTopnLazyMaterialize();
+                propertyColumns = columns;
                 cachedPropertiesResult = readMetadata(() -> onPluginClassLoader(scanProvider,
                         () -> scanProvider.getScanNodePropertiesResult(
                                 connectorSession, currentHandle, columns, filter)));

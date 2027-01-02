@@ -279,11 +279,19 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     // Create scan range locations and the statistics.
     protected void doFinalize() throws UserException {
-        if (ConnectContext.get().getExecutor() != null) {
+        beginFinalize(false);
+        createScanRangeLocations();
+        finishFinalize();
+    }
+
+    protected void beginFinalize(boolean grouped) throws UserException {
+        if (!grouped && ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeStartTime();
         }
         convertPredicate();
-        createScanRangeLocations();
+    }
+
+    protected void finishFinalize() throws UserException {
         updateRequiredSlots();
         if (ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeFinishTime();
@@ -366,13 +374,23 @@ public abstract class FileQueryScanNode extends FileScanNode {
     protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
     }
 
+    @FunctionalInterface
+    public interface ScanFinalizer {
+        void finish() throws UserException;
+    }
+
     @Override
     public void createScanRangeLocations() throws UserException {
-        long start = System.currentTimeMillis();
         StmtExecutor executor = ConnectContext.get().getExecutor();
         if (executor != null) {
             executor.getSummaryProfile().setGetSplitsStartTime();
         }
+        startScanRangeLocations(null).finish();
+    }
+
+    protected ScanFinalizer startScanRangeLocations(List<Runnable> starts) throws UserException {
+        long start = System.currentTimeMillis();
+        StmtExecutor executor = ConnectContext.get().getExecutor();
         TFileFormatType fileFormatType = getFileFormatType();
         if (fileFormatType == TFileFormatType.FORMAT_ORC) {
             genSlotToSchemaIdMapForOrc();
@@ -405,7 +423,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 curLocations.addToLocations(location);
                 scanRangeLocations.add(curLocations);
                 scanBackendIds.add(backendId);
-                return;
+                return () -> { };
             }
         }
 
@@ -421,7 +439,6 @@ public abstract class FileQueryScanNode extends FileScanNode {
             setStoragePropertiesIfNecessary(locationProperties);
         }
 
-        int numBackends = backendPolicy.numBackends();
         List<String> pathPartitionKeys = getPathPartitionKeys();
 
         boolean admissionResult = true;
@@ -430,7 +447,8 @@ public abstract class FileQueryScanNode extends FileScanNode {
             admissionResult = fileCacheAdmissionCheck();
         }
 
-        if (isBatchMode()) {
+        boolean batch = isBatchMode();
+        if (batch) {
             // File splits are generated lazily, and fetched by backends while scanning.
             // Only provide the unique ID of split source to backend.
             splitAssignment = new SplitAssignment(backendPolicy, this, this::splitToScanRange,
@@ -441,8 +459,25 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 executor.registerSplitAssignment(assignment, () -> unregisterSplitSources(assignment));
                 executor.registerQueryCancellationCallback(assignment::stop);
             }
-            splitAssignment.init(Math.min(sessionVariable.getFirstSplitWaitTimeoutMs(),
-                    ConnectContext.get().getExecTimeoutS() * 1000L));
+            long timeoutMillis = Math.min(sessionVariable.getFirstSplitWaitTimeoutMs(),
+                    ConnectContext.get().getExecTimeoutS() * 1000L);
+            if (starts != null) {
+                assignment.start(timeoutMillis, starts::add);
+                boolean admitted = admissionResult;
+                return () -> {
+                    assignment.awaitFirstSplit(timeoutMillis);
+                    finishScanRangeLocations(executor, start, locationProperties, pathPartitionKeys, admitted, true);
+                };
+            }
+            assignment.init(timeoutMillis);
+        }
+        finishScanRangeLocations(executor, start, locationProperties, pathPartitionKeys, admissionResult, batch);
+        return () -> { };
+    }
+
+    private void finishScanRangeLocations(StmtExecutor executor, long start, Map<String, String> locationProperties,
+            List<String> pathPartitionKeys, boolean admissionResult, boolean batch) throws UserException {
+        if (batch) {
             Status cancelReason = executor == null ? null : executor.getPendingCancelReason();
             if (cancelReason != null) {
                 throw new UserException(cancelReason.getErrorMsg());
@@ -488,6 +523,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 scanBackendIds.add(backend.getId());
             }
         } else {
+            int numBackends = backendPolicy.numBackends();
             List<Split> inputSplits = splitForBackendParallelism(getSplits(numBackends), numBackends);
             if (ConnectContext.get().getExecutor() != null) {
                 ConnectContext.get().getExecutor().getSummaryProfile().setGetSplitsFinishTime();
@@ -549,6 +585,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
         // override it with the actual format carried by an individual split.
         rangeDesc.setFormatType(params.getFormatType());
         setScanParams(rangeDesc, fileSplit);
+        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_AVRO && splitAssignment != null) {
+            splitAssignment.requireNativeAvro();
+        }
         setTargetSplitSize(rangeDesc, sessionVariable,
                 !wouldRunSerialOnBe() && supportsBeSplitRefinement(fileSplit));
         rangeDesc.setFileCacheAdmission(admissionResult);

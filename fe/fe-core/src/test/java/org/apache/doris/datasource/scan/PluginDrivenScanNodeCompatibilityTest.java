@@ -111,6 +111,26 @@ public class PluginDrivenScanNodeCompatibilityTest {
     }
 
     @Test
+    void fallbackRechecksVariantAfterEarlierScansFinish() throws Exception {
+        PluginDrivenScanNode node = metadataCountVariantNode(Mockito.mock(ConnectorScanPlanProvider.class));
+        Deencapsulation.setField(node, "pushDownAggNoGroupingOp", TPushAggOp.NONE);
+        Deencapsulation.setField(node, "scanNodeProperties", Collections.emptyMap());
+        Backend backend = new Backend(7L, "127.0.0.1", 9050);
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.getBackends()).thenReturn(List.of(backend));
+        Deencapsulation.setField(node, "backendPolicy", policy);
+        Mockito.doNothing().when(node).beginFinalize(true);
+        Mockito.doReturn(false).when(node).isBatchMode();
+        node.checkVariantBackendCompatibilityForCurrentScan(policy.getBackends());
+        Mockito.doThrow(new AssertionError("Variant reached range assignment")).when(node)
+                .startScanRangeLocations(null);
+        UserException error = Assertions.assertThrows(UserException.class,
+                () -> node.prepareFinalizeForNereids(new ArrayList<>(), () -> backend.setSmoothUpgradeSrc(true)));
+        Assertions.assertTrue(error.getMessage().contains("backend 7"));
+        Mockito.verify(node, Mockito.never()).startScanRangeLocations(null);
+    }
+
+    @Test
     public void computeVariantRejectsSmoothUpgradeSourceBackend() {
         Backend backend = new Backend(7L, "127.0.0.1", 9050);
         backend.setSmoothUpgradeSrc(true);

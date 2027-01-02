@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.split;
 
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.FairTaskExecutor;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
@@ -474,6 +475,15 @@ class SplitProducerTest {
 
     @Test
     void twoScansInitializeOnOneWorkerBeforeAnyConsumerStarts() throws Exception {
+        checkTwoScansOnOneWorker(false);
+    }
+
+    @Test
+    void twoScansCanStartBeforeEitherWaitsOnOneWorker() throws Exception {
+        checkTwoScansOnOneWorker(true);
+    }
+
+    private void checkTwoScansOnOneWorker(boolean overlap) throws Exception {
         Fixture first = new Fixture(1, 1);
         Fixture second = new Fixture(1, 1);
         ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -490,8 +500,15 @@ class SplitProducerTest {
         }).when(second.generator).startSplit(Mockito.anyInt());
         try {
             Future<?> initialized = planner.submit(() -> {
-                first.assignment.init(1000);
-                second.assignment.init(1000);
+                if (overlap) {
+                    first.assignment.start(1000);
+                    second.assignment.start(1000);
+                    first.assignment.awaitFirstSplit(1000);
+                    second.assignment.awaitFirstSplit(1000);
+                } else {
+                    first.assignment.init(1000);
+                    second.assignment.init(1000);
+                }
                 return null;
             });
             initialized.get(5, TimeUnit.SECONDS);
@@ -672,6 +689,116 @@ class SplitProducerTest {
         Assertions.assertEquals(1, source.closeCalls.get());
         enumeration.runUntilIdle();
         Assertions.assertEquals(1, source.closeCalls.get());
+    }
+
+    @Test
+    void deadlineSignalsCancellationWhileCleanupIsBlocked() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        fixture.assignment.getScanContext().whenCancelled(cancelled::countDown);
+        // Hold every cleanup task until after checking the signal, without saturating the shared pool.
+        ManualExecutor cleanup = new ManualExecutor();
+        try (var mocked = Mockito.mockStatic(SplitTaskCleanup.class)) {
+            mocked.when(SplitTaskCleanup::executor).thenReturn(cleanup);
+            fixture.assignment.start(100);
+            fixture.assignment.startEnumeration();
+            Assertions.assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            UserException failure = Assertions.assertThrows(UserException.class,
+                    () -> fixture.assignment.awaitFirstSplit(100));
+            Assertions.assertTrue(failure.getMessage().contains("first split after 100 ms"));
+        } finally {
+            fixture.assignment.stop();
+            cleanup.runUntilIdle();
+        }
+    }
+
+    @Test
+    void deferredDeadlineStopsQueuedProducerBeforePlannerWaits() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        ManualExecutor enumeration = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0);
+        ManualExecutor starts = new ManualExecutor();
+        Mockito.doAnswer(call -> {
+            Executor submit = call.getArgument(1);
+            submit.execute(() -> {
+                fixture.assignment.startEnumeration();
+                fixture.start(enumeration, source);
+            });
+            return null;
+        }).when(fixture.generator).startSplit(Mockito.anyInt(), Mockito.any());
+        try {
+            fixture.assignment.start(100, starts);
+            Assertions.assertTrue(enumeration.tasks.isEmpty());
+            starts.runNext();
+            // The planner is waiting for an earlier scan and has not called awaitFirstSplit.
+            Assertions.assertTrue(source.closed.await(5, TimeUnit.SECONDS));
+            enumeration.runUntilIdle();
+            Assertions.assertEquals(0, source.next);
+            Assertions.assertEquals(1, source.closeCalls.get());
+            fixture.assignment.setException(new UserException("late read failure"));
+            UserException error = Assertions.assertThrows(UserException.class,
+                    () -> fixture.assignment.awaitFirstSplit(100));
+            Assertions.assertTrue(error.getMessage().contains("first split after 100 ms"), error.getMessage());
+        } finally {
+            fixture.assignment.stop();
+        }
+    }
+
+    @Test
+    void producerChecksDeadlineEvenBeforeTimeoutCallbackRuns() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        ManualExecutor enumeration = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0);
+        fixture.assignment.start(30000);
+        fixture.assignment.startEnumeration();
+        fixture.start(enumeration, source);
+        // Move the start into the past without running the scheduled timeout.
+        Deencapsulation.setField(fixture.assignment, "enumerationStartNanos",
+                System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+        enumeration.runUntilIdle();
+        Assertions.assertEquals(0, source.next);
+        Assertions.assertEquals(1, source.closeCalls.get());
+        Assertions.assertThrows(UserException.class, () -> fixture.assignment.awaitFirstSplit(30000));
+    }
+
+    @Test
+    void lateFirstBatchCannotTriggerAnotherRead() throws Exception {
+        Fixture fixture = new Fixture(1, 4);
+        ManualExecutor enumeration = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0, 2) {
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                // The SDK call crosses the deadline before the timeout callback runs.
+                Deencapsulation.setField(fixture.assignment, "enumerationStartNanos",
+                        System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+                return super.getNextBatch();
+            }
+        };
+        fixture.assignment.start(30000);
+        fixture.assignment.startEnumeration();
+        fixture.start(enumeration, source);
+        enumeration.runUntilIdle();
+        Assertions.assertEquals(1, source.next);
+        Assertions.assertTrue(fixture.assignment.isStop());
+        UserException error = Assertions.assertThrows(UserException.class, fixture.assignment::getSampleSplit);
+        Assertions.assertTrue(error.getMessage().contains("first split after 30000 ms"));
+        Assertions.assertSame(error, Assertions.assertThrows(UserException.class,
+                () -> fixture.assignment.awaitFirstSplit(30000)));
+    }
+
+    @Test
+    void lateEmptyResultKeepsTimeoutAheadOfLaterFailure() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        fixture.assignment.start(30000);
+        fixture.assignment.startEnumeration();
+        Deencapsulation.setField(fixture.assignment, "enumerationStartNanos",
+                System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+        fixture.assignment.finishSchedule();
+        fixture.assignment.stop();
+        fixture.assignment.setException(new UserException("late failure"));
+        UserException failure = Assertions.assertThrows(UserException.class,
+                () -> fixture.assignment.awaitFirstSplit(30000));
+        Assertions.assertTrue(failure.getMessage().contains("first split after 30000 ms"), failure.getMessage());
     }
 
     @Test

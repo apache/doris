@@ -207,6 +207,10 @@ public class SplitProducer implements Runnable, Closeable {
                         more = false;
                         break;
                     }
+                    assignment.checkFirstSplitDeadline();
+                    if (!assignment.needMoreSplit()) {
+                        break;
+                    }
                     List<Split> batch = source.getNextBatch();
                     if (batch.isEmpty()) {
                         // Completion may race the empty read. A dependency, even one that just

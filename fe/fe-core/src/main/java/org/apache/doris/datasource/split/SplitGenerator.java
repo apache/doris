@@ -23,6 +23,7 @@ import org.apache.doris.spi.Split;
 import org.apache.doris.thrift.TScanRangeLocations;
 
 import java.util.List;
+import java.util.concurrent.Executor;
 
 /**
  * The Producer(e.g. ScanNode) that provides the file splits in lazy and batch mode.
@@ -54,6 +55,11 @@ public interface SplitGenerator {
     }
 
     default void startSplit(int numBackends) throws UserException {
+    }
+
+    /** Prepare on the planner thread and let the group submit enumeration after all metadata reads. */
+    default void startSplit(int numBackends, Executor submit) throws UserException {
+        startSplit(numBackends);
     }
 
     /** Binds resources whose query-wide IDs were not available when these ranges were produced. */

@@ -30,6 +30,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
@@ -5327,6 +5328,29 @@ public class IcebergScanPlanProviderTest {
                 .appendFile(dataFile(table.spec(), "s3://b/db/t1/f3.parquet", 4096, null, null))
                 .commit();
         return table;
+    }
+
+    @Test
+    void concurrentPlanningRequiresAnIndependentPinnedManifest() {
+        Table table = threeFileTable();
+        ConnectorSession session = batchSession(1, true);
+        IcebergScanPlanProvider provider = providerOver(table);
+        IcebergTableHandle latest = new IcebergTableHandle("db1", "t1");
+        IcebergTableHandle pinned = latest.withSnapshot(table.currentSnapshot().snapshotId(), null,
+                table.schema().schemaId());
+        ConnectorScanPlanProvider other = (ctx, request) -> List.of();
+        Assertions.assertFalse(other.supportsConcurrentSplitPlanning(session, pinned, List.of()));
+        Assertions.assertFalse(provider.supportsConcurrentSplitPlanning(session, latest, List.of()));
+        Assertions.assertTrue(provider.supportsConcurrentSplitPlanning(session, pinned, List.of()));
+        Assertions.assertFalse(provider.supportsConcurrentSplitPlanning(session, pinned,
+                List.of(new IcebergColumnHandle("__DORIS_ICEBERG_ROWID_COL__", -1))));
+        Assertions.assertFalse(manifestProvider(manifestCacheProps(), table, new IcebergManifestCache())
+                .supportsConcurrentSplitPlanning(session, pinned, List.of()));
+        table.newFastAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/f4.parquet", 512, null, null))
+                .commit();
+        Assertions.assertFalse(provider.supportsConcurrentSplitPlanning(session,
+                latest.withSnapshot(table.currentSnapshot().snapshotId(), null, table.schema().schemaId()), List.of()));
+        Assertions.assertTrue(provider.supportsConcurrentSplitPlanning(session, pinned, List.of()));
     }
 
     private static Table threeFileTable() {

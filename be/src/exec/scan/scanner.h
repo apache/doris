@@ -211,6 +211,9 @@ public:
 
     RuntimeState* runtime_state() { return _state; }
 
+    // True only if an unopened scanner can no longer acquire any work.
+    virtual bool can_skip_open() const { return false; }
+
     bool is_open() const { return _is_open; }
     void set_opened() { _is_open = true; }
 

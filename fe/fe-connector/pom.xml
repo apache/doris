@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Add per-range partition predicate proofs. -->
-        <connector.plugin.api.version>56.0</connector.plugin.api.version>
+        <!-- Allow streaming providers to opt into concurrent split planning. -->
+        <connector.plugin.api.version>57.0</connector.plugin.api.version>
     </properties>
 
     <modules>

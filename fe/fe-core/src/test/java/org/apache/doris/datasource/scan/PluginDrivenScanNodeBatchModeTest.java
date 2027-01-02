@@ -26,6 +26,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.hive.HiveCatalogProperties;
 import org.apache.doris.connector.hive.HiveConnectorMetadata;
@@ -82,6 +83,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TUniqueId;
@@ -89,6 +91,7 @@ import org.apache.doris.thrift.TUniqueId;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.time.LocalDate;
@@ -128,6 +131,66 @@ public class PluginDrivenScanNodeBatchModeTest {
 
     private static final int THRESHOLD = 1024; // Explicit threshold, independent of session defaults.
     private static final AtomicInteger NEXT_REFRESH_GENERATION_QUERY = new AtomicInteger();
+
+    @Test
+    void onlyStandaloneScansStartTheirOwnFinalizeTimer() throws Exception {
+        FileQueryScanNode node = Mockito.mock(FileQueryScanNode.class, Mockito.CALLS_REAL_METHODS);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        SummaryProfile profile = Mockito.mock(SummaryProfile.class);
+        Mockito.when(context.getExecutor()).thenReturn(executor);
+        Mockito.when(executor.getSummaryProfile()).thenReturn(profile);
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            node.beginFinalize(true);
+            Mockito.verify(profile, Mockito.never()).setFinalizeScanNodeStartTime();
+            node.beginFinalize(false);
+            Mockito.verify(profile).setFinalizeScanNodeStartTime();
+        }
+    }
+
+    @Test
+    void synchronousFallbackKeepsGroupStartTime() throws Exception {
+        PluginDrivenScanNode node = streamingNode(Mockito.mock(ConnectorScanPlanProvider.class));
+        Mockito.doNothing().when(node).beginFinalize(true);
+        Mockito.doNothing().when(node).checkVariantBackendCompatibilityForCurrentScan(Mockito.any());
+        Deencapsulation.setField(node, "scanNodeProperties", Collections.emptyMap());
+        Mockito.doReturn(false).when(node).isBatchMode();
+        IllegalStateException reachedRanges = new IllegalStateException("range preparation");
+        Mockito.doThrow(reachedRanges).when(node).getFileFormatType();
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        SummaryProfile profile = Mockito.mock(SummaryProfile.class);
+        Mockito.when(context.getExecutor()).thenReturn(executor);
+        Mockito.when(executor.getSummaryProfile()).thenReturn(profile);
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            Assertions.assertSame(reachedRanges, Assertions.assertThrows(IllegalStateException.class,
+                    () -> node.prepareFinalizeForNereids(new ArrayList<>(), () -> { })));
+        }
+        Mockito.verify(profile, Mockito.never()).setGetSplitsStartTime();
+    }
+
+    @Test
+    void defaultOverlapDecisionDoesNotReadColumnHandlesAgain() throws Exception {
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        PluginDrivenScanNode node = streamingNode(provider);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        Deencapsulation.setField(node, "connectorSession", session);
+        Deencapsulation.setField(node, "cachedMetadata", metadata);
+        Deencapsulation.setField(node, "currentHandle", handle);
+        Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
+        Mockito.doReturn(Mockito.mock(PluginDrivenExternalTable.class)).when(node).getTargetTable();
+        Mockito.doReturn(true).when(node).isBatchMode();
+        Deencapsulation.setField(node, "streamingBatch", true);
+        Deencapsulation.invoke(node, "checkRequiredBackendSemantics");
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(node, "canOverlapSplitPlanning"));
+        Mockito.verify(provider).supportsConcurrentSplitPlanning(Mockito.eq(session), Mockito.eq(handle),
+                Mockito.anyList());
+        Mockito.verify(metadata, Mockito.times(1)).getColumnHandles(session, handle);
+    }
 
     @Test
     void batchRequestCarriesEligibleBackendCapabilities() throws Exception {
