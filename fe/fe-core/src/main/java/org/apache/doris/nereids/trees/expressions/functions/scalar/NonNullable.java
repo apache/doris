@@ -36,13 +36,33 @@ import java.util.List;
 public class NonNullable extends ScalarFunction
         implements UnaryExpression, CustomSignature, AlwaysNotNullable, NullToNonNullFunction {
 
+    private final boolean fromOptimizer;
+
     public NonNullable(Expression expr) {
+        this(expr, false);
+    }
+
+    private NonNullable(Expression expr, boolean fromOptimizer) {
         super("non_nullable", expr);
+        this.fromOptimizer = fromOptimizer;
     }
 
     /** constructor for withChildren and reuse signature */
-    private NonNullable(ScalarFunctionParams functionParams) {
+    private NonNullable(ScalarFunctionParams functionParams, boolean fromOptimizer) {
         super(functionParams);
+        this.fromOptimizer = fromOptimizer;
+    }
+
+    /**
+     * Create a NonNullable wrapper inserted by the optimizer where upstream predicates or
+     * constraints already guarantee no NULL rows reach this expression.
+     */
+    public static NonNullable fromOptimizer(Expression expr) {
+        return new NonNullable(expr, true);
+    }
+
+    public boolean isFromOptimizer() {
+        return fromOptimizer;
     }
 
     @Override
@@ -60,6 +80,6 @@ public class NonNullable extends ScalarFunction
     public Expression withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1,
                 "the child expression of NonNullable should be only one");
-        return new NonNullable(getFunctionParams(children));
+        return new NonNullable(getFunctionParams(children), fromOptimizer);
     }
 }

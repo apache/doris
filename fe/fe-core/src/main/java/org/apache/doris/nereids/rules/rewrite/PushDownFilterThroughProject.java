@@ -73,6 +73,11 @@ public class PushDownFilterThroughProject implements RewriteRuleFactory {
     /** push down Filter through project */
     private static Plan pushDownFilterThroughProject(LogicalFilter<LogicalProject<Plan>> filter) {
         LogicalProject<? extends Plan> project = filter.child();
+        // Do not push any predicate below a project output with a user-written non_nullable over a
+        // nullable child, even when the filter does not reference that output.
+        if (project.getProjects().stream().anyMatch(ExpressionUtils::containsUserNonNullableOverNullable)) {
+            return null;
+        }
         Set<Slot> childOutputs = project.getOutputSet();
         Map<Slot, Expression> childAlias = project.getAliasToProducer();
         // we need run this rule before subquery unnesting
@@ -82,7 +87,7 @@ public class PushDownFilterThroughProject implements RewriteRuleFactory {
         // splitConjuncts.first -> conjuncts having outer query slots which should NOT be pushed down
         // splitConjuncts.second -> conjuncts without any outer query slots which should be pushed down
         Pair<Set<Expression>, Set<Expression>> splitConjuncts =
-                splitConjunctsByChildOutput(filter.getConjuncts(), childOutputs, childAlias, project.child());
+                splitConjunctsByChildOutput(filter.getConjuncts(), childOutputs, childAlias, project.child(), true);
         Set<Expression> remainPredicates = splitConjuncts.first;
         Set<Expression> pushDownPredicates = splitConjuncts.second;
         if (pushDownPredicates.isEmpty()) {
@@ -99,9 +104,11 @@ public class PushDownFilterThroughProject implements RewriteRuleFactory {
         LogicalProject<Plan> project = limit.child();
         Set<Slot> childOutputs = project.getOutputSet();
         Map<Slot, Expression> childAlias = project.getAliasToProducer();
-        // split the conjuncts by child's output
+        // split the conjuncts by child's output; skip non_nullable protection here because the
+        // pushed predicates stay above the limit (not pushed into project.child()), restoring the
+        // project-over-limit plan shape before PushDownProjectThroughLimit ran.
         Pair<Set<Expression>, Set<Expression>> splitConjuncts =
-                splitConjunctsByChildOutput(filter.getConjuncts(), childOutputs, childAlias, limit);
+                splitConjunctsByChildOutput(filter.getConjuncts(), childOutputs, childAlias, limit, false);
         Set<Expression> remainPredicates = splitConjuncts.first;
         Set<Expression> pushDownPredicates = splitConjuncts.second;
         if (pushDownPredicates.isEmpty()) {
@@ -113,7 +120,8 @@ public class PushDownFilterThroughProject implements RewriteRuleFactory {
     }
 
     private static Pair<Set<Expression>, Set<Expression>> splitConjunctsByChildOutput(
-            Set<Expression> conjuncts, Set<Slot> childOutputs, Map<Slot, Expression> childAlias, Plan input) {
+            Set<Expression> conjuncts, Set<Slot> childOutputs, Map<Slot, Expression> childAlias,
+            Plan input, boolean checkNonNullableProtection) {
         Set<Expression> pushDownPredicates = Sets.newLinkedHashSet();
         Set<Expression> remainPredicates = Sets.newLinkedHashSet();
         for (Expression conjunct : conjuncts) {
@@ -126,7 +134,9 @@ public class PushDownFilterThroughProject implements RewriteRuleFactory {
             if (childOutputs.containsAll(conjunctSlots)
                     && conjunctSlots.stream().map(childAlias::get).filter(Objects::nonNull)
                             .noneMatch(expression -> expression.containsVolatileOrNoneMovableExpression()
-                                    || ExpressionUtils.requiresDateArithmeticProtection(expression, input))) {
+                                    || ExpressionUtils.requiresDateArithmeticProtection(expression, input)
+                                    || (checkNonNullableProtection
+                                            && ExpressionUtils.requiresNonNullableProtection(expression, input)))) {
                 pushDownPredicates.add(conjunct);
             } else {
                 remainPredicates.add(conjunct);

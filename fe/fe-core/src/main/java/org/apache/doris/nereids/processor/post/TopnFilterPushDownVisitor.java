@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitors;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -160,7 +161,8 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
             }
         }
         if (! replaceMap.isEmpty()) {
-            Expression newProbeExpr = ctx.probeExpr.accept(ExpressionVisitors.EXPRESSION_MAP_REPLACER, replaceMap);
+            Expression newProbeExpr = unwrapSafeNonNullable(
+                    ctx.probeExpr.accept(ExpressionVisitors.EXPRESSION_MAP_REPLACER, replaceMap));
             ctxProjectProbeExpr = ctx.withNewProbeExpression(newProbeExpr);
         }
         return pushDown(project.child(), ctxProjectProbeExpr);
@@ -338,15 +340,19 @@ public class TopnFilterPushDownVisitor extends AbstractRuntimeFilterPushDownVisi
 
     @Override
     public Boolean visitPhysicalRelation(PhysicalRelation relation, PushDownContext ctx) {
-        if (supportPhysicalRelations(relation) && relation.getOutputSet().containsAll(ctx.probeExpr.getInputSlots())) {
+        Expression probeExpr = unwrapSafeNonNullable(ctx.probeExpr);
+        if (probeExpr.containsType(NonNullable.class) || referencesNonNullableVirtualColumn(relation, probeExpr)) {
+            return false;
+        }
+        if (supportPhysicalRelations(relation) && relation.getOutputSet().containsAll(probeExpr.getInputSlots())) {
             // in ut, relation.getStats() may return null
             if (relation.getStats() == null || ConnectContext.get() == null
                     || ConnectContext.get().getSessionVariable() == null
                     || Math.max(relation.getStats().getRowCount(), 1)
                             * ConnectContext.get().getSessionVariable().topnFilterRatio > ctx.topn.getLimit()
                                     + ctx.topn.getOffset()) {
-                topnFilterContext.addTopnFilter(ctx.topn, relation, ctx.probeExpr,
-                        ctx.strictEligible && ctx.probeExpr instanceof Slot && allowsStrictScan(relation));
+                topnFilterContext.addTopnFilter(ctx.topn, relation, probeExpr,
+                        ctx.strictEligible && probeExpr instanceof Slot && allowsStrictScan(relation));
                 return true;
             }
         }

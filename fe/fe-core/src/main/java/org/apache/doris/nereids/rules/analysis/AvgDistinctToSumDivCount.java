@@ -70,7 +70,7 @@ public class AvgDistinctToSumDivCount extends OneRewriteRuleFactory {
                                 if (!function.nullable() && divide.nullable()) {
                                     // add NonNullable to ensure the result of divide is not nullable,
                                     // otherwise AdjustNullable rule will throw exception
-                                    return new NonNullable(divide);
+                                    return NonNullable.fromOptimizer(divide);
                                 } else {
                                     return divide;
                                 }

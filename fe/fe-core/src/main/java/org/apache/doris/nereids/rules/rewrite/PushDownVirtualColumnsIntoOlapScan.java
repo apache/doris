@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.IsIpAddressIn
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatch;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MultiMatchAny;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -356,6 +357,17 @@ public class PushDownVirtualColumnsIntoOlapScan implements RewriteRuleFactory {
         // If an expression tree contains any grouping function, skip it entirely.
         if (expr.anyMatch(e -> e instanceof GroupingScalarFunction)) {
             return SkipResult.TERMINATE;
+        }
+        // NonNullable over a nullable input asserts no NULLs reach it and must not be extracted
+        // into an OlapScan virtual column, where scan-level filters/RF/TopN may evaluate it on
+        // uncompacted NULL rows before higher filters execute.
+        if (expr instanceof NonNullable && ((NonNullable) expr).child().nullable()) {
+            return SkipResult.TERMINATE;
+        }
+        // Skip counting ancestors that contain a nullable-input NonNullable, while still recursing
+        // into safe sibling sub-expressions.
+        if (expr.anyMatch(e -> e instanceof NonNullable && ((NonNullable) e).child().nullable())) {
+            return SkipResult.SKIP_COUNTING;
         }
         // Skip simple slots and literals as they don't benefit from being pushed down
         if (expr instanceof Slot || expr.isConstant()) {

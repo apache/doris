@@ -31,6 +31,8 @@ import org.apache.doris.nereids.processor.post.RuntimeFilterContext;
 import org.apache.doris.nereids.processor.post.RuntimeFilterGenerator;
 import org.apache.doris.nereids.processor.post.RuntimeFilterPushDownVisitor;
 import org.apache.doris.nereids.processor.post.RuntimeFilterPushDownVisitor.PushDownContext;
+import org.apache.doris.nereids.processor.post.TopnFilterContext;
+import org.apache.doris.nereids.processor.post.TopnFilterPushDownVisitor;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Add;
@@ -46,6 +48,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -67,6 +70,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
@@ -88,9 +92,11 @@ import org.apache.doris.thrift.TMinMaxRuntimeFilterType;
 import org.apache.doris.thrift.TRuntimeFilterType;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -1555,6 +1561,97 @@ public class RuntimeFilterTest extends SSBTestBase {
                 "SELECT v FROM variant_rf_a EXCEPT SELECT v FROM variant_rf_b")) {
             Assertions.assertTrue(getRuntimeFilters(sql).get().isEmpty(), sql);
         }
+    }
+
+    @Test
+    public void testRuntimeAndTopnFilterPushDownNonNullableHandling() {
+        RuntimeFilterContext rfContext = new RuntimeFilterContext(
+                connectContext.getSessionVariable(), RuntimeFilterId.createGenerator());
+        AbstractPhysicalPlan builder = Mockito.mock(AbstractPhysicalPlan.class);
+        SlotReference src = new SlotReference("src", IntegerType.INSTANCE, false);
+        SlotReference nullableInt = new SlotReference("mv_metric", IntegerType.INSTANCE, true);
+        SlotReference nonNullInt = new SlotReference("mv_id", IntegerType.INSTANCE, false);
+        SlotReference unsafeVirtualSlot = new SlotReference("v_unsafe", IntegerType.INSTANCE, false);
+        SlotReference safeVirtualSlot = new SlotReference("v_safe", IntegerType.INSTANCE, false);
+
+        PhysicalOlapScan scan = Mockito.mock(PhysicalOlapScan.class);
+        Mockito.when(scan.canPushDownRuntimeFilter()).thenReturn(true);
+        Mockito.when(scan.getOutputSet()).thenReturn(
+                ImmutableSet.of(nullableInt, nonNullInt, unsafeVirtualSlot, safeVirtualSlot));
+        Mockito.when(scan.getSlotToVirtualColumnMap()).thenReturn(ImmutableMap.of(
+                unsafeVirtualSlot.getExprId(), new NonNullable(nullableInt),
+                safeVirtualSlot.getExprId(), new NonNullable(nonNullInt)));
+        org.apache.doris.catalog.OlapTable olapTable = Mockito.mock(org.apache.doris.catalog.OlapTable.class);
+        Mockito.when(olapTable.hasRowTtl()).thenReturn(false);
+        Mockito.when(olapTable.getPartitionInfo()).thenReturn(new org.apache.doris.catalog.PartitionInfo());
+        Mockito.when(scan.getTable()).thenReturn(olapTable);
+        Mockito.when(scan.getAllChildrenTypes()).thenReturn(new java.util.BitSet());
+        Mockito.when(scan.getExpressions()).thenReturn(ImmutableList.of());
+
+        RuntimeFilterPushDownVisitor rfVisitor = new RuntimeFilterPushDownVisitor();
+        Mockito.when(scan.accept(Mockito.same(rfVisitor), Mockito.any())).thenAnswer(
+                inv -> rfVisitor.visitPhysicalRelation(scan, inv.getArgument(1)));
+        // User-written NonNullable over nullable slot is rejected.
+        Assertions.assertFalse(rfVisitor.visitPhysicalRelation(scan,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        new NonNullable(nullableInt), TRuntimeFilterType.IN)));
+        // Virtual column backed by nullable-input NonNullable is rejected.
+        Assertions.assertFalse(rfVisitor.visitPhysicalRelation(scan,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        unsafeVirtualSlot, TRuntimeFilterType.IN)));
+        // Virtual column backed by non-null-input NonNullable is accepted.
+        Assertions.assertTrue(rfVisitor.visitPhysicalRelation(scan,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        safeVirtualSlot, TRuntimeFilterType.IN)));
+        // NonNullable over non-nullable slot is safely unwrapped and accepted.
+        Assertions.assertTrue(rfVisitor.visitPhysicalRelation(scan,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        new NonNullable(nonNullInt), TRuntimeFilterType.IN)));
+        // Optimizer-inserted NonNullable over nullable slot is safely unwrapped to bare nullableInt.
+        Assertions.assertTrue(rfVisitor.visitPhysicalRelation(scan,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        NonNullable.fromOptimizer(nullableInt), TRuntimeFilterType.IN)));
+        ArgumentCaptor<RuntimeFilter> rfCaptor = ArgumentCaptor.forClass(RuntimeFilter.class);
+        Mockito.verify(scan, Mockito.atLeastOnce()).addAppliedRuntimeFilter(rfCaptor.capture());
+        List<RuntimeFilter> captured = rfCaptor.getAllValues();
+        Assertions.assertEquals(nullableInt, captured.get(captured.size() - 1).getTargetExpression());
+
+        // Project with an unrelated user-written NonNullable(nullable) blocks RF pushdown,
+        // whereas optimizer-inserted NonNullable(nullable) does not.
+        Alias userChecked = new Alias(new NonNullable(nullableInt), "checked");
+        org.apache.doris.nereids.properties.LogicalProperties userProjProps = Mockito.mock(
+                org.apache.doris.nereids.properties.LogicalProperties.class);
+        Mockito.when(userProjProps.getOutputSet()).thenReturn(ImmutableSet.of(nonNullInt, userChecked.toSlot()));
+        Mockito.when(userProjProps.getOutput()).thenReturn(ImmutableList.of(nonNullInt, userChecked.toSlot()));
+        PhysicalProject<PhysicalOlapScan> userSensitiveProject = new PhysicalProject<>(
+                ImmutableList.of(nonNullInt, userChecked), userProjProps, scan);
+        Assertions.assertFalse(rfVisitor.pushDown(userSensitiveProject,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        nonNullInt, TRuntimeFilterType.IN)));
+        Alias optChecked = new Alias(NonNullable.fromOptimizer(nullableInt), "checked");
+        org.apache.doris.nereids.properties.LogicalProperties optProjProps = Mockito.mock(
+                org.apache.doris.nereids.properties.LogicalProperties.class);
+        Mockito.when(optProjProps.getOutputSet()).thenReturn(ImmutableSet.of(nonNullInt, optChecked.toSlot()));
+        Mockito.when(optProjProps.getOutput()).thenReturn(ImmutableList.of(nonNullInt, optChecked.toSlot()));
+        PhysicalProject<PhysicalOlapScan> optimizerProject = new PhysicalProject<>(
+                ImmutableList.of(nonNullInt, optChecked), optProjProps, scan);
+        Assertions.assertTrue(rfVisitor.pushDown(optimizerProject,
+                PushDownContext.createPushDownContext(rfContext, builder, src,
+                        nonNullInt, TRuntimeFilterType.IN)));
+
+        // TopN filter pushdown mirrors the same NonNullable and virtual column rules.
+        TopnFilterContext topnContext = new TopnFilterContext();
+        TopnFilterPushDownVisitor topnVisitor = new TopnFilterPushDownVisitor(topnContext);
+        PhysicalTopN<?> topn = Mockito.mock(PhysicalTopN.class);
+        Assertions.assertFalse(topnVisitor.visitPhysicalRelation(scan,
+                new TopnFilterPushDownVisitor.PushDownContext(topn, new NonNullable(nullableInt), false, false)));
+        Assertions.assertFalse(topnVisitor.visitPhysicalRelation(scan,
+                new TopnFilterPushDownVisitor.PushDownContext(topn, unsafeVirtualSlot, false, false)));
+        Assertions.assertTrue(topnVisitor.visitPhysicalRelation(scan,
+                new TopnFilterPushDownVisitor.PushDownContext(topn, safeVirtualSlot, false, false)));
+        Assertions.assertTrue(topnVisitor.visitPhysicalRelation(scan,
+                new TopnFilterPushDownVisitor.PushDownContext(topn, NonNullable.fromOptimizer(nullableInt),
+                        false, false)));
     }
 
 }
