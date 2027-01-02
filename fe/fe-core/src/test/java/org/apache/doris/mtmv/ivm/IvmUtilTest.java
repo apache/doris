@@ -34,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.literal.JsonLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.DataType;
@@ -48,7 +49,11 @@ import org.apache.doris.nereids.types.IPv6Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.LargeIntType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 
@@ -233,6 +238,49 @@ class IvmUtilTest {
         SlotReference key = new SlotReference("k1", StringType.INSTANCE, false);
         Expression result = IvmUtil.buildRowIdHash(ImmutableList.of(key));
         Assertions.assertInstanceOf(MurmurHash3128.class, result);
+    }
+
+    @Test
+    void testBuildRowIdSingleTimeKeyStillHashes() {
+        // TIMEV2 cannot be stored in an OLAP table, so a single TIMEV2 group key must be hashed to LARGEINT.
+        SlotReference key = new SlotReference("k1", TimeV2Type.SYSTEM_DEFAULT, true);
+        Expression result = IvmUtil.buildRowIdHash(ImmutableList.of(key));
+        Assertions.assertInstanceOf(MurmurHash3128.class, result);
+        Assertions.assertEquals(LargeIntType.INSTANCE, result.getDataType());
+    }
+
+    @Test
+    void testContainsTimeTypeAndEncodePersistableHiddenKey() {
+        Assertions.assertTrue(IvmUtil.containsTimeType(TimeV2Type.SYSTEM_DEFAULT));
+        Assertions.assertTrue(IvmUtil.containsTimeType(ArrayType.of(TimeV2Type.SYSTEM_DEFAULT)));
+        Assertions.assertTrue(IvmUtil.containsTimeType(
+                MapType.of(IntegerType.INSTANCE, TimeV2Type.SYSTEM_DEFAULT)));
+        Assertions.assertTrue(IvmUtil.containsTimeType(new StructType(
+                ImmutableList.of(new StructField("t", TimeV2Type.SYSTEM_DEFAULT, true, "")))));
+        Assertions.assertFalse(IvmUtil.containsTimeType(IntegerType.INSTANCE));
+        Assertions.assertFalse(IvmUtil.containsTimeType(ArrayType.of(IntegerType.INSTANCE)));
+
+        SlotReference intKey = intSlot("id", false);
+        Assertions.assertSame(intKey, IvmUtil.encodePersistableHiddenKey(intKey));
+
+        SlotReference timeKey = new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true);
+        Expression encodedTime = IvmUtil.encodePersistableHiddenKey(timeKey);
+        Assertions.assertInstanceOf(Cast.class, encodedTime);
+        Assertions.assertEquals(VarcharType.createVarcharType(IvmUtil.IVM_HIDDEN_TIME_KEY_VARCHAR_LENGTH),
+                encodedTime.getDataType());
+
+        SlotReference arrTimeKey = new SlotReference("arr_t", ArrayType.of(TimeV2Type.SYSTEM_DEFAULT), true);
+        IvmException arrEx = Assertions.assertThrows(IvmException.class,
+                () -> IvmUtil.encodePersistableHiddenKey(arrTimeKey));
+        Assertions.assertEquals(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, arrEx.getFailureReason());
+
+        SlotReference structTimeKey = new SlotReference("st", new StructType(ImmutableList.of(
+                new StructField("t", TimeV2Type.SYSTEM_DEFAULT, true, ""),
+                new StructField("a", StringType.INSTANCE, true, ""),
+                new StructField("b", StringType.INSTANCE, true, ""))), true);
+        IvmException structEx = Assertions.assertThrows(IvmException.class,
+                () -> IvmUtil.encodePersistableHiddenKey(structTimeKey));
+        Assertions.assertEquals(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, structEx.getFailureReason());
     }
 
     @Test

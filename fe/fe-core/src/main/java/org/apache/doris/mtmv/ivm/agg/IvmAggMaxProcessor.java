@@ -32,7 +32,11 @@ class IvmAggMaxProcessor extends IvmAggExtremalProcessor {
 
     @Override
     public boolean supportsOriginalFunction(AggregateFunction function) {
-        return function instanceof Max;
+        if (!(function instanceof Max)) {
+            return false;
+        }
+        validateSupportedValueType(function);
+        return true;
     }
 
     @Override

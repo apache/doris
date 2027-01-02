@@ -17,6 +17,8 @@
 
 package org.apache.doris.mtmv.ivm.agg;
 
+import org.apache.doris.mtmv.ivm.IvmException;
+import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
@@ -40,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.TimeV2Type;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -53,6 +56,23 @@ import java.util.Map;
 
 class IvmAggMaxProcessorTest extends IvmAggProcessorTestBase {
     private static final long TOP_K = 8;
+
+    @Test
+    void testMaxRejectsTimeType() {
+        IvmAggMaxProcessor processor = new IvmAggMaxProcessor();
+        IvmException ex = Assertions.assertThrows(IvmException.class,
+                () -> processor.supportsOriginalFunction(new Max(slot("t", TimeV2Type.SYSTEM_DEFAULT))));
+        Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, ex.getFailureReason());
+        Assertions.assertTrue(ex.getMessage().contains("MAX over type TIMEV2"),
+                "unexpected message: " + ex.getMessage());
+
+        IvmException nestedEx = Assertions.assertThrows(IvmException.class,
+                () -> processor.supportsOriginalFunction(
+                        new Max(slot("arr_t", ArrayType.of(TimeV2Type.SYSTEM_DEFAULT)))));
+        Assertions.assertEquals(IvmFailureReason.AGG_UNSUPPORTED, nestedEx.getFailureReason());
+        Assertions.assertTrue(nestedEx.getMessage().contains("MAX over type ARRAY<TIMEV2"),
+                "unexpected message: " + nestedEx.getMessage());
+    }
 
     @Test
     void testMaxTopKDeltaAndApply() {

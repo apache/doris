@@ -24,6 +24,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -475,6 +476,121 @@ public class CreateMTMVCommandTest extends TestWithFeService {
         MTMV autoArrayAggMapMv = getMtmv("mtmv_arr_agg_map_auto");
         Assertions.assertEquals(RefreshMethod.AUTO, autoArrayAggMapMv.getRefreshInfo().getRefreshMethod());
         Assertions.assertFalse(autoArrayAggMapMv.isIvm());
+    }
+
+    @Test
+    public void testIvmTimeGroupKeyAndExtremalAggregates() throws Exception {
+        createTable("create table test.mtmv_time_base (\n"
+                + " id int, k int, dt1 datetime, dt2 datetime, s1 varchar(16), s2 varchar(16))\n"
+                + "unique key(id)\n"
+                + "distributed by hash(id) buckets 1\n"
+                + "properties('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true',"
+                + " 'changelog.enable' = 'true', 'changelog.need_historical_value' = 'true');");
+
+        // Single unprojected GROUP BY timediff(...) hashes to a LARGEINT row-id instead of TIMEV2.
+        String mvGroupByTime = "CREATE MATERIALIZED VIEW mtmv_group_by_timediff\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base GROUP BY timediff(dt1, dt2);";
+        createMtmv(mvGroupByTime);
+        MTMV groupByTimeMv = getMtmv("mtmv_group_by_timediff");
+        Assertions.assertTrue(groupByTimeMv.isIvm());
+        Assertions.assertEquals(RefreshMethod.INCREMENTAL, groupByTimeMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertNotNull(groupByTimeMv.getColumn(Column.IVM_ROW_ID_COL));
+        Assertions.assertEquals(PrimitiveType.LARGEINT,
+                groupByTimeMv.getColumn(Column.IVM_ROW_ID_COL).getDataType());
+
+        // MIN/MAX over TIMEV2 is rejected cleanly at IVM normalize time for REFRESH INCREMENTAL.
+        String mvMinTime = "CREATE MATERIALIZED VIEW mtmv_min_timediff_incr\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, hour(MIN(timediff(dt1, dt2))) AS h FROM mtmv_time_base GROUP BY k;";
+        assertCreateMtmvFails(mvMinTime, "MIN over type TIMEV2(0) is not incrementally maintainable");
+
+        String mvMaxTime = "CREATE MATERIALIZED VIEW mtmv_max_timediff_incr\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, hour(MAX(timediff(dt1, dt2))) AS h FROM mtmv_time_base GROUP BY k;";
+        assertCreateMtmvFails(mvMaxTime, "MAX over type TIMEV2(0) is not incrementally maintainable");
+
+        // REFRESH AUTO falls back cleanly to a regular async MV.
+        String mvMinTimeAuto = "CREATE MATERIALIZED VIEW mtmv_min_timediff_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, hour(MIN(timediff(dt1, dt2))) AS h FROM mtmv_time_base GROUP BY k;";
+        createMtmv(mvMinTimeAuto);
+        MTMV minTimeAutoMv = getMtmv("mtmv_min_timediff_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, minTimeAutoMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(minTimeAutoMv.isIvm());
+
+        // With ivm_use_full_keys=true, an unprojected TIMEV2 group key must materialize as an encoded
+        // VARCHAR(32) hidden key column (not TIMEV2) so both CREATE and incremental refresh planning succeed.
+        String mvTimeFullKeys = "CREATE MATERIALIZED VIEW mtmv_group_by_timediff_full_keys\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1', 'ivm_use_full_keys' = 'true')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base GROUP BY timediff(dt1, dt2);";
+        createMtmv(mvTimeFullKeys);
+        MTMV fullKeysMv = getMtmv("mtmv_group_by_timediff_full_keys");
+        Assertions.assertTrue(fullKeysMv.isIvm());
+        Column hiddenTimeKey = fullKeysMv.getFullSchema().stream()
+                .filter(c -> c.getName().startsWith(Column.IVM_KEY_COL_PREFIX))
+                .findFirst()
+                .orElse(null);
+        Assertions.assertNotNull(hiddenTimeKey, "expected hidden identity key column under ivm_use_full_keys");
+        Assertions.assertTrue(hiddenTimeKey.isKey());
+        Assertions.assertEquals(PrimitiveType.VARCHAR, hiddenTimeKey.getDataType());
+        String fullKeysCompleteExplain = getSQLPlanOrErrorMsg(
+                "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_group_by_timediff_full_keys COMPLETE",
+                true);
+        Assertions.assertTrue(fullKeysCompleteExplain.contains("PLAN FRAGMENT"),
+                "expected complete refresh plan for ivm_use_full_keys TIMEV2 group key, got: "
+                        + fullKeysCompleteExplain);
+
+        // Composite TIME group keys (e.g. STRUCT<TIMEV2, VARCHAR, VARCHAR>) must be rejected under
+        // ivm_use_full_keys on REFRESH INCREMENTAL and fall back cleanly on REFRESH AUTO.
+        String mvStructTimeFullKeys = "CREATE MATERIALIZED VIEW mtmv_group_by_struct_time_full_keys\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1', 'ivm_use_full_keys' = 'true')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base\n"
+                + " GROUP BY named_struct('t', timediff(dt1, dt2), 'a', s1, 'b', s2);";
+        assertCreateMtmvFails(mvStructTimeFullKeys,
+                "containing TIME is not supported under ivm_use_full_keys");
+
+        String mvStructTimeFullKeysAuto = "CREATE MATERIALIZED VIEW mtmv_group_by_struct_time_full_keys_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1', 'ivm_use_full_keys' = 'true')\n"
+                + " AS SELECT COUNT(*) AS cnt FROM mtmv_time_base\n"
+                + " GROUP BY named_struct('t', timediff(dt1, dt2), 'a', s1, 'b', s2);";
+        createMtmv(mvStructTimeFullKeysAuto);
+        MTMV structTimeAutoMv = getMtmv("mtmv_group_by_struct_time_full_keys_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, structTimeAutoMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(structTimeAutoMv.isIvm());
+
+        // Composite MIN/MAX arguments containing TIMEV2 (e.g. ARRAY<TIMEV2>) must also be rejected
+        // on REFRESH INCREMENTAL and fall back cleanly on REFRESH AUTO.
+        String mvMinArrayTime = "CREATE MATERIALIZED VIEW mtmv_min_array_time_incr\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, array_size(MIN(array(sec_to_time(k)))) AS sz FROM mtmv_time_base GROUP BY k;";
+        assertCreateMtmvFails(mvMinArrayTime, "is not incrementally maintainable");
+
+        String mvMinArrayTimeAuto = "CREATE MATERIALIZED VIEW mtmv_min_array_time_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k, array_size(MIN(array(sec_to_time(k)))) AS sz FROM mtmv_time_base GROUP BY k;";
+        createMtmv(mvMinArrayTimeAuto);
+        MTMV minArrayTimeAutoMv = getMtmv("mtmv_min_array_time_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, minArrayTimeAutoMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(minArrayTimeAutoMv.isIvm());
     }
 
     @Test

@@ -85,9 +85,11 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
@@ -1605,6 +1607,57 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
                 "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
         Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinEncodesHiddenTimeIdentityKeyUnderFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias timeAlias = new Alias(new Cast(idSlot, TimeV2Type.SYSTEM_DEFAULT), "t_key");
+        LogicalProject<LogicalOlapScan> inputProject = new LogicalProject<>(ImmutableList.of(timeAlias), scan);
+        Slot timeSlot = timeAlias.toSlot();
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(timeSlot),
+                ImmutableList.of(timeSlot, countAlias),
+                true, Optional.empty(), inputProject);
+        // Unprojected TIMEV2 group key under ivm_use_full_keys=true (wrapped in sink so normalize records identityKeys).
+        LogicalProject<LogicalAggregate<LogicalProject<LogicalOlapScan>>> topProject =
+                new LogicalProject<>(ImmutableList.of(countAlias.toSlot()), agg);
+        LogicalResultSink<?> sink = new LogicalResultSink<>(
+                ImmutableList.copyOf(topProject.getOutput()), topProject);
+
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setUseFullKeys(true);
+        JobContext jobContext = newJobContextForRoot(sink, connectContext);
+        Plan normalized = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
+        Plan sinkChild = normalized.child(0);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, sinkChild);
+
+        Slot hiddenKeySlot = sinkChild.getOutput().stream()
+                .filter(s -> s.getName().startsWith(Column.IVM_KEY_COL_PREFIX))
+                .findFirst()
+                .orElseThrow();
+        Assertions.assertEquals(VarcharType.createVarcharType(IvmUtil.IVM_HIDDEN_TIME_KEY_VARCHAR_LENGTH),
+                hiddenKeySlot.getDataType());
+
+        MTMV mtmv = buildMtmvFromPlan(sinkChild.getOutput());
+        Plan deltaPlan = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                sinkChild, rewriteResult, IvmRewriteContext.incremental(mtmv), connectContext);
+        List<LogicalJoin<?, ?>> joins = new ArrayList<>();
+        deltaPlan.foreach(node -> {
+            if (node instanceof LogicalJoin) {
+                joins.add((LogicalJoin<?, ?>) node);
+            }
+        });
+        Assertions.assertEquals(1, joins.size());
+        boolean foundEncodedTimeConjunct = joins.get(0).getHashJoinConjuncts().stream()
+                .anyMatch(conjunct -> conjunct instanceof NullSafeEqual
+                        && conjunct.toSql().contains(hiddenKeySlot.getName())
+                        && conjunct.child(1) instanceof Cast
+                        && conjunct.child(1).getDataType().equals(hiddenKeySlot.getDataType()));
+        Assertions.assertTrue(foundEncodedTimeConjunct,
+                "expected encoded VARCHAR(32) delta key conjunct, got: " + joins.get(0).getHashJoinConjuncts());
     }
 
     private static final class AggRewriteResult {

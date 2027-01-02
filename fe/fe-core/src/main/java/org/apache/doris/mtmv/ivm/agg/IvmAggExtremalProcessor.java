@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
+import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
@@ -66,6 +67,7 @@ import org.apache.doris.nereids.util.TypeCoercionUtils;
 import com.google.common.collect.ImmutableList;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -119,6 +121,27 @@ abstract class IvmAggExtremalProcessor extends IvmAggFunctionProcessor {
     @Override
     public IvmAggFunctionKind handledFunctionKind() {
         return functionKind;
+    }
+
+    /**
+     * Validates that the argument type of an extremal aggregate ({@code MIN} / {@code MAX}) can be
+     * persisted in the MV's hidden state columns.
+     *
+     * <p>Throw with the precise reason instead of returning {@code false} so {@code REFRESH
+     * INCREMENTAL} reports the unsupported type directly rather than leaking an OLAP DDL error, and
+     * {@code REFRESH AUTO} falls back to a regular async MV.
+     */
+    protected void validateSupportedValueType(AggregateFunction function) {
+        DataType valueType = function.child(0).getDataType();
+        // OLAP storage does not support persisting TIME/TIMEV2 columns (directly or nested inside
+        // composite hidden top-K, bound, and carrier columns materialized by IVM).
+        if (IvmUtil.containsTimeType(valueType)) {
+            throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
+                    "IVM: " + function.getName().toUpperCase(Locale.ROOT)
+                            + " over type " + valueType.toSql()
+                            + " is not incrementally maintainable: "
+                            + function.toSql());
+        }
     }
 
     @Override
