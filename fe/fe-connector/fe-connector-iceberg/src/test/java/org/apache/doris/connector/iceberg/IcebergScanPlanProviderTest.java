@@ -93,6 +93,7 @@ import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.io.SupportsStorageCredentials;
 import org.apache.iceberg.mapping.MappedField;
@@ -136,6 +137,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -6950,26 +6952,7 @@ public class IcebergScanPlanProviderTest {
             }
         }));
         ExecutorService workers = Executors.newFixedThreadPool(4);
-        ConnectorTaskScheduler scheduler = new ConnectorTaskScheduler() {
-            @Override
-            public void removeSpaceListener(Runnable onSpace) {
-            }
-
-            @Override
-            public boolean tryExecute(Runnable task, Consumer<Throwable> onFailure, Runnable onSpace) {
-                workers.execute(task);
-                return true;
-            }
-
-            @Override
-            public void execute(Runnable task) {
-                workers.execute(task);
-            }
-        };
-        ConnectorSession delegate = new FakeScanSession("UTC", Map.of("iceberg_manifest_load_concurrency", "2"));
-        ConnectorSession session = (ConnectorSession) Proxy.newProxyInstance(ConnectorSession.class.getClassLoader(),
-                new Class<?>[] {ConnectorSession.class}, (proxy, method, args) ->
-                        method.getName().equals("getTaskScheduler") ? scheduler : invoke(method, delegate, args));
+        ConnectorSession session = scheduledSession(workers, ConnectorStatementScope.NONE);
         try {
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
                     IcebergCatalogProperties.of(cacheEnabled ? manifestCacheProps() : Collections.emptyMap()),
@@ -7048,6 +7031,153 @@ public class IcebergScanPlanProviderTest {
             request.getScanContext().cancel();
             producer.shutdownNow();
         }
+    }
+
+    private static ConnectorSession scheduledSession(ExecutorService workers, ConnectorStatementScope scope) {
+        ConnectorTaskScheduler scheduler = new ConnectorTaskScheduler() {
+            @Override
+            public void removeSpaceListener(Runnable onSpace) {
+            }
+
+            @Override
+            public boolean tryExecute(Runnable task, Consumer<Throwable> onFailure, Runnable onSpace) {
+                workers.execute(task);
+                return true;
+            }
+
+            @Override
+            public void execute(Runnable task) {
+                workers.execute(task);
+            }
+        };
+        ConnectorSession delegate = new FakeScanSession("UTC", Map.of("iceberg_manifest_load_concurrency", "2"))
+                .withScope(scope);
+        return (ConnectorSession) Proxy.newProxyInstance(ConnectorSession.class.getClassLoader(),
+                new Class<?>[] {ConnectorSession.class}, (proxy, method, args) ->
+                        method.getName().equals("getTaskScheduler") ? scheduler : invoke(method, delegate, args));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "failure", "close"})
+    public void cachedScanStreamsBeforeManifestTailAndOnlyCachesSuccess(String scenario) throws Exception {
+        boolean failTail = scenario.equals("failure");
+        Table table = createTable("stream_manifest", SCHEMA, PartitionSpec.unpartitioned());
+        AppendFiles append = table.newFastAppend();
+        List<String> expected = new ArrayList<>();
+        // Span multiple Avro blocks so the decoder can yield records before requesting the tail.
+        for (int i = 0; i < 2048; i++) {
+            String path = "/d/" + UUID.nameUUIDFromBytes(ByteBuffer.allocate(4).putInt(i).array()) + ".parquet";
+            expected.add(path);
+            append.appendFile(dataFile(table.spec(), path, 100, null, null));
+        }
+        append.commit();
+        Collections.sort(expected);
+        List<ManifestFile> manifests = table.currentSnapshot().dataManifests(table.io());
+        Assertions.assertEquals(1, manifests.size());
+        ManifestFile manifest = manifests.get(0);
+        CountDownLatch blocked = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger reads = new AtomicInteger();
+        FileIO io = manifestStreamObserver(table.io(), Set.of(manifest.path()), path -> reads.incrementAndGet(),
+                stream -> reads.get() == 1
+                        ? blockTail(stream, manifest.length() / 2, blocked, release, failTail) : stream);
+        IcebergManifestCache cache = new IcebergManifestCache();
+        IcebergScanPlanProvider provider = manifestProvider(manifestCacheProps(), tableWithIo(table, io), cache);
+        ConnectorScanRequest request = scanOf(new IcebergTableHandle("db1", "stream_manifest")).build();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        TestStatementScope scope = new TestStatementScope();
+        ConnectorSession session = scheduledSession(workers, scope);
+        try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
+            Future<ConnectorScanRange> first = workers.submit(source::next);
+            Assertions.assertTrue(blocked.await(5, TimeUnit.SECONDS));
+            List<ConnectorScanRange> prefix = new ArrayList<>();
+            prefix.add(first.get(5, TimeUnit.SECONDS));
+            // The producer is now blocked. The consumer must be able to drain multiple decoded batches.
+            workers.submit(() -> {
+                while (prefix.size() < 256) {
+                    prefix.add(source.next());
+                }
+            }).get(5, TimeUnit.SECONDS);
+            IcebergManifestReader reader = IcebergStatementScope.manifestReader(
+                    session, "db1", "stream_manifest", cache, table, null);
+            Future<ManifestCacheValue> follower = reader.readFuture(manifest).toCompletableFuture();
+            Assertions.assertFalse(follower.isDone(), "a concurrent reader must wait for the complete value");
+            Assertions.assertEquals(0, cache.size());
+            if (scenario.equals("close")) {
+                source.close();
+                Assertions.assertFalse(follower.isDone());
+            }
+            release.countDown();
+            if (failTail) {
+                RuntimeException error = Assertions.assertThrows(RuntimeException.class, () -> drain(source));
+                Throwable cause = error;
+                while (cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                Assertions.assertEquals("manifest tail failed", cause.getMessage());
+                Assertions.assertThrows(ExecutionException.class, () -> follower.get(5, TimeUnit.SECONDS));
+                Assertions.assertEquals(0, cache.size());
+            } else {
+                if (!scenario.equals("close")) {
+                    List<ConnectorScanRange> ranges = drain(source);
+                    ranges.addAll(prefix);
+                    Assertions.assertEquals(expected, sortedPaths(ranges));
+                }
+                Assertions.assertEquals(expected.size(), follower.get(5, TimeUnit.SECONDS).getDataFiles().size());
+                Assertions.assertEquals(1, cache.size());
+            }
+            Assertions.assertEquals(expected, sortedPaths(drain(provider.streamSplits(session, request))));
+            Assertions.assertEquals(failTail ? 2 : 1, reads.get());
+            Assertions.assertEquals(1, cache.size());
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            scope.closeAll();
+        }
+    }
+
+    private static SeekableInputStream blockTail(SeekableInputStream input, long limit,
+            CountDownLatch blocked, CountDownLatch release, boolean failTail) {
+        return new SeekableInputStream() {
+            @Override
+            public long getPos() throws IOException {
+                return input.getPos();
+            }
+
+            @Override
+            public void seek(long pos) throws IOException {
+                input.seek(pos);
+            }
+
+            private int allowed(int length) throws IOException {
+                long remaining = limit - getPos();
+                if (remaining > 0) {
+                    return (int) Math.min(length, remaining);
+                }
+                blocked.countDown();
+                awaitManifestReadRelease(release);
+                if (failTail) {
+                    throw new IOException("manifest tail failed");
+                }
+                return length;
+            }
+
+            @Override
+            public int read() throws IOException {
+                allowed(1);
+                return input.read();
+            }
+
+            @Override
+            public int read(byte[] buffer, int offset, int length) throws IOException {
+                return input.read(buffer, offset, allowed(length));
+            }
+
+            @Override
+            public void close() throws IOException {
+                input.close();
+            }
+        };
     }
 
     @ParameterizedTest
@@ -7736,6 +7866,11 @@ public class IcebergScanPlanProviderTest {
     }
 
     private static FileIO manifestStreamObserver(FileIO delegate, Set<String> paths, Consumer<String> onRead) {
+        return manifestStreamObserver(delegate, paths, onRead, UnaryOperator.identity());
+    }
+
+    private static FileIO manifestStreamObserver(FileIO delegate, Set<String> paths, Consumer<String> onRead,
+            UnaryOperator<SeekableInputStream> wrap) {
         return new FileIO() {
             @Override
             public InputFile newInputFile(String path) {
@@ -7760,6 +7895,7 @@ public class IcebergScanPlanProviderTest {
                     public org.apache.iceberg.io.SeekableInputStream newStream() {
                         if (paths.contains(path)) {
                             onRead.accept(path);
+                            return wrap.apply(input.newStream());
                         }
                         return input.newStream();
                     }

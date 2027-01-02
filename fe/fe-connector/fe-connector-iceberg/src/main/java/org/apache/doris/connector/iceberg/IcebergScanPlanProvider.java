@@ -134,7 +134,6 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -606,9 +605,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     /**
      * Lazy streaming split source (FIX-M3), mirroring legacy {@code IcebergScanNode.doStartSplit}: slice files at
      * a FIXED size ({@code file_split_size} if set, else {@code max_split_size} — NOT the per-table
-     * {@link #determineTargetFileSplitSize} heuristic, which would force materializing every task), so
-     * {@code planFiles()} streams without holding the full task list — the OOM protection. Bypasses the manifest
-     * cache (its planning materializes; legacy's lazy batch path only ran with the manifest cache off). Usually
+     * {@link #determineTargetFileSplitSize} heuristic, which would force materializing every task).
+     * Both cached and SDK scans stream tasks without holding the full table's task list. Usually
      * called after {@link #streamingSplitEstimate} returned &ge; 0; because MVCC pinning happens afterward, this
      * method must independently preserve an explicitly empty pinned snapshot.
      */
@@ -651,7 +649,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         long sliceSize = fileSplitSize > 0 ? fileSplitSize
                 : sessionLong(session, MAX_FILE_SPLIT_SIZE, DEFAULT_MAX_FILE_SPLIT_SIZE);
         try {
-            ManifestReadControl readControl = new ManifestReadControl(false);
+            ManifestReadControl readControl = new ManifestReadControl(true);
             CloseableIterable<FileScanTask> tasks = streamingFileScanTasks(
                     scan, session, table, filter, sliceSize, request.getCoarseSplitSize(),
                     readControl, iceHandle, request.getScanContext());
@@ -823,11 +821,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private static final class ManifestReadControl {
+        private final boolean streaming;
         private volatile boolean producedSplit;
         private volatile boolean moreSplitsRequested;
 
-        ManifestReadControl(boolean moreSplitsRequested) {
-            this.moreSplitsRequested = moreSplitsRequested;
+        ManifestReadControl(boolean streaming) {
+            this.streaming = streaming;
+            this.moreSplitsRequested = !streaming;
         }
 
         boolean allowPrefetch() {
@@ -3660,7 +3660,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             ConnectorSession session, Table table, Optional<ConnectorExpression> filter, String statsQueryId,
             IcebergTableHandle readHandle) {
         return manifestFileScanTasks(scan, session, table, filter, statsQueryId,
-                new ManifestReadControl(true), readHandle);
+                new ManifestReadControl(false), readHandle);
     }
 
     private CloseableIterable<FileScanTask> manifestFileScanTasks(TableScan scan,
@@ -3739,9 +3739,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Function<ManifestFile, ManifestCacheValue> deleteLoader = cacheEnabled
                 ? manifest -> reader.read(manifest, statsQueryId)
                 : IcebergManifestLoader.uncachedLoader(table, null, filters, scanContext::checkCancelled);
-        Function<ManifestFile, CompletionStage<ManifestCacheValue>> sharedDeleteLoader = cacheEnabled
-                ? manifest -> reader.readFuture(manifest, statsQueryId)
-                : manifest -> CompletableFuture.completedFuture(deleteLoader.apply(manifest));
+        IcebergManifestPrefetcher.SharedLoader sharedDeleteLoader = cacheEnabled
+                ? (manifest, appender) -> reader.readFuture(manifest, statsQueryId, appender)
+                : (manifest, appender) -> CompletableFuture.completedFuture(deleteLoader.apply(manifest));
         try {
             // Build the complete index before delivering data. Both manifest kinds use the same inclusive
             // row-to-partition projection and bounded loader; delete loading does not require BE demand.
@@ -3752,7 +3752,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                         scanContext::checkCancelled, scanMetrics, true);
                 try (IcebergManifestPrefetcher prefetcher = new IcebergManifestPrefetcher(
                         matchingDeletes.iterator(), concurrency, cached, deleteLoader, context, readPermits, () -> true,
-                        scheduler, sharedDeleteLoader, retainLoadOwner, false)) {
+                        scheduler, sharedDeleteLoader, retainLoadOwner, IcebergManifestPrefetcher.ReadMode.PREFETCH)) {
                     scanContext.whenCancelled(prefetcher::cancel);
                     while (prefetcher.hasNext()) {
                         IcebergManifestPrefetcher.LoadedManifest loaded = prefetcher.next();
@@ -3794,8 +3794,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             Function<ManifestFile, ManifestCacheValue> loader = cacheEnabled ? deleteLoader
                     : IcebergManifestLoader.uncachedLoader(table, dataProjection.manifestColumns(), filters,
                             dataProjection::copyForManifest, scanContext::checkCancelled);
-            Function<ManifestFile, CompletionStage<ManifestCacheValue>> sharedLoader = cacheEnabled ? sharedDeleteLoader
-                    : manifest -> CompletableFuture.completedFuture(loader.apply(manifest));
+            IcebergManifestPrefetcher.SharedLoader sharedLoader = cacheEnabled ? sharedDeleteLoader
+                    : (manifest, appender) -> CompletableFuture.completedFuture(loader.apply(manifest));
 
             scanContext.checkCancelled();
             CloseableIterable<ManifestFile> matching =
@@ -3819,7 +3819,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergManifestPrefetcher prefetcher = new IcebergManifestPrefetcher(
                             dataManifests.iterator(), concurrency,
                             cached, loader, context, readPermits, readControl::allowPrefetch, scheduler,
-                            sharedLoader, retainLoadOwner);
+                            sharedLoader, retainLoadOwner, cacheEnabled && readControl.streaming
+                                    ? IcebergManifestPrefetcher.ReadMode.STREAM_DATA
+                                    : IcebergManifestPrefetcher.ReadMode.INLINE_FIRST);
                     scanContext.whenCancelled(prefetcher::cancel);
                     scanContext.checkCancelled();
                     iterator = new ManifestFileScanTaskIterator(prefetcher, specsById,
@@ -3992,7 +3994,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 currentResidual = residual;
                 currentSpecJson = PartitionSpecParser.toJson(spec);
-                dataFileIt = loaded.files.forScan(spec).getDataFiles().iterator();
+                dataFileIt = loaded.files.forScan(spec).getDataFiles().listIterator(loaded.offset);
             }
         }
 

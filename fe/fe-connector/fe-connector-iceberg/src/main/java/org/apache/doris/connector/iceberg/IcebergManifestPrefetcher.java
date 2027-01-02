@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.io.CloseableIterator;
 
@@ -51,20 +52,76 @@ import java.util.function.Supplier;
  * remote loading, future waits and cancellation all run outside it. At most window results are retained.
  */
 final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManifestPrefetcher.LoadedManifest> {
+    enum ReadMode {
+        PREFETCH, INLINE_FIRST, STREAM_DATA
+    }
+
+    @FunctionalInterface
+    interface SharedLoader {
+        CompletionStage<ManifestCacheValue> read(ManifestFile manifest,
+                IcebergManifestLoader.DataFileAppender appender);
+    }
+
     static final class LoadedManifest {
         final ManifestFile manifest;
         final ManifestCacheValue files;
+        // The complete cache value may include files this consumer already received.
+        final int offset;
 
         LoadedManifest(ManifestFile manifest, ManifestCacheValue files) {
+            this(manifest, files, 0);
+        }
+
+        LoadedManifest(ManifestFile manifest, ManifestCacheValue files, int offset) {
             this.manifest = manifest;
             this.files = files;
+            this.offset = offset;
         }
     }
 
     private static final class Pending {
+        private static final int BATCH_SIZE = 128;
+
         final ManifestFile manifest;
         final ManifestCacheValue cached;
         RunnableFuture<ManifestCacheValue> future;
+        // One readiness notification per slot, for either a prefix or the final result. A slow
+        // consumer never holds a metadata worker: the complete list supplies any missing tail.
+        private List<DataFile> available;
+        private int delivered;
+        private boolean finished;
+
+        synchronized void append(List<DataFile> files, DataFile file, BlockingQueue<Pending> ready) {
+            files.add(file);
+            if (available == null && !finished) {
+                available = files;
+                ready.add(this);
+            }
+        }
+
+        synchronized void finish(BlockingQueue<Pending> ready, boolean closed) {
+            finished = true;
+            if (!closed && available == null) {
+                ready.add(this);
+            }
+            available = null;
+        }
+
+        synchronized List<DataFile> takeBatch(BlockingQueue<Pending> ready) {
+            if (available == null) {
+                return null;
+            }
+            // Snapshot references under the same lock as append. Never expose a growing ArrayList.
+            int end = Math.min(available.size(), delivered + BATCH_SIZE);
+            List<DataFile> result = new ArrayList<>(available.subList(delivered, end));
+            delivered = end;
+            if (end == available.size()) {
+                available = null;
+            } else {
+                ready.add(this);
+            }
+            return result;
+        }
 
         Pending(ManifestFile manifest, ManifestCacheValue cached, RunnableFuture<ManifestCacheValue> future) {
             this.manifest = manifest;
@@ -79,10 +136,10 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
     private final int window;
     private final Function<ManifestFile, ManifestCacheValue> cached;
     private final Function<ManifestFile, ManifestCacheValue> loader;
-    private final Function<ManifestFile, CompletionStage<ManifestCacheValue>> sharedLoader;
+    private final SharedLoader sharedLoader;
     private final ConnectorTaskScheduler scheduler;
     private final BooleanSupplier allowPrefetch;
-    private final boolean inlineFirstRead;
+    private final ReadMode mode;
     private final Deque<Pending> pending = new ArrayDeque<>();
     // Entries stay in pending until consumed, so completed results also count against the window.
     // Completion callbacks never acquire the registry lock. Reserve one slot for the close signal.
@@ -130,15 +187,14 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
             Function<ManifestFile, CompletionStage<ManifestCacheValue>> sharedLoader,
             Supplier<AutoCloseable> retainLoadOwner) {
         this(manifests, window, cached, loader, context, readPermits, allowPrefetch, scheduler,
-                sharedLoader, retainLoadOwner, true);
+                (manifest, appender) -> sharedLoader.apply(manifest), retainLoadOwner, ReadMode.INLINE_FIRST);
     }
 
     IcebergManifestPrefetcher(CloseableIterator<ManifestFile> manifests, int window,
             Function<ManifestFile, ManifestCacheValue> cached,
             Function<ManifestFile, ManifestCacheValue> loader, ConnectorContext context, Semaphore readPermits,
             BooleanSupplier allowPrefetch, ConnectorTaskScheduler scheduler,
-            Function<ManifestFile, CompletionStage<ManifestCacheValue>> sharedLoader,
-            Supplier<AutoCloseable> retainLoadOwner, boolean inlineFirstRead) {
+            SharedLoader sharedLoader, Supplier<AutoCloseable> retainLoadOwner, ReadMode mode) {
         this.context = context;
         this.readContext = new IcebergManifestReadContext(context, readPermits,
                 () -> closed || (scheduler != null && scheduler.isClosed()), retainLoadOwner);
@@ -150,7 +206,17 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
         this.cached = cached;
         this.loader = loader;
         this.allowPrefetch = allowPrefetch;
-        this.inlineFirstRead = inlineFirstRead;
+        this.mode = mode;
+    }
+
+    private boolean canStream(ManifestFile manifest) {
+        // An inline scheduler cannot overlap decoding with consumption. A single file has no tail.
+        if (mode != ReadMode.STREAM_DATA || scheduler == null || scheduler == ConnectorTaskScheduler.DIRECT) {
+            return false;
+        }
+        Integer added = manifest.addedFilesCount();
+        Integer existing = manifest.existingFilesCount();
+        return added == null || existing == null || (long) added + existing > 1;
     }
 
     @Override
@@ -169,6 +235,7 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
                 if (closed) {
                     throw new CancellationException("Iceberg manifest source is closed");
                 }
+                boolean requiredOnly = false;
                 if (pending.isEmpty()) {
                     if (!manifests.hasNext()) {
                         throw new NoSuchElementException();
@@ -179,17 +246,17 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
                         // Warm cache: no futures, submissions, or speculative iterator traversal.
                         return new LoadedManifest(manifest, value);
                     }
-                    if (window == 1 || (inlineFirstRead && !coldManifestConsumed)
-                            || !allowPrefetch.getAsBoolean()) {
-                        // A required serial read has no executor handoff. Expand only when useful work
-                        // needs more metadata, without making progress depend on backend requests.
+                    requiredOnly = window == 1 || (mode != ReadMode.PREFETCH && !coldManifestConsumed)
+                            || !allowPrefetch.getAsBoolean();
+                    if (requiredOnly && !canStream(manifest)) {
                         head = new Pending(manifest, null, null);
                     } else {
-                        submissions = new ArrayList<>(window);
+                        // A required streaming load uses one metadata slot without filling the window.
+                        submissions = new ArrayList<>(requiredOnly ? 1 : window);
                         pending.addLast(submit(manifest, null, submissions));
                     }
                 }
-                if (head == null) {
+                if (!requiredOnly) {
                     // If a matching file was found, pause further speculative submissions until the
                     // backend asks for another batch. Already-started shared reads may still complete.
                     while (allowPrefetch.getAsBoolean() && pending.size() < window && manifests.hasNext()) {
@@ -215,8 +282,12 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
             } else if (head.cached != null) {
                 value = head.cached;
             } else {
-                // Readiness is published only after the load completes. get() supplies the
-                // completion barrier and propagates failures, including Errors.
+                List<DataFile> batch = head.takeBatch(ready);
+                if (batch != null) {
+                    // Keep the slot in the window until we observe completion (including late failures).
+                    coldManifestConsumed = true;
+                    return new LoadedManifest(head.manifest, ManifestCacheValue.forDataFiles(batch));
+                }
                 value = head.future.get();
             }
             synchronized (pending) {
@@ -228,7 +299,7 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
                 }
                 coldManifestConsumed = true;
             }
-            return new LoadedManifest(head.manifest, value);
+            return new LoadedManifest(head.manifest, value, head.delivered);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw fail(new RuntimeException("Interrupted while loading Iceberg manifest", e));
@@ -306,10 +377,13 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
                 completionTarget.set(null);
                 scheduler.removeSpaceListener(onSpace);
                 scheduler.remove(this);
-                if (!closed) {
-                    ready.add(pendingLoad);
-                }
+                pendingLoad.finish(ready, closed);
             });
+        }
+
+        private void append(List<DataFile> files, DataFile file) {
+            // Cancellation stops notifications, but other readers still need the complete list.
+            pendingLoad.append(files, file, ready);
         }
 
         private void admit() {
@@ -334,7 +408,10 @@ final class IcebergManifestPrefetcher implements CloseableIterator<IcebergManife
                 return;
             }
             try {
-                CompletionStage<ManifestCacheValue> shared = executeLoad(pendingLoad.manifest, sharedLoader);
+                IcebergManifestLoader.DataFileAppender appender =
+                        canStream(pendingLoad.manifest) ? this::append : null;
+                CompletionStage<ManifestCacheValue> shared = executeLoad(pendingLoad.manifest,
+                        manifest -> sharedLoader.read(manifest, appender));
                 AtomicReference<ScheduledLoad> target = completionTarget;
                 shared.whenComplete((value, failure) -> completeSharedLoad(target, value, failure));
             } catch (InterruptedException e) {

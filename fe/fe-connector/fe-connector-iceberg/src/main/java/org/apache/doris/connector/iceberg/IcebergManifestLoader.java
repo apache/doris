@@ -46,6 +46,12 @@ import java.util.function.UnaryOperator;
 
 /** Reads immutable manifest contents independently of whether the result is retained in a cache. */
 final class IcebergManifestLoader {
+    /** Append the stable copy to the eventual cache value and signal the elected scan. */
+    @FunctionalInterface
+    interface DataFileAppender {
+        void append(List<DataFile> files, DataFile file);
+    }
+
     /** One manifest's request-local predicate and partition adapter, confined to its loading worker. */
     static final class ReadFilter {
         private final Types.StructType partitionType;
@@ -94,9 +100,14 @@ final class IcebergManifestLoader {
 
     static ManifestCacheValue read(ManifestFile manifest, Table table,
             ManifestContent content, boolean estimateWeight) {
+        return read(manifest, table, content, estimateWeight, null);
+    }
+
+    static ManifestCacheValue read(ManifestFile manifest, Table table, ManifestContent content,
+            boolean estimateWeight, DataFileAppender appender) {
         // Avoid the SDK byte cache until the parsed value has been classified as plaintext.
         return read(manifest, table, new IcebergScanFileIO(table.io(), () -> { }), content, estimateWeight,
-                null, null, DataFile::copy, () -> { });
+                null, null, DataFile::copy, () -> { }, appender);
     }
 
     static Function<ManifestFile, ManifestCacheValue> uncachedLoader(Table table, List<String> columns,
@@ -114,12 +125,13 @@ final class IcebergManifestLoader {
         // One request-local IO view, shared by this scan's loads, never by the catalog/cache.
         FileIO io = new IcebergScanFileIO(table.io(), checkCancelled);
         return manifest -> read(manifest, table, io, manifest.content(), false,
-                columns, filters, copyDataFile, checkCancelled);
+                columns, filters, copyDataFile, checkCancelled, null);
     }
 
     private static ManifestCacheValue read(ManifestFile manifest, Table table, FileIO io,
             ManifestContent content, boolean estimateWeight, List<String> columns,
-            Function<ManifestFile, ReadFilter> filters, UnaryOperator<DataFile> copyDataFile, Runnable checkCancelled) {
+            Function<ManifestFile, ReadFilter> filters, UnaryOperator<DataFile> copyDataFile, Runnable checkCancelled,
+            DataFileAppender appender) {
         checkCancelled.run();
         ReadFilter filter = filters == null ? null : filters.apply(manifest);
         try {
@@ -128,7 +140,8 @@ final class IcebergManifestLoader {
                         loadDeleteFiles(manifest, table, io, filter, checkCancelled), estimateWeight);
             }
             return ManifestCacheValue.forDataFiles(
-                    loadDataFiles(manifest, table, io, columns, filter, copyDataFile, checkCancelled), estimateWeight);
+                    loadDataFiles(manifest, table, io, columns, filter, copyDataFile, checkCancelled, appender),
+                    estimateWeight);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read iceberg manifest " + manifest.path(), e);
         }
@@ -136,7 +149,7 @@ final class IcebergManifestLoader {
 
     private static List<DataFile> loadDataFiles(ManifestFile manifest, Table table, FileIO io,
             List<String> columns, ReadFilter filter, UnaryOperator<DataFile> copyDataFile,
-            Runnable checkCancelled) throws IOException {
+            Runnable checkCancelled, DataFileAppender appender) throws IOException {
         List<DataFile> dataFiles = new ArrayList<>();
         // .copy() is mandatory: the ManifestReader iterator reuses the same object across iterations.
         try (ManifestReader<DataFile> reader = ManifestFiles.read(manifest, io,
@@ -148,7 +161,12 @@ final class IcebergManifestLoader {
                 checkCancelled.run();
                 DataFile file = filter == null ? borrowed : filter.adapt(borrowed);
                 if (filter == null || filter.matches(file)) {
-                    dataFiles.add(copyDataFile.apply(file));
+                    DataFile copy = copyDataFile.apply(file);
+                    if (appender == null) {
+                        dataFiles.add(copy);
+                    } else {
+                        appender.append(dataFiles, copy);
+                    }
                 }
             }
         }
