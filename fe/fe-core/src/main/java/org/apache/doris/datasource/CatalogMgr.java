@@ -849,7 +849,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         if (!(catalog instanceof ExternalCatalog)) {
             throw new DdlException("Only support drop ExternalCatalog Tables");
         }
-        ExternalDatabase<?> db = ((ExternalCatalog) catalog).getDbNullable(localDbName);
+        ExternalDatabase db = ((ExternalCatalog) catalog).getDbNullable(localDbName);
         if (db == null) {
             return;
         }
@@ -878,7 +878,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             return;
         }
 
-        ExternalDatabase<?> externalDatabase = (ExternalDatabase<?>) db;
+        ExternalDatabase externalDatabase = (ExternalDatabase) db;
         long tblId = Util.genIdByName(catalogName, db.getFullName(), localTableName);
 
         db.writeLock();
@@ -943,7 +943,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         try {
             if (catalog instanceof PluginDrivenExternalCatalog) {
                 ((PluginDrivenExternalCatalog) catalog).getConnector().invalidatePartition(
-                        ((ExternalDatabase<?>) db).getRemoteName(), ((ExternalTable) table).getRemoteName(),
+                        ((ExternalDatabase) db).getRemoteName(), ((ExternalTable) table).getRemoteName(),
                         partitionNames);
                 ((ExternalTable) table).setUpdateTime(updateTime);
             }
@@ -975,7 +975,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         try {
             if (catalog instanceof PluginDrivenExternalCatalog) {
                 ((PluginDrivenExternalCatalog) catalog).getConnector().invalidatePartition(
-                        ((ExternalDatabase<?>) db).getRemoteName(), ((ExternalTable) table).getRemoteName(),
+                        ((ExternalDatabase) db).getRemoteName(), ((ExternalTable) table).getRemoteName(),
                         partitionNames);
                 ((ExternalTable) table).setUpdateTime(updateTime);
             }

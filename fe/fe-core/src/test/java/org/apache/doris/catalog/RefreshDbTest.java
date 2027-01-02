@@ -87,7 +87,7 @@ public class RefreshDbTest extends TestWithFeService {
         TestExternalDatabase db1 = (TestExternalDatabase) test1.getDbNullable("db1");
         long l1 = db1.getLastUpdateTime();
         Assertions.assertTrue(l1 == 0);
-        TestExternalTable table = db1.getTable("tbl11").get();
+        TestExternalTable table = Assertions.assertInstanceOf(TestExternalTable.class, db1.getTable("tbl11").get());
         long l2 = db1.getLastUpdateTime();
         Assertions.assertTrue(l2 > l1);
         Assertions.assertFalse(table.isObjectCreated());
@@ -101,7 +101,7 @@ public class RefreshDbTest extends TestWithFeService {
         Assertions.assertTrue(l3 == l2);
         // the table will be recreated after refresh.
         // so we need to get table again
-        table = db1.getTable("tbl11").get();
+        table = Assertions.assertInstanceOf(TestExternalTable.class, db1.getTable("tbl11").get());
         Assertions.assertFalse(table.isObjectCreated());
         test1.getDbNullable("db1").getTables();
         Assertions.assertFalse(table.isObjectCreated());

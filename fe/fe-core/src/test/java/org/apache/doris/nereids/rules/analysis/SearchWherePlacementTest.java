@@ -186,7 +186,7 @@ public class SearchWherePlacementTest extends TestWithFeService {
         Mockito.when(catalog.getName()).thenReturn(CATALOG);
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.doReturn(database).when(catalog).getDbOrAnalysisException("db");
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);

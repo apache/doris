@@ -78,7 +78,7 @@ public class ChangelogRowLevelDmlTransformTest {
         Env env = Mockito.mock(Env.class);
         AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
 
         Mockito.when(context.getCurrentUserIdentity()).thenReturn(user);
@@ -109,7 +109,7 @@ public class ChangelogRowLevelDmlTransformTest {
         Env env = Mockito.mock(Env.class);
         AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         CatalogIf<?> catalog = Mockito.mock(CatalogIf.class);
 
         Mockito.when(context.getCurrentUserIdentity()).thenReturn(user);

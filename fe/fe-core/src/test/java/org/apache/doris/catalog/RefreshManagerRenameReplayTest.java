@@ -23,7 +23,6 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
-import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 
@@ -46,7 +45,7 @@ public class RefreshManagerRenameReplayTest {
     private RefreshManager refreshManager;
     private PluginDrivenExternalCatalog catalog;
     private Connector connector;
-    private ExternalDatabase<? extends ExternalTable> db;
+    private ExternalDatabase db;
     private long dbId;
     private long sourceTableId;
     private long destinationTableId;
@@ -66,7 +65,7 @@ public class RefreshManagerRenameReplayTest {
 
         catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
         connector = Mockito.mock(Connector.class);
-        db = mockDb();
+        db = Mockito.mock(ExternalDatabase.class);
         Mockito.doReturn(catalog).when(catalogMgr).getCatalog(7L);
         Mockito.when(catalog.getName()).thenReturn("c");
         Mockito.when(catalog.getConnector()).thenReturn(connector);
@@ -82,11 +81,6 @@ public class RefreshManagerRenameReplayTest {
         if (mockedEnv != null) {
             mockedEnv.close();
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static ExternalDatabase<? extends ExternalTable> mockDb() {
-        return (ExternalDatabase<? extends ExternalTable>) Mockito.mock(ExternalDatabase.class);
     }
 
     @Test

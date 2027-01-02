@@ -341,7 +341,7 @@ public class PluginMetadataTableValuedFunction extends MetadataTableValuedFuncti
 
     private static PluginDrivenExternalTable findTable(PluginDrivenExternalCatalog catalog, String database,
             String table) throws AnalysisException {
-        ExternalDatabase<?> db = catalog.getDbOrAnalysisException(database);
+        ExternalDatabase db = catalog.getDbOrAnalysisException(database);
         if (db instanceof ExternalInfoSchemaDatabase || db instanceof ExternalMysqlDatabase) {
             throw new AnalysisException("Doris system table '" + catalog.getName() + "." + database + "." + table
                     + "' cannot be used with a connector metadata table function");

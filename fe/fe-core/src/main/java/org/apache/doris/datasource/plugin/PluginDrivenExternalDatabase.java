@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
@@ -37,7 +38,7 @@ import java.util.function.Function;
  * <p>Provides minimal implementation that delegates table construction
  * to {@link PluginDrivenExternalTable}.</p>
  */
-public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenExternalTable> {
+public class PluginDrivenExternalDatabase extends ExternalDatabase {
 
     /** No-arg constructor for GSON deserialization. */
     public PluginDrivenExternalDatabase() {
@@ -56,9 +57,9 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenE
      * first lookup of a system table such as {@code t$snapshots} make no extra metastore call.
      */
     @Override
-    public <E extends Exception> PluginDrivenExternalTable getTableOrException(String tableName,
+    public <E extends Exception> ExternalTable getTableOrException(String tableName,
             Function<String, E> e) throws E {
-        PluginDrivenExternalTable table = getTableNullable(tableName);
+        ExternalTable table = getTableNullable(tableName);
         if (table != null) {
             return table;
         }

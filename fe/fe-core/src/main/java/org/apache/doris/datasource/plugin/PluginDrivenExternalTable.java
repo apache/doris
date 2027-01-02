@@ -152,7 +152,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
 
     private Optional<Runnable> observeConnectorTableLookup(Connector connector) {
         PluginDrivenExternalCatalog owner = (PluginDrivenExternalCatalog) catalog;
-        ExternalDatabase<?> database = getDb();
+        ExternalDatabase database = getDb();
         boolean invalidateDatabase = owner.getLowerCaseTableNames() != 0;
         return database.observeTableLookup(this, () -> {
             try {

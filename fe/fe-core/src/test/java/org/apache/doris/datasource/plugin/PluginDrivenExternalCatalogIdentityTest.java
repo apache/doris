@@ -23,7 +23,6 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
-import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.log.InitCatalogLog;
 
 import org.junit.jupiter.api.Assertions;
@@ -103,7 +102,7 @@ public class PluginDrivenExternalCatalogIdentityTest {
         }
 
         @Override
-        protected ExternalDatabase<? extends ExternalTable> buildDbForInit(
+        protected ExternalDatabase buildDbForInit(
                 String remoteDbName, String localDbName, long dbId,
                 InitCatalogLog.Type logType, boolean checkExists) {
             registeredRemoteName = remoteDbName;

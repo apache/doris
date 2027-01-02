@@ -104,7 +104,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, null);
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> tableNames = db1.getTableNamesWithLock();
@@ -114,7 +114,7 @@ public class IncludeTableListTest extends TestWithFeService {
             Assertions.assertTrue(tableNames.contains("tbl2"));
             Assertions.assertTrue(tableNames.contains("tbl3"));
 
-            ExternalDatabase<?> db2 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db2 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db2");
             Assertions.assertNotNull(db2);
             Set<String> db2TableNames = db2.getTableNamesWithLock();
@@ -136,7 +136,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, "db1.tbl1");
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> tableNames = db1.getTableNamesWithLock();
@@ -147,7 +147,7 @@ public class IncludeTableListTest extends TestWithFeService {
             Assertions.assertFalse(tableNames.contains("tbl3"));
 
             // db2 should still show all tables (not in include_table_list)
-            ExternalDatabase<?> db2 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db2 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db2");
             Assertions.assertNotNull(db2);
             Set<String> db2TableNames = db2.getTableNamesWithLock();
@@ -166,7 +166,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, "db1.tbl1,db1.tbl3");
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> tableNames = db1.getTableNamesWithLock();
@@ -190,14 +190,14 @@ public class IncludeTableListTest extends TestWithFeService {
         try {
             refreshCatalog(catalogName);
 
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> db1Tables = db1.getTableNamesWithLock();
             Assertions.assertEquals(1, db1Tables.size());
             Assertions.assertTrue(db1Tables.contains("tbl2"));
 
-            ExternalDatabase<?> db2 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db2 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db2");
             Assertions.assertNotNull(db2);
             Set<String> db2Tables = db2.getTableNamesWithLock();
@@ -221,7 +221,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, "db1.nonexistent_table");
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             // The include list overrides remote listing, so it reports "nonexistent_table"
@@ -243,7 +243,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, "db1.tbl1,db1.no_such_table");
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> tableNames = db1.getTableNamesWithLock();
@@ -270,7 +270,7 @@ public class IncludeTableListTest extends TestWithFeService {
         try {
             refreshCatalog(catalogName);
             // db1 should still work with filtered table
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> db1Tables = db1.getTableNamesWithLock();
@@ -295,7 +295,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, "db1.tbl1,bad_format,db2.tbl_a,too.many.dots");
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> db1Tables = db1.getTableNamesWithLock();
@@ -303,7 +303,7 @@ public class IncludeTableListTest extends TestWithFeService {
             Assertions.assertEquals(1, db1Tables.size());
             Assertions.assertTrue(db1Tables.contains("tbl1"));
 
-            ExternalDatabase<?> db2 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db2 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db2");
             Assertions.assertNotNull(db2);
             Set<String> db2Tables = db2.getTableNamesWithLock();
@@ -323,7 +323,7 @@ public class IncludeTableListTest extends TestWithFeService {
         createCatalog(catalogName, PROVIDER_CLASS, " db1.tbl1 , db1.tbl2 ");
         try {
             refreshCatalog(catalogName);
-            ExternalDatabase<?> db1 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db1 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db1");
             Assertions.assertNotNull(db1);
             Set<String> tableNames = db1.getTableNamesWithLock();
@@ -346,7 +346,7 @@ public class IncludeTableListTest extends TestWithFeService {
         try {
             refreshCatalog(catalogName);
             // db2 is not mentioned in include_table_list, so all tables should be visible
-            ExternalDatabase<?> db2 = (ExternalDatabase<?>) env.getCatalogMgr()
+            ExternalDatabase db2 = (ExternalDatabase) env.getCatalogMgr()
                     .getCatalog(catalogName).getDbNullable("db2");
             Assertions.assertNotNull(db2);
             Set<String> db2Tables = db2.getTableNamesWithLock();

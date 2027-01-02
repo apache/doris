@@ -166,7 +166,7 @@ public class HiveDatePartitionPruningIntegrationTest {
         Mockito.when(catalog.getName()).thenReturn("hive");
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getFullName()).thenReturn("db");
         Column column = new Column("d", type);
         SchemaCacheValue schema = new PluginDrivenSchemaCacheValue(List.of(column), List.of(column), List.of("d"));

@@ -104,7 +104,7 @@ public class PluginDrivenExternalTableTest {
 
     private static PluginDrivenExternalTable tableWithCachelessDatabase() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.when(database.getRemoteName()).thenReturn("");
         Mockito.when(database.observeTableLookup(Mockito.eq(table), Mockito.any()))
                 .thenReturn(Optional.empty());

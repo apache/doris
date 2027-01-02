@@ -797,7 +797,7 @@ public class PluginDrivenMvccExternalTableTest {
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         TestablePluginCatalog catalog = new TestablePluginCatalog(metadata, session);
         Connector connector = catalog.getConnector();
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+        ExternalDatabase db = mockDb("REMOTE_DB");
 
         PluginDrivenMvccExternalTable table =
                 new PluginDrivenMvccExternalTable(1L, "tbl", "REMOTE_TBL", catalog, db) {
@@ -1803,7 +1803,7 @@ public class PluginDrivenMvccExternalTableTest {
         ConnectorSession session = Mockito.mock(ConnectorSession.class);
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         PluginDrivenExternalCatalog droppedCatalog = new TestablePluginCatalog((Connector) null, session);
-        ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+        ExternalDatabase db = mockDb("REMOTE_DB");
         PluginDrivenMvccExternalTable table =
                 new PluginDrivenMvccExternalTable(1L, "tbl", "REMOTE_TBL", droppedCatalog, db) {
                     @Override
@@ -2949,7 +2949,7 @@ public class PluginDrivenMvccExternalTableTest {
             ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
             ConnectorTableHandle pinnedHandle = Mockito.mock(ConnectorTableHandle.class);
             TestablePluginCatalog catalog = new TestablePluginCatalog(metadata, session);
-            ExternalDatabase<PluginDrivenExternalTable> db = mockDb("REMOTE_DB");
+            ExternalDatabase db = mockDb("REMOTE_DB");
 
             Mockito.when(metadata.getTableHandle(session, "REMOTE_DB", "REMOTE_TBL"))
                     .thenReturn(Optional.of(handle));
@@ -3050,9 +3050,8 @@ public class PluginDrivenMvccExternalTableTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private static ExternalDatabase<PluginDrivenExternalTable> mockDb(String remoteName) {
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+    private static ExternalDatabase mockDb(String remoteName) {
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getRemoteName()).thenReturn(remoteName);
         // Needed so MvccTableInfo(table) -> db.getFullName()/db.getCatalog().getName() resolve in the
         // context-pin tests.

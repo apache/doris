@@ -68,11 +68,9 @@ import java.util.stream.Collectors;
 
 /**
  * Base class of external database.
- *
- * @param <T> External table type is ExternalTable or its subclass.
  */
-public abstract class ExternalDatabase<T extends ExternalTable>
-        implements DatabaseIf<T>, GsonPostProcessable {
+public abstract class ExternalDatabase
+        implements DatabaseIf<ExternalTable>, GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(ExternalDatabase.class);
 
     protected MonitoredReentrantReadWriteLock rwLock = new MonitoredReentrantReadWriteLock(true);
@@ -92,7 +90,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     protected ExternalCatalog extCatalog;
 
     private FeMetaCacheEntry<String, NameCacheValue> tableNames;
-    private FeMetaCacheEntry<String, T> tables;
+    private FeMetaCacheEntry<String, ExternalTable> tables;
     private transient IdNameIndex tableIdNameIndex = new IdNameIndex("external table");
     private volatile boolean isInitializing = false;
 
@@ -266,7 +264,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         return tableNames;
     }
 
-    public T buildTableForInit(String remoteTableName, String localTableName, long tblId,
+    public ExternalTable buildTableForInit(String remoteTableName, String localTableName, long tblId,
             ExternalCatalog catalog, ExternalDatabase db, boolean checkExists) {
 
         // Step 1: Resolve local table name if not provided
@@ -324,12 +322,12 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         }
 
         // A successful object reload is a metadata refresh even if the caller never requests its schema.
-        T table = buildTableInternal(remoteTableName, localTableName, tblId, catalog, db);
+        ExternalTable table = buildTableInternal(remoteTableName, localTableName, tblId, catalog, db);
         table.setUpdateTime(System.currentTimeMillis());
         return table;
     }
 
-    protected abstract T buildTableInternal(String remoteTableName, String localTableName, long tblId,
+    protected abstract ExternalTable buildTableInternal(String remoteTableName, String localTableName, long tblId,
             ExternalCatalog catalog, ExternalDatabase db);
 
     /**
@@ -343,7 +341,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
      * @param tableId
      * @return
      */
-    public Optional<T> getTableForReplay(long tableId) {
+    public Optional<ExternalTable> getTableForReplay(long tableId) {
         if (!isInitialized()) {
             return Optional.empty();
         }
@@ -448,13 +446,13 @@ public abstract class ExternalDatabase<T extends ExternalTable>
      * @param tblName
      * @return
      */
-    public Optional<T> getTableForReplay(String tblName) {
+    public Optional<ExternalTable> getTableForReplay(String tblName) {
         if (!isInitialized()) {
             return Optional.empty();
         }
         // Preserve replay cache-only semantics even after names-only invalidation
         // by checking the exact object key first.
-        T exact = tables.getIfPresent(tblName);
+        ExternalTable exact = tables.getIfPresent(tblName);
         if (exact != null) {
             return Optional.of(exact);
         }
@@ -463,7 +461,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
             // Replay must remain cache-only. When the names snapshot is cold in mode 2, fall back to
             // a case-insensitive scan over the current hot object-cache keys instead of reloading names.
             if (isTableNamesCaseInsensitive() && getTableNamesValue(false) == null) {
-                T fallback = tables.findIfPresent(key -> key.equalsIgnoreCase(tblName));
+                ExternalTable fallback = tables.findIfPresent(key -> key.equalsIgnoreCase(tblName));
                 if (fallback != null) {
                     return Optional.of(fallback);
                 }
@@ -567,13 +565,13 @@ public abstract class ExternalDatabase<T extends ExternalTable>
 
     // ATTN: this method only returned cached tables.
     @Override
-    public List<T> getTables() {
+    public List<ExternalTable> getTables() {
         makeSureInitialized();
-        List<T> tables = Lists.newArrayList();
+        List<ExternalTable> tables = Lists.newArrayList();
         Set<String> tblNames = getTableNamesWithLock();
         for (String tblName : tblNames) {
             try {
-                T tbl = getTableNullable(tblName);
+                ExternalTable tbl = getTableNullable(tblName);
                 if (tbl != null) {
                     tables.add(tbl);
                 }
@@ -586,17 +584,17 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     }
 
     @Override
-    public List<T> getViews() {
+    public List<ExternalTable> getViews() {
         throw new NotImplementedException("getViews() is not implemented");
     }
 
     @Override
-    public List<T> getTablesOnIdOrderIfExist(List<Long> tableIdList) {
+    public List<ExternalTable> getTablesOnIdOrderIfExist(List<Long> tableIdList) {
         throw new NotImplementedException("getTablesOnIdOrderIfExist() is not implemented");
     }
 
     @Override
-    public List<T> getTablesOnIdOrderOrThrowException(List<Long> tableIdList) throws MetaNotFoundException {
+    public List<ExternalTable> getTablesOnIdOrderOrThrowException(List<Long> tableIdList) throws MetaNotFoundException {
         throw new NotImplementedException("getTablesOnIdOrderOrThrowException() is not implemented");
     }
 
@@ -611,7 +609,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     }
 
     @Override
-    public T getTableNullable(String tableName) {
+    public ExternalTable getTableNullable(String tableName) {
         makeSureInitialized();
         SessionContext sessionContext = SessionContext.current();
         if (extCatalog.shouldBypassTableNameCache(sessionContext)) {
@@ -626,7 +624,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         return getTableAndPublishId(finalName);
     }
 
-    private T getTableAndPublishId(String finalName) {
+    private ExternalTable getTableAndPublishId(String finalName) {
         return tables.getAndRunIfCurrent(
                 finalName,
                 (localTableName, table) -> !localTableName.equals(tableIdNameIndex.getName(table.getId())),
@@ -635,7 +633,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
 
     // User-session paths resolve table names directly from the remote source and intentionally skip shared caches.
     @Nullable
-    private T getTableNullableWithoutCache(SessionContext sessionContext, String tableName) {
+    private ExternalTable getTableNullableWithoutCache(SessionContext sessionContext, String tableName) {
         Optional<Pair<String, String>> matched = findTableNamePairWithoutCache(sessionContext, tableName);
         if (!matched.isPresent()) {
             return null;
@@ -764,7 +762,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         if (localTableName != null) {
             return localTableName;
         }
-        T cachedTable = tables.findIfPresent(key -> key.equalsIgnoreCase(tableName));
+        ExternalTable cachedTable = tables.findIfPresent(key -> key.equalsIgnoreCase(tableName));
         if (cachedTable != null) {
             return cachedTable.getName();
         }
@@ -772,11 +770,11 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         return indexedName == null ? tableName : indexedName;
     }
 
-    private void updateTableCache(T table, String remoteTableName, String localTableName) {
+    private void updateTableCache(ExternalTable table, String remoteTableName, String localTableName) {
         updateTableCache(table, remoteTableName, localTableName, false);
     }
 
-    protected void updateTableCache(T table, String remoteTableName, String localTableName,
+    protected void updateTableCache(ExternalTable table, String remoteTableName, String localTableName,
             boolean forceUpdateCacheState) {
         buildMetaCache();
         // Reject a pre-existing identity conflict before names/object caches can publish partial new state.
@@ -858,7 +856,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     }
 
     @Override
-    public T getTableNullable(long tableId) {
+    public ExternalTable getTableNullable(long tableId) {
         makeSureInitialized();
         String tableName = tableIdNameIndex.getName(tableId);
         if (tableName == null) {
@@ -950,7 +948,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     // Used by incremental metastore-event registration.
     @Override
     public boolean registerTable(TableIf tableIf) {
-        T table = (T) tableIf;
+        ExternalTable table = (ExternalTable) tableIf;
         try {
             makeSureInitialized();
             if (LOG.isDebugEnabled()) {
@@ -994,7 +992,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
         if (!(o instanceof ExternalDatabase)) {
             return false;
         }
-        ExternalDatabase<?> that = (ExternalDatabase<?>) o;
+        ExternalDatabase that = (ExternalDatabase) o;
         return Objects.equal(name, that.name) && Objects.equal(extCatalog,
                 that.extCatalog);
     }
@@ -1005,7 +1003,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
     }
 
     @VisibleForTesting
-    public void addTableForTest(T tbl) {
+    public void addTableForTest(ExternalTable tbl) {
         buildMetaCache();
         // Test helpers only seed object/id state and keep names cache cold unless the test fills it explicitly.
         tableIdNameIndex.checkCanPut(tbl.getId(), tbl.getName());
@@ -1035,7 +1033,7 @@ public abstract class ExternalDatabase<T extends ExternalTable>
 
     @VisibleForTesting
     @Nullable
-    public T getCachedTableForTest(String localTableName) {
+    public ExternalTable getCachedTableForTest(String localTableName) {
         return tables == null ? null : tables.getIfPresent(localTableName);
     }
 

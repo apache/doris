@@ -242,8 +242,8 @@ public class ExternalCatalogNamespaceFailureTest extends TestWithFeService {
         }
 
         @Override
-        public ExternalDatabase<? extends ExternalTable> getDbNullable(String dbName) {
-            ExternalDatabase<? extends ExternalTable> db = super.getDbNullable(dbName);
+        public ExternalDatabase getDbNullable(String dbName) {
+            ExternalDatabase db = super.getDbNullable(dbName);
             if (failAfterLookup) {
                 failAfterLookup = false;
                 makeUnavailable();

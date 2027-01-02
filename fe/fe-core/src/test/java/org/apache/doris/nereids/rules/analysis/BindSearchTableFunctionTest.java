@@ -144,7 +144,7 @@ public class BindSearchTableFunctionTest {
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
         Mockito.doReturn(catalog).when(catalogMgr).getCatalog("ctl");
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.doReturn(database).when(catalog).getDbOrAnalysisException("db");
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);

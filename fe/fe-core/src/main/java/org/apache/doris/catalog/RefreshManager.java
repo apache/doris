@@ -108,7 +108,7 @@ public class RefreshManager {
             return;
         }
         long dbId = Util.genIdByName(catalog.getName(), localDbName);
-        Optional<ExternalDatabase<? extends ExternalTable>> db = catalog.getDbForReplay(localDbName);
+        Optional<ExternalDatabase> db = catalog.getDbForReplay(localDbName);
 
         if (!db.isPresent()) {
             catalog.beginTableLookupRefresh();
@@ -169,7 +169,7 @@ public class RefreshManager {
         }
 
         ExternalCatalog externalCatalog = (ExternalCatalog) catalog;
-        ExternalDatabase<?> db = externalCatalog.getDbNullable(dbName);
+        ExternalDatabase db = externalCatalog.getDbNullable(dbName);
         if (db == null) {
             throw new DdlException("Database " + dbName + " does not exist in catalog " + catalog.getName());
         }
@@ -222,8 +222,8 @@ public class RefreshManager {
         long tableId = Util.genIdByName(catalog.getName(), localDbName, localTableName);
         boolean invalidateDatabase = invalidateTableLookup && catalog.getLowerCaseTableNames() != 0;
         ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
-        Optional<ExternalDatabase<? extends ExternalTable>> db = catalog.getDbForReplay(localDbName);
-        Optional<? extends ExternalTable> table = db.flatMap(database -> database.getTableForReplay(localTableName));
+        Optional<ExternalDatabase> db = catalog.getDbForReplay(localDbName);
+        Optional<ExternalTable> table = db.flatMap(database -> database.getTableForReplay(localTableName));
         // Hot tables acquire the owner fence in refreshTableInternal; cold paths have no table to retain.
         boolean fenceLookup = !table.isPresent();
         if (fenceLookup) {
@@ -278,7 +278,7 @@ public class RefreshManager {
     }
 
     private void replayRenameTable(ExternalObjectLog log, ExternalCatalog catalog,
-            Optional<ExternalDatabase<? extends ExternalTable>> db) {
+            Optional<ExternalDatabase> db) {
         ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
         String localDbName = log.getDbName();
         String localTableName = log.getTableName();
@@ -294,7 +294,7 @@ public class RefreshManager {
                                     + "invalidated connector caches for {}: {}",
                             localDbName, log.debugForRefreshTable());
                 } else {
-                    ExternalDatabase<? extends ExternalTable> database = db.get();
+                    ExternalDatabase database = db.get();
                     try {
                         if (catalog instanceof PluginDrivenExternalCatalog) {
                             // Persisted names are local identities, so database scope is the replay-safe connector key.
@@ -421,7 +421,7 @@ public class RefreshManager {
         try {
             if (externalTable.getCatalog() instanceof PluginDrivenExternalCatalog) {
                 ((PluginDrivenExternalCatalog) externalTable.getCatalog()).getConnector().invalidatePartition(
-                        ((ExternalDatabase<?>) db).getRemoteName(), externalTable.getRemoteName(), partitionNames);
+                        ((ExternalDatabase) db).getRemoteName(), externalTable.getRemoteName(), partitionNames);
             }
             externalTable.setUpdateTime(updateTime);
         } finally {

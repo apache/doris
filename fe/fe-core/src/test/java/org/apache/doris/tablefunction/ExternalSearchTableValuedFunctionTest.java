@@ -117,7 +117,7 @@ public class ExternalSearchTableValuedFunctionTest {
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
         Mockito.doReturn(catalog).when(catalogMgr).getCatalog("ctl");
         // The lookup matches names case-insensitively, as under lower_case_table_names.
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.doReturn(database).when(catalog).getDbOrAnalysisException(
                 Mockito.argThat(name -> "db".equalsIgnoreCase(name)));
@@ -310,7 +310,7 @@ public class ExternalSearchTableValuedFunctionTest {
 
     @Test
     public void testABackquotedTableNameMayHoldSelectorCharacters() throws Exception {
-        ExternalDatabase<?> database = (ExternalDatabase<?>) catalog.getDbOrAnalysisException("db");
+        ExternalDatabase database = catalog.getDbOrAnalysisException("db");
         for (String name : new String[] {"user@tag", "sales for version 2024"}) {
             Mockito.doReturn(table).when(database).getTableOrAnalysisException(name);
             VectorSearchTableValuedFunction function = new VectorSearchTableValuedFunction(

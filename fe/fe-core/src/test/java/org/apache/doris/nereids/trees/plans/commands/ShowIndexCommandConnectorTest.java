@@ -65,7 +65,7 @@ public class ShowIndexCommandConnectorTest {
     private MockedStatic<Env> envStatic;
     private AccessControllerManager accessManager;
     private PluginDrivenExternalCatalog catalog;
-    private ExternalDatabase<?> database;
+    private ExternalDatabase database;
     private PluginDrivenExternalTable table;
     private ConnectorMetadata metadata;
     private ConnectorSession session;
@@ -178,7 +178,7 @@ public class ShowIndexCommandConnectorTest {
     @Test
     public void externalSystemTablesReturnNoConnectorIndexesInBothLayouts() throws Exception {
         TableIf systemTable = Mockito.mock(TableIf.class);
-        for (ExternalDatabase<?> systemDb : Arrays.asList(Mockito.mock(ExternalInfoSchemaDatabase.class),
+        for (ExternalDatabase systemDb : Arrays.asList(Mockito.mock(ExternalInfoSchemaDatabase.class),
                 Mockito.mock(ExternalMysqlDatabase.class))) {
             Mockito.doReturn(systemDb).when(catalog).getDbOrAnalysisException("db");
             Mockito.doReturn(systemTable).when(systemDb).getTableOrAnalysisException("t");

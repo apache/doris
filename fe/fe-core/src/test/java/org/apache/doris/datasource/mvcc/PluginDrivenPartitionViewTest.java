@@ -395,7 +395,7 @@ class PluginDrivenPartitionViewTest {
         Env env = Mockito.mock(Env.class);
         CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
         ExternalCatalog catalog = Mockito.mock(ExternalCatalog.class);
-        ExternalDatabase<?> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.when(catalog.getId()).thenReturn(catalogId);
         Mockito.when(catalog.getName()).thenReturn("partition_view_test");
         Mockito.when(catalog.getProperties()).thenReturn(Collections.emptyMap());

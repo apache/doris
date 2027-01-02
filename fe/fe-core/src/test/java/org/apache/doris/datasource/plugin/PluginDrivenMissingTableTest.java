@@ -1301,8 +1301,8 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
             }
             return name;
         }).when(index).getName(old.getId());
-        FeMetaCacheEntry<String, PluginDrivenExternalTable> objects =
-                Mockito.spy(Deencapsulation.<FeMetaCacheEntry<String, PluginDrivenExternalTable>>getField(
+        FeMetaCacheEntry<String, ExternalTable> objects =
+                Mockito.spy(Deencapsulation.<FeMetaCacheEntry<String, ExternalTable>>getField(
                         database, "tables"));
         Deencapsulation.setField(database, "tables", objects);
         Mockito.doAnswer(call -> {
@@ -1956,9 +1956,9 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
         warmTarget();
         CountDownLatch retired = new CountDownLatch(1);
         CountDownLatch finishRefresh = new CountDownLatch(1);
-        FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> original =
+        FeMetaCacheEntry<String, ExternalDatabase> original =
                 Deencapsulation.getField(catalog, "databases");
-        FeMetaCacheEntry<String, ExternalDatabase<? extends ExternalTable>> objects = Mockito.spy(original);
+        FeMetaCacheEntry<String, ExternalDatabase> objects = Mockito.spy(original);
         Deencapsulation.setField(catalog, "databases", objects);
         Mockito.doAnswer(call -> {
             call.callRealMethod();
@@ -2082,8 +2082,8 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
         }
 
         @Override
-        public ExternalDatabase<? extends ExternalTable> getDbNullable(String name) {
-            ExternalDatabase<? extends ExternalTable> result = super.getDbNullable(name);
+        public ExternalDatabase getDbNullable(String name) {
+            ExternalDatabase result = super.getDbNullable(name);
             if (evictAfterLookup) {
                 evictAfterLookup = false;
                 evictDatabase();
@@ -2092,7 +2092,7 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
         }
 
         @Override
-        protected ExternalDatabase<? extends ExternalTable> buildDbForInit(String remoteDbName, String localDbName,
+        protected ExternalDatabase buildDbForInit(String remoteDbName, String localDbName,
                 long dbId, org.apache.doris.datasource.log.InitCatalogLog.Type logType, boolean checkExists) {
             TestDatabase result = new TestDatabase();
             result.setInitializedForTest(true);
@@ -2138,7 +2138,7 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
         }
     }
 
-    private class TestDatabase extends ExternalDatabase<PluginDrivenExternalTable> {
+    private class TestDatabase extends ExternalDatabase {
         private CountDownLatch lookupRefreshPaused;
         private CountDownLatch finishLookupRefresh;
 
@@ -2160,6 +2160,16 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
 
         TestDatabase() {
             super(catalog, Util.genIdByName(catalog.getName(), "db"), "db", "db");
+        }
+
+        @Override
+        public PluginDrivenExternalTable getTableNullable(String name) {
+            return (PluginDrivenExternalTable) super.getTableNullable(name);
+        }
+
+        @Override
+        public PluginDrivenExternalTable getTableNullable(long id) {
+            return (PluginDrivenExternalTable) super.getTableNullable(id);
         }
 
         @Override

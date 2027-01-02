@@ -20,7 +20,7 @@ package org.apache.doris.datasource.doris;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 
-public class RemoteDorisExternalDatabase extends ExternalDatabase<RemoteDorisExternalTable> {
+public class RemoteDorisExternalDatabase extends ExternalDatabase {
     public RemoteDorisExternalDatabase(ExternalCatalog extCatalog, long id, String name, String remoteName) {
         super(extCatalog, id, name, remoteName);
     }

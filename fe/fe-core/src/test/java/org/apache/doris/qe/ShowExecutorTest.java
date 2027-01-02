@@ -326,7 +326,7 @@ public class ShowExecutorTest {
         };
         ExternalTable baseTable = Mockito.mock(ExternalTable.class);
         Mockito.doReturn(Optional.of(lake)).when(baseTable).findSysTable("testTbl$lake");
-        ExternalDatabase<?> extDb = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase extDb = Mockito.mock(ExternalDatabase.class);
         Mockito.doReturn(null).when(extDb).getTableNullable("testTbl$lake");
         Mockito.doReturn(baseTable).when(extDb).getTableOrDdlException("testTbl");
         ExternalCatalog extCatalog = Mockito.mock(ExternalCatalog.class);

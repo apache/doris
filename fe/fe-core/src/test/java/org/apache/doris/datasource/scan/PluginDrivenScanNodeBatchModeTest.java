@@ -403,7 +403,7 @@ public class PluginDrivenScanNodeBatchModeTest {
         Mockito.when(catalog.getName()).thenReturn("hive");
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        ExternalDatabase<PluginDrivenExternalTable> database = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase database = Mockito.mock(ExternalDatabase.class);
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.when(database.getRemoteName()).thenReturn("db");
         Mockito.when(database.getCatalog()).thenReturn(catalog);
@@ -612,7 +612,7 @@ public class PluginDrivenScanNodeBatchModeTest {
         Mockito.when(catalog.getName()).thenReturn("hive");
         Mockito.when(catalog.getConnector()).thenReturn(connector);
         Mockito.when(catalog.buildConnectorSession()).thenReturn(session);
-        ExternalDatabase<PluginDrivenExternalTable> db = Mockito.mock(ExternalDatabase.class);
+        ExternalDatabase db = Mockito.mock(ExternalDatabase.class);
         Mockito.when(db.getFullName()).thenReturn("db");
         Mockito.when(db.getRemoteName()).thenReturn("db");
         Mockito.when(db.getCatalog()).thenReturn(catalog);
