@@ -108,6 +108,77 @@ suite("test_warmup_select") {
         }
     }
 
+    def test_warmup_writes_normal_queue = {
+        // Default INSERT writes NORMAL cache blocks, and a later cache hit keeps that type.
+        // Skip INSERT cache writes so this check observes blocks newly written by WARM UP SELECT.
+        sql "drop table if exists warmup_select_normal_queue"
+        sql """
+            CREATE TABLE warmup_select_normal_queue (
+                id INT,
+                v STRING
+            )
+            DUPLICATE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "disable_auto_compaction" = "true"
+            )
+        """
+
+        def oldDisableFileCache = sql("select @@disable_file_cache")[0][0].toString()
+        def oldSqlCache = sql("select @@enable_sql_cache")[0][0].toString()
+        def oldQueryCache = sql("select @@enable_query_cache")[0][0].toString()
+        try {
+            sql "set disable_file_cache=true"
+            sql """insert into warmup_select_normal_queue values (1, 'a'), (2, 'b'), (3, 'c')"""
+
+            def tabletIds = sql("show tablets from warmup_select_normal_queue").collect { it[0] as Long }
+            assertTrue(!tabletIds.isEmpty(), "No tablets for warmup_select_normal_queue")
+
+            def cacheRows = {
+                sql """
+                    select tablet_id, lower(type)
+                    from information_schema.file_cache_info
+                    where tablet_id in (${tabletIds.join(',')})
+                """
+            }
+            // Packed-file cache writes are async. Wait to catch an INSERT that still writes cache.
+            long insertCacheDeadline = System.currentTimeMillis() + 30000L
+            def leftover = cacheRows()
+            while (leftover.isEmpty() && System.currentTimeMillis() < insertCacheDeadline) {
+                sleep(1000)
+                leftover = cacheRows()
+            }
+            assertTrue(leftover.isEmpty(),
+                    "INSERT with disable_file_cache=true still wrote cache: tablets=${tabletIds}, rows=${leftover}")
+
+            sql "set disable_file_cache=false"
+            sql "set enable_sql_cache=false"
+            sql "set enable_query_cache=false"
+            // Check cache placement before any ordinary SELECT, which would itself admit NORMAL blocks.
+            sql "WARM UP SELECT * FROM warmup_select_normal_queue"
+
+            long warmupDeadline = System.currentTimeMillis() + 120000L
+            def rows = []
+            while (System.currentTimeMillis() < warmupDeadline) {
+                rows = cacheRows()
+                if (rows.any { it[1]?.toString() == "normal" }) {
+                    break
+                }
+                sleep(1000)
+            }
+            assertTrue(rows.any { it[1]?.toString() == "normal" },
+                    "Expected a NORMAL data block after WARM UP SELECT, tablets=${tabletIds}, rows=${rows}")
+            assertTrue(rows.every { it[1]?.toString() != "disposable" },
+                    "WARM UP SELECT must not write disposable blocks, tablets=${tabletIds}, rows=${rows}")
+        } finally {
+            sql "set disable_file_cache=${oldDisableFileCache}"
+            sql "set enable_sql_cache=${oldSqlCache}"
+            sql "set enable_query_cache=${oldQueryCache}"
+        }
+    }
+
     test_basic_warmup()
     test_warmup_negative_cases()
+    test_warmup_writes_normal_queue()
 }

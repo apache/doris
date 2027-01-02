@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
 import org.apache.doris.nereids.util.Utils;
+import org.apache.doris.planner.BlackholeSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.planner.PlanFragment;
@@ -123,7 +124,8 @@ public class Coordinator implements CoordInterface {
         this.coordinatorContext = CoordinatorContext.buildForSql(planner, this);
         this.needEnqueue = true;
 
-        // we don't need to check the dataSink, Because setting jobId means this must be a load operation
+        // A jobId means a load-like statement, but WARM UP SELECT is driven by an insert executor and
+        // arrives here too (see BlackholeInsertExecutor), so the sink still decides the file cache policy.
         setForInsert(jobId);
         syncLocalShufflePlannerOption();
         Preconditions.checkState(!planner.getFragments().isEmpty()
@@ -601,11 +603,27 @@ public class Coordinator implements CoordInterface {
         }
     }
 
+    /**
+     * Decide whether the top sink should keep file cache writes disabled.
+     *
+     * <p>Loads read their input once and must not evict hot blocks from the normal cache LRU queue,
+     * hence {@code disable_file_cache} is forced to true so BE routes them into the disposable
+     * queue. {@code WARM UP SELECT} is planned with a {@link BlackholeSink} and exists only to
+     * populate the file cache for later queries, so forcing that flag would send the preloaded
+     * blocks into the disposable queue and defeat the warm up. Keep the session variable for it.</p>
+     */
+    static void applyFileCacheWritePolicy(TQueryOptions queryOptions, DataSink dataSink) {
+        if (dataSink instanceof BlackholeSink) {
+            return;
+        }
+        // Set this field to true to avoid data entering the normal cache LRU queue
+        queryOptions.setDisableFileCache(true);
+    }
+
     private void setForInsert(long jobId) {
         JobProcessor jobProc = new LoadProcessor(this.coordinatorContext, jobId);
         this.coordinatorContext.setJobProcessor(jobProc);
-        // Set this field to true to avoid data entering the normal cache LRU queue
-        this.coordinatorContext.queryOptions.setDisableFileCache(true);
+        applyFileCacheWritePolicy(this.coordinatorContext.queryOptions, this.coordinatorContext.dataSink);
         this.coordinatorContext.queryOptions.setNewVersionUnixTimestamp(true);
         this.coordinatorContext.queryOptions.setNewVersionPercentile(true);
         this.coordinatorContext.queryOptions.setNewVersionBitmapOpCount(true);
