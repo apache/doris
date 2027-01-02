@@ -28,6 +28,7 @@
 #include <mutex>
 #include <roaring/roaring.hh>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 #include "agent/be_exec_version_manager.h"
@@ -1549,10 +1550,22 @@ Status SchemaChangeJob::parse_request(const SchemaChangeParams& sc_params,
     // if rs_reader has remote files, link schema change is not supported,
     // use directly schema change instead.
     if (!(*sc_directly) && !(*sc_sorting)) {
+        // Rowsets with the same schema share one cached TabletSchema, so each schema is checked once.
+        std::unordered_set<const TabletSchema*> checked_schemas;
         // check has remote rowset
         // work for cloud and cold storage
         for (const auto& rs_reader : sc_params.ref_rowset_readers) {
             if (!rs_reader->rowset()->is_local()) {
+                *sc_directly = true;
+                break;
+            }
+            // A linked rowset keeps the bloom filters it was written with, and base_tablet_schema takes
+            // its indexes from the last loaded rowset only. For example, rows loaded under an NGRAM_BF
+            // index, then a light swap to BLOOMFILTER and another load, leave the first rowset with
+            // ngram filters while the base schema already says BLOOMFILTER.
+            const TabletSchema* rowset_schema = rs_reader->rowset()->tablet_schema().get();
+            if (checked_schemas.insert(rowset_schema).second &&
+                variant_util::has_bloom_filter_diff(*new_tablet_schema, *rowset_schema)) {
                 *sc_directly = true;
                 break;
             }

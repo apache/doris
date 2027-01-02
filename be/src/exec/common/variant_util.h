@@ -142,6 +142,10 @@ bool is_bf_supported_by_fe_for_variant_subcolumn(FieldType type);
 bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* old_schema,
                            int32_t new_col_idx, int32_t old_col_idx);
 
+// Whether a rowset stores, for some column of the new schema, a bloom filter other than the one the
+// new schema declares. A column without a stored bloom filter never counts as a difference.
+bool has_bloom_filter_diff(const TabletSchema& new_schema, const TabletSchema& rowset_schema);
+
 // create engine-side ColumnMap<String, String> for variant sparse/doc storage payloads.
 MutableColumnPtr create_variant_binary_column();
 
