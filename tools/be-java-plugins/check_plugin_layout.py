@@ -95,11 +95,6 @@ import zipfile
 SPI_PREFIX = "org/apache/doris/jni/spi/"
 DORIS_PREFIX = "org/apache/doris/"
 
-_OBS = ("Two builds of the Huawei OBS SDK: the standalone esdk-obs-java-optimised and the copy "
-        "shaded into the hadoop-huaweicloud fat jar. Both are present on BE's system classpath "
-        "today with the same overlap, and PluginRuntime sorts jar URLs, so the copy that wins "
-        "here is the copy that wins today.")
-
 # Classes allowed to appear with DIFFERING bytes in two jars of the same plugin directory.
 # Adding an entry means claiming the arbitrary winner is harmless - write down why.
 # Match kinds: "basename" compares the last path segment, "prefix" compares the whole path.
@@ -119,9 +114,7 @@ DUPLICATE_ALLOWLIST = {
     # PositionedReadable, four javax/annotation Checker types and their siblings) are back under
     # this check. A real collision on any of them must fail the build rather than be waved through
     # by an exemption whose reason no longer exists.
-    "iceberg": [("prefix", "com/obs/", _OBS), ("prefix", "com/oef/", _OBS)],
-    "paimon": [("prefix", "com/obs/", _OBS), ("prefix", "com/oef/", _OBS)],
-    "hudi": [("prefix", "com/obs/", _OBS), ("prefix", "com/oef/", _OBS)],
+    # No Huawei OBS entries either: the SDK (com/obs, com/oef) is only in hadoop-huaweicloud-shade.
 }
 
 # Classes that Doris's own code in a plugin references but that the plugin deliberately does not
@@ -155,9 +148,10 @@ _SDK_V1 = ("hadoop-aws's V1ToV2AwsCredentialProviderAdapter, the shim for creden
            "one (see _NAMED_BY_DORIS). No plugin ships SDK v1 at all.")
 _LOG4J1 = ("hadoop-aws's Log4JController, an optional log4j 1.x bridge that LogControllerFactory "
            "loads reflectively and skips when it is absent. Doris runs log4j2.")
-_OKHTTP_PLATFORM = ("the OBS SDK's shaded okhttp, whose Platform.findPlatform() probes for an "
-                    "Android or Conscrypt runtime and catches ClassNotFoundException. Neither is "
-                    "present in a BE, which is what the probe is for.")
+_OKHTTP_PLATFORM = ("the OBS SDK's shaded okhttp, whose Platform.findPlatform() supports Android and "
+                    "the TLS providers Conscrypt, BouncyCastle and OpenJSSE. It uses one of them only "
+                    "on Android or when that provider is the JVM's first one, and even then checks "
+                    "that the class is there. Otherwise, as in a BE, it uses the JDK's own TLS.")
 _OBS_BASE64 = ("the OBS SDK's shaded XML builder, which prefers net.iharder.Base64 when it is on "
                "the classpath and falls back to its own encoder when it is not.")
 _GUAVA_CHECKED_FUTURE = ("Futures.immediateFailedCheckedFuture, removed in Guava 26; "
@@ -182,6 +176,8 @@ _BUNDLED_S3A = [
 _BUNDLED_OBS = [
     ("android.", _OKHTTP_PLATFORM),
     ("org.conscrypt.", _OKHTTP_PLATFORM),
+    ("org.bouncycastle.jsse.", _OKHTTP_PLATFORM),
+    ("org.openjsse.", _OKHTTP_PLATFORM),
     ("net.iharder.", _OBS_BASE64),
     ("com.google.common.util.concurrent.CheckedFuture", _GUAVA_CHECKED_FUTURE),
 ]

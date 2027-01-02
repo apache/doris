@@ -68,7 +68,7 @@ under the License.
         <module>fe-filesystem-oss</module>
         <!-- fe-filesystem-cos (Tencent COS) is built by the `cos` profile below;
              disabled via -Ddisable.cos=true (build.sh exclude-cos-dependencies flag). -->
-        <!-- fe-filesystem-obs (Huawei OBS) is built by the `obs` profile below;
+        <!-- fe-filesystem-obs (Huawei OBS) and its two shade modules are built by the `obs` profile below;
              disabled via -Ddisable.obs=true (build.sh exclude-obs-dependencies flag). -->
         <module>fe-filesystem-local</module>
         <module>fe-filesystem-azure</module>
@@ -116,9 +116,9 @@ under the License.
 
     <profiles>
         <!-- Huawei OBS filesystem provider. Active by default; disabled by -Ddisable.obs=true
-             (build.sh exclude-obs-dependencies flag), which excludes fe-filesystem-obs from the
-             reactor so its Huawei dependencies (esdk-obs-java-bundle, huaweicloud-sdk-iam,
-             hadoop-huaweicloud) are never resolved and its OBS code is never compiled or bundled. -->
+             (build.sh exclude-obs-dependencies flag), which excludes these modules from the
+             reactor so the Huawei dependencies (esdk-obs-java-bundle, huaweicloud-sdk-iam,
+             hadoop-huaweicloud) are never resolved and the OBS code is never compiled or bundled. -->
         <profile>
             <id>obs</id>
             <activation>
@@ -127,6 +127,8 @@ under the License.
                 </property>
             </activation>
             <modules>
+                <module>esdk-obs-java-bundle-shade</module>
+                <module>hadoop-huaweicloud-shade</module>
                 <module>fe-filesystem-obs</module>
             </modules>
         </profile>

@@ -1,0 +1,256 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.apache.doris</groupId>
+        <artifactId>fe-filesystem</artifactId>
+        <version>${revision}</version>
+        <relativePath>../pom.xml</relativePath>
+    </parent>
+
+    <artifactId>esdk-obs-java-bundle-shade</artifactId>
+    <packaging>jar</packaging>
+    <name>Doris FE Filesystem - Repackaged esdk-obs-java-bundle</name>
+    <description>
+        com.huaweicloud:esdk-obs-java-bundle, the native OBS client, with the vulnerable Jackson,
+        OkHttp, Okio, and Kotlin inside it replaced by maintained versions. Huawei's own classes are
+        taken over unchanged; the libraries go to the package names these classes already use.
+        Depend on this module, never on com.huaweicloud:esdk-obs-java-bundle.
+    </description>
+
+    <!-- Everything here ends up inside the jar. Optional keeps the originals away from the consumers.
+         Each library is declared, not inherited, so that its version comes from fe/pom.xml and is
+         part of this module's key in the Maven build cache. -->
+    <dependencies>
+        <dependency>
+            <groupId>com.huaweicloud</groupId>
+            <artifactId>esdk-obs-java-bundle</artifactId>
+            <optional>true</optional>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-annotations</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okhttp3</groupId>
+            <artifactId>okhttp</artifactId>
+            <version>${huawei-obs-okhttp.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>com.squareup.okio</groupId>
+            <artifactId>okio-jvm</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- OkHttp 4 is written in Kotlin. -->
+        <dependency>
+            <groupId>org.jetbrains.kotlin</groupId>
+            <artifactId>kotlin-stdlib</artifactId>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- Vulnerability scanners recognize a library inside another jar by its META-INF/maven
+                 entry. These three are built with Gradle and have none. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>name-embedded-libraries</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <echo file="${project.build.outputDirectory}/META-INF/maven/com.squareup.okhttp3/okhttp/pom.properties"
+                                      message="groupId=com.squareup.okhttp3${line.separator}artifactId=okhttp${line.separator}version=${huawei-obs-okhttp.version}${line.separator}"/>
+                                <echo file="${project.build.outputDirectory}/META-INF/maven/com.squareup.okio/okio-jvm/pom.properties"
+                                      message="groupId=com.squareup.okio${line.separator}artifactId=okio-jvm${line.separator}version=${okio.version}${line.separator}"/>
+                                <echo file="${project.build.outputDirectory}/META-INF/maven/org.jetbrains.kotlin/kotlin-stdlib/pom.properties"
+                                      message="groupId=org.jetbrains.kotlin${line.separator}artifactId=kotlin-stdlib${line.separator}version=${kotlin.version}${line.separator}"/>
+                            </target>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- This module has no sources. The jar and shade goals run in process-classes, in this
+                 order, so that the repackaged classes are there for the tests and for the modules
+                 that `mvn test` builds after this one. See fe-connector-hms-hive-shade. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-jar</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>jar</goal>
+                        </goals>
+                        <configuration>
+                            <forceCreation>true</forceCreation>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <dependencyReducedPomLocation>${project.build.directory}/dependency-reduced-pom.xml</dependencyReducedPomLocation>
+                            <artifactSet>
+                                <includes>
+                                    <include>com.huaweicloud:esdk-obs-java-bundle</include>
+                                    <include>com.fasterxml.jackson.core:*</include>
+                                    <include>com.squareup.okhttp3:okhttp</include>
+                                    <include>com.squareup.okio:okio-jvm</include>
+                                    <include>org.jetbrains.kotlin:kotlin-stdlib</include>
+                                </includes>
+                            </artifactSet>
+                            <filters>
+                                <!-- The old copies. Huawei forgot to rename Jackson's service files, so they
+                                     have the original names here. -->
+                                <filter>
+                                    <artifact>com.huaweicloud:esdk-obs-java-bundle</artifact>
+                                    <excludes>
+                                        <exclude>shade/fasterxml/**</exclude>
+                                        <exclude>shade/okhttp3/**</exclude>
+                                        <exclude>shade/okio/**</exclude>
+                                        <exclude>shade/kotlin/**</exclude>
+                                        <exclude>shade/jetbrains/**</exclude>
+                                        <exclude>shade/intellij/**</exclude>
+                                        <exclude>META-INF/maven/com.fasterxml.jackson.core/**</exclude>
+                                        <exclude>META-INF/maven/org.jetbrains/**</exclude>
+                                        <exclude>META-INF/services/com.fasterxml.*</exclude>
+                                    </excludes>
+                                </filter>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/versions/**</exclude>
+                                        <exclude>META-INF/proguard/**</exclude>
+                                        <exclude>META-INF/*.kotlin_module</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                            <!-- The package names that Huawei gave these libraries. -->
+                            <relocations>
+                                <relocation>
+                                    <pattern>com.fasterxml.jackson</pattern>
+                                    <shadedPattern>shade.fasterxml.jackson</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>okhttp3</pattern>
+                                    <shadedPattern>shade.okhttp3</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>okio</pattern>
+                                    <shadedPattern>shade.okio</shadedPattern>
+                                </relocation>
+                                <relocation>
+                                    <pattern>kotlin</pattern>
+                                    <shadedPattern>shade.kotlin</shadedPattern>
+                                </relocation>
+                            </relocations>
+                            <transformers>
+                                <!-- Renames Jackson's service files along with its classes. -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                                <!-- Keeps the notices of Jackson and the libraries inside it. -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ApacheNoticeResourceTransformer">
+                                    <addHeader>false</addHeader>
+                                    <projectName>${project.name}</projectName>
+                                </transformer>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- Sets a property with the path of each dependency. The tests need the originals. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>paths-of-dependencies</id>
+                        <goals>
+                            <goal>properties</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- The tests run with the repackaged jar in place of the originals. -->
+                    <additionalClasspathElements>
+                        <additionalClasspathElement>${project.build.directory}/${project.build.finalName}.jar</additionalClasspathElement>
+                    </additionalClasspathElements>
+                    <classpathDependencyExcludes>
+                        <classpathDependencyExclude>com.huaweicloud:esdk-obs-java-bundle</classpathDependencyExclude>
+                        <classpathDependencyExclude>com.squareup.okhttp3:okhttp</classpathDependencyExclude>
+                        <classpathDependencyExclude>com.squareup.okio:okio-jvm</classpathDependencyExclude>
+                        <classpathDependencyExclude>org.jetbrains.kotlin:kotlin-stdlib</classpathDependencyExclude>
+                    </classpathDependencyExcludes>
+                    <systemPropertyVariables>
+                        <repackaged.jar>${project.build.directory}/${project.build.finalName}.jar</repackaged.jar>
+                        <huawei.jar>${com.huaweicloud:esdk-obs-java-bundle:jar}</huawei.jar>
+                        <library.jars>${com.fasterxml.jackson.core:jackson-annotations:jar}${path.separator}${com.fasterxml.jackson.core:jackson-core:jar}${path.separator}${com.fasterxml.jackson.core:jackson-databind:jar}${path.separator}${com.squareup.okhttp3:okhttp:jar}${path.separator}${com.squareup.okio:okio-jvm:jar}${path.separator}${org.jetbrains.kotlin:kotlin-stdlib:jar}</library.jars>
+                        <jackson.version>${jackson.version}</jackson.version>
+                        <okhttp.version>${huawei-obs-okhttp.version}</okhttp.version>
+                        <okio.version>${okio.version}</okio.version>
+                        <kotlin.version>${kotlin.version}</kotlin.version>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

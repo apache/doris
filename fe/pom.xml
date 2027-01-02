@@ -257,15 +257,19 @@ under the License.
         <parquet.version>1.18.2</parquet.version>
         <spark.version>3.4.3</spark.version>
         <hudi.version>1.0.2</hudi.version>
-        <obs.dependency.scope>compile</obs.dependency.scope>
         <cos.dependency.scope>compile</cos.dependency.scope>
         <qcloud-java-sdk.version>2.0.1</qcloud-java-sdk.version>
         <tencentcos.version>8.2.7</tencentcos.version>
         <cos-api.version>5.6.269</cos-api.version>
         <tencentcloud-sdk-java-sts.version>3.1.678</tencentcloud-sdk-java-sts.version>
+        <!-- Check before an upgrade: from 3.1.164 on, this SDK writes an installation id to
+             ~/.huaweicloud/application_id and sends it, with the OS and JVM versions, in every request. -->
         <huaweicloud-sdk-iam.version>3.1.20</huaweicloud-sdk-iam.version>
         <esdk-obs.version>3.21.11</esdk-obs.version>
         <huaweiobs.version>3.1.1-hw-46</huaweiobs.version>
+        <!-- The OkHttp of Huawei's OBS and IAM SDKs. Not okhttp.version: OkHttp 5 tries IPv4 and IPv6
+             addresses in parallel unless the client turns this off, and these SDKs don't. -->
+        <huawei-obs-okhttp.version>4.12.1</huawei-obs-okhttp.version>
         <!--suppress UnresolvedMavenProperty -->
         <doris.thirdparty>${fe.dir}/../thirdparty</doris.thirdparty>
         <!--suppress UnresolvedMavenProperty -->
@@ -2371,31 +2375,26 @@ under the License.
                     </exclusion>
                 </exclusions>
             </dependency>
-            <!--Huawei OBS-->
+            <!-- Huawei OBS. These two contain old, vulnerable copies of Jackson, OkHttp, and Okio. Only
+                 the modules that replace the copies may depend on them: esdk-obs-java-bundle-shade and
+                 hadoop-huaweicloud-shade in fe-filesystem. Everything else depends on those modules.
+                 No scope is set here: it would override the scope of transitive dependencies too, and
+                 so put the jars of a test dependency into the package. -->
             <dependency>
                 <groupId>com.huaweicloud</groupId>
                 <artifactId>esdk-obs-java-bundle</artifactId>
                 <version>${esdk-obs.version}</version>
-                <scope>${obs.dependency.scope}</scope>
             </dependency>
             <dependency>
                 <groupId>com.huaweicloud</groupId>
                 <artifactId>hadoop-huaweicloud</artifactId>
                 <version>${huaweiobs.version}</version>
-                <scope>${obs.dependency.scope}</scope>
-                <exclusions>
-                    <exclusion>
-                        <artifactId>jackson-databind</artifactId>
-                        <groupId>com.fasterxml.jackson.core</groupId>
-                    </exclusion>
-                </exclusions>
             </dependency>
             <!-- huawei cloud sts -->
             <dependency>
                 <groupId>com.huaweicloud.sdk</groupId>
                 <artifactId>huaweicloud-sdk-iam</artifactId>
                 <version>${huaweicloud-sdk-iam.version}</version>
-                <scope>${obs.dependency.scope}</scope>
             </dependency>
             <dependency>
                 <groupId>org.semver4j</groupId>

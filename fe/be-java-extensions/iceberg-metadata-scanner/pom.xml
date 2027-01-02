@@ -274,7 +274,7 @@ under the License.
             <artifactId>hadoop-azure</artifactId>
             <scope>runtime</scope>
         </dependency>
-        <!-- Huawei OBS: hadoop-huaweicloud lives in the `obs` profile below;
+        <!-- Huawei OBS: hadoop-huaweicloud-shade lives in the `obs` profile below;
              disabled via -Ddisable.obs=true (build.sh exclude-obs-dependencies flag). -->
 
         <dependency>
@@ -329,13 +329,9 @@ under the License.
 
     <!--
       Huawei OBS support. Active by default; disabled by -Ddisable.obs=true (build.sh
-      exclude-obs-dependencies flag), which drops the hadoop-huaweicloud dependency and the Huawei
-      Maven repository so nothing from com.huaweicloud is resolved or bundled into this plugin.
+      exclude-obs-dependencies flag), which drops the hadoop-huaweicloud-shade dependency, so nothing
+      from com.huaweicloud is resolved or bundled into this plugin.
       Without it the plugin simply has no obs:// filesystem, which is what the flag asks for.
-
-      The repository has to be declared here rather than inherited: com.huaweicloud:hadoop-huaweicloud
-      is not on Maven Central, and a module does not inherit repositories from its parent in this
-      tree. hadoop-deps and the two FE modules that use the same artifact each declare it the same way.
 
       The artifact is a fat jar - it self-contains the esdk-obs SDK, so OBS needs nothing else.
     -->
@@ -349,8 +345,9 @@ under the License.
             </activation>
             <dependencies>
                 <dependency>
-                    <groupId>com.huaweicloud</groupId>
-                    <artifactId>hadoop-huaweicloud</artifactId>
+                    <groupId>org.apache.doris</groupId>
+                    <artifactId>hadoop-huaweicloud-shade</artifactId>
+                    <version>${project.version}</version>
                     <scope>runtime</scope>
                 </dependency>
                 <!-- commons-lang 2.x, NOT lang3: seven classes of the fat jar above call
@@ -372,12 +369,6 @@ under the License.
                     <scope>runtime</scope>
                 </dependency>
             </dependencies>
-            <repositories>
-                <repository>
-                    <id>huawei-obs-sdk</id>
-                    <url>https://repo.huaweicloud.com/repository/maven/huaweicloudsdk/</url>
-                </repository>
-            </repositories>
         </profile>
     </profiles>
 

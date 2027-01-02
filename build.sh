@@ -1169,8 +1169,8 @@ function build_fe_modules() {
         extra_mvn_opts=(${MVN_OPT})
     fi
     if [[ "${BUILD_OBS_DEPENDENCIES}" -eq 0 ]]; then
-        # Deactivates the `obs` Maven profile in fe-core, hadoop-deps and fe-filesystem, so no
-        # com.huaweicloud artifact is resolved and the Huawei OBS module is not built or bundled.
+        # Deactivates the `obs` Maven profile in every module that has one, so no com.huaweicloud
+        # artifact is resolved and the Huawei OBS modules are not built or bundled.
         dependency_mvn_opts+=("-Ddisable.obs=true")
     fi
     if [[ "${BUILD_COS_DEPENDENCIES}" -eq 0 ]]; then

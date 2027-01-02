@@ -163,7 +163,7 @@ under the License.
              closure, they are what the fallback resolves against, and the intended end state — see that
              constant's javadoc — is an FE kernel with no hadoop classes at all, where child-first
              resumes and self-containment is load-bearing again. Every hadoop-namespace artifact
-             declared here — including the hadoop-huaweicloud in the `obs` profile at the bottom, which
+             declared here — including the hadoop-huaweicloud-shade in the `obs` profile at the bottom, which
              -Ddisable.obs=true drops from the kernel and from this plugin together — resolves to the
              same GAV as the kernel's, which is what makes the shadowing a
              no-op. The same applies to the META-INF/services/org.apache.hadoop.fs.FileSystem
@@ -192,7 +192,7 @@ under the License.
              filesystem-flavor hdfs catalog creation threw 'No FileSystem for scheme "hdfs"', swallowed by
              ExternalCatalog.buildDbForInit into a misleading 'Unknown database' (CI 969249
              test_paimon_catalog_varbinary / test_catalog_upgrade_test). SAME self-contained child-first
-             reasoning as hadoop-aws/hadoop-huaweicloud: co-locate the FS impl with the plugin's own
+             reasoning as hadoop-aws/hadoop-huaweicloud-shade: co-locate the FS impl with the plugin's own
              hadoop-common FileSystem so the SPI cast succeeds — historical, see the PARENT-FIRST NOTE:
              both halves come from the kernel now, and 'hdfs' is discovered from the kernel's service
              file rather than this jar's. runtime scope (DistributedFileSystem is
@@ -236,8 +236,8 @@ under the License.
             <artifactId>hadoop-aws</artifactId>
         </dependency>
 
-        <!-- Huawei OBS: hadoop-huaweicloud (runtime OBSFileSystem) and its Maven repository live in the
-             `obs` profile below; disabled via -Ddisable.obs=true (build.sh exclude-obs-dependencies flag). -->
+        <!-- Huawei OBS: hadoop-huaweicloud-shade (runtime OBSFileSystem) lives in the `obs` profile below;
+             disabled via -Ddisable.obs=true (build.sh exclude-obs-dependencies flag). -->
 
         <!-- AWS SDK v2 for the child-bundled hadoop-aws S3AFileSystem (RC-3, completes
              FIX-PAIMON-HADOOP-CLASSLOADER). Without it the plugin bundles S3AFileSystem child-first but NO
@@ -320,8 +320,8 @@ under the License.
     </dependencies>
 
     <!-- Huawei OBS support. Active by default; disabled by -Ddisable.obs=true
-         (build.sh exclude-obs-dependencies flag), which drops hadoop-huaweicloud and the Huawei
-         Maven repository so nothing from com.huaweicloud is resolved or bundled into the paimon plugin. -->
+         (build.sh exclude-obs-dependencies flag), which drops hadoop-huaweicloud-shade, so nothing
+         from com.huaweicloud is resolved or bundled into the paimon plugin. -->
     <profiles>
         <profile>
             <id>obs</id>
@@ -331,41 +331,25 @@ under the License.
                 </property>
             </activation>
             <dependencies>
-                <!-- hadoop-huaweicloud supplies org.apache.hadoop.fs.obs.OBSFileSystem for obs:// warehouses, the
-                     SAME self-contained reasoning as hadoop-aws: the plugin ran child-first with hadoop-common
-                     (FileSystem) bundled in the child loader. Without hadoop-huaweicloud here, OBSFileSystem resolved
+                <!-- hadoop-huaweicloud-shade supplies org.apache.hadoop.fs.obs.OBSFileSystem for obs:// warehouses,
+                     the SAME self-contained reasoning as hadoop-aws: the plugin ran child-first with hadoop-common
+                     (FileSystem) bundled in the child loader. Without this jar here, OBSFileSystem resolved
                      from the parent 'app' loader while FileSystem resolved from the child ChildFirstClassLoader, so
                      FileSystem.createFileSystem's cast threw "OBSFileSystem cannot be cast to FileSystem"
                      (FIX-PAIMON-OBS-SELFCONTAINED, CI 968994 paimon_base_filesystem). Bundling it child-first
                      co-located OBSFileSystem with the plugin's own FileSystem so the cast succeeded. Under the
                      PARENT-FIRST NOTE in <dependencies> above both now come from the kernel, which carries the
-                     identical ${huaweiobs.version} artifact — and drops it in lockstep under -Ddisable.obs=true,
-                     so the two sides never diverge. The one behavioural difference is that a parent-loaded
-                     OBSFileSystem resolves its com.obs.* SDK in the parent too, i.e. against fe/lib's
-                     esdk-obs-java-bundle rather than the copy inlined in this fat jar. runtime scope
-                     (mirrors fe-core: OBSFileSystem is loaded reflectively via the Hadoop FileSystem SPI, not
-                     referenced at compile time) — still bundled by plugin-zip.xml, which packs the runtime closure.
-                     The -hw-46 jar is a fat jar self-containing the esdk-obs SDK (com/obs/*); hadoop-common stays the
-                     plugin's own direct (depth-1) copy via Maven mediation, so no duplicate FileSystem is introduced.
-                     NOTE: the -hw-46 artifact is NOT in Maven Central — it lives in the huawei-obs-sdk repo declared
-                     in <repositories> below (fe-core declares the same repo for the same dep). -->
+                     same module and drops it in lockstep under -Ddisable.obs=true, so the two sides never
+                     diverge. runtime scope (mirrors fe-core: OBSFileSystem is loaded reflectively via the Hadoop
+                     FileSystem SPI, not referenced at compile time), still bundled by plugin-zip.xml, which packs
+                     the runtime closure. It is a fat jar self-containing the esdk-obs SDK (com/obs/*). -->
                 <dependency>
-                    <groupId>com.huaweicloud</groupId>
-                    <artifactId>hadoop-huaweicloud</artifactId>
+                    <groupId>org.apache.doris</groupId>
+                    <artifactId>hadoop-huaweicloud-shade</artifactId>
+                    <version>${project.version}</version>
                     <scope>runtime</scope>
                 </dependency>
             </dependencies>
-            <repositories>
-                <!-- FIX-PAIMON-OBS-SELFCONTAINED (CI 968994): com.huaweicloud:hadoop-huaweicloud:3.1.1-hw-46 is NOT
-                     published to Maven Central / the Apache repos, so a connector-module build resolves only against
-                     central+apache-snapshots and fails ("hadoop-huaweicloud ... was not found in repo.maven.apache.org").
-                     fe-core declares this exact repo to resolve the same dep; the connector module does not inherit it
-                     (fe-connector / fe declare no repositories), so it must be declared here too. -->
-                <repository>
-                    <id>huawei-obs-sdk</id>
-                    <url>https://repo.huaweicloud.com/repository/maven/huaweicloudsdk/</url>
-                </repository>
-            </repositories>
         </profile>
     </profiles>
 

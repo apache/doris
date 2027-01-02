@@ -15,7 +15,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Regression tests for source-scoped GCS dependency exceptions.
+"""Regression tests for the exceptions made for the bundled GCS and OBS filesystems.
 
 Run with: python3 -m unittest discover -s tools/be-java-plugins -p 'test_*.py'
 """
@@ -116,6 +116,24 @@ class GcsClosureTest(unittest.TestCase):
                 lambda check, message: failures.append(message))
         self.assertEqual(1, len(failures))
         self.assertIn("jdeps exited 1", failures[0])
+
+
+class ObsDuplicateTest(unittest.TestCase):
+    def test_second_copy_of_the_obs_sdk_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jars = []
+            for name, content in (("esdk-obs-java-optimised.jar", b"old"),
+                                  ("hadoop-huaweicloud-shade.jar", b"new")):
+                jars.append(os.path.join(directory, name))
+                with zipfile.ZipFile(jars[-1], "w") as jar:
+                    jar.writestr("com/obs/services/ObsClient.class", content)
+            for plugin in ("hudi", "iceberg", "paimon"):
+                with self.subTest(plugin=plugin):
+                    failures = []
+                    layout.check_duplicate_classes(
+                        plugin, jars, lambda check, message: failures.append((check, message)))
+                    self.assertEqual(["duplicate-classes"], [check for check, _ in failures])
+                    self.assertIn("com/obs/services/ObsClient.class", failures[0][1])
 
 
 if __name__ == "__main__":
