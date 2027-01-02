@@ -17,6 +17,8 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.analysis.PartitionExprUtil;
+import org.apache.doris.analysis.PartitionExprUtil.FunctionIntervalInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
@@ -42,7 +44,9 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Partition.PartitionState;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.ReplicaAllocation;
@@ -105,6 +109,7 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Table.Cell;
 import com.google.gson.annotations.SerializedName;
@@ -116,6 +121,7 @@ import java.io.DataInput;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -174,6 +180,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
     @SerializedName("fm")
     protected RestoreFileMapping fileMapping = new RestoreFileMapping();
+
+    @SerializedName("rrt")
+    private Map<Long, Map<Long, Long>> rangeRestoreTargetIds = new HashMap<>();
 
     @SerializedName("mpt")
     protected long metaPreparedTime = -1;
@@ -644,16 +653,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 }
 
                 olapTbl.setState(OlapTableState.RESTORE);
-                // set restore status for partitions
-                BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(tableName);
-                for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
-                    String partitionName = partitionEntry.getKey();
-                    Partition partition = olapTbl.getPartition(partitionName);
-                    if (partition == null) {
-                        continue;
-                    }
-                    partition.setState(PartitionState.RESTORE);
-                }
+                markExistingPartitionsForRestore(olapTbl, (OlapTable) backupMeta.getTable(tableName),
+                        jobInfo.backupOlapTableObjects.get(tableName));
+            } catch (org.apache.doris.common.AnalysisException exception) {
+                status = new Status(ErrCode.COMMON_ERROR,
+                        "Failed to match restore partitions for table " + tableName + ": " + exception.getMessage());
+                return;
             } finally {
                 olapTbl.writeUnlock();
             }
@@ -798,7 +803,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                         for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
                             String partitionName = partitionEntry.getKey();
                             BackupPartitionInfo backupPartInfo = partitionEntry.getValue();
-                            Partition localPartition = localOlapTbl.getPartition(partitionName);
+                            Partition localPartition = getRestoreTargetPartition(localOlapTbl, partitionEntry);
                             Partition remotePartition = remoteOlapTbl.getPartition(partitionName);
                             if (localPartition != null) {
                                 // Partition already exist.
@@ -834,6 +839,15 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 if (isAtomicRestore) {
                                     // skip gen file mapping for atomic restore.
                                     continue;
+                                }
+
+                                if (getRangeRestoreTargetId(localOlapTbl.getId(), backupPartInfo.id) != null
+                                        && !localPartition.getDistributionInfo().equals(
+                                                remotePartition.getDistributionInfo())) {
+                                    status = new Status(ErrCode.COMMON_ERROR, "Partition " + localPartition.getName()
+                                            + " in table " + localTbl.getName()
+                                            + " has different distribution from backup partition " + partitionName);
+                                    return;
                                 }
 
                                 // Same partition, same range or a single partitioned table.
@@ -1435,6 +1449,60 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
     }
 
+    @VisibleForTesting
+    void markExistingPartitionsForRestore(OlapTable localTable, OlapTable backupTable,
+            BackupOlapTableInfo backupTableInfo) throws org.apache.doris.common.AnalysisException {
+        List<Map.Entry<String, BackupPartitionInfo>> missingPartitions = new ArrayList<>();
+        for (Map.Entry<String, BackupPartitionInfo> entry : backupTableInfo.partitions.entrySet()) {
+            Partition target = localTable.getPartition(entry.getKey());
+            if (target == null) {
+                missingPartitions.add(entry);
+            } else {
+                target.setState(PartitionState.RESTORE);
+            }
+        }
+        PartitionInfo localInfo = localTable.getPartitionInfo();
+        PartitionInfo backupInfo = backupTable.getPartitionInfo();
+        if (missingPartitions.isEmpty() || Config.isCloudMode() || isAtomicRestore
+                || localInfo.getType() != PartitionType.RANGE || !localInfo.enableAutomaticPartition()
+                || backupInfo.getType() != PartitionType.RANGE || !backupInfo.enableAutomaticPartition()) {
+            return;
+        }
+        FunctionIntervalInfo backupInterval = PartitionExprUtil.getFunctionIntervalInfo(
+                backupInfo.getPartitionExprs(), PartitionType.RANGE);
+        FunctionIntervalInfo localInterval = PartitionExprUtil.getFunctionIntervalInfo(
+                localInfo.getPartitionExprs(), PartitionType.RANGE);
+        if (!backupInterval.equals(localInterval)) {
+            return;
+        }
+        for (Map.Entry<String, BackupPartitionInfo> entry : missingPartitions) {
+            long backupPartitionId = entry.getValue().id;
+            RangePartitionItem backupItem = (RangePartitionItem) backupInfo.getItem(backupPartitionId);
+            Range<PartitionKey> range = backupItem.getItems();
+            String shortName = PartitionExprUtil.getShortRangePartitionNameForLegacyName(entry.getKey(),
+                    range.lowerEndpoint().getKeys().get(0), backupInterval);
+            if (shortName == null) {
+                continue;
+            }
+            Partition target = localTable.getPartition(shortName, false);
+            if (target != null && backupItem.equals(localInfo.getItem(target.getId()))) {
+                rangeRestoreTargetIds.computeIfAbsent(localTable.getId(), ignored -> new HashMap<>())
+                        .put(backupPartitionId, target.getId());
+                target.setState(PartitionState.RESTORE);
+            }
+        }
+    }
+
+    private Long getRangeRestoreTargetId(long tableId, long backupPartitionId) {
+        return rangeRestoreTargetIds.getOrDefault(tableId, Map.of()).get(backupPartitionId);
+    }
+
+    @VisibleForTesting
+    Partition getRestoreTargetPartition(OlapTable table, Map.Entry<String, BackupPartitionInfo> entry) {
+        Long targetId = getRangeRestoreTargetId(table.getId(), entry.getValue().id);
+        return targetId == null ? table.getPartition(entry.getKey()) : table.getPartition(targetId);
+    }
+
     private boolean genFileMappingWhenBackupReplicasEqual(PartitionInfo localPartInfo, Partition localPartition,
             Table localTbl, BackupPartitionInfo backupPartInfo, String partitionName, BackupOlapTableInfo tblInfo,
             ReplicaAllocation remoteReplicaAlloc) {
@@ -1738,8 +1806,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 // set restore status for partitions
                 BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(tableName);
                 for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
-                    String partitionName = partitionEntry.getKey();
-                    Partition partition = olapTbl.getPartition(partitionName);
+                    Partition partition = getRestoreTargetPartition(olapTbl, partitionEntry);
                     if (partition == null) {
                         continue;
                     }
@@ -2398,8 +2465,12 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             long tableId = table.getId();
             String tableName = table.getQualifiedName();
             InternalCatalog catalog = env.getInternalCatalog();
+            Set<Long> mappedPartitionIds = new HashSet<>(
+                    rangeRestoreTargetIds.getOrDefault(tableId, Map.of()).values());
             for (String partitionName : table.getPartitionNames()) {
-                if (backupTableInfo.containsPart(partitionName)) {
+                if (backupTableInfo.containsPart(partitionName)
+                        || (!mappedPartitionIds.isEmpty()
+                                && mappedPartitionIds.contains(table.getPartition(partitionName, false).getId()))) {
                     continue;
                 }
 
@@ -2906,7 +2977,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 BackupOlapTableInfo tblInfo = jobInfo.backupOlapTableObjects.get(tableName);
                 for (Map.Entry<String, BackupPartitionInfo> partitionEntry : tblInfo.partitions.entrySet()) {
                     String partitionName = partitionEntry.getKey();
-                    Partition partition = olapTbl.getPartition(partitionName);
+                    Partition partition = getRestoreTargetPartition(olapTbl, partitionEntry);
                     if (partition == null) {
                         LOG.warn("table {} partition {} is not found and skip set state to normal",
                                 tableName, partitionName);

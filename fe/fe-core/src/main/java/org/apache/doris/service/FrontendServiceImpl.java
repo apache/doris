@@ -18,6 +18,7 @@
 package org.apache.doris.service;
 
 import org.apache.doris.analysis.PartitionExprUtil;
+import org.apache.doris.analysis.PartitionKeyDesc;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
@@ -44,6 +45,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Table;
@@ -345,6 +347,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.google.common.primitives.Ints;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -4855,9 +4858,22 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             partitionValues.add(request.partitionValues.get(i));
         }
         Map<String, AddPartitionOp> addPartitionClauseMap;
+        Map<String, Range<PartitionKey>> requestedRanges = new HashMap<>();
         try {
             addPartitionClauseMap = PartitionExprUtil.getAddPartitionClauseFromPartitionValues(olapTable,
                     partitionValues, partitionInfo);
+            if (partitionInfo.getType() == PartitionType.RANGE) {
+                List<Column> columns = partitionInfo.getPartitionColumns();
+                for (Map.Entry<String, AddPartitionOp> entry : addPartitionClauseMap.entrySet()) {
+                    PartitionKeyDesc keyDesc = entry.getValue().getSingeRangePartitionDesc().getPartitionKeyDesc();
+                    PartitionKey lower = PartitionKey.createPartitionKey(keyDesc.getLowerValues(), columns);
+                    PartitionKey upper = PartitionKey.createPartitionKey(keyDesc.getUpperValues(), columns);
+                    if (lower.compareTo(upper) >= 0) {
+                        throw new AnalysisException("The lower values must smaller than upper values");
+                    }
+                    requestedRanges.put(entry.getKey(), Range.closedOpen(lower, upper));
+                }
+            }
         } catch (AnalysisException ex) {
             errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
             result.setStatus(errorStatus);
@@ -4936,8 +4952,26 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
 
             try {
-                partitionSnapshots.addAll(snapshotPartitionResultsByName(olapTable, addPartitionClauseMap.keySet(),
-                        loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
+                if (requestedRanges.isEmpty()) {
+                    partitionSnapshots.addAll(snapshotPartitionResultsByName(olapTable, addPartitionClauseMap.keySet(),
+                            loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
+                } else {
+                    for (Map.Entry<String, Range<PartitionKey>> entry : requestedRanges.entrySet()) {
+                        String partitionName = entry.getKey();
+                        Partition partition = olapTable.getPartition(partitionName);
+                        if (partition == null) {
+                            throw new DdlException(String.format("partition %s was dropped concurrently "
+                                    + "while building auto partition result, please retry", partitionName));
+                        }
+                        PartitionItem item = partitionInfo.getItem(partition.getId());
+                        if (item != null && !entry.getValue().equals(item.getItems())) {
+                            throw new DdlException("Partition " + partitionName + " exists with a different range");
+                        }
+                        partitionSnapshots.add(snapshotPartitionResult(partitionInfo,
+                                partitionInfo.getPartitionColumns().size(), partition, partitionName,
+                                loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
+                    }
+                }
             } catch (UserException ex) {
                 errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
                 result.setStatus(errorStatus);

@@ -119,14 +119,6 @@ suite("test_partition_cloud_inverted_index_storage_format_meta_write_switch", "p
             assertEquals([[expectedRows.toLong()]], matchedRows)
         }
 
-        def autoPartitionName = { date ->
-            def partitionName = sql """
-                SELECT auto_partition_name('range', 'year', '${date}')
-            """
-            assertEquals(1, partitionName.size())
-            return partitionName[0][0]
-        }
-
         def createAutoRangeTable = { tableName ->
             sql "DROP TABLE IF EXISTS ${tableName}"
             sql """
@@ -178,8 +170,7 @@ suite("test_partition_cloud_inverted_index_storage_format_meta_write_switch", "p
 
         // The 2026 and 2027 partitions are created by their first INSERT after the property
         // change. With rollout disabled they still use the table-level V3 format.
-        ["2023-06-01", "2024-06-01", "2025-06-01", "2026-06-01", "2027-06-01"].each { date ->
-            def partitionName = autoPartitionName(date)
+        ["p2023", "p2024", "p2025", "p2026", "p2027"].each { partitionName ->
             assertPartitionMetas(disabledTable, partitionName, "V3", false, 2)
         }
         assertMatchAnyRows(disabledTable, 10)
@@ -227,17 +218,14 @@ suite("test_partition_cloud_inverted_index_storage_format_meta_write_switch", "p
         sql """INSERT INTO ${enabledTable} VALUES
                 ("2029-06-02", 15, "second snii p2 rowset")"""
 
-        assertPartitionMetas(enabledTable, autoPartitionName("2023-06-01"), "V3", false, 3)
-        ["2024-06-01", "2025-06-01"].each { date ->
-            def partitionName = autoPartitionName(date)
+        assertPartitionMetas(enabledTable, "p2023", "V3", false, 3)
+        ["p2024", "p2025"].each { partitionName ->
             assertPartitionMetas(enabledTable, partitionName, "V3", true, 2)
         }
-        ["2026-06-01", "2027-06-01"].each { date ->
-            def partitionName = autoPartitionName(date)
+        ["p2026", "p2027"].each { partitionName ->
             assertPartitionMetas(enabledTable, partitionName, "V2", true, 2)
         }
-        ["2028-06-01", "2029-06-01"].each { date ->
-            def partitionName = autoPartitionName(date)
+        ["p2028", "p2029"].each { partitionName ->
             assertPartitionMetas(enabledTable, partitionName, "SNII", true, 2)
         }
         assertMatchAnyRows(enabledTable, 15)

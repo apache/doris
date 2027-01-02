@@ -153,10 +153,10 @@ suite("docs/table-design/data-partitioning/auto-partitioning.md") {
     assertTrue(res2[1].size() == 3)
 
     sql """
-        select * from partitions("catalog"="internal","database"="auto_partition_doc_test","table"="DAILY_TRADE_VALUE") where PartitionName = auto_partition_name('range', 'year', '2008-02-03');
+        select * from partitions("catalog"="internal","database"="auto_partition_doc_test","table"="DAILY_TRADE_VALUE") where PartitionName = 'p2008';
     """
     sql """
-        select * from partitions("database"="auto_partition_doc_test","table"="DAILY_TRADE_VALUE") where PartitionName = auto_partition_name('range', 'year', '2008-02-03');
+        select * from partitions("database"="auto_partition_doc_test","table"="DAILY_TRADE_VALUE") where PartitionName = 'p2008';
     """
 
 

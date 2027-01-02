@@ -17,6 +17,11 @@
 
 package org.apache.doris.backup;
 
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.FunctionCallExpr;
+import org.apache.doris.analysis.PartitionValue;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.backup.BackupJobInfo.BackupIndexInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupOlapTableInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
@@ -27,18 +32,23 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.HashDistributionInfo;
+import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.MaterializedIndex.IndexExtState;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
+import org.apache.doris.catalog.RangePartitionInfo;
+import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MarkedCountDownLatch;
@@ -47,11 +57,13 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStorageMedium;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Range;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +77,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -325,6 +338,90 @@ public class RestoreJobTest {
         Partition localPart = remoteTbl.getPartition(partName);
         Assertions.assertEquals(localPart.getVisibleVersion(), visibleVersion);
         Assertions.assertEquals(localPart.getNextVersion(), visibleVersion + 1);
+    }
+
+    @Test
+    public void testRestoreLegacyRangePartitionToShortName() throws Exception {
+        OlapTable backup = autoRangeTable(100, true);
+        OlapTable target = autoRangeTable(200, true);
+        addRangePartition(backup, 101, "p20261218000000", "2026-12-18", "2026-12-19");
+        Partition shortPartition = addRangePartition(target, 201, "p20261218", "2026-12-18", "2026-12-19");
+        addRangePartition(target, 202, "p20261219", "2026-12-19", "2026-12-20");
+        BackupOlapTableInfo backupInfo = new BackupOlapTableInfo();
+        BackupPartitionInfo backupPartitionInfo = new BackupPartitionInfo();
+        backupPartitionInfo.id = 101;
+        backupInfo.partitions.put("p20261218000000", backupPartitionInfo);
+        Map.Entry<String, BackupPartitionInfo> entry = backupInfo.partitions.entrySet().iterator().next();
+
+        job.markExistingPartitionsForRestore(target, backup, backupInfo);
+        Assertions.assertSame(shortPartition, job.getRestoreTargetPartition(target, entry));
+        Assertions.assertEquals(Partition.PartitionState.RESTORE, shortPartition.getState());
+        Assertions.assertEquals("p20261218", shortPartition.getName());
+
+        jobInfo.backupOlapTableObjects.clear();
+        jobInfo.backupOlapTableObjects.put(target.getName(), backupInfo);
+        db.registerTable(target);
+        RestoreJob replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job), RestoreJob.class);
+        replayed.setEnv(env);
+        Assertions.assertSame(shortPartition, replayed.getRestoreTargetPartition(target, entry));
+        replayed.setTableStateToNormalAndUpdateProperties(db, false, true);
+        Assertions.assertEquals(Partition.PartitionState.NORMAL, shortPartition.getState());
+
+        Deencapsulation.setField(replayed, "isCleanPartitions", true);
+        Deencapsulation.invoke(replayed, "dropNonRestoredPartitions", db, target, backupInfo);
+        Mockito.verify(catalog).dropPartitionWithoutCheck(db, target, "p20261219", false, false);
+        Mockito.verify(catalog, Mockito.never())
+                .dropPartitionWithoutCheck(db, target, "p20261218", false, false);
+    }
+
+    @Test
+    public void testRestoreLegacyRangePartitionPreservesNameAndRangeChecks() throws Exception {
+        OlapTable backup = autoRangeTable(100, true);
+        addRangePartition(backup, 101, "p20261218000000", "2026-12-18", "2026-12-19");
+        BackupOlapTableInfo backupInfo = new BackupOlapTableInfo();
+        BackupPartitionInfo backupPartitionInfo = new BackupPartitionInfo();
+        backupPartitionInfo.id = 101;
+        backupInfo.partitions.put("p20261218000000", backupPartitionInfo);
+        Map.Entry<String, BackupPartitionInfo> entry = backupInfo.partitions.entrySet().iterator().next();
+
+        OlapTable target = autoRangeTable(200, true);
+        Partition overlapping = addRangePartition(target, 201, "p20261218", "2026-12-18", "2026-12-20");
+        job.markExistingPartitionsForRestore(target, backup, backupInfo);
+        Assertions.assertNull(job.getRestoreTargetPartition(target, entry));
+        Assertions.assertEquals(Partition.PartitionState.NORMAL, overlapping.getState());
+
+        OlapTable manualTarget = autoRangeTable(300, false);
+        addRangePartition(manualTarget, 301, "p20261218", "2026-12-18", "2026-12-19");
+        job.markExistingPartitionsForRestore(manualTarget, backup, backupInfo);
+        Assertions.assertNull(job.getRestoreTargetPartition(manualTarget, entry));
+
+        OlapTable withSameName = autoRangeTable(400, true);
+        Partition sameName = addRangePartition(withSameName, 401, "p20261218000000", "2026-12-17", "2026-12-18");
+        Partition shortName = addRangePartition(withSameName, 402, "p20261218", "2026-12-18", "2026-12-19");
+        job.markExistingPartitionsForRestore(withSameName, backup, backupInfo);
+        Assertions.assertSame(sameName, job.getRestoreTargetPartition(withSameName, entry));
+        Assertions.assertEquals(Partition.PartitionState.NORMAL, shortName.getState());
+    }
+
+    private OlapTable autoRangeTable(long id, boolean automatic) {
+        List<Column> columns = List.of(new Column("event_day", Type.DATEV2));
+        Expr dateTrunc = new FunctionCallExpr("date_trunc",
+                List.of(new SlotRef(new TableNameInfo("events"), "event_day"), new StringLiteral("day")), true);
+        RangePartitionInfo partitionInfo = new RangePartitionInfo(automatic,
+                new ArrayList<>(List.of(dateTrunc)), columns);
+        return new OlapTable(id, "restore_short_name", columns, KeysType.DUP_KEYS, partitionInfo,
+                new HashDistributionInfo(1, columns));
+    }
+
+    private Partition addRangePartition(OlapTable table, long id, String name, String start, String end)
+            throws AnalysisException {
+        List<Column> columns = table.getPartitionInfo().getPartitionColumns();
+        PartitionKey lower = PartitionKey.createPartitionKey(List.of(new PartitionValue(start)), columns);
+        PartitionKey upper = PartitionKey.createPartitionKey(List.of(new PartitionValue(end)), columns);
+        Partition partition = new Partition(id, name, new MaterializedIndex(), new HashDistributionInfo());
+        table.addPartition(partition);
+        table.getPartitionInfo().setItem(id, false, new RangePartitionItem(Range.closedOpen(lower, upper)));
+        return partition;
     }
 
     @Test

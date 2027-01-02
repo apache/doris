@@ -124,14 +124,15 @@ suite("test_auto_partition_behavior") {
         );
         """
     // modify when no partition
-    sql """ alter table agg_dt6 add partition `p2010` values less than ('2010-01-01') """
+    // This manual partition ends where the automatic year-2010 partition starts.
+    sql """ alter table agg_dt6 add partition `p_before_2010` values less than ('2010-01-01') """
     // insert
     sql """ insert into agg_dt6 values ('2020-12-12', '2020-12-12'), ('2020-12-12', '2020-12-12 12:12:12.123456'), ('2020-12-12', '20121212'), (20131212, 20131212) """
     sql """ insert into agg_dt6 values ('2009-12-12', '2020-12-12'), ('2010-12-12', '2020-12-12 12:12:12.123456'), ('2011-12-12', '20121212'), (20121212, 20131212) """
     qt_sql1 """ select * from agg_dt6 order by k0, k1 """
     // crop
     qt_sql2 """ select * from agg_dt6 where k1 <= '2020-12-12 12:12:12.123456' order by k0, k1 """
-    qt_sql3 """ select * from agg_dt6 partition (p2010) order by k0, k1 """
+    qt_sql3 """ select * from agg_dt6 partition (p_before_2010) order by k0, k1 """
     // add partition
     try {
         sql """ alter table agg_dt6 add partition padd values [("2013-05-05"), ("2014-05-05")) """
@@ -140,7 +141,7 @@ suite("test_auto_partition_behavior") {
         assertTrue(e.getMessage().contains("is intersected with range: [types: [DATETIMEV2]; keys: [2013-01-01 00:00:00]; ..types: [DATETIMEV2]; keys: [2014-01-01 00:00:00];"))
     }
     // modify partition
-    sql """ alter table agg_dt6 drop partition p2010 """
+    sql """ alter table agg_dt6 drop partition p_before_2010 """
     qt_sql4 """ select * from agg_dt6 order by k0, k1 """
     sql """ insert into agg_dt6 values ('2020-12-12', '2020-12-12'), ('2020-12-12', '2020-12-12 12:12:12.123456'), ('2020-12-12', '20121212'), (20131212, 20131212) """
     result = sql "show partitions from agg_dt6"

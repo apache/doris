@@ -79,11 +79,11 @@ suite("auto_partition_in_partition_prune") {
     }
     explain {
         sql "SELECT * FROM one_col_range_partition_date_func_month WHERE dt='2020-10-01 00:00:00'"
-        contains("partitions=1/14 (p20201001000000)")
+        contains("partitions=1/14 (p202010)")
     }
     explain {
         sql "SELECT * FROM one_col_range_partition_date_func_month WHERE dt<=>'2020-10-01 00:00:00'"
-        contains("partitions=1/14 (p20201001000000)")
+        contains("partitions=1/14 (p202010)")
     }
     explain {
         sql "SELECT * FROM one_col_range_partition_date_func_month WHERE dt!='2020-10-01 00:00:00'"
