@@ -849,6 +849,9 @@ public class StmtExecutor {
                 if (cause instanceof IncrWindowNotReadyException) {
                     context.getState().setError(((IncrWindowNotReadyException) cause).getMysqlErrorCode(),
                             e.getMessage());
+                } else if (cause instanceof UserException
+                        && ((UserException) cause).getMysqlErrorCode() != ErrorCode.ERR_UNKNOWN_ERROR) {
+                    context.getState().setError(((UserException) cause).getMysqlErrorCode(), e.getMessage());
                 } else {
                     context.getState().setError(e.getMessage());
                 }
