@@ -524,6 +524,21 @@ Status ParsedPartitionBoundaries::get_or_compute_projected_boundaries(
     bool out_nullable = target_expr->data_type()->is_nullable();
     PrimitiveType output_ptype = target_expr->data_type()->get_primitive_type();
 
+    // Widening DATETIMEV2 copies the packed value, so a strict upper bound stays strict.
+    // Other monotonic expressions can map a value below the end to the end itself.
+    const bool widening_datetime_cast =
+            input_ptype == TYPE_DATETIMEV2 && output_ptype == TYPE_DATETIMEV2 &&
+            target_expr->node_type() == TExprNodeType::CAST_EXPR &&
+            target_expr->get_num_children() == 1 && target_expr->get_child(0)->is_slot_ref() &&
+            out_scale > cast_set<int>(inner_type->get_scale());
+    auto projected_upper_op = [&](const ParsedBoundary& boundary) {
+        if (widening_datetime_cast) {
+            return std::get<ColumnValueRange<TYPE_DATETIMEV2>>(boundary.boundary_cvr)
+                    .get_range_high_op();
+        }
+        return SQLFilterOp::FILTER_LESS_OR_EQUAL;
+    };
+
     projected.reserve(N);
 
     bool output_built = false;
@@ -592,7 +607,7 @@ Status ParsedPartitionBoundaries::get_or_compute_projected_boundaries(
                 if (!hi_open[i]) {                                                              \
                     auto hi_projected = projected_value(hi_result_col, hi_result_row[i]);       \
                     static_cast<void>(                                                          \
-                            cvr.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, hi_projected));    \
+                            cvr.add_range(projected_upper_op(orig_boundary), hi_projected));    \
                 }                                                                               \
             }                                                                                   \
             ParsedBoundary projected_boundary;                                                  \

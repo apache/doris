@@ -33,12 +33,14 @@
 #include "exprs/create_predicate_function.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vbloom_predicate.h"
+#include "exprs/vcast_expr.h"
 #include "exprs/vdirect_in_predicate.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 
 namespace doris {
 
@@ -309,6 +311,55 @@ protected:
         return value;
     }
 };
+
+TEST_F(RuntimeFilterPartitionPrunerTest, DateTimeCastRangeEnd) {
+    CppType<TYPE_DATETIMEV2> start, midnight, end, before;
+    start.unchecked_set_time(2026, 12, 14, 0, 0, 0, 0);
+    midnight.unchecked_set_time(2026, 12, 15, 0, 0, 0, 0);
+    end.unchecked_set_time(2026, 12, 16, 0, 0, 0, 0);
+    before.unchecked_set_time(2026, 12, 14, 23, 59, 59, 0);
+
+    auto check = [&](int from_scale, int to_scale, bool inclusive, bool prune_first) {
+        auto first = range_boundary<TYPE_DATETIMEV2>(1, start, midnight, 0, from_scale);
+        first.__set_range_end_inclusive(inclusive);
+        auto second = range_boundary<TYPE_DATETIMEV2>(2, midnight, end, 0, from_scale);
+        auto parsed = parse_boundaries(TYPE_DATETIMEV2, {first, second}, false, 0, from_scale);
+        auto slot = slot_desc(TYPE_DATETIMEV2, false, 0, from_scale);
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::CAST_EXPR);
+        node.__set_type(create_type_desc(TYPE_DATETIMEV2, 0, to_scale));
+        node.__set_is_nullable(true);
+        node.__set_num_children(1);
+        auto cast = VCastExpr::create_shared(node);
+        cast->add_child(VSlotRef::create_shared(SLOT_ID, 0, 0, slot.type(), "part_col"));
+        RuntimeState state;
+        VExprContext ctx(cast);
+        ASSERT_TRUE(ctx.prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(ctx.open(&state).ok());
+
+        std::unordered_map<int64_t, TTargetExprMonotonicity::type> directions {
+                {1, TTargetExprMonotonicity::MONOTONIC_INCREASING},
+                {2, TTargetExprMonotonicity::MONOTONIC_INCREASING}};
+        std::shared_ptr<const std::vector<ParsedBoundary>> projected;
+        auto status = parsed->get_or_compute_projected_boundaries(101, cast, SLOT_ID, 0, directions,
+                                                                  &ctx, &projected);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_EQ(projected->size(), 2);
+        RuntimeFilterPartitionPruner pruner;
+        phmap::flat_hash_set<int64_t> pruned;
+        pruner._try_prune_by_single_rf(*projected, in_predicate<TYPE_DATETIMEV2>(midnight), pruned);
+        EXPECT_EQ(pruned.contains(1), prune_first);
+        EXPECT_FALSE(pruned.contains(2));
+        pruned.clear();
+        pruner._try_prune_by_single_rf(*projected, in_predicate<TYPE_DATETIMEV2>(before), pruned);
+        EXPECT_FALSE(pruned.contains(1));
+        EXPECT_TRUE(pruned.contains(2));
+    };
+    check(0, 6, false, true);
+    check(0, 6, true, false);
+    // A fractional value just below midnight can round up to midnight.
+    check(6, 0, false, false);
+}
 
 TEST_F(RuntimeFilterPartitionPrunerTest, ProjectedBoundariesPreserveOpenRangeBounds) {
     int32_t range_start = 10;
