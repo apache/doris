@@ -103,6 +103,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMe
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGet;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DictGetMany;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
@@ -241,15 +242,82 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         return visitScalarFunction(elementAt, context);
     }
 
-    @Override
-    public Expr visitMatch(Match match, PlanTranslatorContext context) {
-        // Get the first slot from match's left expr
-        SlotReference slot = match.left().getInputSlots().stream()
+    /**
+     * Collect the columns that IF and CASE can return.
+     * Return false when a branch is not a text column of a table or a literal.
+     */
+    private boolean collectBranchColumns(Expression expression, List<SlotReference> columns) {
+        // These wrappers do not change the text. A cast from another type, such as an array, computes a new text.
+        while (expression instanceof SessionVarGuardExpr || (expression instanceof Cast
+                && expression.getDataType().isStringLikeType()
+                && expression.child(0).getDataType().isStringLikeType())) {
+            expression = expression.child(0);
+        }
+        if (expression instanceof If) {
+            return collectBranchColumns(expression.child(1), columns)
+                    && collectBranchColumns(expression.child(2), columns);
+        }
+        if (expression instanceof CaseWhen) {
+            CaseWhen caseWhen = (CaseWhen) expression;
+            return caseWhen.getWhenClauses().stream()
+                            .allMatch(clause -> collectBranchColumns(clause.getResult(), columns))
+                    && caseWhen.getDefaultValue().map(value -> collectBranchColumns(value, columns)).orElse(true);
+        }
+        if (expression instanceof SlotReference) {
+            SlotReference slot = (SlotReference) expression;
+            columns.add(slot);
+            return getOlapTableDirectly(slot) != null
+                    && slot.getOriginalColumn().filter(ExpressionTranslator::isTextColumn).isPresent();
+        }
+        return expression instanceof Literal;
+    }
+
+    /** VARIANT is not included, because each of its paths can have other indexes. */
+    private static boolean isTextColumn(Column column) {
+        Type type = column.getType();
+        if (type.isArrayType()) {
+            type = ((ArrayType) type).getItemType();
+        }
+        return type.isStringType();
+    }
+
+    /** Choose the column whose index decides how MATCH splits text. */
+    private SlotReference chooseMatchSlot(Match match, String analyzer) {
+        SlotReference first = match.left().getInputSlots().stream()
                         .findFirst()
                         .filter(SlotReference.class::isInstance)
                         .map(SlotReference.class::cast)
                         .orElseThrow(() -> new AnalysisException(
                                     "No SlotReference found in Match, SQL is " + match.toSql()));
+        // Without a table, it is unknown whether the first column has the named analyzer.
+        if (analyzer != null && (getOlapTableDirectly(first) == null || hasAnalyzer(first, analyzer))) {
+            return first;
+        }
+        // The first column may only be read by a condition. Use a column that the branches return.
+        List<SlotReference> columns = new ArrayList<>();
+        if (!collectBranchColumns(match.left(), columns) || columns.contains(first)) {
+            return first;
+        }
+        if (analyzer == null) {
+            // With several returned columns, no single one describes the text.
+            return columns.stream().distinct().count() == 1 ? columns.get(0) : first;
+        }
+        return columns.stream().filter(slot -> hasAnalyzer(slot, analyzer)).findFirst().orElse(first);
+    }
+
+    private boolean hasAnalyzer(SlotReference slot, String analyzer) {
+        OlapTable table = getOlapTableDirectly(slot);
+        return table != null && slot.getOriginalColumn()
+                .filter(column -> table.getInvertedIndex(column, slot.getSubPath(), analyzer) != null).isPresent();
+    }
+
+    @Override
+    public Expr visitMatch(Match match, PlanTranslatorContext context) {
+        String analyzer = match.getAnalyzer().orElse(null);
+        if (analyzer != null) {
+            analyzer = InvertedIndexUtil.resolveAnalyzerName(analyzer);
+        }
+        SlotReference slot = chooseMatchSlot(match, analyzer);
 
         // Try to resolve inverted index metadata. When the slot has lost its original
         // column/table reference (e.g., after CTE inlining or join projection remapping),
@@ -258,10 +326,6 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         // PushDownMatchProjectionAsVirtualColumn rules may have already pushed the expression
         // down for storage-level index evaluation (fast path).
         Index invertedIndex = null;
-        String analyzer = match.getAnalyzer().orElse(null);
-        if (analyzer != null) {
-            analyzer = InvertedIndexUtil.resolveAnalyzerName(analyzer);
-        }
         Column column = slot.getOriginalColumn().orElse(null);
         OlapTable olapTbl = getOlapTableDirectly(slot);
         if (Match.isVariantRootSlot(match.left())) {
