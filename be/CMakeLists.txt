@@ -15,9 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-cmake_minimum_required(VERSION 3.19.2)
+cmake_minimum_required(VERSION 3.25)
 
-project(doris CXX C)
+project(doris CXX C ASM)
 
 # Write compile_commands.json
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -63,6 +63,7 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     option(ENABLE_PCH "enable pch" OFF)
 elseif (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set (COMPILER_CLANG 1)
+    set (__COMPILER_CLANG 1)
     option(ENABLE_PCH "enable pch" ON)
 endif ()
 
@@ -78,8 +79,16 @@ add_definitions(-DGLOG_CUSTOM_PREFIX_SUPPORT)
 
 # Options
 option(GLIBC_COMPATIBILITY "Enable compatibility with older glibc libraries." ON)
-option(USE_LIBCPP "Use libc++" OFF)
+if (COMPILER_CLANG)
+    option(USE_LIBCPP "Use libc++" ON)
+else()
+    option(USE_LIBCPP "Use libc++" OFF)
+endif()
 option(USE_JEMALLOC "Use jemalloc" ON)
+option(USE_AVX2 "Enable AVX2 instructions on x86_64" ON)
+if (NOT DEFINED ARM_MARCH OR "${ARM_MARCH}" STREQUAL "")
+    set(ARM_MARCH "armv8-a+crc")
+endif()
 # Merge groups of .cpp files into jumbo translation units for much faster full
 # builds. Turn OFF for precise per-file diagnostics, per-file tooling
 # (clang-tidy/coverage), or the finest-grained incremental rebuilds.
@@ -130,10 +139,14 @@ message(STATUS "Build type is ${CMAKE_BUILD_TYPE}")
 
 # set CMAKE_BUILD_TARGET_ARCH
 # use `lscpu | grep 'Architecture' | awk '{print $2}'` only support system which language is en_US.UTF-8
-execute_process(COMMAND bash "-c" "uname -m"
-                OUTPUT_VARIABLE
-                CMAKE_BUILD_TARGET_ARCH
-                OUTPUT_STRIP_TRAILING_WHITESPACE)
+if (CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR)
+    set(CMAKE_BUILD_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+else()
+    execute_process(COMMAND bash "-c" "uname -m"
+                    OUTPUT_VARIABLE
+                    CMAKE_BUILD_TARGET_ARCH
+                    OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
 message(STATUS "Build target arch is ${CMAKE_BUILD_TARGET_ARCH}")
 
 if ("${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "aarch64" OR "${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "arm64")
@@ -142,21 +155,37 @@ endif()
 
 # Set dirs
 set(BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-if (DEFINED ENV{DORIS_HOME})
-    message(STATUS "DORIS_HOME is $ENV{DORIS_HOME}")
-else()
-    message(FATAL_ERROR "DORIS_HOME is not defined")
+get_filename_component(DORIS_REPO_DIR "${BASE_DIR}/.." ABSOLUTE)
+if (NOT DEFINED ENV{DORIS_HOME} OR "$ENV{DORIS_HOME}" STREQUAL "")
+    set(ENV{DORIS_HOME} "${DORIS_REPO_DIR}")
 endif()
+message(STATUS "DORIS_HOME is $ENV{DORIS_HOME}")
 set(BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}")
-set(GENSRC_DIR "${BASE_DIR}/../gensrc/build/")
+if (NOT DEFINED GENSRC_DIR)
+    set(GENSRC_DIR "${CMAKE_CURRENT_BINARY_DIR}/gensrc")
+endif()
 set(COMMON_SRC_DIR "${BASE_DIR}/../common")
 set(SRC_DIR "${BASE_DIR}/src/")
-set(TEST_DIR "${CMAKE_SOURCE_DIR}/test/")
+set(TEST_DIR "${BASE_DIR}/test/")
 set(OUTPUT_DIR "${BASE_DIR}/output")
 if (NOT DEFINED ENV{DORIS_THIRDPARTY})
     set(ENV{DORIS_THIRDPARTY} "$ENV{DORIS_HOME}/thirdparty")
 endif()
-set(THIRDPARTY_DIR "$ENV{DORIS_THIRDPARTY}/installed")
+if (NOT DEFINED UBSAN_IGNORELIST AND EXISTS "${DORIS_REPO_DIR}/conf/ubsan_ignorelist.txt")
+    set(UBSAN_IGNORELIST "${DORIS_REPO_DIR}/conf/ubsan_ignorelist.txt")
+endif()
+
+option(BUILD_RUST_READERS "Build Rust FFI static libraries (lance_c, paimon_c)" ON)
+include("${DORIS_REPO_DIR}/cmake/build_mode.cmake")
+include("${DORIS_REPO_DIR}/cmake/reproducible_build.cmake")
+include("${DORIS_REPO_DIR}/cmake/linker_and_debug.cmake")
+if (BUILD_RUST_READERS)
+    add_definitions(-DDORIS_ENABLE_RUST_READERS)
+endif()
+
+if (NOT DEFINED THIRDPARTY_DIR)
+    set(THIRDPARTY_DIR "${CMAKE_CURRENT_BINARY_DIR}/thirdparty/installed")
+endif()
 message(STATUS "THIRDPARTY_DIR is ${THIRDPARTY_DIR}")
 
 # Build-hygiene gates: seconds-level, zero-build-dependency text checks that
@@ -206,6 +235,26 @@ set(TLS_MODULE_DIR "" CACHE STRING "TLS feature module directory under be/src")
 option(ENABLE_VARIANT_NESTED_GROUP "Enable Variant NestedGroup feature module" OFF)
 set(VARIANT_NESTED_GROUP_MODULE_DIR "" CACHE STRING "Variant NestedGroup feature module directory under be/src")
 
+# Allow BE_* prefixed overrides when BE and Cloud share the root CMake cache.
+if (DEFINED BE_ENABLE_TDE)
+    set(ENABLE_TDE "${BE_ENABLE_TDE}")
+endif()
+if (DEFINED BE_TDE_MODULE_DIR)
+    set(TDE_MODULE_DIR "${BE_TDE_MODULE_DIR}")
+endif()
+if (DEFINED BE_ENABLE_TLS)
+    set(ENABLE_TLS "${BE_ENABLE_TLS}")
+endif()
+if (DEFINED BE_TLS_MODULE_DIR)
+    set(TLS_MODULE_DIR "${BE_TLS_MODULE_DIR}")
+endif()
+if (DEFINED BE_ENABLE_VARIANT_NESTED_GROUP)
+    set(ENABLE_VARIANT_NESTED_GROUP "${BE_ENABLE_VARIANT_NESTED_GROUP}")
+endif()
+if (DEFINED BE_VARIANT_NESTED_GROUP_MODULE_DIR)
+    set(VARIANT_NESTED_GROUP_MODULE_DIR "${BE_VARIANT_NESTED_GROUP_MODULE_DIR}")
+endif()
+
 if (ENABLE_TDE AND "${TDE_MODULE_DIR}" STREQUAL "")
     message(FATAL_ERROR "ENABLE_TDE requires TDE_MODULE_DIR")
 endif()
@@ -220,12 +269,35 @@ set(CMAKE_SKIP_RPATH TRUE)
 set(Boost_USE_STATIC_LIBS ON)
 set(Boost_USE_STATIC_RUNTIME ON)
 
-# Compile generated source if necessary
-message(STATUS "build gensrc if necessary")
-execute_process(COMMAND make -C ${BASE_DIR}/../gensrc/
-                RESULT_VARIABLE MAKE_GENSRC_RESULT)
-if(NOT ${MAKE_GENSRC_RESULT} EQUAL 0 AND NOT APPLE)
-    message(FATAL_ERROR "Failed to build ${BASE_DIR}/../gensrc/")
+# Set if use libazure or not
+option(BUILD_AZURE "ON for building azure support for BE or OFF for not" OFF)
+message(STATUS "build azure: ${BUILD_AZURE}")
+if(BUILD_AZURE STREQUAL "ON")
+    add_definitions(-DUSE_AZURE)
+endif()
+
+set(GPERFTOOLS_HOME "${THIRDPARTY_DIR}/gperftools")
+
+# Build every third-party C/C++ dependency and gensrc schema target from source
+# inside the same Ninja graph (reused when already added by root CMakeLists.txt).
+list(PREPEND CMAKE_MODULE_PATH "${DORIS_REPO_DIR}/thirdparty/cmake/shims")
+if (NOT TARGET tp_headers)
+    add_subdirectory("${DORIS_REPO_DIR}/thirdparty" "${CMAKE_CURRENT_BINARY_DIR}/thirdparty" EXCLUDE_FROM_ALL)
+    set(TP_SUPPRESS_INSTALL OFF)
+    doris_relativize_staged_symlinks("${THIRDPARTY_DIR}")
+endif()
+if (NOT TARGET doris_gensrc)
+    add_subdirectory("${DORIS_REPO_DIR}/gensrc" "${GENSRC_DIR}")
+endif()
+
+if (DORIS_IN_TREE_LIBCXX)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:${DORIS_LIBCXX_CXX_FLAGS}>")
+    if (DORIS_SANITIZER_DYNAMIC_GLIBC)
+        # Use directory LINK_OPTIONS (via add_link_options) rather than
+        # CMAKE_EXE_LINKER_FLAGS so FindOpenMP's try_compile(-v) parser does
+        # not misparse `-l:libc.so.6` as a library named `-l:libc`.
+        add_link_options("LINKER:--no-as-needed,-l:libc.so.6,-l:libm.so.6")
+    endif()
 endif()
 
 # Set Boost
@@ -243,36 +315,56 @@ else()
     find_package(Boost ${BOOST_VERSION} COMPONENTS system container)
 endif()
 
-# Set if use libazure or not
-option(BUILD_AZURE "ON for building azure support for BE or OFF for not" OFF)
-message(STATUS "build azure: ${BUILD_AZURE}")
-if(BUILD_AZURE STREQUAL "ON")
-    add_definitions(-DUSE_AZURE)
-endif()
-
-
-set(GPERFTOOLS_HOME "${THIRDPARTY_DIR}/gperftools")
-
 include (cmake/thirdparty.cmake)
 
-find_program(THRIFT_COMPILER thrift ${CMAKE_SOURCE_DIR}/bin)
+set(THRIFT_COMPILER "${TP_THRIFT_EXECUTABLE}")
 
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 set(BUILD_JAVA OFF)
 set(BUILD_CPP_TESTS OFF)
 set(STOP_BUILD_ON_WARNING OFF)
 set(BUILD_LIBHDFSPP OFF)
-SET(PROTOBUF_HOME "$ENV{DORIS_THIRDPARTY}/installed")
-SET(SNAPPY_HOME "$ENV{DORIS_THIRDPARTY}/installed")
-SET(LZ4_HOME "$ENV{DORIS_THIRDPARTY}/installed")
-SET(LZ4_INCLUDE_DIR "$ENV{DORIS_THIRDPARTY}/installed/include/lz4")
-SET(ZLIB_HOME "$ENV{DORIS_THIRDPARTY}/installed")
+SET(PROTOBUF_HOME "${THIRDPARTY_DIR}")
+SET(SNAPPY_HOME "${THIRDPARTY_DIR}")
+SET(LZ4_HOME "${THIRDPARTY_DIR}")
+SET(LZ4_INCLUDE_DIR "${THIRDPARTY_DIR}/include")
+SET(ZLIB_HOME "${THIRDPARTY_DIR}")
 SET(ZLIB_USE_STATIC_LIBS ON)
-SET(ZLIB_ROOT "$ENV{DORIS_THIRDPARTY}/installed")
+SET(ZLIB_ROOT "${THIRDPARTY_DIR}")
 find_package(ZLIB)
-SET(ZSTD_HOME "$ENV{DORIS_THIRDPARTY}/installed")
-SET(ZSTD_INCLUDE_DIR "$ENV{DORIS_THIRDPARTY}/installed/include/zstd")
+find_package(Snappy)
+find_package(Protobuf)
+find_package(lz4)
+find_package(zstd)
+find_package(Roaring)
+SET(ZSTD_HOME "${THIRDPARTY_DIR}")
+SET(ZSTD_INCLUDE_DIR "${THIRDPARTY_DIR}/include")
 SET(CONTRIB_PATH "${PROJECT_SOURCE_DIR}/../contrib")
+
+# Apply third-party optimization + sanitizer flags to contrib C/C++ subprojects
+# (datasketches-cpp, apache-orc, clucene) before Doris's strict -Werror flags.
+set(CMAKE_CXX_FLAGS "${DORIS_ARCH_FLAGS} ${TP_MODE_OPT_FLAGS} ${TP_MODE_SANITIZE_FLAGS}")
+set(CMAKE_C_FLAGS "${CMAKE_CXX_FLAGS}")
+foreach(_cfg_lang C CXX)
+    set(CMAKE_${_cfg_lang}_FLAGS_${CMAKE_BUILD_TYPE} "")
+endforeach()
+set(NEEDS_Z_PREFIX 0 CACHE INTERNAL "")
+foreach(_orc_probe
+        HAS_PREAD
+        HAS_STRPTIME
+        HAS_BUILTIN_OVERFLOW_CHECK
+        HAS_DIAGNOSTIC_PUSH
+        HAS_STD_ISNAN
+        HAS_DOUBLE_TO_STRING
+        HAS_INT64_TO_STRING
+        HAS_PRE_1970
+        HAS_POST_2038)
+    set(${_orc_probe} 1 CACHE INTERNAL "")
+endforeach()
+if (USE_LIBCPP)
+    set(_CL_HAVE_TR1_UNORDERED_MAP 0 CACHE INTERNAL "")
+    set(_CL_HAVE_TR1_UNORDERED_SET 0 CACHE INTERNAL "")
+endif()
 
 set(BUILD_TESTS OFF)
 add_subdirectory(
@@ -304,15 +396,26 @@ option(BUILD_STATIC_LIBRARIES "Build static libraries" ON)
 option(BUILD_SHARED_LIBRARIES "Build shared libraries" OFF)
 option(BUILD_CONTRIBS_LIB "Build contribs lib" ON)
 
-set(BOOST_ROOT "$ENV{DORIS_THIRDPARTY}/installed")
-set(Roaring_ROOT "$ENV{DORIS_THIRDPARTY}/installed")
+set(BOOST_ROOT "${THIRDPARTY_DIR}")
+set(Roaring_ROOT "${THIRDPARTY_DIR}")
 set(USE_STAT64 0)
 
 # disable clucene bthread supported.
 set(USE_BTHREAD OFF)
 
-# Out of source build need to set the binary dir
+# Out of source build need to set the binary dir.
+# Temporarily pass -l:libc.so.6 in CMAKE_EXE_LINKER_FLAGS for clucene's
+# CHECK_CXX_SOURCE_RUNS probes under TSAN/MSAN (ldb_toolchain's static
+# getauxval shim calls open() before __tsan::Initialize sets REAL(open)),
+# then restore CMAKE_EXE_LINKER_FLAGS so FindOpenMP's try_compile(-v) parser
+# in faiss does not misparse `-l:libc.so.6`.
+set(_saved_clucene_exe_linker_flags "${CMAKE_EXE_LINKER_FLAGS}")
+if (DORIS_SANITIZER_DYNAMIC_GLIBC)
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,--no-as-needed,-l:libc.so.6,-l:libm.so.6")
+endif()
 add_subdirectory(${CONTRIB_PATH}/clucene ${PROJECT_BINARY_DIR}/clucene EXCLUDE_FROM_ALL)
+set(CMAKE_EXE_LINKER_FLAGS "${_saved_clucene_exe_linker_flags}")
+unset(_saved_clucene_exe_linker_flags)
 
 set(clucene_options -fno-omit-frame-pointer -w -Wall)
 if (COMPILER_CLANG)
@@ -368,34 +471,10 @@ endif()
 include(CheckFunctionExists)
 check_function_exists(sched_getcpu HAVE_SCHED_GETCPU)
 
-function(TRY_TO_CHANGE_LINKER LINKER_COMMAND LINKER_NAME)
-    if (CUSTUM_LINKER_COMMAND STREQUAL "ld")
-        execute_process(COMMAND ${CMAKE_C_COMPILER} -fuse-ld=${LINKER_COMMAND} -Wl,--version ERROR_QUIET OUTPUT_VARIABLE LD_VERSION)
-        if ("${LD_VERSION}" MATCHES ${LINKER_NAME})
-            message(STATUS "Linker ${LINKER_NAME} is available, change linker to ${LINKER_NAME}")
-            set(CUSTUM_LINKER_COMMAND "${LINKER_COMMAND}" PARENT_SCOPE)
-        endif()
-    endif()
-endfunction()
-
-if (NOT OS_MACOSX) # MACOSX's lld will core dump
-    # In terms of performance, mold> lld> gold> ld
-    set(CUSTUM_LINKER_COMMAND "ld")
-    TRY_TO_CHANGE_LINKER("mold" "mold")
-    TRY_TO_CHANGE_LINKER("lld" "LLD")
-    TRY_TO_CHANGE_LINKER("gold" "GNU gold")
-    if (NOT CUSTUM_LINKER_COMMAND STREQUAL "ld")
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=${CUSTUM_LINKER_COMMAND}")
-    endif()
-endif()
-
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_C_STANDARD 17)
 
-add_compile_options(
-  "-ffile-prefix-map=$ENV{DORIS_HOME}=."
-)
+add_compile_options(${DORIS_PATH_REMAP_FLAGS})
 
 add_compile_options(-g
                     -gdwarf-5
@@ -407,6 +486,9 @@ add_compile_options(-g
                     -fstrict-aliasing
                     -fno-omit-frame-pointer
                     $<$<COMPILE_LANGUAGE:CXX>:-Wnon-virtual-dtor>)
+if (DORIS_SPLIT_DWARF_COMPILE_FLAGS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${DORIS_SPLIT_DWARF_COMPILE_FLAGS}>")
+endif()
 
 # Faster dev compiles: DORIS_DEV_DEBUG_INFO=line-tables keeps only the line
 # tables (enough for stack traces and perf) instead of full debug info; 'full'
@@ -449,7 +531,6 @@ if (COMPILER_CLANG)
                         -Wshadow
                         -Wshadow-field
                         -Wunused
-                        -Wunused-command-line-argument
                         -Wunused-exception-parameter
                         -Wunused-volatile-lvalue
                         -Wunused-template
@@ -457,6 +538,12 @@ if (COMPILER_CLANG)
                         -Wunused-macros
                         -Wconversion
                         -Wthread-safety)
+    if (NOT CMAKE_CROSSCOMPILING)
+        # Host toolchain wrappers (such as ldb_toolchain's bin/clang++) prepend
+        # host --gcc-install-dir=... flags that Clang marks unused when targeting
+        # non-GCC cross targets like Darwin.
+        add_compile_options(-Wunused-command-line-argument)
+    endif()
     add_compile_options(-Wno-gnu-statement-expression
                         -Wno-implicit-float-conversion
                         -Wno-sign-conversion
@@ -480,7 +567,9 @@ if (COMPILER_CLANG)
         add_compile_options(-Wno-c2y-extensions)
     endif()
     if (USE_LIBCPP)
-        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
+        if (NOT DORIS_IN_TREE_LIBCXX)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-stdlib=libc++>)
+        endif()
         add_definitions(-DUSE_LIBCPP)
     endif()
 endif ()
@@ -546,66 +635,22 @@ if (USE_JEMALLOC)
     add_definitions(-DUSE_JEMALLOC)
 endif()
 
-# libunwind symbolization uses DWARF aranges for fast address-to-line lookup.
+# DWARF aranges power StackTrace::toString(..., "fast") on ELF whether frames
+# come from libunwind (USE_UNWIND=ON) or libc backtrace() (USE_UNWIND=OFF, e.g. MSAN).
 if (USE_UNWIND)
     add_definitions(-DUSE_UNWIND)
-    if (COMPILER_CLANG)
-        add_compile_options(-gdwarf-aranges)
-    endif()
+endif()
+if (OS_LINUX AND COMPILER_CLANG)
+    add_compile_options(-gdwarf-aranges)
 endif()
 
-# For CMAKE_BUILD_TYPE=Debug
-if (OS_MACOSX AND ARCH_ARM)
-    # Using -O0 may meet ARM64 branch out of range errors when linking with tcmalloc.
-    set(CXX_FLAGS_DEBUG "-Og")
-else()
-    set(CXX_FLAGS_DEBUG "-O0")
-endif()
-
-# For CMAKE_BUILD_TYPE=Release
-#   -O3: Enable all compiler optimizations
-#   -DNDEBUG: Turn off dchecks/asserts/debug only code.
-set(CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 message(STATUS "UBSAN_IGNORELIST is ${UBSAN_IGNORELIST}")
-set(CXX_FLAGS_ASAN "-O0 -fsanitize=address -fsanitize=undefined -fno-sanitize=float-cast-overflow -DUNDEFINED_BEHAVIOR_SANITIZER -DADDRESS_SANITIZER")
-if (COMPILER_CLANG)
-    set(CXX_FLAGS_ASAN "${CXX_FLAGS_ASAN} -fsanitize-ignorelist=${UBSAN_IGNORELIST}")
-endif()
-set(CXX_FLAGS_LSAN "-O0 -fsanitize=leak -DLEAK_SANITIZER")
-## Use for BE-UT
-set(CXX_FLAGS_ASAN_UT "-O0 -fsanitize=address -DADDRESS_SANITIZER")
 
-# Set the flags to the undefined behavior sanitizer, also known as "ubsan"
-# Turn on sanitizer and debug symbols to get stack traces:
-set(CXX_FLAGS_UBSAN "-O0 -fno-wrapv -mcmodel=medium -fsanitize=undefined -DUNDEFINED_BEHAVIOR_SANITIZER")
-
-# Set the flags to the thread sanitizer, also known as "tsan"
-# Turn on sanitizer and debug symbols to get stack traces:
-# Use -Wno-builtin-declaration-mismatch to mute warnings like "new declaration ‘__tsan_atomic16 __tsan_atomic16_fetch_nand(..."
-# If use -O0 to compile, BE will stack overflow when start. https://github.com/apache/doris/issues/8868
-set(CXX_FLAGS_TSAN "-O1 -fsanitize=thread -DTHREAD_SANITIZER -Wno-missing-declarations")
-
-# Set compile flags based on the build type.
-if ("${CMAKE_BUILD_TYPE}" STREQUAL "DEBUG")
-    set(CMAKE_CXX_FLAGS ${CXX_FLAGS_DEBUG})
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "RELEASE")
-    set(CMAKE_CXX_FLAGS ${CXX_FLAGS_RELEASE})
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "ASAN")
-    set(CMAKE_CXX_FLAGS "${CXX_FLAGS_ASAN}")
-    # https://github.com/abseil/abseil-cpp/commit/68ce303da1920522a27e5d8e2732b3e50d3aae57
-    # for disable some asan check of absl
-    add_definitions(-DNDEBUG_SANITIZER)
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "LSAN")
-    set(CMAKE_CXX_FLAGS "${CXX_FLAGS_LSAN}")
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "UBSAN")
-    set(CMAKE_CXX_FLAGS "${CXX_FLAGS_UBSAN}")
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
-    set(CMAKE_CXX_FLAGS "${CXX_FLAGS_TSAN}")
-elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "ASAN_UT")
-    set(CMAKE_CXX_FLAGS "${CXX_FLAGS_ASAN_UT}")
-    add_definitions(-DNDEBUG_SANITIZER)
-else()
-    message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
+# Set Doris compile flags from cmake/build_mode.cmake so Doris and
+# third-party code always agree on instrumentation.
+set(CMAKE_CXX_FLAGS "${DORIS_MODE_OPT_FLAGS} ${DORIS_MODE_SANITIZE_FLAGS} ${DORIS_MODE_DEFINES}")
+if ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-declarations")
 endif()
 
 # Add flags that are common across build types
@@ -618,6 +663,7 @@ add_subdirectory(${CONTRIB_PATH}/ipnsort-cmake ${PROJECT_BINARY_DIR}/ipnsort)
 
 # Set include dirs
 include_directories(
+    SYSTEM
     ${CONTRIB_PATH}/apache-orc/c++/include
     ${CMAKE_CURRENT_BINARY_DIR}/apache-orc/c++/include
 )
@@ -625,6 +671,7 @@ include_directories(
 # Not contribs-lib: only the BE UT links clucene-contribs-lib (TEST_LINK_LIBS), so its headers are
 # on doris_be_test's include path alone (be/test/CMakeLists.txt).
 include_directories(
+    SYSTEM
     ${CMAKE_CURRENT_BINARY_DIR}/clucene/src/shared
     ${CONTRIB_PATH}/clucene/src/core
     ${CONTRIB_PATH}/clucene/src/shared
@@ -647,9 +694,23 @@ if ("${DORIS_JAVA_HOME}" STREQUAL "")
     set(DORIS_JAVA_HOME "$ENV{JAVA_HOME}")
 endif()
 
-execute_process(COMMAND chmod 755 ${BASE_DIR}/../tools/find_libjvm.sh)
-execute_process(COMMAND ${BASE_DIR}/../tools/find_libjvm.sh OUTPUT_VARIABLE LIBJVM_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
-FILE(GLOB_RECURSE LIB_JVM ${LIBJVM_PATH})
+if (NOT DEFINED LIB_JVM OR "${LIB_JVM}" STREQUAL "")
+    if (CMAKE_CROSSCOMPILING)
+        if (OS_MACOSX)
+            file(GLOB_RECURSE LIB_JVM
+                "${DORIS_JAVA_HOME}/lib/*/libjvm.dylib"
+                "${DORIS_JAVA_HOME}/lib/libjvm.dylib")
+        else()
+            file(GLOB_RECURSE LIB_JVM
+                "${DORIS_JAVA_HOME}/lib/*/libjvm.so"
+                "${DORIS_JAVA_HOME}/lib/libjvm.so")
+        endif()
+    else()
+        execute_process(COMMAND chmod 755 ${BASE_DIR}/../tools/find_libjvm.sh)
+        execute_process(COMMAND ${BASE_DIR}/../tools/find_libjvm.sh OUTPUT_VARIABLE LIBJVM_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
+        FILE(GLOB_RECURSE LIB_JVM ${LIBJVM_PATH})
+    endif()
+endif()
 if("${LIB_JVM}" STREQUAL "")
     message(STATUS "there is no libjvm found!")
 else()
@@ -713,9 +774,6 @@ set(COMMON_THIRDPARTY
     Boost::container
     ${COMMON_THIRDPARTY}
 )
-
-add_library(hadoop_hdfs STATIC IMPORTED)
-set_target_properties(hadoop_hdfs PROPERTIES IMPORTED_LOCATION ${THIRDPARTY_DIR}/lib/hadoop_hdfs_3_4/native/libhdfs.a)
 
 set(COMMON_THIRDPARTY
     ${COMMON_THIRDPARTY}
@@ -793,21 +851,30 @@ set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} ipnsort)
 set(DORIS_DEPENDENCIES ${DORIS_DEPENDENCIES} ${WL_END_GROUP})
 
 # Add all external dependencies. They should come after the palo libs.
-# static link gcc's lib
+# static link gcc's lib unless linking instrumented libc++ from source.
 if (NOT OS_MACOSX)
-    set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS}
-        ${DORIS_DEPENDENCIES}
-        -static-libstdc++
-        -static-libgcc
-        -lresolv
-    )
-    if (NOT (USE_LIBCPP AND COMPILER_CLANG))
-        set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} -lstdc++fs)
+    if (DORIS_IN_TREE_LIBCXX)
+        set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS}
+            ${DORIS_DEPENDENCIES}
+            ${DORIS_LIBCXX_LINK_LIBS}
+            -lresolv
+        )
+    else()
+        set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS}
+            ${DORIS_DEPENDENCIES}
+            -static-libstdc++
+            -static-libgcc
+            -lresolv
+        )
+        if (NOT (USE_LIBCPP AND COMPILER_CLANG))
+            set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} -lstdc++fs)
+        endif()
     endif()
 else()
     set(DORIS_LINK_LIBS
         ${DORIS_LINK_LIBS}
         ${DORIS_DEPENDENCIES}
+        ${DORIS_LIBCXX_LINK_LIBS}
         -lapple_nghttp2
         -lresolv
         -liconv
@@ -832,7 +899,11 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
     set(UBSAN_LIBS -static-libubsan ${MALLOCLIB})
     set(TSAN_LIBS -static-libtsan)
 else ()
-    set(UBSAN_LIBS -rtlib=compiler-rt ${MALLOCLIB})
+    if (OS_LINUX)
+        set(UBSAN_LIBS -rtlib=compiler-rt --unwindlib=libgcc ${MALLOCLIB})
+    else()
+        set(UBSAN_LIBS -rtlib=compiler-rt ${MALLOCLIB})
+    endif()
 endif ()
 
 # Add sanitize static link flags
@@ -873,6 +944,8 @@ elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "UBSAN")
 elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "TSAN")
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} ${TSAN_LIBS})
     add_definitions("-DTHREAD_SANITIZER")
+elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "MSAN")
+    add_definitions("-DMEMORY_SANITIZER")
 else()
     message(FATAL_ERROR "Unknown build type: ${CMAKE_BUILD_TYPE}")
 endif()
@@ -899,11 +972,84 @@ if (GLIBC_COMPATIBILITY)
         -lm
         lance_c
         paimon_c)
+elseif (OS_LINUX AND CMAKE_BUILD_TYPE STREQUAL "TSAN")
+    # GLIBC_COMPATIBILITY is OFF under TSan, and doris_libcxx emits -l:libm.so.6
+    # via INTERFACE_LINK_OPTIONS before static archives. Compile Doris's in-tree
+    # musl single-precision math implementations as an OBJECT target so strong
+    # hidden definitions satisfy expf/exp2f/logf/log2f/powf without pulling in
+    # GLIBC_2.27 symbol versions on CentOS 7 (glibc 2.17) CI containers.
+    add_library(doris_tsan_math_compat OBJECT
+        ${SRC_DIR}/glibc-compatibility/musl/expf.c
+        ${SRC_DIR}/glibc-compatibility/musl/exp2f.c
+        ${SRC_DIR}/glibc-compatibility/musl/exp2f_data.c
+        ${SRC_DIR}/glibc-compatibility/musl/logf.c
+        ${SRC_DIR}/glibc-compatibility/musl/logf_data.c
+        ${SRC_DIR}/glibc-compatibility/musl/log2f.c
+        ${SRC_DIR}/glibc-compatibility/musl/log2f_data.c
+        ${SRC_DIR}/glibc-compatibility/musl/powf.c
+        ${SRC_DIR}/glibc-compatibility/musl/powf_data.c
+        ${SRC_DIR}/glibc-compatibility/musl/__math_oflowf.c
+        ${SRC_DIR}/glibc-compatibility/musl/__math_uflowf.c
+        ${SRC_DIR}/glibc-compatibility/musl/__math_xflowf.c
+        ${SRC_DIR}/glibc-compatibility/musl/__math_divzerof.c
+        ${SRC_DIR}/glibc-compatibility/musl/__math_invalidf.c)
+    set_target_properties(doris_tsan_math_compat PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        UNITY_BUILD OFF
+        C_VISIBILITY_PRESET hidden)
+    target_compile_options(doris_tsan_math_compat PRIVATE
+        -Wno-undef
+        -Wno-unused-but-set-variable)
+    if (COMPILER_CLANG)
+        target_compile_options(doris_tsan_math_compat PRIVATE
+            -Wno-builtin-requires-header
+            -Wno-unused-command-line-argument
+            -Wno-unused-macros
+            -Wno-conversion)
+    endif()
+    set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} doris_tsan_math_compat)
 endif()
 
 if (NOT OS_MACOSX)
-    set(CMAKE_CXX_STANDARD_LIBRARIES "-lrt -l:libbfd.a -liberty -lc -lm -ldl -pthread")
-    set(CMAKE_C_STANDARD_LIBRARIES "-lrt -l:libbfd.a -liberty -lc -lm -ldl -pthread")
+    set(CMAKE_CXX_STANDARD_LIBRARIES "-lrt -lc -lm -ldl -pthread")
+    set(CMAKE_C_STANDARD_LIBRARIES "-lrt -lc -lm -ldl -pthread")
+    if (TARGET bfd AND TARGET iberty)
+        set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} bfd iberty)
+    else()
+        # Query the active toolchain sysroot (e.g. ldb_toolchain's usr/lib/libbfd.a)
+        # before falling back to CMake's host find_library search paths.
+        set(_bfd_probe_flags "")
+        if (CMAKE_CXX_COMPILER_TARGET)
+            list(APPEND _bfd_probe_flags "--target=${CMAKE_CXX_COMPILER_TARGET}")
+        endif()
+        if (CMAKE_SYSROOT)
+            list(APPEND _bfd_probe_flags "--sysroot=${CMAKE_SYSROOT}")
+        endif()
+        if (NOT _SYS_BFD_LIB)
+            execute_process(
+                COMMAND ${CMAKE_CXX_COMPILER} ${_bfd_probe_flags} -print-file-name=libbfd.a
+                OUTPUT_VARIABLE _tc_bfd_path OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            if (_tc_bfd_path AND IS_ABSOLUTE "${_tc_bfd_path}" AND EXISTS "${_tc_bfd_path}")
+                set(_SYS_BFD_LIB "${_tc_bfd_path}")
+            else()
+                find_library(_SYS_BFD_LIB NAMES libbfd.a bfd)
+            endif()
+        endif()
+        if (NOT _SYS_IBERTY_LIB)
+            execute_process(
+                COMMAND ${CMAKE_CXX_COMPILER} ${_bfd_probe_flags} -print-file-name=libiberty.a
+                OUTPUT_VARIABLE _tc_iberty_path OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            if (_tc_iberty_path AND IS_ABSOLUTE "${_tc_iberty_path}" AND EXISTS "${_tc_iberty_path}")
+                set(_SYS_IBERTY_LIB "${_tc_iberty_path}")
+            else()
+                find_library(_SYS_IBERTY_LIB NAMES libiberty.a iberty)
+            endif()
+        endif()
+        unset(_bfd_probe_flags)
+        if (_SYS_BFD_LIB AND _SYS_IBERTY_LIB)
+            set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS} ${_SYS_BFD_LIB} ${_SYS_IBERTY_LIB} libz)
+        endif()
+    endif()
 else()
     set(DORIS_LINK_LIBS ${DORIS_LINK_LIBS}
         "-framework CoreFoundation"
@@ -932,6 +1078,7 @@ set (TEST_LINK_LIBS ${DORIS_LINK_LIBS}
     gmock
     gtest
     ${WL_END_GROUP}
+    ${DORIS_LIBCXX_LINK_LIBS}
 )
 
 # Only build static libs
@@ -999,10 +1146,12 @@ if (ENABLE_PCH)
     # AST version mismatches in Clang when some targets use OpenMP and others don't.
     # We try to find OpenMP quietly and, if found, apply its flags globally.
     find_package(OpenMP QUIET)
+    set(_doris_omp_cxx_flags "")
     if (OpenMP_CXX_FOUND OR OpenMP_FOUND)
         if (DEFINED OpenMP_CXX_FLAGS AND NOT OpenMP_CXX_FLAGS STREQUAL "")
+            separate_arguments(_doris_omp_cxx_flags UNIX_COMMAND "${OpenMP_CXX_FLAGS}")
             # Apply the OpenMP flags to all C++ compilations so PCH and all TUs match.
-            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:${OpenMP_CXX_FLAGS}>)
+            add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${_doris_omp_cxx_flags}>")
         endif()
         # Ensure final link includes the OpenMP runtime when needed.
         if (TARGET OpenMP::OpenMP_CXX)
@@ -1022,8 +1171,8 @@ if (ENABLE_PCH)
         # -fopenmp can reuse the PCH without version conflicts.
         target_link_libraries(pch PUBLIC OpenMP::OpenMP_CXX)
         # Also add flags explicitly to be robust if usage requirements don’t apply during PCH.
-        if (DEFINED OpenMP_CXX_FLAGS AND NOT OpenMP_CXX_FLAGS STREQUAL "")
-            target_compile_options(pch PUBLIC ${OpenMP_CXX_FLAGS})
+        if (_doris_omp_cxx_flags)
+            target_compile_options(pch PUBLIC ${_doris_omp_cxx_flags})
         endif()
         # Copy usage requirements from the imported OpenMP target onto PCH.
         if (TARGET OpenMP::OpenMP_CXX)
@@ -1043,6 +1192,22 @@ if (ENABLE_PCH)
     endif()
     if (COMPILER_CLANG)
         target_compile_options(pch PRIVATE -Xclang -fno-pch-timestamp)
+    endif()
+    # Clang's binary .pch AST records the physical paths of included headers.
+    # Caching .pch across worktrees under CCACHE_BASEDIR causes Clang to fail
+    # with "malformed or corrupted AST file: could not find file '<old_wt>/...'"
+    # once the earlier worktree is removed and a consumer TU misses cache.
+    # Always build the single 1-second pch target locally per build tree.
+    if ("${CMAKE_CXX_COMPILER_LAUNCHER}" MATCHES "(^|/)ccache$")
+        set_target_properties(pch PROPERTIES
+            C_COMPILER_LAUNCHER ""
+            CXX_COMPILER_LAUNCHER "")
+    endif()
+    if (TARGET tp_headers)
+        add_dependencies(pch tp_headers)
+    endif()
+    if (TARGET doris_gensrc)
+        add_dependencies(pch doris_gensrc)
     endif()
 endif()
 
@@ -1131,28 +1296,73 @@ if (NOT MAKE_TEST)
     file(GLOB KUROMOJI_IPADIC_SRC_FILES CONFIGURE_DEPENDS
          "${KUROMOJI_IPADIC_SRC}/*.csv"
          "${KUROMOJI_IPADIC_SRC}/*.def")
-    get_filename_component(KUROMOJI_LIBJVM_DIR "${LIB_JVM}" DIRECTORY)
-    set(KUROMOJI_DYLD_PATH "${KUROMOJI_LIBJVM_DIR}")
-    set(KUROMOJI_LD_PATH "${KUROMOJI_LIBJVM_DIR}")
-    if (NOT "$ENV{DYLD_LIBRARY_PATH}" STREQUAL "")
-        set(KUROMOJI_DYLD_PATH "${KUROMOJI_LIBJVM_DIR}:$ENV{DYLD_LIBRARY_PATH}")
+    if (DORIS_HOST_KUROMOJI_BUILD_DICT)
+        if (NOT EXISTS "${DORIS_HOST_KUROMOJI_BUILD_DICT}")
+            message(FATAL_ERROR "DORIS_HOST_KUROMOJI_BUILD_DICT=${DORIS_HOST_KUROMOJI_BUILD_DICT} does not exist")
+        endif()
+        add_custom_command(
+            OUTPUT "${KUROMOJI_DICT_OUT}/system.bin" "${KUROMOJI_DICT_OUT}/matrix.bin"
+                   "${KUROMOJI_DICT_OUT}/chardef.bin" "${KUROMOJI_DICT_OUT}/unkdict.bin"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${KUROMOJI_DICT_OUT}"
+            COMMAND "${DORIS_HOST_KUROMOJI_BUILD_DICT}" "${KUROMOJI_IPADIC_SRC}" "${KUROMOJI_DICT_OUT}"
+            DEPENDS "${DORIS_HOST_KUROMOJI_BUILD_DICT}" ${KUROMOJI_IPADIC_SRC_FILES}
+            COMMENT "Generating kuromoji IPADIC dictionary via host tool ${DORIS_HOST_KUROMOJI_BUILD_DICT}"
+            VERBATIM)
+        add_custom_target(kuromoji_dict ALL DEPENDS "${KUROMOJI_DICT_OUT}/system.bin")
+    elseif (DORIS_PREBUILT_KUROMOJI_DICT_DIR)
+        add_custom_command(
+            OUTPUT "${KUROMOJI_DICT_OUT}/system.bin" "${KUROMOJI_DICT_OUT}/matrix.bin"
+                   "${KUROMOJI_DICT_OUT}/chardef.bin" "${KUROMOJI_DICT_OUT}/unkdict.bin"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${KUROMOJI_DICT_OUT}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/system.bin"
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/matrix.bin"
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/chardef.bin"
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/unkdict.bin"
+                    "${KUROMOJI_DICT_OUT}/"
+            DEPENDS "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/system.bin"
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/matrix.bin"
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/chardef.bin"
+                    "${DORIS_PREBUILT_KUROMOJI_DICT_DIR}/unkdict.bin"
+            COMMENT "Staging prebuilt kuromoji IPADIC dictionary from ${DORIS_PREBUILT_KUROMOJI_DICT_DIR}"
+            VERBATIM)
+        add_custom_target(kuromoji_dict ALL DEPENDS "${KUROMOJI_DICT_OUT}/system.bin")
+    elseif (CMAKE_CROSSCOMPILING)
+        if (EXISTS "${KUROMOJI_DICT_OUT}/system.bin"
+                AND EXISTS "${KUROMOJI_DICT_OUT}/matrix.bin"
+                AND EXISTS "${KUROMOJI_DICT_OUT}/chardef.bin"
+                AND EXISTS "${KUROMOJI_DICT_OUT}/unkdict.bin")
+            add_custom_target(kuromoji_dict ALL)
+        else()
+            message(FATAL_ERROR
+                "Cross-compiling Doris BE requires pre-generated kuromoji dictionary files in ${KUROMOJI_DICT_OUT}, "
+                "-DDORIS_HOST_KUROMOJI_BUILD_DICT=/path/to/host/kuromoji_build_dict, or "
+                "-DDORIS_PREBUILT_KUROMOJI_DICT_DIR=/path/to/kuromoji.")
+        endif()
+    else()
+        get_filename_component(KUROMOJI_LIBJVM_DIR "${LIB_JVM}" DIRECTORY)
+        set(KUROMOJI_DYLD_PATH "${KUROMOJI_LIBJVM_DIR}")
+        set(KUROMOJI_LD_PATH "${KUROMOJI_LIBJVM_DIR}")
+        if (NOT "$ENV{DYLD_LIBRARY_PATH}" STREQUAL "")
+            set(KUROMOJI_DYLD_PATH "${KUROMOJI_LIBJVM_DIR}:$ENV{DYLD_LIBRARY_PATH}")
+        endif()
+        if (NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
+            set(KUROMOJI_LD_PATH "${KUROMOJI_LIBJVM_DIR}:$ENV{LD_LIBRARY_PATH}")
+        endif()
+        add_custom_command(
+            OUTPUT "${KUROMOJI_DICT_OUT}/system.bin" "${KUROMOJI_DICT_OUT}/matrix.bin"
+                   "${KUROMOJI_DICT_OUT}/chardef.bin" "${KUROMOJI_DICT_OUT}/unkdict.bin"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${KUROMOJI_DICT_OUT}"
+            COMMAND ${CMAKE_COMMAND} -E env
+                    "DYLD_LIBRARY_PATH=${KUROMOJI_DYLD_PATH}"
+                    "LD_LIBRARY_PATH=${KUROMOJI_LD_PATH}"
+                    $<TARGET_FILE:kuromoji_build_dict> "${KUROMOJI_IPADIC_SRC}" "${KUROMOJI_DICT_OUT}"
+            DEPENDS kuromoji_build_dict ${KUROMOJI_IPADIC_SRC_FILES}
+            COMMENT "Generating kuromoji IPADIC dictionary from ${KUROMOJI_IPADIC_SRC}"
+            VERBATIM)
+        # ALL so a real build generates the dictionary before the install step runs.
+        add_custom_target(kuromoji_dict ALL DEPENDS "${KUROMOJI_DICT_OUT}/system.bin")
     endif()
-    if (NOT "$ENV{LD_LIBRARY_PATH}" STREQUAL "")
-        set(KUROMOJI_LD_PATH "${KUROMOJI_LIBJVM_DIR}:$ENV{LD_LIBRARY_PATH}")
-    endif()
-    add_custom_command(
-        OUTPUT "${KUROMOJI_DICT_OUT}/system.bin" "${KUROMOJI_DICT_OUT}/matrix.bin"
-               "${KUROMOJI_DICT_OUT}/chardef.bin" "${KUROMOJI_DICT_OUT}/unkdict.bin"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${KUROMOJI_DICT_OUT}"
-        COMMAND ${CMAKE_COMMAND} -E env
-                "DYLD_LIBRARY_PATH=${KUROMOJI_DYLD_PATH}"
-                "LD_LIBRARY_PATH=${KUROMOJI_LD_PATH}"
-                $<TARGET_FILE:kuromoji_build_dict> "${KUROMOJI_IPADIC_SRC}" "${KUROMOJI_DICT_OUT}"
-        DEPENDS kuromoji_build_dict ${KUROMOJI_IPADIC_SRC_FILES}
-        COMMENT "Generating kuromoji IPADIC dictionary from ${KUROMOJI_IPADIC_SRC}"
-        VERBATIM)
-    # ALL so a real build generates the dictionary before the install step runs.
-    add_custom_target(kuromoji_dict ALL DEPENDS "${KUROMOJI_DICT_OUT}/system.bin")
 endif()
 
 option(BUILD_FILE_CACHE_MICROBENCH_TOOL "Build file cache mirobench Tool" OFF)
@@ -1176,7 +1386,35 @@ if (MAKE_TEST)
     add_subdirectory(${TEST_DIR})
 endif ()
 
+set(DORIS_COMMON_CPP_TARGET CommonCPP)
 add_subdirectory(${COMMON_SRC_DIR}/cpp ${BUILD_DIR}/src/common_cpp)
+
+function(_doris_be_add_header_deps_recursive _dir)
+    if ("${_dir}" MATCHES "/(thirdparty|gensrc|contrib)(/|$)")
+        return()
+    endif()
+    get_property(_tgts DIRECTORY "${_dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach (_tgt IN LISTS _tgts)
+        get_target_property(_tgt_type "${_tgt}" TYPE)
+        if (_tgt_type MATCHES "^(STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY|EXECUTABLE)$")
+            foreach (_hdr_dep IN ITEMS tp_headers doris_gensrc)
+                if (TARGET ${_hdr_dep} AND NOT "${_tgt}" STREQUAL "${_hdr_dep}")
+                    add_dependencies("${_tgt}" "${_hdr_dep}")
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+    get_property(_subdirs DIRECTORY "${_dir}" PROPERTY SUBDIRECTORIES)
+    foreach (_subdir IN LISTS _subdirs)
+        _doris_be_add_header_deps_recursive("${_subdir}")
+    endforeach()
+endfunction()
+_doris_be_add_header_deps_recursive("${CMAKE_CURRENT_SOURCE_DIR}")
+foreach (_hdr_dep IN ITEMS tp_headers doris_gensrc)
+    if (TARGET CommonCPP AND TARGET ${_hdr_dep})
+        add_dependencies(CommonCPP ${_hdr_dep})
+    endif()
+endforeach()
 
 if(NOT BUILD_BENCHMARK)
     # Install be
@@ -1199,6 +1437,7 @@ if(NOT BUILD_BENCHMARK)
         ${BASE_DIR}/../conf/odbcinst.ini
         ${BASE_DIR}/../conf/asan_suppr.conf
         ${BASE_DIR}/../conf/lsan_suppr.conf
+        ${BASE_DIR}/../conf/tsan_suppr.conf
         ${BASE_DIR}/../conf/ubsan_suppr.conf
         # Configures the hadoop on BE's system class path, which is what C++ libhdfs uses; the
         # Java plugins log through JniLogging instead. bin/start_be.sh names it with
@@ -1220,6 +1459,11 @@ if (BUILD_BENCHMARK)
         # No-ops everywhere except macOS/arm64, where benchmark_test links
         # without tcmalloc (see the MALLOCLIB branch above).
         ${BASE_DIR}/test/testutil/gperftools_stubs.cpp)
+    foreach (_hdr_dep IN ITEMS tp_headers doris_gensrc)
+        if (TARGET ${_hdr_dep})
+            add_dependencies(benchmark_test ${_hdr_dep})
+        endif()
+    endforeach()
     set_target_properties(benchmark_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
     if (DEFINED ENV{DORIS_BENCHMARK_HEADER} AND NOT "$ENV{DORIS_BENCHMARK_HEADER}" STREQUAL "")
         target_compile_definitions(benchmark_test PRIVATE

@@ -51,7 +51,8 @@ const static std::string START_HEAP_PROFILE_NOTICE =
         "`JEMALLOC_CONF`, or modify `prof_active:false` to `prof:true`.\n";
 
 static bool compile_check(HttpRequest* req) {
-#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER)
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER) || \
+        defined(MEMORY_SANITIZER)
     HttpChannel::send_reply(
             req, HttpStatus::INTERNAL_SERVER_ERROR,
             "Jemalloc heap dump is not available with ASAN(address sanitizer) builds.\n");

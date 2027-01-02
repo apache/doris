@@ -20,11 +20,9 @@
 # define COMMON_THIRDPARTY list variable
 set(COMMON_THIRDPARTY)
 
-# define add_thirdparty function, append thirdparty libraries to COMMON_THIRDPARTY variable, and pass arg too add_library
-# if arg exist lib64, use lib64, else use lib
-# if arg exist noadd, not append to COMMON_THIRDPARTY variable
-# if arg exist libname, use libname to find library
-# if arg exist wholelibpath, use wholelibpath to find library
+# Aggregate the in-graph third-party targets defined by
+# add_subdirectory(${DORIS_REPO_DIR}/thirdparty ...) into COMMON_THIRDPARTY,
+# preserving Cloud's static link order.
 function(add_thirdparty)
     cmake_parse_arguments(DORIS_THIRDPARTY
         "NOTADD;LIB64"
@@ -33,22 +31,13 @@ function(add_thirdparty)
         ${ARGN})
 
     set(DORIS_THIRDPARTY_NAME ${DORIS_THIRDPARTY_UNPARSED_ARGUMENTS})
-    add_library(${DORIS_THIRDPARTY_NAME} STATIC IMPORTED)
+    if (NOT TARGET ${DORIS_THIRDPARTY_NAME})
+        message(FATAL_ERROR "Third-party target '${DORIS_THIRDPARTY_NAME}' was not defined by thirdparty/CMakeLists.txt")
+    endif()
 
     if (NOT DORIS_THIRDPARTY_NOTADD)
-        set(COMMON_THIRDPARTY ${COMMON_THIRDPARTY} ${DORIS_THIRDPARTY_NAME} PARENT_SCOPE)
+        set(COMMON_THIRDPARTY ${COMMON_THIRDPARTY} $<LINK_ONLY:${DORIS_THIRDPARTY_NAME}> PARENT_SCOPE)
     endif()
-
-    if (DORIS_THIRDPARTY_LIB64)
-        set(DORIS_THIRDPARTY_LIBPATH ${THIRDPARTY_DIR}/lib64/lib${DORIS_THIRDPARTY_NAME}.a)
-    elseif (DORIS_THIRDPARTY_LIBNAME)
-        set(DORIS_THIRDPARTY_LIBPATH ${THIRDPARTY_DIR}/${DORIS_THIRDPARTY_LIBNAME})
-    elseif (DORIS_THIRDPARTY_WHOLELIBPATH)
-        set(DORIS_THIRDPARTY_LIBPATH ${DORIS_THIRDPARTY_WHOLELIBPATH})
-    else()
-        set(DORIS_THIRDPARTY_LIBPATH ${THIRDPARTY_DIR}/lib/lib${DORIS_THIRDPARTY_NAME}.a)
-    endif()
-    set_target_properties(${DORIS_THIRDPARTY_NAME} PROPERTIES IMPORTED_LOCATION ${DORIS_THIRDPARTY_LIBPATH})
 endfunction()
 
 add_thirdparty(glog)

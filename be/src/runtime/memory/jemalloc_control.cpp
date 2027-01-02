@@ -36,7 +36,8 @@ std::atomic<int64_t> JemallocControl::je_dirty_pages_mem_ = std::numeric_limits<
 std::atomic<int64_t> JemallocControl::je_virtual_memory_used_ = 0;
 
 void JemallocControl::refresh_allocator_mem() {
-#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER)
+#if defined(ADDRESS_SANITIZER) || defined(LEAK_SANITIZER) || defined(THREAD_SANITIZER) || \
+        defined(MEMORY_SANITIZER)
 #elif defined(USE_JEMALLOC)
     // jemalloc mallctl refer to : https://jemalloc.net/jemalloc.3.html
     // https://www.bookstack.cn/read/aliyun-rds-core/4a0cdf677f62feb3.md

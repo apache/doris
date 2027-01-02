@@ -50,8 +50,8 @@ final class AdbcNativeTestSupport {
 
     static final String JNI_LIBRARY_PATH_PROPERTY = "arrow.adbc.driver.jni.library.path";
 
-    private static final String JNI_LIBRARY = "libadbc_driver_jni.so";
-    private static final String SQLITE_DRIVER = "libadbc_driver_sqlite.so";
+    private static final String JNI_LIBRARY = System.mapLibraryName("adbc_driver_jni");
+    private static final String SQLITE_DRIVER = System.mapLibraryName("adbc_driver_sqlite");
 
     private AdbcNativeTestSupport() {
     }
@@ -85,13 +85,21 @@ final class AdbcNativeTestSupport {
                 return candidate;
             }
         }
-        // Walk up from the module directory to the repository root, which is where thirdparty sits after a
-        // local './build-thirdparty.sh' run.
+        // Walk up from the module directory to the repository root, checking in-graph
+        // unified/UT build trees as well as legacy thirdparty/installed.
         Path here = Paths.get("").toAbsolutePath();
+        String[] relCandidates = {
+                "build_Release/thirdparty/installed/lib64",
+                "build_ASAN/thirdparty/installed/lib64",
+                "be/ut_build_ASAN/thirdparty/installed/lib64",
+                "thirdparty/installed/lib64"
+        };
         while (here != null) {
-            Path candidate = here.resolve("thirdparty").resolve("installed").resolve("lib64");
-            if (hasBothLibraries(candidate)) {
-                return candidate;
+            for (String rel : relCandidates) {
+                Path candidate = here.resolve(rel);
+                if (hasBothLibraries(candidate)) {
+                    return candidate;
+                }
             }
             here = here.getParent();
         }

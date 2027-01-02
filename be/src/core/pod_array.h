@@ -40,6 +40,12 @@
 #include <sys/mman.h>
 #endif
 
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#endif
+#endif
+
 #include "core/pod_array_fwd.h"
 
 namespace doris {
@@ -165,6 +171,13 @@ protected:
         c_end_of_storage = allocated + bytes - pad_right;
 
         if (pad_left) memset(c_start - ELEMENT_SIZE, 0, ELEMENT_SIZE);
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+        if constexpr (pad_right > 0) {
+            __msan_unpoison(c_end_of_storage, pad_right);
+        }
+#endif
+#endif
     }
 
     void dealloc() {
@@ -193,6 +206,13 @@ protected:
         c_start = allocated + pad_left;
         c_end = c_start + end_diff;
         c_end_of_storage = allocated + bytes - pad_right;
+#if defined(__clang__) && defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+        if constexpr (pad_right > 0) {
+            __msan_unpoison(c_end_of_storage, pad_right);
+        }
+#endif
+#endif
     }
 
     bool is_initialized() const {

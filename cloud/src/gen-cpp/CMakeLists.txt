@@ -29,6 +29,9 @@ set(SRC_FILES
 # keep everything in one library, the object files reference
 # each other
 add_library(CloudGen STATIC ${SRC_FILES})
+if (TARGET doris_gensrc)
+    add_dependencies(CloudGen doris_gensrc)
+endif()
 
 # Setting these files as code-generated lets make clean and incremental builds
 # work correctly
