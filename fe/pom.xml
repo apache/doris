@@ -1398,6 +1398,19 @@ under the License.
                         <groupId>com.sun.jersey</groupId>
                         <artifactId>jersey-bundle</artifactId>
                     </exclusion>
+                    <!--
+                      Fat jars holding Hadoop's own copies of Jackson, Jetty, Guava and others, which no
+                      version managed here reaches. Whoever runs Ranger declares hadoop-common instead, as
+                      fe-authorization-plugin-ranger-common does.
+                    -->
+                    <exclusion>
+                        <groupId>org.apache.hadoop</groupId>
+                        <artifactId>hadoop-client-api</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.apache.hadoop</groupId>
+                        <artifactId>hadoop-client-runtime</artifactId>
+                    </exclusion>
                 </exclusions>
             </dependency>
             <!--

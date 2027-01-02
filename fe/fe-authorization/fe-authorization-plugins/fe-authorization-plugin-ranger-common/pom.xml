@@ -57,6 +57,73 @@ under the License.
             <artifactId>ranger-plugins-common</artifactId>
         </dependency>
         <!--
+          Ranger's configuration, credential stores and Kerberos login are Hadoop's. Ranger asks for them as
+          hadoop-client-api and hadoop-client-runtime, which fe/pom.xml excludes, so both plugins get Hadoop
+          from here. Left out is what none of that runs: Hadoop's web server (Jetty, the Jersey server,
+          servlets), its ZooKeeper client (ZooKeeper, Curator, Netty), SFTP, Avro and BouncyCastle.
+        -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-common</artifactId>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.eclipse.jetty</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.sun.jersey</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.github.pjfanning</groupId>
+                    <artifactId>jersey-json</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.codehaus.jettison</groupId>
+                    <artifactId>jettison</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>javax.servlet</groupId>
+                    <artifactId>javax.servlet-api</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apache.zookeeper</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apache.curator</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>io.netty</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.jcraft</groupId>
+                    <artifactId>jsch</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apache.avro</groupId>
+                    <artifactId>avro</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.bouncycastle</groupId>
+                    <artifactId>bcprov-jdk18on</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <!--
+          For a credential store kept in HDFS (jceks://hdfs@...). Hadoop looks file systems up as services of
+          its own FileSystem class, and the FE's hdfs client implements the FE's FileSystem, not the one
+          bundled here.
+        -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-hdfs-client</artifactId>
+            <version>${hadoop.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <!--
           RangerBasePlugin.init() builds a RangerAdminRESTClient, which is Jersey 1.x, and fe/pom.xml
           excludes the jersey-bundle Ranger would have got it from. Declared here rather than in each
           plugin because both of them start a policy refresher; brings jersey-core and jsr311-api

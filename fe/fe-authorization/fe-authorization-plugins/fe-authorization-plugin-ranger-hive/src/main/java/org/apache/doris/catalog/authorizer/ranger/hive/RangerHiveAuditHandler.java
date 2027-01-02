@@ -49,7 +49,7 @@ import java.util.Set;
  * is {@code RangerBasePlugin.getConfig()}, whose type chain is
  * {@code RangerPluginConfig -> RangerConfiguration -> org.apache.hadoop.conf.Configuration}. Narrowing the
  * parameter to {@code RangerPluginConfig} would make a grep look clean while removing no dependency at all:
- * ranger-plugins-common itself pulls hadoop-client-api/hadoop-client-runtime in behind it.
+ * Ranger itself runs on hadoop-common, which fe-authorization-plugin-ranger-common brings in for it.
  *
  * <p>What it no longer costs is a hadoop dependency in fe-core. This class ships in its own plugin directory,
  * loaded child-first, so hadoop is on that directory's class path and not on the engine's.
