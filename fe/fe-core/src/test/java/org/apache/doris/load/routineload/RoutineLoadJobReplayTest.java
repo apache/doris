@@ -113,7 +113,7 @@ public class RoutineLoadJobReplayTest extends TestWithFeService {
             withDefaults = createJob("CREATE ROUTINE LOAD rl_replay_db.job_session_default ON dup_tbl\n"
                     + "FROM KAFKA ('kafka_broker_list' = '127.0.0.1:9092', 'kafka_topic' = 'topic_session')");
             sessionVariable.sendBatchParallelism = 4;
-            sessionVariable.enableMemtableOnSinkNode = false;
+            sessionVariable.enableMemtableOnSinkNode = true;
             withSessionValues = createJob("CREATE ROUTINE LOAD rl_replay_db.job_session_set ON dup_tbl\n"
                     + "FROM KAFKA ('kafka_broker_list' = '127.0.0.1:9092', 'kafka_topic' = 'topic_session')");
         } finally {
@@ -121,11 +121,10 @@ public class RoutineLoadJobReplayTest extends TestWithFeService {
             sessionVariable.enableMemtableOnSinkNode = memtableOnSinkNode;
         }
 
-        // enable_memtable_on_sink_node is on by default
-        Assertions.assertTrue(replay(withDefaults).isMemtableOnSinkNode());
+        Assertions.assertFalse(replay(withDefaults).isMemtableOnSinkNode());
         KafkaRoutineLoadJob replayed = replay(withSessionValues);
         Assertions.assertEquals(4, replayed.getSendBatchParallelism());
-        Assertions.assertFalse(replayed.isMemtableOnSinkNode());
+        Assertions.assertTrue(replayed.isMemtableOnSinkNode());
     }
 
     // Without enclose and escape CREATE records the zero byte, and the replay gives the job none.

@@ -40,23 +40,21 @@ suite("test_index_empty_segment_fault_injection", "nonConcurrent") {
       );
     """
 
-    try {
-      GetDebugPoint().enableDebugPointForAllBEs("inverted_index_writer.add_document")
+    // Defer opening the empty index until the MATCH query.
+    setBeConfigTemporary([enable_write_index_searcher_cache: false]) {
+        try {
+            GetDebugPoint().enableDebugPointForAllBEs("inverted_index_writer.add_document")
+            sql """ INSERT INTO ${indexTbName} VALUES (893964617, '40.135.0.0', 'GET /images/hm_bg.jpg HTTP/1.0', 200, 24736); """
+            sql "sync"
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs("inverted_index_writer.add_document")
+        }
+    }
 
-      sql """ INSERT INTO ${indexTbName} VALUES (893964617, '40.135.0.0', 'GET /images/hm_bg.jpg HTTP/1.0', 200, 24736); """
-
-      sql "sync"
-
-      sql """ set enable_segment_limit_pushdown = true; """
-      sql """ set enable_match_without_inverted_index = false; """
-
-      try {
-          sql """ select * from ${indexTbName} where request match 'hm'; """
-      } catch (Exception e) {
-          logger.error("SQL execution failed: " + e.getMessage())
-          assertTrue(e.getMessage().contains("execute_match"))
-      }
-    } finally {
-      GetDebugPoint().disableDebugPointForAllBEs("inverted_index_writer.add_document")
+    sql "set enable_segment_limit_pushdown = true"
+    sql "set enable_match_without_inverted_index = false"
+    test {
+        sql "select * from ${indexTbName} where request match 'hm'"
+        exception "execute_match"
     }
 }
