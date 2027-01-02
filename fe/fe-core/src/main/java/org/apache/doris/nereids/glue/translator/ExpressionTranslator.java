@@ -272,7 +272,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                         + (analyzer == null ? "" : " '" + analyzer + "'"));
             }
         } else if (column != null && olapTbl != null) {
-            invertedIndex = olapTbl.getInvertedIndex(column, slot.getSubPath(), analyzer);
+            invertedIndex = olapTbl.getMatchIndex(column, slot.getSubPath(), analyzer);
             if (analyzer != null && invertedIndex == null) {
                 throw new AnalysisException("No inverted index found for analyzer '" + analyzer
                         + "' on column " + column.getName());
