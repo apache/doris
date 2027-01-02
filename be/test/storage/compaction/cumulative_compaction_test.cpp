@@ -596,4 +596,40 @@ TEST_F(CumulativeCompactionTest, TestRecordChangelogTtlCleanup) {
     EXPECT_EQ(unchanged.last_success_s, failed.last_success_s);
 }
 
+TEST_F(CumulativeCompactionTest, ChangelogEarlyReturnPreservesCumulativePoolCounters) {
+    EngineOptions options;
+    StorageEngine engine(options);
+    DataDir dir(engine, std::filesystem::current_path().string());
+    dir._path_hash = 42;
+    ASSERT_FALSE(dir.is_used());
+    auto meta = std::make_shared<TabletMeta>(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6,
+                                             std::unordered_map<uint32_t, uint32_t> {{7, 8}},
+                                             UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
+                                             TCompressionType::LZ4F);
+    meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    auto tablet = std::make_shared<Tablet>(engine, meta, &dir, CUMULATIVE_SIZE_BASED_POLICY);
+    ASSERT_EQ(ThreadPoolBuilder("UTChangelog")
+                      .set_min_threads(0)
+                      .set_max_threads(1)
+                      .build(&engine._changelog_compaction_thread_pool),
+              Status::OK());
+    ASSERT_EQ(ThreadPoolBuilder("UTCumu").set_min_threads(0).set_max_threads(1).build(
+                      &engine._cumu_compaction_thread_pool),
+              Status::OK());
+    auto compaction = std::make_shared<CumulativeCompaction>(engine, tablet);
+    ASSERT_EQ(ReaderType::READER_CUMULATIVE_COMPACTION, compaction->compaction_type());
+    const auto type = CompactionType::CHANGELOG_COMPACTION;
+    ASSERT_FALSE(tablet->can_do_compaction(dir.path_hash(), type));
+    const int used = engine._cumu_compaction_thread_pool_used_threads;
+    const int small = engine._cumu_compaction_thread_pool_small_tasks_running;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_FALSE(engine._compaction_submit_registry.insert(tablet, type));
+        tablet->compaction_stage = CompactionStage::PENDING;
+        engine._handle_compaction(tablet, compaction, type, 0, true, -100 - i);
+        EXPECT_TRUE(tablet->compaction_stage == CompactionStage::NOT_SCHEDULED);
+        EXPECT_EQ(used, engine._cumu_compaction_thread_pool_used_threads);
+        EXPECT_EQ(small, engine._cumu_compaction_thread_pool_small_tasks_running);
+    }
+}
+
 } // namespace doris

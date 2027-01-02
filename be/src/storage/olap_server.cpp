@@ -1211,7 +1211,8 @@ void StorageEngine::_handle_compaction(TabletSharedPtr tablet,
         }
     }};
     do {
-        if (compaction->compaction_type() == ReaderType::READER_CUMULATIVE_COMPACTION) {
+        // Changelog uses CumulativeCompaction but runs in its own pool. Match the cleanup above.
+        if (compaction_type == CompactionType::CUMULATIVE_COMPACTION) {
             std::lock_guard<std::mutex> lock(_cumu_compaction_delay_mtx);
             _cumu_compaction_thread_pool_used_threads++;
             if (config::large_cumu_compaction_task_min_thread_num > 1 &&
