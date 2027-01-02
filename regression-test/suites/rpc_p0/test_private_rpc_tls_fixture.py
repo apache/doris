@@ -17,6 +17,7 @@
 
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -55,19 +56,121 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "requires local FE and BE packages"):
             package_root(self.root)
 
-    def test_backend_registration_retries_a_mysql_timeout_until_ready(self):
+    def test_backend_registration_retries_refused_connection_without_show(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
         fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
                                       "backends": [{"heartbeat_service_port": 9050}]}}
         fixture.logs.mkdir(parents=True, exist_ok=True)
-        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=[
-                subprocess.TimeoutExpired("mysql", 10), subprocess.CompletedProcess("mysql", 0)]) as run:
+        replies = [subprocess.CompletedProcess([], 1, stderr="ERROR 2003 (HY000): Connection refused"),
+                   subprocess.CompletedProcess([], 0)]
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=replies) as mysql:
             with patch("private_rpc_tls_fixture.time.sleep"):
                 fixture.register_backends()
-        self.assertEqual(2, run.call_count)
+        self.assertEqual(2, mysql.call_count)
+        for call in mysql.call_args_list:
+            self.assertIn("ADD BACKEND", call.args[0][-1])
+
+    def test_backend_registration_retries_a_mysql_timeout_until_ready(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        adds = []
+
+        def mysql(command, **kwargs):
+            if "SHOW BACKENDS" in command[-1]:
+                return subprocess.CompletedProcess(command, 0, stdout="BackendId\tHost\tHeartbeatPort\n")
+            adds.append(command[-1])
+            if len(adds) == 1:
+                raise subprocess.TimeoutExpired(command, 10)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=mysql):
+            with patch("private_rpc_tls_fixture.time.sleep"):
+                fixture.register_backends()
+        self.assertEqual(2, len(adds))
+
+    def test_backend_registration_recovers_when_add_commits_before_timeout(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        adds = []
+        probes = []
+
+        def mysql(command, **kwargs):
+            statement = command[-1]
+            if "SHOW BACKENDS" in statement:
+                self.assertNotEqual(kwargs["stderr"], subprocess.STDOUT)
+                os.write(kwargs["stderr"].fileno(), b"mysql: Deprecated program name\n")
+                probes.append(statement)
+                return subprocess.CompletedProcess(command, 0,
+                        stdout="BackendId\tHost\tHeartbeatPort\n1\t127.0.0.1\t9050\n")
+            adds.append(statement)
+            raise subprocess.TimeoutExpired(command, 10, stderr=b"ADD warning\n")
+
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=mysql):
+            with patch("private_rpc_tls_fixture.time.monotonic", side_effect=lambda: 121 if len(adds) > 1 else 0):
+                with patch("private_rpc_tls_fixture.time.sleep"):
+                    fixture.register_backends()
+        self.assertEqual(1, len(adds), "A committed ADD must not be repeated after its reply is lost")
+        self.assertEqual(1, len(probes))
+        log = (fixture.logs / "local-register-backend-1.log").read_text()
+        self.assertTrue(log.startswith("ADD warning\nmysql: Deprecated program name\nBackendId"), log)
+
+    def test_duplicate_backend_after_timed_out_probe_requires_endpoint_check(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        replies = [
+            subprocess.TimeoutExpired("mysql", 10, stderr=b"ADD warning\n"),
+            subprocess.TimeoutExpired("mysql", 10, output=b"partial SHOW\n"),
+            subprocess.CompletedProcess([], 1, stderr="Backend already exists\n"),
+            subprocess.CompletedProcess([], 0, stdout="Host\tHeartbeatPort\n127.0.0.1\t9050\n"),
+        ]
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=replies) as mysql:
+            with patch("private_rpc_tls_fixture.time.sleep"):
+                fixture.register_backends()
+        statements = [call.args[0][-1] for call in mysql.call_args_list]
+        self.assertEqual(4, len(statements))
+        for command, expected in zip(statements, ["ADD BACKEND", "SHOW BACKENDS"] * 2):
+            self.assertIn(expected, command)
+        log = (fixture.logs / "local-register-backend-1.log").read_text()
+        self.assertEqual("ADD warning\npartial SHOW\nBackend already exists\n"
+                         "Host\tHeartbeatPort\n127.0.0.1\t9050\n", log)
+
+    def test_backend_registration_does_not_accept_another_heartbeat_endpoint(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        adds = []
+        probes = []
+
+        def mysql(command, **kwargs):
+            if "SHOW BACKENDS" in command[-1]:
+                probes.append(command[-1])
+                return subprocess.CompletedProcess(command, 0,
+                        stdout="BackendId\tHost\tHeartbeatPort\n1\t127.0.0.1\t9051\n2\t127.0.0.2\t9050\n")
+            adds.append(command[-1])
+            raise subprocess.TimeoutExpired(command, 10)
+
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=mysql):
+            with patch("private_rpc_tls_fixture.time.monotonic", side_effect=lambda: 121 if len(adds) > 1 else 0):
+                with patch("private_rpc_tls_fixture.time.sleep"):
+                    with self.assertRaisesRegex(RuntimeError, "could not register its backend"):
+                        fixture.register_backends()
+        self.assertEqual(1, len(probes), "Only the exact host and heartbeat port can prove registration")
 
     def test_backend_registration_timeout_still_obeys_the_startup_deadline(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
         fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
                                       "backends": [{"heartbeat_service_port": 9050}]}}
         fixture.logs.mkdir(parents=True, exist_ok=True)
@@ -219,14 +322,21 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_cleanup_stops_owned_process_after_partial_startup(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(lambda: fixture.root.exists() and fixture.close())
         node = fixture.root / "local/fe"
         (node / "bin").mkdir(parents=True)
         environment = engine_environment()
         environment["DORIS_HOME"] = str(node)
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=environment)
-        (node / "bin/fe.pid").write_text(str(process.pid))
+        process = subprocess.Popen([sys.executable, "-c",
+                                    "import time; print('ready', flush=True); time.sleep(120)"],
+                                   env=environment, stdout=subprocess.PIPE, text=True)
         fixture.nodes = [("local", "fe", node), ("local", "be", fixture.root / "local/be")]
         try:
+            # Real daemons publish a PID after exec installs their ownership environment. Mirror that
+            # ordering so a busy host cannot make cleanup mistake this not-yet-exec'd child for a foreign PID.
+            self.assertTrue(select.select([process.stdout], [], [], 5)[0], "Child must publish readiness")
+            self.assertEqual("ready", process.stdout.readline().strip())
+            (node / "bin/fe.pid").write_text(str(process.pid))
             fixture.close()
             self.assertIsNotNone(process.wait(timeout=5))
             self.assertFalse(fixture.root.exists())
@@ -234,6 +344,7 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+            process.stdout.close()
 
     def test_empty_pid_rewrite_keeps_live_process_owned_and_cleanup_stops_it(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")

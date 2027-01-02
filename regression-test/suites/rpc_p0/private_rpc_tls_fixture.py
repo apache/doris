@@ -43,6 +43,15 @@ PORTS = {
 }
 
 
+def _log_mysql_output(output, captured):
+    # TimeoutExpired carries partial bytes even in text mode. Flush before the next
+    # mysql process inherits this descriptor or its diagnostics can overtake ours.
+    if isinstance(captured, bytes):
+        captured = captured.decode(output.encoding, errors="replace")
+    output.write(captured or "")
+    output.flush()
+
+
 def package_root(home):
     for candidate in (Path(home) / "output", Path(home)):
         if all((candidate / role / "bin" / ("start_" + role + ".sh")).is_file()
@@ -292,13 +301,40 @@ class Fixture:
                     while True:
                         try:
                             result = subprocess.run(command, env=engine_environment(), timeout=10,
-                                                    stdout=output, stderr=subprocess.STDOUT)
+                                                    stdout=output, stderr=subprocess.PIPE, text=True)
+                            _log_mysql_output(output, result.stderr)
                             if result.returncode == 0:
                                 break
-                        except subprocess.TimeoutExpired:
-                            # A starting FE can accept TCP before it can execute ALTER SYSTEM.
-                            # Retry a timed-out probe within the same bounded startup deadline.
-                            pass
+                            # A failed TCP connect cannot have committed ADD. Save the remaining startup
+                            # budget for another ADD instead of spending it probing an unreachable FE.
+                            if any(line.startswith(("ERROR 2002 ", "ERROR 2003 "))
+                                   for line in (result.stderr or "").splitlines()) and time.monotonic() < deadline:
+                                time.sleep(0.5)
+                                continue
+                        except subprocess.TimeoutExpired as timeout:
+                            _log_mysql_output(output, timeout.stderr)
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Private RPC fixture could not register its backend")
+                        # ADD may commit before the CLI times out. Repeating ADD then reports an existing
+                        # backend, so only a matching host and heartbeat endpoint proves this attempt succeeded.
+                        probe = command[:-1] + ["--batch", "--raw", "--execute=SHOW BACKENDS"]
+                        try:
+                            registered = subprocess.run(probe, env=engine_environment(), timeout=10,
+                                                        stdout=subprocess.PIPE, stderr=output, text=True)
+                            _log_mysql_output(output, registered.stdout)
+                            rows = (registered.stdout or "").splitlines()
+                            if registered.returncode == 0 and rows:
+                                headers = rows[0].split("\t")
+                                if "Host" in headers and "HeartbeatPort" in headers:
+                                    host = headers.index("Host")
+                                    port = headers.index("HeartbeatPort")
+                                    matches = [row.split("\t") for row in rows[1:]]
+                                    if any(len(row) > max(host, port) and row[host] == "127.0.0.1"
+                                           and row[port] == str(backend["heartbeat_service_port"])
+                                           for row in matches):
+                                        break
+                        except subprocess.TimeoutExpired as timeout:
+                            _log_mysql_output(output, timeout.stdout)
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Private RPC fixture could not register its backend")
                         time.sleep(0.5)
