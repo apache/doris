@@ -212,7 +212,7 @@ public class DataStreamSink extends DataSink {
 
         if (runtimeFilters != null) {
             for (RuntimeFilter rf : runtimeFilters) {
-                tStreamSink.addToRuntimeFilters(rf.toThrift());
+                tStreamSink.addToRuntimeFilters(rf.toThrift(exchNodeId));
             }
         }
         Preconditions.checkState((tabletSinkSchemaParam != null) == (tabletSinkPartitionParam != null),

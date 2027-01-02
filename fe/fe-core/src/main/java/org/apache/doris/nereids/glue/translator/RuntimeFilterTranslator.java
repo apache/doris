@@ -231,8 +231,8 @@ public class RuntimeFilterTranslator {
                 for (int i = 0; i < targetExprList.size(); i++) {
                     ScanNode scanNode = scanNodeList.get(i);
                     Expr targetExpr = targetExprList.get(i);
-                    origFilter.addTarget(new RuntimeFilterTarget(
-                            scanNode, targetExpr, true, isLocalTarget));
+                    origFilter.addTarget(new RuntimeFilterTarget(scanNode, targetExpr, true, isLocalTarget,
+                            getWaitTimeMs(group.get(i), isLocalTarget)));
                     updateConditionCacheEligibility(scanNode, group.get(i));
                     // TRuntimeFilterDesc keys target expressions and pruning metadata by scan node ID.
                     // If one grouped RF has different targets on the same scan, BE cannot match
@@ -243,11 +243,6 @@ public class RuntimeFilterTranslator {
                     setPruningMetadata(origFilter, scanNode, group.get(i));
                 }
                 origFilter.setBloomFilterSizeCalculatedByNdv(head.isBloomFilterSizeCalculatedByNdv());
-                // The merged legacy filter applies on every target of the group, so it may not wait when any
-                // of the filters it merges must not: the wait would put back the edge that the non-blocking
-                // filter of the group removes, and a target of that filter can then wait for a builder which
-                // itself waits for the target.
-                setWaitTimeMs(origFilter, group.stream().anyMatch(RuntimeFilter::isNonBlocking), isLocalTarget);
                 org.apache.doris.planner.RuntimeFilter finalizedFilter = finalize(origFilter);
                 scanNodeList.stream().filter(CTEScanNode.class::isInstance)
                         .forEach(f -> {
@@ -335,13 +330,12 @@ public class RuntimeFilterTranslator {
                 for (int i = 0; i < targetExprList.size(); i++) {
                     ScanNode scanNode = scanNodeList.get(i);
                     Expr targetExpr = targetExprList.get(i);
-                    origFilter.addTarget(new RuntimeFilterTarget(
-                            scanNode, targetExpr, true, isLocalTarget));
+                    origFilter.addTarget(new RuntimeFilterTarget(scanNode, targetExpr, true, isLocalTarget,
+                            getWaitTimeMs(filter, isLocalTarget)));
                     updateConditionCacheEligibility(scanNode, filter);
                     setPruningMetadata(origFilter, scanNode, filter);
                 }
                 origFilter.setBloomFilterSizeCalculatedByNdv(filter.isBloomFilterSizeCalculatedByNdv());
-                setWaitTimeMs(origFilter, filter.isNonBlocking(), isLocalTarget);
                 org.apache.doris.planner.RuntimeFilter finalizedFilter = finalize(origFilter);
                 scanNodeList.stream().filter(CTEScanNode.class::isInstance)
                         .forEach(f -> {
@@ -396,23 +390,16 @@ public class RuntimeFilterTranslator {
         }
     }
 
-    private void setWaitTimeMs(org.apache.doris.planner.RuntimeFilter filter,
-            boolean isNonBlocking, boolean isLocalTarget) {
-        if (isNonBlocking) {
-            filter.setWaitTimeMs(0);
-        } else {
-            if (ConnectContext.get() != null) {
-                SessionVariable sessionVar = ConnectContext.get().getSessionVariable();
-                if (sessionVar.runtimeFilterWaitInfinitely || isLocalTarget) {
-                    // wait infinitely
-                    filter.setWaitTimeMs(sessionVar.getQueryTimeoutS() * 1000);
-                } else {
-                    filter.setWaitTimeMs(sessionVar.getRuntimeFilterWaitTimeMs());
-                }
-            } else {
-                filter.setWaitTimeMs(1000);
-            }
+    private int getWaitTimeMs(RuntimeFilter filter, boolean isLocalTarget) {
+        if (filter.isNonBlocking()) {
+            return 0;
         }
+        if (ConnectContext.get() == null) {
+            return 1000;
+        }
+        SessionVariable sessionVar = ConnectContext.get().getSessionVariable();
+        return sessionVar.runtimeFilterWaitInfinitely || isLocalTarget
+                ? sessionVar.getQueryTimeoutS() * 1000 : sessionVar.getRuntimeFilterWaitTimeMs();
     }
 
     private Expr castTargetToSourceTypeIfNeeded(Expr src, Expr targetExpr) {
