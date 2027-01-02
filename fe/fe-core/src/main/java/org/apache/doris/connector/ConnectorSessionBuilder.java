@@ -187,9 +187,16 @@ public final class ConnectorSessionBuilder {
                 });
             }
         }
-        return new ConnectorSessionImpl(queryId, user, timeZone, locale,
+        ConnectorSession session = new ConnectorSessionImpl(queryId, user, timeZone, locale,
                 catalogId, catalogName, catalogProperties, sessionProperties, sid, cred,
                 scope, captureBeExecVersion());
+        // Only the worker's own scope inherits the rewrite. Explicit scopes load cross-statement metadata.
+        ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
+        if (statementScope == null && scope != ConnectorStatementScope.NONE
+                && ctx != null && ctx.getStatementContext() != null) {
+            session.setCurrentTransaction(ctx.getStatementContext().getRewriteSharedTransaction());
+        }
+        return session;
     }
 
     /**

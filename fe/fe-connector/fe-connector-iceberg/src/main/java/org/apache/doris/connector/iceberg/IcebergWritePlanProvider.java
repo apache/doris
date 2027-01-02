@@ -204,13 +204,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         // The op-context is derived from the bound write handle: the generic handle carries only an
         // isOverwrite() boolean, so an overwriting INSERT is promoted to the OVERWRITE operation the
         // transaction switches on at commit time (Append vs ReplacePartitions / OverwriteFiles).
-        IcebergWriteSchemaContext schemaContext = handle.getWriteOperation() == WriteOperation.REWRITE
-                ? null : resolveWriteSchema(session, tableHandle, handle.getBranchName());
-        if (schemaContext != null) {
-            // REWRITE resolves and validates its schema after beginWrite.
-            validateVariantWrite(handle, schemaContext);
-            validateSpatialWrite(handle, schemaContext);
-        }
+        IcebergWriteSchemaContext schemaContext = resolveWriteSchema(session, tableHandle, handle.getBranchName());
+        validateVariantWrite(handle, schemaContext);
+        validateSpatialWrite(handle, schemaContext);
         validateNestedPartitionWriteCompatibility(handle, schemaContext);
         IcebergWriteContext writeContext = buildWriteContext(handle, schemaContext);
         transaction.beginWrite(session, tableHandle.getDbName(), tableHandle.getTableName(), writeContext);
@@ -240,15 +236,10 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         Map<String, List<TIcebergDeleteFileDesc>> rewritableDeletes =
                 IcebergStatementScope.rewritableDeleteSupply(session);
 
-        if (writeOp == WriteOperation.REWRITE) {
-            schemaContext = IcebergWriteSchemaContext.create(table, tableHandle.getTableName(), Optional.empty(),
-                    mappingVarbinaryEnabled(), mappingTimestampTzEnabled());
-            validateVariantWrite(handle, schemaContext);
-            validateSpatialWrite(handle, schemaContext);
-            validateNestedPartitionWriteCompatibility(handle, schemaContext);
-        }
-        TDataSink dataSink = buildDataSink(writeContext.getWriteOperation(), table, tableHandle, handle,
-                rewritableDeletes, schemaContext);
+        // A rewrite binds columns against the driver read, but writes to the destination at transaction
+        // open. The SDK transaction table keeps that destination stable while the groups build their sinks.
+        Table sinkTable = writeOp == WriteOperation.REWRITE ? transaction.getTransaction().table() : table;
+        TDataSink dataSink = buildDataSink(writeOp, sinkTable, tableHandle, handle, rewritableDeletes, schemaContext);
         SortOrder fileSortOrder = SortOrder.unsorted();
         if (dataSink.getType() == TDataSinkType.ICEBERG_TABLE_SINK) {
             fileSortOrder = IcebergWriteSortOrder.fileSortOrder(schemaContext.getSchema(),
@@ -352,7 +343,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         }
         // Compare with the schema the statement pinned, which is the table-current schema at pin time for main
         // and branch writes alike. The schema context fences any later schema change before the commit.
-        Schema writeSchema = schemaContext == null ? table.schema() : schemaContext.getSchema();
+        Schema writeSchema = schemaContext.getSchema();
         List<NestedField> currentColumns = writeSchema.columns();
         boolean rowLevelWrite = writeOperation == WriteOperation.UPDATE || writeOperation == WriteOperation.MERGE;
         boolean hasSyntheticRowId = rowLevelWrite && boundColumns.size() == currentColumns.size() + 1
@@ -936,7 +927,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setCompressionType(toTFileCompressType(schemaContext.getFileCompression()));
 
         // Normalize the output path and build the writer configuration from the same session.
-        LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        String destination = handle.getWriteOperation() == WriteOperation.REWRITE
+                ? dataLocation(table) : schemaContext.getDataLocation();
+        LocationFields location = resolveLocationFields(table, destination);
         tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setFileType(location.fileType);
@@ -983,11 +976,13 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setWriteType(TIcebergWriteType.REWRITE);
         if (IcebergWriterHelper.getFormatVersion(table) >= 3) {
             // iceberg v3 format requires the row-lineage fields when rewriting data files.
-            Schema rewriteSchema = IcebergWriterHelper.appendRowLineageFieldsForV3(table.schema());
+            Schema rewriteSchema = IcebergWriterHelper.appendRowLineageFieldsForV3(
+                    rewriteSchemaContext.getSchema());
             tSink.setSchemaJson(SchemaParser.toJson(rewriteSchema));
             // #65782: the collect flag must reflect the same (v3-appended) schema the sink advertises.
-            tSink.setCollectColumnStats(IcebergWriterHelper.shouldCollectColumnStats(table, rewriteSchema));
-            tSink.setNanCountFieldIds(IcebergWriterHelper.nanCountFieldIds(table, rewriteSchema));
+            tSink.setCollectColumnStats(
+                    IcebergWriterHelper.shouldCollectColumnStats(rewriteSchemaContext, rewriteSchema));
+            tSink.setNanCountFieldIds(IcebergWriterHelper.nanCountFieldIds(rewriteSchemaContext, rewriteSchema));
         }
         return tSink;
     }
@@ -1233,6 +1228,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     private Table resolveTable(ConnectorSession session, IcebergTableHandle handle) {
+        IcebergStatementScope.RewriteRead read =
+                IcebergStatementScope.workerRead(session, handle.getDbName(), handle.getTableName());
+        if (read != null) {
+            return read.table();
+        }
         // Write shaping and beginWrite share a mutable table under a namespace separate from frozen reads;
         // newTransaction refreshes this object without changing a concurrently planned statement generation.
         // Resolve the per-request ops before the auth scope so a session=user fail-closed surfaces verbatim.
@@ -1317,14 +1317,13 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     /** Port of legacy {@code IcebergUtils.getFileCompress}. */
-    static String getFileCompress(Table table) {
+    static String getFileCompress(Table table, FileFormat fileFormat) {
         Map<String, String> tableProps = table.properties();
         if (tableProps.containsKey(COMPRESSION_CODEC)) {
             return tableProps.get(COMPRESSION_CODEC);
         } else if (tableProps.containsKey(SPARK_SQL_COMPRESSION_CODEC)) {
             return tableProps.get(SPARK_SQL_COMPRESSION_CODEC);
         }
-        FileFormat fileFormat = IcebergWriterHelper.getFileFormat(table);
         if (fileFormat == FileFormat.PARQUET) {
             return tableProps.getOrDefault(
                     TableProperties.PARQUET_COMPRESSION, TableProperties.PARQUET_COMPRESSION_DEFAULT_SINCE_1_4_0);

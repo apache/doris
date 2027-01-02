@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
@@ -73,6 +74,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
@@ -84,6 +86,7 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.TableScan;
 import org.apache.iceberg.aws.s3.S3FileIO;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -93,6 +96,7 @@ import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
@@ -122,6 +126,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -383,7 +388,8 @@ public class IcebergWritePlanProviderTest {
     private static void assertSpatialWriteRejected(Table table, WriteHandle handle, String message) {
         RecordingConnectorContext context = contextWithStorage();
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                () -> providerFor(table, context).planWrite(sessionFor(table, context), handle));
+                () -> providerFor(table, context).planWrite(
+                        sessionFor(table, context, handle.getWriteOperation()), handle));
         Assertions.assertTrue(error.getMessage().contains(message), error.getMessage());
     }
 
@@ -511,10 +517,26 @@ public class IcebergWritePlanProviderTest {
 
     /** A session that carries the bound iceberg connector transaction (the provider reads it). */
     private static WriteSession sessionFor(Table table, RecordingConnectorContext ctx) {
+        return sessionFor(table, ctx, WriteOperation.INSERT);
+    }
+
+    private static WriteSession sessionFor(Table table, RecordingConnectorContext ctx, WriteOperation operation) {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = table;
-        IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, ops, ctx);
-        return new WriteSession(txn);
+        return new WriteSession(operation == WriteOperation.REWRITE
+                ? rewriteTransaction(ops, ctx) : new IcebergConnectorTransaction(42L, ops, ctx));
+    }
+
+    static IcebergConnectorTransaction rewriteTransaction(RecordingIcebergCatalogOps ops,
+            RecordingConnectorContext ctx) {
+        WriteSession driver = new WriteSession(null, "driver");
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                IcebergCatalogProperties.of(NON_REST_PROPS), ctx);
+        String name = TableIdentifier.parse(ops.table.name()).name();
+        ConnectorTableHandle handle = metadata.getTableHandle(driver, "db1", name).orElseThrow();
+        ConnectorMvccSnapshot snapshot = metadata.beginQuerySnapshot(driver, handle).orElseThrow();
+        return (IcebergConnectorTransaction) metadata.beginTransaction(driver,
+                metadata.applySnapshot(driver, handle, snapshot));
     }
 
     private static TIcebergTableSink planSink(Table table, RecordingConnectorContext ctx,
@@ -527,7 +549,7 @@ public class IcebergWritePlanProviderTest {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         ops.table = table;
         ConnectorSinkPlan plan = new IcebergWritePlanProvider(IcebergCatalogProperties.of(properties), ops, ctx)
-                .planWrite(sessionFor(table, ctx), handle);
+                .planWrite(sessionFor(table, ctx, handle.getWriteOperation()), handle);
         Assertions.assertEquals(TDataSinkType.ICEBERG_TABLE_SINK, plan.getDataSink().getType());
         return plan.getDataSink().getIcebergTableSink();
     }
@@ -1296,6 +1318,174 @@ public class IcebergWritePlanProviderTest {
     }
 
     @Test
+    public void rewriteSharesInferredFormatAndCompressionAcrossGroups() throws TException {
+        String location = "s3://bucket/wh/db1/t2/data";
+        Table table = unpartitionedTableWith("t2", ImmutableMap.of("write.data.path", location,
+                TableProperties.PARQUET_COMPRESSION, "snappy", TableProperties.ORC_COMPRESSION, "zlib"));
+        DataFile parquet = DataFiles.builder(table.spec()).withPath(location + "/old.parquet")
+                .withRecordCount(1).withFileSizeInBytes(128).build();
+        DataFile orc = DataFiles.builder(table.spec()).withPath(location + "/old.orc")
+                .withRecordCount(1).withFileSizeInBytes(128).build();
+        table.newFastAppend().appendFile(parquet).commit();
+        table.newFastAppend().appendFile(orc).commit();
+        // Model two possible first results when the manifest readers complete in different orders.
+        AtomicInteger scans = new AtomicInteger();
+        Table mixed = (Table) Proxy.newProxyInstance(Table.class.getClassLoader(),
+                new Class<?>[] {Table.class, HasTableOperations.class}, (proxy, method, args) -> {
+                    if ("newScan".equals(method.getName())) {
+                        List<FileScanTask> files = new ArrayList<>();
+                        try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+                            tasks.forEach(files::add);
+                        }
+                        files.sort(java.util.Comparator.comparing(task -> task.file().location()));
+                        if (scans.getAndIncrement() == 0) {
+                            Collections.reverse(files);
+                        }
+                        return Proxy.newProxyInstance(TableScan.class.getClassLoader(),
+                                new Class<?>[] {TableScan.class}, (scan, call, params) ->
+                                        "planFiles".equals(call.getName()) ? CloseableIterable.withNoopClose(files)
+                                                : call.invoke(table.newScan(), params));
+                    }
+                    return method.invoke(table, args);
+                });
+        RecordingConnectorContext ctx = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = mixed;
+        IcebergWritePlanProvider writer = providerFor(mixed, ctx);
+        try (IcebergConnectorTransaction tx = rewriteTransaction(ops, ctx)) {
+            List<TFileFormatType> formats = new ArrayList<>();
+            List<TFileCompressType> codecs = new ArrayList<>();
+            for (String name : Arrays.asList("one", "two")) {
+                WriteSession worker = new WriteSession(tx, name);
+                TIcebergTableSink sink = writer.planWrite(worker, new WriteHandle(new IcebergTableHandle("db1", "t2"))
+                        .writeOperation(WriteOperation.REWRITE)).getDataSink().getIcebergTableSink();
+                formats.add(sink.getFileFormat());
+                codecs.add(sink.getCompressionType());
+                TIcebergCommitData fragment = new TIcebergCommitData();
+                fragment.setFilePath(location + "/" + name + ".parquet");
+                fragment.setFileSize(128L);
+                fragment.setRowCount(1L);
+                fragment.setFileContent(TFileContent.DATA);
+                tx.addCommitData(new TSerializer(new TBinaryProtocol.Factory()).serialize(fragment));
+                worker.getStatementScope().closeAll();
+            }
+            Assertions.assertEquals(Collections.nCopies(2, TFileFormatType.FORMAT_PARQUET), formats);
+            Assertions.assertEquals(Collections.nCopies(2, TFileCompressType.SNAPPYBLOCK), codecs);
+            Assertions.assertEquals(1, scans.get());
+            tx.registerRewriteSourceFiles(Set.of(parquet.location(), orc.location()));
+            tx.commit();
+        }
+        table.refresh();
+        List<DataFile> added = new ArrayList<>();
+        table.currentSnapshot().addedDataFiles(table.io()).forEach(added::add);
+        Assertions.assertEquals(2, added.size());
+        added.forEach(file -> Assertions.assertEquals(FileFormat.PARQUET, file.format()));
+    }
+
+    @Test
+    public void rewriteUsesOneWriteDestinationFromBegin() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        RecordingConnectorContext ctx = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergWritePlanProvider writer = providerFor(table, ctx);
+        try (IcebergConnectorTransaction tx = rewriteTransaction(ops, ctx)) {
+            for (String name : Arrays.asList("first", "second")) {
+                table.updateProperties().set("write.data.path", "s3://bucket/" + name).commit();
+                WriteSession worker = new WriteSession(tx, name);
+                TIcebergTableSink sink = writer.planWrite(worker, new WriteHandle(new IcebergTableHandle("db1", "t2"))
+                        .writeOperation(WriteOperation.REWRITE)).getDataSink().getIcebergTableSink();
+                Assertions.assertEquals("s3://bucket/first", sink.getOutputPath());
+                worker.getStatementScope().closeAll();
+            }
+        }
+    }
+
+    @Test
+    public void rewriteWorkerRetainsReadTableAcrossCacheEvictionAndDriverClose() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        TableIdentifier id = TableIdentifier.of("db1", "t2");
+        AtomicInteger closes = new AtomicInteger();
+        IcebergTableCache cache = new IcebergTableCache(100, 10, ignored -> closes::incrementAndGet);
+        WriteSession driver = new WriteSession(null, "driver");
+        Table frozen = IcebergStatementScope.sharedBorrowedTable(driver, "db1", "t2",
+                () -> cache.borrow(id, () -> table), () -> table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t2").withSnapshot(-1L, null, 0);
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(new RecordingIcebergCatalogOps(),
+                IcebergCatalogProperties.of(NON_REST_PROPS), contextWithStorage());
+        try (ConnectorTransaction tx = metadata.beginTransaction(driver, handle)) {
+            WriteSession worker = new WriteSession(tx, "worker");
+            cache.invalidate(id);
+            Assertions.assertSame(frozen, IcebergStatementScope.sharedBorrowedTable(worker, "db1", "t2",
+                    () -> Assertions.fail("worker reloaded table"), () -> table));
+            driver.getStatementScope().closeAll();
+            Assertions.assertEquals(0, closes.get());
+            worker.getStatementScope().closeAll();
+            Assertions.assertEquals(1, closes.get());
+        }
+    }
+
+    @Test
+    public void rewriteWorkersKeepOriginalFieldIdsWhenTheCatalogReusesASchemaId() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        String path = "s3://bucket/old.parquet";
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath(path).withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+        table.updateSchema().renameColumn("id", "x").renameColumn("name", "y").commit();
+        Schema original = table.schema();
+        RecordingConnectorContext ctx = contextWithStorage();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        IcebergCatalogProperties props = IcebergCatalogProperties.of(NON_REST_PROPS);
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops, props, ctx);
+        WriteSession driver = new WriteSession(null, "driver");
+        IcebergTableHandle handle = (IcebergTableHandle) metadata.getTableHandle(driver, "db1", "t2").orElseThrow();
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(driver, handle).orElseThrow();
+        IcebergTableHandle read = (IcebergTableHandle) metadata.applySnapshot(driver, handle, pin);
+        List<ConnectorColumn> columns = metadata.getTableSchema(driver, read, pin).getColumns().stream()
+                .filter(ConnectorColumn::isVisible).collect(Collectors.toList());
+
+        table.updateSchema().renameColumn("x", "id").renameColumn("y", "name").commit();
+        table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        Assertions.assertFalse(table.schemas().containsKey(original.schemaId()));
+        table.updateSchema().renameColumn("id", "y").renameColumn("name", "x").commit();
+        Assertions.assertEquals(read.getSnapshotId(), table.currentSnapshot().snapshotId());
+        Assertions.assertEquals(original.schemaId(), table.schema().schemaId());
+        Assertions.assertNotEquals(original.findField("x").fieldId(), table.schema().findField("x").fieldId());
+
+        IcebergWritePlanProvider writer = new IcebergWritePlanProvider(props, ops, ctx);
+        IcebergScanPlanProvider scans = new IcebergScanPlanProvider(props, ops);
+        try (ConnectorTransaction tx = metadata.beginTransaction(driver, read)) {
+            for (String query : Arrays.asList("group-1", "group-2")) {
+                if (query.equals("group-2")) {
+                    table.newAppend().appendFile(DataFiles.builder(table.spec())
+                            .withPath("s3://bucket/later.parquet").withFileSizeInBytes(100).withRecordCount(1)
+                            .build()).commit();
+                    Assertions.assertNotEquals(pin.getSnapshotId(), table.currentSnapshot().snapshotId());
+                }
+                WriteSession worker = new WriteSession(tx, query);
+                ConnectorTableHandle raw = metadata.getTableHandle(worker, "db1", "t2").orElseThrow();
+                ConnectorMvccSnapshot workerPin = metadata.beginQuerySnapshot(worker, raw).orElseThrow();
+                Assertions.assertEquals(pin.getSnapshotId(), workerPin.getSnapshotId());
+                Assertions.assertEquals(pin.getSchemaId(), workerPin.getSchemaId());
+                IcebergTableHandle input = (IcebergTableHandle) metadata.applySnapshot(worker, raw, workerPin);
+                ConnectorScanRequest scan = ConnectorScanRequest.builder(
+                        input.withRewriteFileScope(Collections.singleton(path)), Collections.emptyList()).build();
+                Assertions.assertEquals(1, scans.planScan(worker, scan).size());
+                List<ConnectorColumn> workerColumns = metadata.getTableSchema(worker, input, workerPin).getColumns()
+                        .stream().filter(ConnectorColumn::isVisible).collect(Collectors.toList());
+                Assertions.assertEquals(columns.get(0).getName(), workerColumns.get(0).getName());
+                WriteHandle write = new WriteHandle(input).writeOperation(WriteOperation.REWRITE)
+                        .boundTargetColumns(workerColumns)
+                        .boundWriteMetadataIdentity(writer.getWriteMetadataIdentity(worker, input));
+                TIcebergTableSink sink = writer.planWrite(worker, write).getDataSink().getIcebergTableSink();
+                Assertions.assertEquals(SchemaParser.toJson(original), sink.getSchemaJson());
+                worker.getStatementScope().closeAll();
+            }
+        }
+    }
+
+    @Test
     public void planWriteRewriteFv3AppendsRowLineageSchema() {
         Table table = formatVersionThreeTable(freshCatalog());
         TIcebergTableSink sink = planSink(table, contextWithStorage(),
@@ -1317,7 +1507,7 @@ public class IcebergWritePlanProviderTest {
     private static void assertRewriteRejectsRequestScopedRowLocator(Table table) {
         RecordingConnectorContext context = contextWithStorage();
         IcebergWritePlanProvider provider = providerFor(table, context);
-        WriteSession session = sessionFor(table, context);
+        WriteSession session = sessionFor(table, context, WriteOperation.REWRITE);
         IcebergTableHandle tableHandle = new IcebergTableHandle("db1",
                 IcebergWriterHelper.getFormatVersion(table) >= 3 ? "tv3" : "t2");
         List<ConnectorColumn> boundColumns = new ArrayList<>(boundDataColumns(table));
@@ -1774,7 +1964,7 @@ public class IcebergWritePlanProviderTest {
         table.newAppend().appendFile(original).commit();
         int tableOrderId = table.sortOrder().orderId();
         RecordingConnectorContext context = contextWithStorage();
-        WriteSession session = sessionFor(table, context);
+        WriteSession session = sessionFor(table, context, operation);
         IcebergConnectorTransaction transaction = (IcebergConnectorTransaction)
                 session.getCurrentTransaction().orElseThrow(AssertionError::new);
         providerFor(table, context).planWrite(session,
@@ -2176,7 +2366,7 @@ public class IcebergWritePlanProviderTest {
         table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
         RecordingConnectorContext ctx = contextWithStorage();
         IcebergWritePlanProvider provider = providerFor(table, ctx);
-        WriteSession session = sessionFor(table, ctx);
+        WriteSession session = sessionFor(table, ctx, WriteOperation.REWRITE);
         IcebergTableHandle tableHandle = new IcebergTableHandle("db1", "t2");
 
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
@@ -2474,12 +2664,12 @@ public class IcebergWritePlanProviderTest {
                 .writeOperation(WriteOperation.REWRITE).beExecVersion(11);
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> providerFor(table, contextWithStorage()).planWrite(
-                        sessionFor(table, contextWithStorage()), oldBeRewrite));
+                        sessionFor(table, contextWithStorage(), WriteOperation.REWRITE), oldBeRewrite));
 
         WriteHandle currentBeRewrite = new WriteHandle(new IcebergTableHandle("db1", "nested_partition"))
                 .writeOperation(WriteOperation.REWRITE).beExecVersion(12);
         Assertions.assertDoesNotThrow(() -> providerFor(table, contextWithStorage()).planWrite(
-                sessionFor(table, contextWithStorage()), currentBeRewrite));
+                sessionFor(table, contextWithStorage(), WriteOperation.REWRITE), currentBeRewrite));
 
         WriteHandle deleteOnlyMerge = new WriteHandle(new IcebergTableHandle("db1", "nested_partition"))
                 .writeOperation(WriteOperation.MERGE).writesDataFiles(false).beExecVersion(11);
@@ -2934,10 +3124,10 @@ public class IcebergWritePlanProviderTest {
                 WriteOperation.DELETE, WriteOperation.UPDATE)) {
             Table table = partitionedSortedTable(freshCatalog());
             RecordingConnectorContext ctx = contextWithStorage();
-            RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-            ops.table = table;
-            IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, ops, ctx);
-            providerFor(table, ctx).planWrite(new WriteSession(txn),
+            WriteSession session = sessionFor(table, ctx, operation);
+            IcebergConnectorTransaction txn =
+                    (IcebergConnectorTransaction) session.getCurrentTransaction().orElseThrow();
+            providerFor(table, ctx).planWrite(session,
                     new WriteHandle(new IcebergTableHandle("db1", "t1")).writeOperation(operation));
 
             txn.addCommitData(commitFragment("oss://bucket/wh/db1/t1/data/id=1/f.parquet"));
@@ -3308,7 +3498,7 @@ public class IcebergWritePlanProviderTest {
     }
 
     /** A session that returns the bound connector transaction; the timezone feeds beginWrite. */
-    private static final class WriteSession implements ConnectorSession {
+    static final class WriteSession implements ConnectorSession {
         private final ConnectorTransaction txn;
         private final String queryId;
         // Default to a live memoizing scope so a v3 row-level DML does not trip planWrite's NONE fail-loud; the
@@ -3350,6 +3540,11 @@ public class IcebergWritePlanProviderTest {
         @Override
         public ConnectorStatementScope getStatementScope() {
             return statementScope;
+        }
+
+        @Override
+        public long allocateTransactionId() {
+            return 42L;
         }
 
         @Override

@@ -50,6 +50,7 @@ import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotChanges;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StaticTableOperations;
@@ -62,6 +63,9 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -72,6 +76,7 @@ import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
+import org.apache.iceberg.util.DeleteFileSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TDeserializer;
@@ -91,6 +96,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Iceberg connector transaction (ports the legacy
@@ -148,6 +154,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     private final ConnectorContext context;
     private final IcebergCatalogResourceTracker resourceTracker;
     private final String catalogFlavor;
+    private final IcebergStatementScope.RewriteRead rewriteRead;
     private final List<TIcebergCommitData> commitDataList = new ArrayList<>();
     // The raw data locations the sinks of this write commit their files under, registered by planWrite for
     // every sink it builds (several for a rewrite_data_files whose groups each plan one). Guarded by this,
@@ -200,10 +207,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     // shared commitDataList channel (like INSERT) and are materialized into filesToAdd at commit time.
     private final List<DataFile> filesToDelete = new ArrayList<>();
     private final List<DataFile> filesToAdd = new ArrayList<>();
-    // OCC anchor: the current snapshot captured at begin time, passed verbatim to
+    // OCC anchor: the snapshot of the shared read table, passed verbatim to
     // RewriteFiles.validateFromSnapshot (-1 when the table has no snapshot). REWRITE uses this, NOT
     // baseSnapshotId (which drives the RowDelta path). Ported from legacy IcebergTransaction.startingSnapshotId.
     private long startingSnapshotId = -1L;
+    // Populated by the driver after all workers finish. Iceberg keys deletion vectors by file and byte range.
+    private DeleteFileSet rewriteDeletes;
 
     // O5-2: the engine-extracted target-only write constraint (neutral form), stashed by applyWriteConstraint
     // at plan time and converted to an iceberg Expression lazily at commit (the table schema is only known
@@ -223,11 +232,22 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     IcebergConnectorTransaction(long transactionId, IcebergCatalogOps catalogOps,
             ConnectorContext context, IcebergCatalogResourceTracker resourceTracker, String catalogFlavor) {
+        this(transactionId, catalogOps, context, resourceTracker, catalogFlavor, null);
+    }
+
+    IcebergConnectorTransaction(long transactionId, IcebergCatalogOps catalogOps, ConnectorContext context,
+            IcebergCatalogResourceTracker resourceTracker, String catalogFlavor,
+            IcebergStatementScope.RewriteRead rewriteRead) {
+        this.rewriteRead = rewriteRead;
         this.transactionId = transactionId;
         this.catalogOps = catalogOps;
         this.context = context;
         this.resourceTracker = resourceTracker;
         this.catalogFlavor = catalogFlavor;
+    }
+
+    IcebergStatementScope.RewriteRead getRewriteRead() {
+        return rewriteRead;
     }
 
     /**
@@ -386,7 +406,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * {@code io()} differs. Non-Kerberos catalogs keep their original FileIO.
      */
     private Transaction openTransaction(Table loaded, boolean requireCurrentPartitionSpec) {
-        return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec, null, null);
+        return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec, null, null,
+                writeOperation == WriteOperation.REWRITE ? this::validateRewriteDeletes : null, catalogFlavor);
     }
 
     /**
@@ -397,6 +418,14 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     static Transaction openTransaction(Table loaded, ConnectorContext context,
             IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
             String boundWriteMetadataIdentity, Long requiredSnapshotId) {
+        return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec,
+                boundWriteMetadataIdentity, requiredSnapshotId, null, null);
+    }
+
+    private static Transaction openTransaction(Table loaded, ConnectorContext context,
+            IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
+            String boundWriteMetadataIdentity, Long requiredSnapshotId, Consumer<TableMetadata> validateRewrite,
+            String catalogFlavor) {
         IcebergEncryptionRead.checkWrite(loaded);
         HadoopAuthenticator auth = context instanceof TcclPinningConnectorContext
                 ? ((TcclPinningConnectorContext) context).getPluginAuthenticator()
@@ -417,7 +446,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Ordinary writes also need the refresh/CAS fence: encryption may be enabled after sink planning.
         writeOps = new ValidatingTableOperations(
                 writeOps, writeSchemaContext, requireCurrentPartitionSpec, loaded.name(),
-                boundWriteMetadataIdentity, requiredSnapshotId, realOps.current().formatVersion());
+                boundWriteMetadataIdentity, requiredSnapshotId, realOps.current().formatVersion(), validateRewrite,
+                catalogFlavor);
         return loaded instanceof BaseTable
                 ? Transactions.newTransaction(loaded.name(), writeOps, ((BaseTable) loaded).reporter())
                 : Transactions.newTransaction(loaded.name(), writeOps);
@@ -437,7 +467,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      */
     private static final class ValidatingTableOperations implements TableOperations {
         private final TableOperations delegate;
-        // Distributed rewrite has no schema context; its admitted format must still survive every retry.
+        // The admitted format must survive every retry, even for writes without a schema context.
         private final int admittedFormat;
         private final IcebergWriteSchemaContext writeSchemaContext;
         private final boolean requireCurrentPartitionSpec;
@@ -448,17 +478,24 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Non-null for a whole-file metadata delete: requires the commit to apply to the exact snapshot the
         // affected-row preflight inspected, so a concurrent commit aborts instead of changing the removed set.
         private final Long requiredSnapshotId;
+        private final Consumer<TableMetadata> validateRewrite;
+        private final boolean useCatalogMetadata;
 
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
                 boolean requireCurrentPartitionSpec, String tableName,
-                String boundWriteMetadataIdentity, Long requiredSnapshotId, int admittedFormat) {
+                String boundWriteMetadataIdentity, Long requiredSnapshotId, int admittedFormat,
+                Consumer<TableMetadata> validateRewrite, String catalogFlavor) {
             this.delegate = delegate;
             this.writeSchemaContext = writeSchemaContext;
             this.requireCurrentPartitionSpec = requireCurrentPartitionSpec;
             this.tableName = tableName;
             this.boundWriteMetadataIdentity = boundWriteMetadataIdentity;
             this.requiredSnapshotId = requiredSnapshotId;
+            this.validateRewrite = validateRewrite;
+            this.useCatalogMetadata = validateRewrite != null
+                    && (IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor)
+                            || IcebergCatalogProperties.TYPE_HMS.equals(catalogFlavor));
             IcebergWriterHelper.validateWriteFormat(admittedFormat);
             this.admittedFormat = admittedFormat;
         }
@@ -486,19 +523,17 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             IcebergEncryptionRead.checkWrite(metadata);
             checkFormat(base);
             checkFormat(metadata);
+            if (validateRewrite != null) {
+                // Use the exact parent of the staged rewrite, including after an SDK retry.
+                validateRewrite.accept(base);
+            }
             if (writeSchemaContext != null || boundWriteMetadataIdentity != null || requiredSnapshotId != null) {
                 // Context-free rewrites reuse the SDK's refresh/CAS retry; these extra fences need current metadata.
                 TableMetadata refreshedMetadata = Preconditions.checkNotNull(
                         delegate.refresh(), "Iceberg table %s no longer exists", tableName);
                 IcebergEncryptionRead.checkWrite(refreshedMetadata);
                 checkFormat(refreshedMetadata);
-                String metadataFileLocation = Preconditions.checkNotNull(
-                        refreshedMetadata.metadataFileLocation(),
-                        "Iceberg table %s has no current metadata file", tableName);
-                // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
-                // the table-identity fence observe the replacement UUID instead of trusting a cached object.
-                TableMetadata currentMetadata =
-                        TableMetadataParser.read(delegate.io(), metadataFileLocation);
+                TableMetadata currentMetadata = metadataForValidation(refreshedMetadata);
                 IcebergEncryptionRead.checkWrite(currentMetadata);
                 checkFormat(currentMetadata);
                 Table currentTable = new BaseTable(
@@ -506,8 +541,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                                 currentMetadata, delegate.io(), delegate.locationProvider()),
                         tableName);
                 if (writeSchemaContext != null) {
-                    writeSchemaContext.validateCurrentSchema(
-                            currentTable, requireCurrentPartitionSpec);
+                    try {
+                        writeSchemaContext.validateCurrentSchema(currentTable, requireCurrentPartitionSpec);
+                    } catch (DorisConnectorException e) {
+                        // The catalog commit has not run. Iceberg can safely discard its staged manifests.
+                        throw new ValidationException(e, "%s", e.getMessage());
+                    }
                 }
                 if (boundWriteMetadataIdentity != null
                         && !boundWriteMetadataIdentity.equals(
@@ -518,6 +557,25 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 checkRequiredSnapshot(currentMetadata);
             }
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+        }
+
+        private TableMetadata metadataForValidation(TableMetadata refreshed) {
+            // REST provides the metadata inline. HMS compares the metadata pointer at commit. Neither
+            // requires the client to reopen a JSON file that may be inaccessible or already retired.
+            if (useCatalogMetadata) {
+                return refreshed;
+            }
+            // Hadoop can reuse a V1 filename after DROP/CREATE. Verify the UUID from the actual file.
+            String location = Preconditions.checkNotNull(refreshed.metadataFileLocation(),
+                    "Iceberg table %s has no current metadata file", tableName);
+            try {
+                return TableMetadataParser.read(delegate.io(), location);
+            } catch (NotFoundException e) {
+                if (validateRewrite == null) {
+                    throw e;
+                }
+                throw new CommitFailedException(e, "Iceberg metadata retired before rewrite of %s", tableName);
+            }
         }
 
         private void checkFormat(TableMetadata metadata) {
@@ -565,7 +623,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             checkFormat(metadata);
             // Interim snapshots skip final schema/snapshot fences, but must retain the transaction's format.
             return new ValidatingTableOperations(delegate.temp(metadata), null, false, tableName,
-                    null, null, admittedFormat);
+                    null, null, admittedFormat, null, null);
         }
 
         @Override
@@ -582,13 +640,19 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     private void applyBeginGuards(IcebergWriteContext ctx, String tableName) {
         WriteOperation op = ctx.getWriteOperation();
         if (op == WriteOperation.REWRITE) {
-            // rewrite_data_files works directly on the main table (legacy IcebergTransaction.beginRewrite:175):
-            // never targets a branch, never pins baseSnapshotId; instead it captures the current snapshot as the
-            // OCC anchor for the commit-time RewriteFiles.validateFromSnapshot (-1 when the table has none).
-            this.branchName = null;
-            this.baseSnapshotId = null;
-            Long current = getSnapshotIdIfPresent(table);
-            this.startingSnapshotId = current != null ? current : -1L;
+            // Validate from the driver's read, including deletes committed before this first worker began.
+            if (rewriteRead == null) {
+                throw new DorisConnectorException("Cannot rewrite Iceberg table " + tableName
+                        + " without the shared read table");
+            }
+            Snapshot read = rewriteRead.table().currentSnapshot();
+            if (read != null && table.snapshot(read.snapshotId()) == null) {
+                throw new DorisConnectorException("Rewrite read snapshot " + read.snapshotId()
+                        + " is no longer available for iceberg table " + tableName);
+            }
+            this.rewriteDeletes = DeleteFileSet.create();
+            this.startingSnapshotId = validateReadSnapshot(read == null ? -1L : read.snapshotId(),
+                    getSnapshotIdIfPresent(table), tableName);
             return;
         }
         if (op == WriteOperation.DELETE || op == WriteOperation.UPDATE || op == WriteOperation.MERGE) {
@@ -638,7 +702,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (!ctx.isReadSnapshotResolved()) {
             return targetHead;
         }
-        long readSnapshotId = ctx.getReadSnapshotId();
+        return validateReadSnapshot(ctx.getReadSnapshotId(), targetHead, tableName);
+    }
+
+    private long validateReadSnapshot(long readSnapshotId, Long targetHead, String tableName) {
         if (readSnapshotId < 0) {
             // An explicit empty read must conflict with any snapshot created before beginWrite.
             if (targetHead != null) {
@@ -777,9 +844,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             return;
         }
         if (table == null) {
-            // The re-derive below scans the table at the pinned OCC snapshot, both of which beginWrite loads.
-            // The distributed rewrite driver must register the source files only after at least one group's
-            // write has begun the (shared) transaction. Fail loud rather than NPE on table.newScan().
+            // The driver registers files only after a worker has opened the write transaction.
             throw new DorisConnectorException("registerRewriteSourceFiles called before the rewrite "
                     + "transaction began (no group write has loaded the table yet)");
         }
@@ -789,17 +854,14 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // The pinned-snapshot re-scan reads the manifest list + manifests (remote IO), so it must run
             // under the FE-injected auth context (Kerberos UGI), mirroring commit()'s manifest scan.
             context.executeAuthenticated(() -> {
-                TableScan scan = table.newScan();
-                if (startingSnapshotId >= 0) {
-                    scan = scan.useSnapshot(startingSnapshotId);
-                }
-                try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
+                try (CloseableIterable<FileScanTask> tasks = rewriteRead.table().newScan().planFiles()) {
                     for (FileScanTask task : tasks) {
                         DataFile file = task.file();
                         String path = file.path().toString();
                         if (wanted.contains(path)) {
                             // planFiles() may split one data file across several tasks; dedupe by path.
                             matched.putIfAbsent(path, file);
+                            rewriteDeletes.addAll(task.deletes());
                         }
                     }
                 }
@@ -814,6 +876,27 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                     + startingSnapshotId + " (the table changed since planning?)");
         }
         updateRewriteFiles(new ArrayList<>(matched.values()));
+    }
+
+    // RewriteFiles checks added deletes. Removing a delete can restore rows that the workers skipped,
+    // even in an APPEND snapshot. Only inspect intervening delete manifests if we actually read deletes.
+    private void validateRewriteDeletes(TableMetadata base) {
+        if (rewriteDeletes.isEmpty()) {
+            return;
+        }
+        Table parent = new BaseTable(new StaticTableOperations(base, table.io()), table.name());
+        Snapshot snapshot = base.currentSnapshot();
+        while (snapshot != null && snapshot.snapshotId() != startingSnapshotId) {
+            SnapshotChanges changes = SnapshotChanges.builderFor(parent).snapshot(snapshot).build();
+            for (DeleteFile removed : changes.removedDeleteFiles()) {
+                ValidationException.check(!rewriteDeletes.contains(removed),
+                        "Cannot rewrite %s: found removed delete file %s since snapshot %s",
+                        table.name(), removed.location(), startingSnapshotId);
+            }
+            snapshot = snapshot.parentId() == null ? null : base.snapshot(snapshot.parentId());
+        }
+        ValidationException.check(snapshot != null, "Cannot validate rewrite history for %s from snapshot %s",
+                table.name(), startingSnapshotId);
     }
 
     private static boolean isDeleteCommit(TIcebergCommitData commitData) {
@@ -859,8 +942,19 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
-                buildPendingOperation();
-                transaction.commitTransaction();
+                boolean staged = false;
+                try {
+                    buildPendingOperation();
+                    staged = true;
+                    transaction.commitTransaction();
+                } catch (RuntimeException failure) {
+                    // SDK cleanup covers staged metadata, not the BE's files. Once publication starts,
+                    // only a definite rejection permits deleting those files. A lost reply is ambiguous.
+                    if (writeOperation == WriteOperation.REWRITE && (!staged || failure instanceof CleanableFailure)) {
+                        rollback();
+                    }
+                    throw failure;
+                }
                 return null;
             });
         } catch (Exception e) {
@@ -893,7 +987,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 updateManifestAfterMerge();
                 break;
             case REWRITE:
-                commitRewriteTxn();
+                commitRewriteTxn(buildDataWriteResults());
                 break;
             default:
                 throw new DorisConnectorException("Unsupported iceberg write operation: " + writeOperation);
@@ -907,9 +1001,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         WriteResult writeResult = writeSchemaContext == null
                 ? IcebergWriterHelper.convertToWriterResult(transaction.table(), fileSortOrder, commitDataList, zone)
                 : IcebergWriterHelper.convertToWriterResult(writeSchemaContext, fileSortOrder, commitDataList, zone);
-        List<WriteResult> results = new ArrayList<>(1);
-        results.add(writeResult);
-        return results;
+        return Collections.singletonList(writeResult);
     }
 
     /**
@@ -926,8 +1018,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * manifest-scan parallelism is dropped, matching the connector's append path ({@link #commitAppendTxn}
      * also drops it) — a perf-only divergence registered in the deviations log (DV-T06r-scanpool).</p>
      */
-    private void commitRewriteTxn() {
-        convertCommitDataToFilesToAdd();
+    private void commitRewriteTxn(List<WriteResult> pendingResults) {
+        synchronized (filesToAdd) {
+            for (WriteResult result : pendingResults) {
+                Collections.addAll(filesToAdd, result.dataFiles());
+            }
+        }
         if (filesToDelete.isEmpty() && filesToAdd.isEmpty()) {
             return;
         }
@@ -940,22 +1036,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             rewriteFiles.addFile(dataFile);
         }
         rewriteFiles.commit();
-    }
-
-    /**
-     * Materializes the BE-reported commit fragments into {@link #filesToAdd} through the same {@link WriteResult}
-     * helper INSERT uses (legacy {@code IcebergTransaction.convertCommitDataListToDataFilesToAdd}). No-op when no
-     * fragments were reported (an empty rewrite, or a group whose write produced nothing).
-     */
-    private void convertCommitDataToFilesToAdd() {
-        if (commitDataList.isEmpty()) {
-            return;
-        }
-        WriteResult writeResult =
-                IcebergWriterHelper.convertToWriterResult(transaction.table(), fileSortOrder, commitDataList, zone);
-        synchronized (filesToAdd) {
-            filesToAdd.addAll(Arrays.asList(writeResult.dataFiles()));
-        }
     }
 
     private void commitAppendTxn(List<WriteResult> pendingResults) {
@@ -1706,7 +1786,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     // ─────────────────── REWRITE accessors (P6.4-T06; consumed by the rewrite coordinator + tests) ───────────────────
 
-    /** REWRITE OCC anchor captured at begin time (-1 when the table had no snapshot); the value passed to
+    /** REWRITE snapshot from the shared read table (-1 for an empty table); the value passed to
      *  {@code RewriteFiles.validateFromSnapshot} at commit. */
     long getStartingSnapshotId() {
         return startingSnapshotId;

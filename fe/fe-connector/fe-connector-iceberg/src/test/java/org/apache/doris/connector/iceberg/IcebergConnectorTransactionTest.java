@@ -54,11 +54,14 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.types.Types;
@@ -141,7 +144,14 @@ public class IcebergConnectorTransactionTest {
     private static final String COMMIT_LOCATION = "s3://b";
 
     private static IcebergConnectorTransaction txnFor(RecordingIcebergCatalogOps ops, RecordingConnectorContext ctx) {
-        IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, ops, ctx);
+        return txnFor(ops, ctx, WriteOperation.INSERT);
+    }
+
+    private static IcebergConnectorTransaction txnFor(RecordingIcebergCatalogOps ops, RecordingConnectorContext ctx,
+            WriteOperation operation) {
+        IcebergConnectorTransaction txn = operation == WriteOperation.REWRITE
+                ? IcebergWritePlanProviderTest.rewriteTransaction(ops, ctx)
+                : new IcebergConnectorTransaction(42L, ops, ctx);
         txn.addCommitLocation(COMMIT_LOCATION);
         return txn;
     }
@@ -195,6 +205,10 @@ public class IcebergConnectorTransactionTest {
 
     private static IcebergWriteContext mergeCtx() {
         return new IcebergWriteContext(WriteOperation.MERGE, false, Collections.emptyMap(), Optional.empty());
+    }
+
+    private static IcebergConnectorTransaction rewriteTxn(Table table) {
+        return txnFor(opsReturning(table), new RecordingConnectorContext(), WriteOperation.REWRITE);
     }
 
     private static IcebergWriteContext rewriteCtx() {
@@ -834,7 +848,7 @@ public class IcebergConnectorTransactionTest {
                     props("format-version", "2", "write.format.default", "parquet"));
             table.replaceSortOrder().asc("id").commit();
             table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/seed.parquet", 1L)).commit();
-            IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+            IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext(), operation);
 
             txn.beginWrite(SESSION, "db1", "t1",
                     operation == WriteOperation.REWRITE ? rewriteCtx() : pinnedCtx(operation, table));
@@ -862,7 +876,7 @@ public class IcebergConnectorTransactionTest {
             table.replaceSortOrder().asc("id").commit();
             SortOrder fileSortOrder = table.sortOrder();
             table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/seed.parquet", 1L)).commit();
-            IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+            IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext(), operation);
 
             txn.beginWrite(SESSION, "db1", "t1",
                     operation == WriteOperation.REWRITE ? rewriteCtx() : pinnedCtx(operation, table));
@@ -1814,11 +1828,13 @@ public class IcebergConnectorTransactionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"before_commit,4,false", "staging,4,false", "cas,4,false",
-            "before_commit,3,false", "staging,3,false", "cas,3,false",
-            "before_commit,3,true", "staging,3,true", "cas,3,true"})
-    void distributedRewriteFencesFormatOrEncryptionChangesThroughCommitReplay(
-            String phase, int targetVersion, boolean encryptionChange) throws Exception {
+    @CsvSource({"before_commit,4,format", "staging,4,format", "cas,4,format",
+            "before_commit,3,format", "staging,3,format", "cas,3,format",
+            "before_commit,3,encryption", "staging,3,encryption", "cas,3,encryption", "cas,3,schema"})
+    void distributedRewriteFencesMetadataChangesThroughCommitReplay(
+            String phase, int targetVersion, String changeType) throws Exception {
+        boolean schemaChange = "schema".equals(changeType);
+        boolean encryptionChange = "encryption".equals(changeType);
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "format%race");
         Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
@@ -1831,6 +1847,10 @@ public class IcebergConnectorTransactionTest {
         AtomicBoolean changed = new AtomicBoolean();
         Runnable change = () -> {
             Assertions.assertFalse(changed.getAndSet(true));
+            if (schemaChange) {
+                concurrent.updateSchema().addColumn("added", Types.IntegerType.get()).commit();
+                return;
+            }
             org.apache.iceberg.UpdateProperties update = concurrent.updateProperties()
                     .set("test.concurrent-commit", "true");
             if (encryptionChange) {
@@ -1862,18 +1882,19 @@ public class IcebergConnectorTransactionTest {
                         return invokeUnwrapped(realOps, method, args);
                     }), table.name());
         }
-        IcebergConnectorTransaction txn = txnFor(opsReturning(writeTable), new RecordingConnectorContext());
-        // Distributed rewrite intentionally has no schema context; format fencing must be independent of it.
-        txn.beginWrite(SESSION, "db1", id.name(), rewriteCtx());
+        IcebergConnectorTransaction txn = rewriteTxn(writeTable);
+        // Format and encryption guards must also work without a pinned schema.
+        txn.beginWrite(SESSION, "db1", id.name(),
+                schemaChange ? pinnedCtx(WriteOperation.REWRITE, table) : rewriteCtx());
         txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
         txn.registerRewriteSourceFiles(Collections.singleton(original));
         if ("before_commit".equals(phase)) {
             change.run();
         }
-        if (targetVersion == 4 || encryptionChange) {
+        if (targetVersion == 4 || encryptionChange || schemaChange) {
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-            Assertions.assertTrue(failure.getMessage().contains(encryptionChange ? "WRITE_UNAVAILABLE" : "format"),
-                    failure.getMessage());
+            String reason = schemaChange ? "schema changed" : encryptionChange ? "WRITE_UNAVAILABLE" : "format";
+            Assertions.assertTrue(failure.getMessage().contains(reason), failure.getMessage());
             Assertions.assertEquals(snapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
             Assertions.assertEquals(Collections.singleton(original), currentDataFiles(catalog.loadTable(id)).stream()
                     .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
@@ -1895,7 +1916,11 @@ public class IcebergConnectorTransactionTest {
         }
         Assertions.assertTrue(changed.get());
         Assertions.assertEquals(targetVersion, IcebergWriterHelper.getFormatVersion(catalog.loadTable(id)));
-        Assertions.assertEquals("true", catalog.loadTable(id).properties().get("test.concurrent-commit"));
+        if (schemaChange) {
+            Assertions.assertNotNull(catalog.loadTable(id).schema().findField("added"));
+        } else {
+            Assertions.assertEquals("true", catalog.loadTable(id).properties().get("test.concurrent-commit"));
+        }
     }
 
     @ParameterizedTest
@@ -2523,7 +2548,7 @@ public class IcebergConnectorTransactionTest {
                         TableProperties.MERGE_ISOLATION_LEVEL, "invalid"));
         for (WriteOperation operation : Arrays.asList(
                 WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.REWRITE)) {
-            IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+            IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext(), operation);
             txn.beginWrite(SESSION, "db1", "other", new IcebergWriteContext(
                     operation, operation == WriteOperation.OVERWRITE, Collections.emptyMap(), Optional.empty()));
             Assertions.assertNotNull(txn.getTransaction());
@@ -2832,11 +2857,9 @@ public class IcebergConnectorTransactionTest {
         Table reloaded = catalog.loadTable(id);
         long expected = reloaded.currentSnapshot().snapshotId();
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
 
-        // legacy IcebergTransaction.beginRewrite:187-188 captures the current snapshot for the commit-time
-        // validateFromSnapshot OCC anchor; REWRITE does NOT pin baseSnapshotId (that drives the RowDelta path).
         Assertions.assertEquals(expected, txn.getStartingSnapshotId());
         Assertions.assertNull(txn.getBaseSnapshotId(), "REWRITE uses startingSnapshotId, not baseSnapshotId");
     }
@@ -2845,7 +2868,7 @@ public class IcebergConnectorTransactionTest {
     public void rewriteOnEmptyTableCapturesSentinelStartingSnapshot() {
         InMemoryCatalog catalog = freshCatalog();
         Table table = catalog.createTable(TableIdentifier.of("db1", "t1"), SCHEMA, PartitionSpec.unpartitioned());
-        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(table);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         // No current snapshot -> -1L sentinel passed verbatim to validateFromSnapshot (legacy beginRewrite:188).
         Assertions.assertEquals(-1L, txn.getStartingSnapshotId());
@@ -2864,7 +2887,7 @@ public class IcebergConnectorTransactionTest {
         long expected = reloaded.currentSnapshot().snapshotId();
         RecordingIcebergCatalogOps ops = opsReturning(reloaded);
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        IcebergConnectorTransaction txn = txnFor(ops, ctx);
+        IcebergConnectorTransaction txn = txnFor(ops, ctx, WriteOperation.REWRITE);
 
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         Object firstSdkTxn = txn.getTransaction();
@@ -2891,7 +2914,7 @@ public class IcebergConnectorTransactionTest {
         table.replaceSortOrder().asc("id").commit();
         SortOrder fileSortOrder = table.sortOrder();
         table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/seed.parquet", 2L)).commit();
-        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(table);
 
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.bindFileSortOrder(fileSortOrder);
@@ -2923,12 +2946,9 @@ public class IcebergConnectorTransactionTest {
 
     @Test
     public void registerRewriteSourceFilesBeforeBeginFailsLoud() {
-        // registerRewriteSourceFiles re-derives the source files from the table at the pinned snapshot, both
-        // loaded by beginWrite. The driver must register only AFTER a group's write began the transaction;
-        // calling it before begin must fail loud, not NPE on table.newScan().
         InMemoryCatalog catalog = freshCatalog();
         Table table = catalog.createTable(TableIdentifier.of("db1", "t1"), SCHEMA, PartitionSpec.unpartitioned());
-        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(table);
 
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class,
                 () -> txn.registerRewriteSourceFiles(new HashSet<>(Arrays.asList("s3://b/db1/t1/x.parquet"))));
@@ -2951,7 +2971,7 @@ public class IcebergConnectorTransactionTest {
         List<DataFile> oldFiles = currentDataFiles(reloaded);
         Assertions.assertEquals(2, oldFiles.size());
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.updateRewriteFiles(oldFiles);                       // files-to-delete (planner FileScanTask.file())
         // BE reports one new compacted data file (same commitDataList channel INSERT uses).
@@ -2990,7 +3010,7 @@ public class IcebergConnectorTransactionTest {
         List<DataFile> oldFiles = currentDataFiles(reloaded);
         Assertions.assertEquals(2, oldFiles.size());
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.updateRewriteFiles(oldFiles);                       // files-to-delete; NO commit data -> filesToAdd empty
         long beforeSnapshotId = reloadCurrentSnapshot(catalog, id).snapshotId();
@@ -3020,7 +3040,7 @@ public class IcebergConnectorTransactionTest {
         Table reloaded = catalog.loadTable(id);
         List<DataFile> oldFiles = currentDataFiles(reloaded);
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());     // pins startingSnapshotId = S1
         txn.updateRewriteFiles(oldFiles);
 
@@ -3037,37 +3057,243 @@ public class IcebergConnectorTransactionTest {
                 "rewriting a data file removed since the pinned snapshot must fail loud");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"rest", "hms", "hadoop"})
+    void rewriteCommitsWithCatalogMetadataWhenJsonIsUnavailable(String flavor) {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("format-version", "2", "write.format.default", "parquet"));
+        String original = "s3://b/db1/t1/old.parquet";
+        String replacement = "s3://b/db1/t1/new.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        String json = ops.current().metadataFileLocation();
+        AtomicInteger reads = new AtomicInteger();
+        // REST supplies metadata inline. An HMS pointer can also advance and retire this file after refresh.
+        FileIO io = (FileIO) Proxy.newProxyInstance(FileIO.class.getClassLoader(), new Class<?>[] {FileIO.class},
+                (proxy, method, args) -> {
+                    if ("newInputFile".equals(method.getName()) && json.equals(args[0])
+                            && reads.getAndIncrement() == 0) {
+                        throw new NotFoundException("Catalog metadata is unavailable: %s", json);
+                    }
+                    return invokeUnwrapped(ops.io(), method, args);
+                });
+        Table target = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) ->
+                        "io".equals(method.getName()) ? io : invokeUnwrapped(ops, method, args)), table.name());
+        RecordingIcebergCatalogOps catalog = opsReturning(target);
+        RecordingConnectorContext ctx = new RecordingConnectorContext();
+        try (IcebergConnectorTransaction driver = IcebergWritePlanProviderTest.rewriteTransaction(catalog, ctx);
+                IcebergConnectorTransaction txn = new IcebergConnectorTransaction(42L, catalog, ctx,
+                        null, flavor, driver.getRewriteRead())) {
+            txn.addCommitLocation(COMMIT_LOCATION);
+            txn.beginWrite(SESSION, "db1", "t1", pinnedCtx(WriteOperation.REWRITE, table));
+            txn.registerRewriteSourceFiles(Collections.singleton(original));
+            txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
+            txn.commit();
+        }
+        // Hadoop must verify the file again on retry to distinguish a reused metadata filename.
+        Assertions.assertEquals("hadoop".equals(flavor) ? 2 : 0, reads.get());
+        table.refresh();
+        Assertions.assertEquals(Collections.singletonList(replacement), currentDataFiles(table).stream()
+                .map(DataFile::location).collect(java.util.stream.Collectors.toList()));
+    }
+
     @Test
-    public void rewriteDetectsConcurrentDeleteOnRewrittenFile() {
-        // A concurrent writer adds a position-delete file targeting the very data file we are rewriting. The
-        // rewrite must fail loud rather than silently drop that concurrent delete (a data-loss bug). This pins
-        // the conflict-detection BEHAVIOR of the REWRITE commit. NOTE (verified by mutation check): the throw is
-        // raised by iceberg's RewriteFiles machinery from the transaction's begin-time base snapshot, so it does
-        // NOT isolate the explicit validateFromSnapshot(startingSnapshotId) line — removing that line keeps this
-        // test green. The explicit call is a byte-faithful legacy port; its distinct cross-refresh value is not
-        // distinguishable in a single-process offline test (P6.6 docker/concurrent gate). See task record.
+    void rewriteKeepsReportedOutputWhenCommitStateIsUnknown() throws IOException {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("format-version", "2"));
+        String original = "s3://b/db1/t1/old.parquet";
+        String replacement = "s3://b/db1/t1/unknown-state.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
+        table.io().newOutputFile(replacement).create().close();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        Table target = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                    Object result = invokeUnwrapped(ops, method, args);
+                    if ("commit".equals(method.getName())) {
+                        throw new CommitStateUnknownException(new IOException("lost acknowledgment"));
+                    }
+                    return result;
+                }), table.name());
+        IcebergConnectorTransaction txn = rewriteTxn(target);
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.registerRewriteSourceFiles(Collections.singleton(original));
+        txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertInstanceOf(CommitStateUnknownException.class, failure.getCause());
+        Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+        table.refresh();
+        Assertions.assertEquals(replacement, currentDataFiles(table).iterator().next().location());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void rewriteDetectsConcurrentDeleteOnRewrittenFile(boolean deleteBeforeBegin) throws IOException {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("format-version", "2"));
+        String path = "s3://b/db1/t1/old.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), path, 5L)).commit();
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        // Force the delete on each side of beginWrite. Only the earlier case needs the driver's snapshot.
+        if (!deleteBeforeBegin) {
+            txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        }
+        table.newRowDelta().addDeletes(fileScopedDelete(table.spec(), "s3://b/db1/t1/del.parquet", path)).commit();
+        if (deleteBeforeBegin) {
+            txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        }
+        txn.registerRewriteSourceFiles(Collections.singleton(path));
+        String output = "s3://b/db1/t1/uncommitted-" + deleteBeforeBegin + ".parquet";
+        table.io().newOutputFile(output).create().close();
+        txn.addCommitData(commitBytes(dataFileItem(output, 5L, 2048L)));
+
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertInstanceOf(ValidationException.class, failure.getCause());
+        Assertions.assertTrue(failure.getCause().getMessage().contains("found new delete for replaced data file"));
+        Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(output).exists());
+        table.refresh();
+        Assertions.assertEquals(Collections.singletonList(path), currentDataFiles(table).stream()
+                .map(DataFile::location).collect(java.util.stream.Collectors.toList()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"before_begin", "before_commit", "replay"})
+    void rewriteRejectsRemovalOfReadDelete(String phase) {
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
-        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
-                props("format-version", "2", "write.format.default", "parquet"));
-        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old.parquet", 5L)).commit();
-        Table reloaded = catalog.loadTable(id);
-        List<DataFile> oldFiles = currentDataFiles(reloaded);
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(), props("format-version", "2"));
+        String path = "s3://b/db1/t1/original.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), path, 5L)).commit();
+        DeleteFile deletion = fileScopedDelete(table.spec(), "s3://b/db1/t1/delete.parquet", path);
+        table.newRowDelta().addDeletes(deletion).commit();
+        Table writer = catalog.loadTable(id);
+        Runnable restore = () -> writer.newRowDelta().removeDeletes(deletion)
+                .addRows(dataFile(writer.spec(), "s3://b/db1/t1/append.parquet", 1L)).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        AtomicBoolean raced = new AtomicBoolean();
+        Table target = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                    if ("replay".equals(phase) && "commit".equals(method.getName())
+                            && raced.compareAndSet(false, true)) {
+                        restore.run();
+                    }
+                    return invokeUnwrapped(ops, method, args);
+                }), table.name());
+        IcebergConnectorTransaction txn = rewriteTxn(target);
+        if ("before_begin".equals(phase)) {
+            restore.run();
+        }
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.registerRewriteSourceFiles(Collections.singleton(path));
+        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/compacted.parquet", 4L, 2048L)));
+        if ("before_commit".equals(phase)) {
+            restore.run();
+        }
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertInstanceOf(ValidationException.class, failure.getCause());
+        Assertions.assertTrue(failure.getMessage().contains("removed delete"), failure.getMessage());
+        Assertions.assertEquals("replay".equals(phase), raced.get());
+        table.refresh();
+        Assertions.assertEquals(writer.currentSnapshot().snapshotId(), table.currentSnapshot().snapshotId());
+        Assertions.assertEquals("6", table.currentSnapshot().summary().get("total-records"));
+    }
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
-        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());     // pins startingSnapshotId = S1
-        txn.updateRewriteFiles(oldFiles);
+    @Test
+    void rewriteAllowsUnrelatedDeleteRemoval() {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), PART_SCHEMA, spec,
+                props("format-version", "2"));
+        String source = "s3://b/us.parquet";
+        String other = "s3://b/eu.parquet";
+        table.newAppend().appendFile(partitionedDataFile(spec, source, 5L, "region=us"))
+                .appendFile(partitionedDataFile(spec, other, 3L, "region=eu")).commit();
+        DeleteFile keep = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes().withPartitionPath("region=us")
+                .withPath("s3://b/us-delete.parquet").withFileSizeInBytes(32L).withRecordCount(1).build();
+        DeleteFile remove = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes().withPartitionPath("region=eu")
+                .withPath("s3://b/eu-delete.parquet").withFileSizeInBytes(32L).withRecordCount(1).build();
+        table.newRowDelta().addDeletes(keep).addDeletes(remove).commit();
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        table.newRowDelta().removeDeletes(remove).commit();
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.registerRewriteSourceFiles(Collections.singleton(source));
+        String output = "s3://b/us-output.parquet";
+        txn.addCommitData(commitBytes(dataFileItem(output, 4L, 128L, Collections.singletonList("us"))));
+        txn.commit();
+        table.refresh();
+        Assertions.assertEquals(Set.of(output, other), currentDataFiles(table).stream()
+                .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
+    }
 
-        // Concurrent RowDelta adds a position-delete for the rewritten data file, advancing the table past S1.
-        // The data file itself still exists, so this is detectable ONLY via the from-S1 conflict validation.
-        catalog.loadTable(id).newRowDelta()
-                .addDeletes(fileScopedDelete(table.spec(), "s3://b/db1/t1/del.parquet", "s3://b/db1/t1/old.parquet"))
-                .commit();
+    @Test
+    public void rewriteCommitsThePinnedFileFormat() {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("write.format.default", "parquet"));
+        String original = "s3://b/db1/t1/old.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        IcebergWriteContext write = pinnedCtx(WriteOperation.REWRITE, table);
+        table.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT, "orc").commit();
 
-        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/compacted.parquet", 5L, 2048L)));
+        txn.beginWrite(SESSION, "db1", "t1", write);
+        txn.registerRewriteSourceFiles(Collections.singleton(original));
+        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/new.parquet", 5L, 1024L)));
+        txn.commit();
+        table.refresh();
+        DataFile added = table.currentSnapshot().addedDataFiles(table.io()).iterator().next();
+        Assertions.assertEquals(FileFormat.PARQUET, added.format());
+    }
 
-        Assertions.assertThrows(DorisConnectorException.class, txn::commit,
-                "validateFromSnapshot must detect the new delete added to a rewritten data file since the pin");
+    @Test
+    public void rewriteKeepsVisibleDeleteAndConcurrentAppend() {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("format-version", "2"));
+        String path = "s3://b/db1/t1/old.parquet";
+        String appended = "s3://b/db1/t1/appended.parquet";
+        String replacement = "s3://b/db1/t1/compacted.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), path, 5L)).commit();
+        table.newRowDelta().addDeletes(fileScopedDelete(table.spec(), "s3://b/db1/t1/del.parquet", path)).commit();
+        long read = table.currentSnapshot().snapshotId();
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        table.newAppend().appendFile(dataFile(table.spec(), appended, 1L)).commit();
+
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        Assertions.assertEquals(read, txn.getStartingSnapshotId());
+        txn.registerRewriteSourceFiles(Collections.singleton(path));
+        txn.addCommitData(commitBytes(dataFileItem(replacement, 4L, 1024L)));
+        txn.commit();
+        table.refresh();
+        Assertions.assertEquals("5", table.currentSnapshot().summary().get("total-records"));
+        Assertions.assertEquals(Set.of(replacement, appended), currentDataFiles(table).stream()
+                .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    @Test
+    public void rewriteRequiresTheOriginalReadTable() {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"),
+                SCHEMA, PartitionSpec.unpartitioned());
+        IcebergConnectorTransaction missing = txnFor(opsReturning(table), new RecordingConnectorContext());
+        IcebergConnectorTransaction empty = rewriteTxn(table);
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/first.parquet", 1L)).commit();
+        long first = table.currentSnapshot().snapshotId();
+        IcebergConnectorTransaction expired = rewriteTxn(table);
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/second.parquet", 1L)).commit();
+        long second = table.currentSnapshot().snapshotId();
+        IcebergConnectorTransaction abandoned = rewriteTxn(table);
+
+        assertRewriteRejected(missing, "without the shared read table");
+        assertRewriteRejected(empty, "read an empty snapshot");
+        table.manageSnapshots().rollbackTo(first).commit();
+        assertRewriteRejected(abandoned, "not an ancestor");
+        table.manageSnapshots().setCurrentSnapshot(second).commit();
+        table.expireSnapshots().expireSnapshotId(first).commit();
+        assertRewriteRejected(expired, "no longer available");
+    }
+
+    private static void assertRewriteRejected(IcebergConnectorTransaction txn, String reason) {
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> txn.beginWrite(SESSION, "db1", "t1", rewriteCtx()));
+        Assertions.assertTrue(failure.getMessage().contains(reason), failure::getMessage);
+        Assertions.assertNull(txn.getTransaction());
     }
 
     @Test
@@ -3079,7 +3305,7 @@ public class IcebergConnectorTransactionTest {
         Table reloaded = catalog.loadTable(id);
         long before = reloaded.currentSnapshot().snapshotId();
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         // No files to delete + no new files -> updateManifestAfterRewrite early-returns (legacy :248-251);
         // the (empty) SDK transaction still commits without throwing.
@@ -3101,7 +3327,7 @@ public class IcebergConnectorTransactionTest {
         Table reloaded = catalog.loadTable(id);
         List<DataFile> oldFiles = currentDataFiles(reloaded);
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.updateRewriteFiles(oldFiles);
         // filesToDelete is populated at updateRewriteFiles time; each dataFile() helper is 1024 bytes.
@@ -3134,7 +3360,7 @@ public class IcebergConnectorTransactionTest {
                 .commit();
         List<DataFile> files = currentDataFiles(catalog.loadTable(id));
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(catalog.loadTable(id));
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         // legacy updateRewriteFiles is called once per bin-packed group; the connector accumulates across calls.
         txn.updateRewriteFiles(Collections.singletonList(files.get(0)));
@@ -3158,7 +3384,7 @@ public class IcebergConnectorTransactionTest {
                 .commit();
         Table reloaded = catalog.loadTable(id);
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.registerRewriteSourceFiles(new HashSet<>(Arrays.asList(
                 "s3://b/db1/t1/old1.parquet", "s3://b/db1/t1/old2.parquet")));
@@ -3166,6 +3392,36 @@ public class IcebergConnectorTransactionTest {
         // Resolved exactly the two registered files (1024 bytes each), leaving keep.parquet untouched.
         Assertions.assertEquals(2, txn.getFilesToDeleteCount());
         Assertions.assertEquals(2048L, txn.getFilesToDeleteSize());
+    }
+
+    @Test
+    public void rewriteUsesTheReadSchemaAfterAnAppendWithANewPartitionSpec() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned());
+        String path = "s3://b/db1/t1/old.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), path, 5L)).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        table.updateSchema().renameColumn("name", "payload").commit();
+        table.updateSpec().addField("name", Expressions.ref("id")).commit();
+        IcebergTableHandle read = new IcebergTableHandle("db1", "t1")
+                .withSnapshot(snapshot, null, table.schema().schemaId())
+                .withRewriteFileScope(Collections.singleton(path));
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        table.newAppend().appendFile(partitionedDataFile(
+                table.spec(), "s3://b/db1/t1/new.parquet", 1L, "name=1")).commit();
+
+        RecordingIcebergCatalogOps ops = opsReturning(catalog.loadTable(id));
+        IcebergScanPlanProvider scans = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), ops);
+        ConnectorSession worker = new IcebergWritePlanProviderTest.WriteSession(txn);
+        Assertions.assertEquals(Optional.of(path), scans.planScan(worker,
+                ConnectorScanRequest.builder(read, Collections.emptyList()).build()).get(0).getPath());
+        worker.getStatementScope().closeAll();
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        Assertions.assertEquals(snapshot, txn.getStartingSnapshotId());
+        txn.registerRewriteSourceFiles(Collections.singleton(path));
+        Assertions.assertEquals(1, txn.getFilesToDeleteCount());
     }
 
     @Test
@@ -3179,7 +3435,7 @@ public class IcebergConnectorTransactionTest {
                 props("write.format.default", "parquet"));
         table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old1.parquet", 5L)).commit();
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), ctx);
+        IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), ctx, WriteOperation.REWRITE);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         int authAfterBegin = ctx.authCount;
 
@@ -3198,7 +3454,7 @@ public class IcebergConnectorTransactionTest {
                 props("write.format.default", "parquet"));
         table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old1.parquet", 5L)).commit();
         RecordingConnectorContext ctx = new RecordingConnectorContext();
-        IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), ctx);
+        IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), ctx, WriteOperation.REWRITE);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         // failAuth throws WITHOUT invoking the task, so a passing test proves the re-derive sits INSIDE the
         // authenticator (nothing gets registered), not merely next to it.
@@ -3219,7 +3475,7 @@ public class IcebergConnectorTransactionTest {
         table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old1.parquet", 5L)).commit();
         Table reloaded = catalog.loadTable(id);
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         // A path absent at the pinned snapshot (stale plan / table moved since planning) must fail loud rather
         // than silently delete fewer files than the engine intended.
@@ -3236,7 +3492,7 @@ public class IcebergConnectorTransactionTest {
         table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old1.parquet", 5L)).commit();
         Table reloaded = catalog.loadTable(id);
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.registerRewriteSourceFiles(Collections.emptySet());
         Assertions.assertEquals(0, txn.getFilesToDeleteCount(), "an empty registration is a no-op");
@@ -3258,7 +3514,7 @@ public class IcebergConnectorTransactionTest {
                 .commit();
         Table reloaded = catalog.loadTable(id);
 
-        IcebergConnectorTransaction txn = txnFor(opsReturning(reloaded), new RecordingConnectorContext());
+        IcebergConnectorTransaction txn = rewriteTxn(reloaded);
         txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
         txn.registerRewriteSourceFiles(new HashSet<>(Arrays.asList(
                 "s3://b/db1/t1/old1.parquet", "s3://b/db1/t1/old2.parquet")));

@@ -40,10 +40,15 @@ import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.UnboundExpressionToConnectorPredicateConverter;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
+import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.qe.CommonResultSet;
 import org.apache.doris.qe.ConnectContext;
@@ -160,13 +165,24 @@ public class ConnectorExecuteAction implements ExecuteAction {
             tableHandle = metadata.getTableHandle(session, table.getRemoteDbName(), table.getRemoteName())
                     .orElseThrow(() -> new AnalysisException("Table not found: " + table.getRemoteDbName()
                             + "." + table.getRemoteName() + " in catalog " + catalog.getName()));
-            ConnectorPredicate loweredWhere = whereCondition.isPresent()
-                    ? UnboundExpressionToConnectorPredicateConverter.convert(whereCondition.get(), table)
-                    : null;
-            ConnectorRewriteDriver driver = new ConnectorRewriteDriver(ConnectContext.get(), table, catalog,
-                    metadata, procedureOps, session, tableHandle, actionType, properties, partitionNames,
-                    loweredWhere, ConnectContext.get() == null ? null : ConnectContext.get().getExecutor());
+            ConnectContext ctx = ConnectContext.get();
             try {
+                // Bind WHERE, select files and open the shared transaction against the same table version.
+                if (table instanceof PluginDrivenMvccExternalTable) {
+                    StatementContext statement = ctx.getStatementContext();
+                    Optional<MvccSnapshot> snapshot = statement.getSnapshot(table, Optional.empty(), Optional.empty());
+                    if (!snapshot.isPresent()) {
+                        snapshot = Optional.of(((PluginDrivenMvccExternalTable) table).loadRewriteSnapshot());
+                        statement.setSnapshot(new MvccTableInfo(table), snapshot.get());
+                    }
+                    tableHandle = PluginDrivenScanNode.applyMvccSnapshotPin(metadata, session, tableHandle, snapshot);
+                }
+                ConnectorPredicate loweredWhere = whereCondition.isPresent()
+                        ? UnboundExpressionToConnectorPredicateConverter.convert(whereCondition.get(), table)
+                        : null;
+                ConnectorRewriteDriver driver = new ConnectorRewriteDriver(ctx, table, catalog,
+                        metadata, procedureOps, session, tableHandle, actionType, properties, partitionNames,
+                        loweredWhere, ctx == null ? null : ctx.getExecutor());
                 ConnectorProcedureResult result = driver.run();
                 return wrapResult(result);
             } catch (DorisConnectorException e) {

@@ -17,13 +17,19 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.IcebergStatementScopeTest.ScopeSession;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteStatistics;
 import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -221,6 +227,50 @@ public class IcebergProcedureOpsTest {
                             ImmutableMap.of("target-file-size-bytes", target), null, Collections.emptyList()));
         }
         Assertions.assertTrue(ops.log.isEmpty(), "invalid targets must fail before loading the table");
+    }
+
+    @Test
+    public void planRewriteKeepsAnExplicitEmptySnapshotAfterTheFirstAppend() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db1"));
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        Table table = catalog.createTable(id, new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+        ConnectorSession driver = new ScopeSession(1L, "driver", new TestStatementScope());
+        IcebergStatementScope.sharedTable(driver, "db1", "t", () -> table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(-1L, null, 0);
+        append(catalog, "first", 1L);
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = catalog.loadTable(id);
+        IcebergProcedureOps procedures = new IcebergProcedureOps(Collections.emptyMap(), ops, null);
+        Assertions.assertTrue(procedures.planRewrite(driver, handle, "rewrite_data_files",
+                ImmutableMap.of("rewrite-all", "true"), null, Collections.emptyList()).isEmpty());
+    }
+
+    @Test
+    public void planRewriteKeepsASchemaOnlyGenerationWhenALaterSnapshotArrives() {
+        InMemoryCatalog catalog = tableWithThreeSmallFiles();
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        Table table = catalog.loadTable(id);
+        table.updateSchema().renameColumn("id", "event_id").commit();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        ConnectorSession driver = new ScopeSession(1L, "driver", new TestStatementScope());
+        IcebergStatementScope.sharedTable(driver, "db1", "t", () -> table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
+                table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
+        table.updateSchema().renameColumn("event_id", "id").commit();
+        append(catalog, "later", 1L);
+        ops.table = catalog.loadTable(id);
+        ConnectorPredicate where = new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("event_id", ConnectorType.of("INT")),
+                new ConnectorLiteral(ConnectorType.of("INT"), 1L)));
+        IcebergProcedureOps procedures = new IcebergProcedureOps(Collections.emptyMap(), ops,
+                new RecordingConnectorContext());
+        List<ConnectorRewriteGroup> groups = procedures.planRewrite(driver, handle, "rewrite_data_files",
+                ImmutableMap.of("rewrite-all", "true"), where, Collections.emptyList());
+        Assertions.assertEquals(ImmutableSet.of("s3://b/db1/f1.parquet", "s3://b/db1/f2.parquet",
+                "s3://b/db1/f3.parquet"), groups.get(0).getDataFilePaths());
     }
 
     @Test

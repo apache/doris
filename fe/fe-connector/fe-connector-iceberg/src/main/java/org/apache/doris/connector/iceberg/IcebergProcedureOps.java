@@ -261,15 +261,18 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
                     ? table : wrapTableForProcedure(table));
         };
+        IcebergStatementScope.RewriteRead read = IcebergStatementScope.rewriteRead(session, handle);
+        Supplier<List<RewriteDataGroup>> plan = () -> read == null
+                ? ops.withTable(handle.getDbName(), handle.getTableName(), planTasks)
+                : planTasks.apply(read.table());
         List<RewriteDataGroup> groups;
         if (context == null) {
-            groups = ops.withTable(handle.getDbName(), handle.getTableName(), planTasks);
+            groups = plan.get();
         } else {
             try {
                 // A server-planned table (RESTTable) keeps its own newScan(), which asks the REST server for the
                 // file scan tasks; rebuilding it as a plain BaseTable would plan from local manifests instead.
-                groups = context.executeAuthenticated(() -> ops.withTable(handle.getDbName(), handle.getTableName(),
-                        planTasks));
+                groups = context.executeAuthenticated(plan::get);
             } catch (DorisConnectorException e) {
                 throw e;
             } catch (Exception e) {

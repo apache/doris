@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalTable;
@@ -120,7 +121,8 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
      */
     public AbstractInsertExecutor initPlan(ConnectContext ctx, StmtExecutor stmtExecutor) throws Exception {
         List<String> qualifiedTargetTableName = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
-        ctx.getStatementContext().setIsInsert(true);
+        StatementContext statementContext = ctx.getStatementContext();
+        statementContext.setIsInsert(true);
 
         TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
         if (!Env.getCurrentEnv().getAccessManager()
@@ -135,6 +137,12 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
 
         BuildResult buildResult;
         try {
+            // Load this group's partition view under its timeout, before taking planner locks.
+            statementContext.loadSnapshots(targetTableIf, Optional.empty(), Optional.empty());
+            Status cancelled = stmtExecutor.getPendingCancelReason();
+            if (cancelled != null && !cancelled.ok()) {
+                throw new AnalysisException("Rewrite is cancelled: " + cancelled.getErrorMsg());
+            }
             buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
         } catch (Throwable e) {
             Throwables.throwIfInstanceOf(e, RuntimeException.class);

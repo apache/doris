@@ -1218,8 +1218,12 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * newer column ordinal.
      */
     public WriteSchemaSnapshot getWriteSchemaSnapshot() {
+        return getWriteSchemaSnapshot(Optional.empty());
+    }
+
+    public WriteSchemaSnapshot getWriteSchemaSnapshot(Optional<MvccSnapshot> snapshot) {
         makeSureInitialized();
-        PluginDrivenSchemaCacheValue value = getSchemaCacheValue(Optional.empty())
+        PluginDrivenSchemaCacheValue value = getSchemaCacheValue(snapshot)
                 .map(PluginDrivenSchemaCacheValue.class::cast)
                 .orElseGet(() -> new PluginDrivenSchemaCacheValue(
                         Collections.emptyList(), Collections.emptyList(), Collections.emptyList()));

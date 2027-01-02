@@ -17,11 +17,15 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 
+import com.google.common.base.Suppliers;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -82,9 +86,96 @@ final class IcebergStatementScope {
 
     private IcebergStatementScope() {}
 
+    /** One frozen table for the driver and its workers. Each worker owns a separate FileIO lease. */
+    static final class RewriteRead {
+        private final long catalogId;
+        private final IcebergTableHandle handle;
+        private final Object owner;
+        private Supplier<IcebergWriteSchemaContext> writer;
+        private final Supplier<ConnectorMvccPartitionView> partitionView;
+        private final Supplier<List<ConnectorPartitionInfo>> partitions;
+
+        private RewriteRead(ConnectorSession session, IcebergTableHandle handle, Object owner) {
+            this.catalogId = session.getCatalogId();
+            this.handle = handle;
+            this.owner = owner;
+            this.partitionView = Suppliers.memoize(
+                    () -> IcebergPartitionUtils.buildMvccPartitionView(table(), handle.getSnapshotId()));
+            this.partitions = Suppliers.memoize(
+                    () -> IcebergPartitionUtils.listPartitions(table(), handle.getSnapshotId(), null, null));
+        }
+
+        ConnectorMvccPartitionView partitionView() {
+            return partitionView.get();
+        }
+
+        List<ConnectorPartitionInfo> partitions() {
+            return partitions.get();
+        }
+
+        Table table() {
+            return readTable(owner);
+        }
+
+        // Worker statement scopes are independent, but all replacements use one writer and one manifest
+        // conversion. In particular, parallel scans of mixed-format manifests may return different files first.
+        private IcebergWriteSchemaContext sharedWriter(Supplier<IcebergWriteSchemaContext> loader) {
+            synchronized (this) {
+                if (writer == null) {
+                    writer = Suppliers.memoize(loader::get);
+                }
+            }
+            return writer.get();
+        }
+
+        private Object retain() {
+            if (owner instanceof ScopedBorrow) {
+                return new ScopedBorrow((ScopedBorrow) owner);
+            }
+            return owner instanceof TrackedTable ? ((TrackedTable) owner).retain() : owner;
+        }
+    }
+
+    static RewriteRead rewriteRead(ConnectorSession session, IcebergTableHandle handle) {
+        Object owner = ConnectorStatementScopes.getIfPresent(
+                session, TABLE_NAMESPACE, handle.getDbName(), handle.getTableName());
+        return owner == null ? null : new RewriteRead(session, handle, owner);
+    }
+
+    static RewriteRead workerRead(ConnectorSession session, String dbName, String tableName) {
+        if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
+            return null;
+        }
+        ConnectorTransaction tx = session.getCurrentTransaction().orElse(null);
+        if (!(tx instanceof IcebergConnectorTransaction)) {
+            return null;
+        }
+        RewriteRead read = ((IcebergConnectorTransaction) tx).getRewriteRead();
+        return read != null && read.catalogId == session.getCatalogId()
+                && read.handle.getDbName().equals(dbName) && read.handle.getTableName().equals(tableName)
+                ? read : null;
+    }
+
+    private static Table readTable(Object owner) {
+        if (owner instanceof ScopedBorrow) {
+            return ((ScopedBorrow) owner).table;
+        }
+        return owner instanceof TrackedTable ? ((TrackedTable) owner).table() : (Table) owner;
+    }
+
+    private static Table resolveReadTable(ConnectorSession session, String dbName, String tableName,
+            Supplier<Object> loader) {
+        return readTable(ConnectorStatementScopes.resolveInStatement(session, TABLE_NAMESPACE, dbName, tableName,
+                () -> {
+                    RewriteRead shared = workerRead(session, dbName, tableName);
+                    return shared == null ? loader.get() : shared.retain();
+                }));
+    }
+
     /** A frozen read or its live lease proves existence even if REFRESH retires the catalog cache. */
     static boolean hasReadTable(ConnectorSession session, String dbName, String tableName) {
-        return ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName) != null;
+        return ConnectorStatementScopes.getIfPresent(session, TABLE_NAMESPACE, dbName, tableName) != null
+                || workerRead(session, dbName, tableName) != null;
     }
 
     /**
@@ -92,10 +183,7 @@ final class IcebergStatementScope {
      * prevent another statement's write refresh from changing the metadata generation after slots are bound.
      */
     static Table sharedTable(ConnectorSession session, String dbName, String tableName, Supplier<Table> loader) {
-        // Delegates to the shared per-statement resolver. The TABLE_NAMESPACE ("iceberg.table") reproduces the
-        // historical "iceberg.table:" key prefix byte-for-byte, so the funnel keeps identical hits / misses / NONE
-        // fall-through (proved by IcebergStatementScopeTest#sharedTableKeyReproducesLegacyPrefixByteForByte).
-        return ConnectorStatementScopes.resolveInStatement(session, TABLE_NAMESPACE, dbName, tableName,
+        return resolveReadTable(session, dbName, tableName,
                 () -> snapshotReadTable(loader.get(), dbName, tableName));
     }
 
@@ -112,9 +200,7 @@ final class IcebergStatementScope {
             // load-every-time behavior; creating a lease here would drop its only close handle and leak forever.
             return snapshotReadTable(unscopedLoader.get(), dbName, tableName);
         }
-        ScopedBorrow borrowed = ConnectorStatementScopes.resolveInStatement(
-                session, TABLE_NAMESPACE, dbName, tableName, () -> new ScopedBorrow(loader.get()));
-        return borrowed.table;
+        return resolveReadTable(session, dbName, tableName, () -> new ScopedBorrow(loader.get()));
     }
 
     /** Shared across all Iceberg scans/catalogs in one execution, isolated across reused query scopes. */
@@ -212,8 +298,7 @@ final class IcebergStatementScope {
                 throw failure;
             }
         }
-        TrackedTable tracked = ConnectorStatementScopes.resolveInStatement(
-                session, TABLE_NAMESPACE, dbName, tableName,
+        return resolveReadTable(session, dbName, tableName,
                 () -> {
                     TrackedTable loaded = trackedTable(resourceTracker, loader, cleanupFactory, true);
                     try {
@@ -228,7 +313,6 @@ final class IcebergStatementScope {
                         throw failure;
                     }
                 });
-        return tracked.table();
     }
 
     /** Runs a metadata-only direct load under a bounded generation owner outside a statement. */
@@ -247,6 +331,11 @@ final class IcebergStatementScope {
     private static final class ScopedBorrow implements AutoCloseable {
         private final IcebergTableCache.TableLease lease;
         private final Table table;
+
+        private ScopedBorrow(ScopedBorrow source) {
+            this.lease = source.lease.retainLease();
+            this.table = source.table;
+        }
 
         private ScopedBorrow(IcebergTableCache.TableLease lease) {
             this.lease = lease;
@@ -310,10 +399,14 @@ final class IcebergStatementScope {
         }
 
         TrackedTableLease retainLease() {
+            return new TrackedTableLease(retain());
+        }
+
+        private TrackedTable retain() {
             int current = references.get();
             while (current != 0) {
                 if (references.compareAndSet(current, current + 1)) {
-                    return new TrackedTableLease(this);
+                    return this;
                 }
                 current = references.get();
             }
@@ -398,8 +491,9 @@ final class IcebergStatementScope {
         String key = WRITE_SCHEMA_NAMESPACE + ":" + session.getCatalogId() + ":"
                 + session.getQueryId() + ":" + dbName + ":" + tableName + ":"
                 + branchName.orElse("");
-        IcebergWriteSchemaContext context =
-                session.getStatementScope().computeIfAbsent(key, loader);
+        RewriteRead read = workerRead(session, dbName, tableName);
+        IcebergWriteSchemaContext context = session.getStatementScope().computeIfAbsent(key,
+                read == null ? loader : () -> read.sharedWriter(loader));
         activeWriteSchemas(session).put(tableKey(dbName, tableName), context);
         return context;
     }
