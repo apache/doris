@@ -35,6 +35,12 @@ suite("test_paimon_avro_read", "p0,external,paimon") {
             (1,'old','+I'),(2,'becomes-null','+I'),(3,'deleted','+I');
         INSERT INTO paimon.${database}.avro_primary_key VALUES
             (1,'updated','+I'),(2,NULL,'+I'),(3,'deleted','-D');
+        DROP TABLE IF EXISTS paimon.${database}.avro_tracked;
+        CREATE TABLE paimon.${database}.avro_tracked (item INT, score INT, region INT)
+        USING paimon PARTITIONED BY (region) TBLPROPERTIES ('bucket'='-1','file.format'='avro',
+            'row-tracking.enabled'='true','write-only'='true');
+        INSERT INTO paimon.${database}.avro_tracked VALUES (7,10,2);
+        UPDATE paimon.${database}.avro_tracked SET score=25 WHERE item=7 AND region=2;
         DROP TABLE IF EXISTS paimon.${database}.avro_append;
         CREATE TABLE paimon.${database}.avro_append (
             id INT, event_at TIMESTAMP_NTZ, attrs MAP<INT, STRING>, nums ARRAY<INT>, amount DECIMAL(10,2))
@@ -66,14 +72,17 @@ suite("test_paimon_avro_read", "p0,external,paimon") {
 
         String rows = """SELECT id, CAST(event_at AS STRING), attrs[7], nums[2], amount, extra
                          FROM avro_append ORDER BY id"""
-        def assertRoute = { boolean nativeRead ->
-            def plan = sql("EXPLAIN VERBOSE ${rows}").collect { it[0] }.join("\n")
+        def assertRoute = { boolean nativeRead, String query = rows ->
+            def plan = sql("EXPLAIN VERBOSE ${query}").collect { it[0] }.join("\n")
             def splits = plan =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
             assertTrue(splits.find(), plan)
             int total = splits.group(2).toInteger()
             assertTrue(total > 0, plan)
             assertEquals(nativeRead ? total : 0, splits.group(1).toInteger())
         }
+        String updated = "SELECT score, item, region FROM avro_tracked"
+        assertRoute(true, updated)
+        order_qt_tracked updated
         for (String zone : ["+00:00", "+08:00"]) {
             sql "SET time_zone = '${zone}'"
             sql "SET force_jni_scanner = true"

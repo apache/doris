@@ -533,7 +533,8 @@ struct AvroProjectionContext {
                                        bool root = false);
 
 void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodePtr& result,
-                              AvroProjectionContext* context, const LocalColumnIndex* projection) {
+                              AvroProjectionContext* context, const LocalColumnIndex* projection,
+                              bool root) {
     if (source->type() == ::avro::AVRO_RECORD) {
         const auto add = [&](size_t i, const LocalColumnIndex* child) {
             result->addLeaf(clone_projected_schema(source->leafAt(i), context, child));
@@ -549,11 +550,12 @@ void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodeP
             }
         }
     } else if (source->type() == ::avro::AVRO_UNION) {
+        // The union wraps the same row. Keep an empty root projection empty for position-only scans.
         // Null-first datum schemas avoid constructing a large value just to read a NULL.
         const bool swap = source->leaves() == 2 && source->leafAt(1)->type() == ::avro::AVRO_NULL;
         for (size_t i = 0; i < source->leaves(); ++i) {
-            result->addLeaf(
-                    clone_projected_schema(source->leafAt(swap ? 1 - i : i), context, projection));
+            result->addLeaf(clone_projected_schema(source->leafAt(swap ? 1 - i : i), context,
+                                                   projection, root));
         }
     } else if (source->type() == ::avro::AVRO_ARRAY) {
         result->addLeaf(clone_projected_schema(
@@ -609,7 +611,7 @@ void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodeP
     if (source->type() == ::avro::AVRO_FIXED) {
         result->setFixedSize(source->fixedSize());
     }
-    clone_projected_children(source, result, context, projection);
+    clone_projected_children(source, result, context, projection, root);
     if (source->type() == ::avro::AVRO_ENUM) {
         for (size_t i = 0; i < source->names(); ++i) {
             result->addName(source->nameAt(i));
@@ -1096,6 +1098,22 @@ struct AvroReader::Impl {
         small_reservation_available = 0;
     }
 
+    const ::avro::NodePtr& record_root() const {
+        const auto& root = reader->dataSchema().root();
+        // Paimon updates can wrap the row in a nullable union. Field ordinals belong
+        // to the record, but the decoder still needs the union to consume each row's tag.
+        if (dialect == SchemaInterpretation::PAIMON && root->type() == ::avro::AVRO_UNION &&
+            root->leaves() == 2) {
+            if (root->leafAt(0)->type() == ::avro::AVRO_NULL) {
+                return root->leafAt(1);
+            }
+            if (root->leafAt(1)->type() == ::avro::AVRO_NULL) {
+                return root->leafAt(0);
+            }
+        }
+        return root;
+    }
+
     Status prepare_projection(const FileScanRequest& request, ::avro::ValidSchema* result) {
         projected_ordinals.clear();
         projected_fields.clear();
@@ -1121,8 +1139,7 @@ struct AvroReader::Impl {
                                         : projection->second;
                 ColumnDefinition field;
                 RETURN_IF_ERROR(project_column_definition(schema[id.value()], selected, &field));
-                normalize_avro_map_projection(reader->dataSchema().root()->leafAt(id.value()),
-                                              &selected);
+                normalize_avro_map_projection(record_root()->leafAt(id.value()), &selected);
                 RETURN_IF_ERROR(project_column_definition(schema[id.value()], selected, &field));
                 projected_fields.emplace(id.value(), std::move(field));
                 root_projection.children.push_back(std::move(selected));
@@ -1250,7 +1267,7 @@ Status AvroReader::init(RuntimeState* state) {
             RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
                                                       &_impl->temporal));
         }
-        const auto root = _impl->reader->dataSchema().root();
+        const auto& root = _impl->record_root();
         if (root->type() != ::avro::AVRO_RECORD) {
             return Status::NotSupported("Avro container root must be a record");
         }
@@ -1432,6 +1449,10 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
                 _impl->reconcile_scratch();
                 if (_request->row_ids.has_value()) {
                     ++_impl->next_requested_row;
+                }
+                // GenericDatum unwraps the selected branch, so only a record has fields to read.
+                if (_impl->datum->type() == ::avro::AVRO_NULL) {
+                    return Status::InvalidArgument("Paimon Avro row has a null root");
                 }
                 const auto& record = _impl->datum->value<::avro::GenericRecord>();
                 for (const auto& [id, position] : _request->local_positions) {
