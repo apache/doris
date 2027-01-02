@@ -215,8 +215,7 @@ BlockUPtr ScannerContext::get_free_block(bool force) {
 
 void ScannerContext::return_free_block(BlockUPtr block) {
     // If under low memory mode, should not return the freeblock, it will occupy too much memory.
-    if (!_local_state->low_memory_mode() && block->mem_reuse() &&
-        _block_memory_usage < _max_bytes_in_queue) {
+    if (!low_memory_mode() && block->mem_reuse() && _block_memory_usage < _max_bytes_in_queue) {
         size_t block_size_to_reuse = block->allocated_bytes();
         _block_memory_usage += block_size_to_reuse;
         _scanner_memory_used_counter->set(_block_memory_usage);
@@ -508,55 +507,29 @@ void ScannerContext::push_pending_scan_task(std::shared_ptr<ScanTask> scan_task,
     _pending_scanners.push(std::move(scan_task));
 }
 
-bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock,
-                                         bool admitting_on_worker) const {
+bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const {
     DORIS_CHECK(transfer_lock.owns_lock());
     if (done() || _pending_scanners.empty()) {
         return false;
     }
 
-    // Blocks waiting in _tasks_queue still occupy a concurrency slot until the operator consumes
-    // them. Counting both prevents a fast producer from exceeding the per-Context scanner limit.
+    int32_t effective_max_concurrency = _max_scan_concurrency;
+    if (low_memory_mode()) {
+        effective_max_concurrency = std::min(effective_max_concurrency, low_memory_mode_scanners());
+    }
+
+    // A completed task holds its slot until the operator consumes its last cached block.
+    // Count it against the low-memory limit too, so a slow consumer cannot accumulate results.
     const int32_t current_concurrency =
             cast_set<int32_t>(_tasks_queue.size()) + _num_scheduled_scanners;
-    // Keep one task progressing whatever the limits are. Otherwise no worker can publish a result
-    // and wake the operator to make another scheduling decision.
-    if (current_concurrency == 0) {
-        return true;
-    }
-    // The per-Context ceiling applied by _pull_next_scan_task().
-    if (current_concurrency >= _max_scan_concurrency) {
-        return false;
-    }
-    // In low memory mode _get_margin() limits the number of running scanners.
-    if (low_memory_mode() && _num_scheduled_scanners >= low_memory_mode_scanners()) {
-        return false;
-    }
-    // Mirror the scheduler-wide budget of _get_margin(): while the pool has slack a Context may
-    // ramp to its maximum. Once it has none, a Context is held at its target concurrency, which is
-    // its minimum unless the operator is starving. Both counters are read here under
-    // _transfer_lock exactly as the TaskExecutor path reads them. A worker admitting the task it
-    // runs itself is already counted as active; like the task _get_margin() is about to submit, it
-    // must not count against the budget, otherwise the pool would stop one slot short of it.
-    // The two counters are read under separate pool locks, and a worker moves a task from queued
-    // to active atomically. Reading the queue first makes a concurrent dequeue count that task
-    // twice rather than not at all, so a torn read defers instead of overbooking the last slot.
-    const int32_t queued_scan_tasks = _scanner_scheduler->get_queue_size();
-    const int32_t active_scan_threads = _scanner_scheduler->get_active_threads();
-    const int32_t busy_scan_slots =
-            active_scan_threads + queued_scan_tasks - (admitting_on_worker ? 1 : 0);
-    if (busy_scan_slots < _min_scan_concurrency_of_scan_scheduler) {
-        return true;
-    }
-    const int32_t target_scan_concurrency =
-            _scan_starving && _tasks_queue.empty() ? _max_scan_concurrency : _min_scan_concurrency;
-    return current_concurrency < target_scan_concurrency;
+    // With no outstanding work, one scanner must be able to wake the operator.
+    return current_concurrency == 0 || current_concurrency < effective_max_concurrency;
 }
 
 std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
         const std::unique_lock<std::mutex>& transfer_lock, int64_t context_submit_time_ns,
         int64_t context_start_time_ns) {
-    if (!can_admit_scan_task(transfer_lock, true)) {
+    if (!can_admit_scan_task(transfer_lock)) {
         VLOG_DEBUG << fmt::format(
                 "[{}|{}] refuse admission, pending: {}, task queue: {}, scheduled: {}, done: {}",
                 print_id(_query_id), ctx_id, _pending_scanners.size(), _tasks_queue.size(),
@@ -758,7 +731,7 @@ std::shared_ptr<ScanTask> ScannerContext::_pull_next_scan_task(
 }
 
 bool ScannerContext::low_memory_mode() const {
-    return _local_state->low_memory_mode();
+    return _state->low_memory_mode();
 }
 #include "common/compile_check_end.h"
 } // namespace doris

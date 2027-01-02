@@ -219,12 +219,10 @@ public:
 
     // Return whether a Context worker can currently admit one pending scanner. This check has no
     // side effects, so the scheduler can avoid submitting a runnable that would immediately exit.
-    // It always admits one scanner when nothing is progressing so the operator can be woken, and
-    // otherwise applies the same limits as _get_margin() and _pull_next_scan_task() on the
-    // TaskExecutor path. `admitting_on_worker` is true when the caller is the pool worker that will
-    // run the admitted task itself. The caller must hold _transfer_lock.
-    bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock,
-                             bool admitting_on_worker) const;
+    // ThreadPool counts scheduled tasks and queued results against the smaller of the Context
+    // and low-memory limits. With neither kind of work outstanding, one task can always make
+    // progress. The caller must hold _transfer_lock.
+    bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const;
 
     // Atomically check whether this context can start another scan task, move one task from
     // pending to scheduled, and return it. It is called by the pool worker that will run the task;
@@ -295,10 +293,7 @@ protected:
 
     ScannerScheduler* _scanner_scheduler = nullptr;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency_of_scan_scheduler = 0;
-    // The overall target of our system is to make full utilization of the resources.
-    // At the same time, we dont want too many tasks are queued by scheduler, that is not necessary.
-    // Each scan operator can submit _max_scan_concurrency scanner to scheduelr if scheduler has enough resource.
-    // So that for a single query, we can make sure it could make full utilization of the resource.
+    // Both schedulers use the maximum. Only TaskExecutor uses the two minima in _get_margin().
     int32_t _max_scan_concurrency = 0;
     int32_t _min_scan_concurrency = 1;
     bool _scan_starving = false;

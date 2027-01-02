@@ -253,9 +253,6 @@ private:
     std::weak_ptr<CgroupCpuCtl> _cgroup_cpu_ctl;
     std::string _sched_name;
     std::string _workload_group;
-    // Serializes the scheduler-wide budget check and the Context submission across Contexts.
-    // Acquired while holding a Context's _transfer_lock; never the other way around.
-    std::mutex _submit_lock;
 };
 
 class TaskExecutorSimplifiedScanScheduler final : public ScannerScheduler {
