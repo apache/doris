@@ -75,6 +75,9 @@ public class AvgMap extends MapAggregateFunction
         if (valueType instanceof DecimalV2Type) {
             return DecimalV2Type.SYSTEM_DEFAULT;
         }
+        if (valueType instanceof DecimalV3Type) {
+            return DecimalV3Type.narrowToDecimal128IfDisabled((DecimalV3Type) valueType);
+        }
         return valueType;
     }
 
@@ -86,7 +89,7 @@ public class AvgMap extends MapAggregateFunction
             if (connectContext != null) {
                 enableDecimal256 = connectContext.getSessionVariable().isEnableDecimal256();
             }
-            DecimalV3Type decimalType = DecimalV3Type.forType(valueType);
+            DecimalV3Type decimalType = (DecimalV3Type) argumentValueType(valueType);
             int scale = decimalType.getScale();
             if (scale < ScalarType.DEFAULT_MIN_AVG_DECIMAL128_SCALE) {
                 scale = ScalarType.DEFAULT_MIN_AVG_DECIMAL128_SCALE;
