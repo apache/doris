@@ -38,7 +38,7 @@ abstract class IvmAggSumLikeProcessor extends IvmAggFunctionProcessor {
     public void appendDeltaAggregateOutputs(IvmAggTarget target, Slot dmlFactorSlot,
             List<NamedExpression> outputs, IvmAggExpressionBuilder ctx) {
         Expression arg = target.getExprArgs().get(0);
-        outputs.add(new Alias(new Sum(ctx.signedDeltaValue(arg, dmlFactorSlot)),
+        outputs.add(new Alias(new Sum(ctx.signedDeltaValue(sumStateInput(arg), dmlFactorSlot)),
                 ctx.deltaColumnName(target, IvmAggFunctionKind.SUM)));
         outputs.add(new Alias(new Sum(ctx.nonNullDeltaCountValue(arg, dmlFactorSlot)),
                 ctx.deltaColumnName(target, IvmAggFunctionKind.COUNT)));

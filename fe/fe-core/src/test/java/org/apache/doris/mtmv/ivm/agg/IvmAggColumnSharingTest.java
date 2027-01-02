@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
@@ -26,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.LargeIntType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -66,6 +68,32 @@ class IvmAggColumnSharingTest extends IvmAggProcessorTestBase {
         // The hidden COUNT state now points at the visible cnt_v slot.
         Slot hiddenCount = spec.toPlaceholderTarget().getHiddenStateSlot(IvmAggStateKey.COUNT);
         Assertions.assertEquals("cnt_v", hiddenCount.getName());
+    }
+
+    @Test
+    void testBigIntAvgReusesOnlyWideSumAndOriginalCount() {
+        Slot input = slot("n", BigIntType.INSTANCE);
+        Cast wideInput = new Cast(input, LargeIntType.INSTANCE);
+        Map<IvmAggColumnKey, Slot> pool = new LinkedHashMap<>();
+        pool.put(IvmAggColumnKey.of(IvmAggFunctionKind.SUM, input), new Alias(new Sum(input), "sn").toSlot());
+        pool.put(IvmAggColumnKey.of(IvmAggFunctionKind.COUNT, input), new Alias(new Count(input), "cn").toSlot());
+        List<NamedExpression> hiddenOutputs = new ArrayList<>();
+        Avg avg = new Avg(input);
+        IvmAggAvgProcessor processor = new IvmAggAvgProcessor();
+        IvmAggTarget target = processor.buildTargetSpec(0, avg, new Alias(avg, "an"),
+                pool, hiddenOutputs, new ArrayList<>(), IvmUtil.DEFAULT_MINMAX_TOP_K).toPlaceholderTarget();
+
+        Assertions.assertEquals(1, hiddenOutputs.size());
+        Assertions.assertEquals(new Sum(wideInput), hiddenOutputs.get(0).child(0));
+        Assertions.assertEquals(LargeIntType.INSTANCE, target.getHiddenStateSlot(IvmAggStateKey.SUM).getDataType());
+        Assertions.assertEquals("cn", target.getHiddenStateSlot(IvmAggStateKey.COUNT).getName());
+
+        pool.put(IvmAggColumnKey.of(IvmAggFunctionKind.SUM, wideInput),
+                new Alias(new Sum(wideInput), "wide_sn").toSlot());
+        IvmAggTarget shared = processor.buildTargetSpec(1, avg, new Alias(avg, "an2"),
+                pool, hiddenOutputs, new ArrayList<>(), IvmUtil.DEFAULT_MINMAX_TOP_K).toPlaceholderTarget();
+        Assertions.assertEquals(1, hiddenOutputs.size());
+        Assertions.assertEquals("wide_sn", shared.getHiddenStateSlot(IvmAggStateKey.SUM).getName());
     }
 
     @Test

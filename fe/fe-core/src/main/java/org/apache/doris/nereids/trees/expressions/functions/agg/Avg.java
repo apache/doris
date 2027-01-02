@@ -36,6 +36,7 @@ import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.SmallIntType;
 import org.apache.doris.nereids.types.TinyIntType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
@@ -82,6 +83,11 @@ public class Avg extends NullableAggregateFunction
     /** constructor for withChildren and reuse signature */
     private Avg(NullableAggregateFunctionParams functionParams) {
         super(functionParams);
+    }
+
+    public static Expression getSumArgument(Expression argument) {
+        return argument.getDataType().isBigIntType()
+                ? TypeCoercionUtils.castIfNotSameType(argument, LargeIntType.INSTANCE) : argument;
     }
 
     @Override
