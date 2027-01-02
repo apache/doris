@@ -100,6 +100,8 @@ struct FileScanSplit {
     bool is_source_split = false;
     uint64_t source_split_id = 0;
     std::shared_ptr<SourceSplitProgress> source_progress;
+    // Inline parameters are owned by the local split source for the life of the scan.
+    const TFileScanRangeParams* scan_params = nullptr;
 
     // GLOBAL_ROWID second-phase reads batch by the FE source mapping, while start_offset/size above
     // identify only this first-phase physical child.
