@@ -163,6 +163,13 @@ public:
     std::string debug_string() const override;
 
 protected:
+    // A prepared split opens one physical reader, including when planning reuses it.
+    // Hand off the private map so a pending footer load never retains a second copy.
+    virtual std::optional<TFileEncryptionInfo> take_file_encryption() {
+        return std::move(_current_file_encryption);
+    }
+    TFileEncryptionInfo take_range_encryption(TFileEncryptionInfo& info);
+    virtual void release_remote_range();
     // The prepared resource remains owned by the scan task. Table-format readers mark it when their
     // snapshot protocol guarantees that a file path is never overwritten with different bytes.
     // This guarantee lets readers safely build cache keys without mtime; it must not be used for
@@ -432,6 +439,8 @@ protected:
     };
     const FileReadSemantics _file_semantics;
     FileDecodeOptions _decode_options;
+    // A failed initialization can leave the wire keys with the physical reader.
+    std::unique_ptr<SplitPayloadCharge> _opening_key_charge;
     DataReader _data_reader;
     // Latest immutable request queued to the physical reader. The file-block layout remains fixed
     // for the split even while predicates are refreshed at a reader-defined granule boundary.
@@ -445,6 +454,7 @@ protected:
     // each TFileRangeDesc, matching the old FileScanner reader contract.
     TFileCompressType::type _current_range_compress_type = TFileCompressType::UNKNOWN;
     std::optional<TUniqueId> _current_range_load_id;
+    std::shared_ptr<SplitPayloadCharge> _range_charge;
     TFileRangeDesc _current_file_range_desc;
     std::shared_ptr<io::FileSystemProperties> _system_properties;
     // Predicates built from scan conjuncts before file-level localization.

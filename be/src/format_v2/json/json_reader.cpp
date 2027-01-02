@@ -167,10 +167,17 @@ JsonReader::JsonReader(std::shared_ptr<io::FileSystemProperties>& system_propert
                        std::optional<TUniqueId> stream_load_id)
         : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _scan_params(scan_params),
-          _range(range),
           _source_file_slot_descs(file_slot_descs),
           _range_compress_type(range_compress_type),
-          _stream_load_id(std::move(stream_load_id)) {}
+          _stream_load_id(std::move(stream_load_id)) {
+    // Partition values belong to the table reader. Retaining the full Thrift range here would
+    // duplicate large remote payloads on both construction and open.
+    _is_hive_table = range.table_format_params.table_format_type == "hive";
+    _range_mtime = range.__isset.modification_time ? range.modification_time : 0;
+    if (range.__isset.file_size) {
+        _range_file_size = range.file_size;
+    }
+}
 
 JsonReader::~JsonReader() {
     static_cast<void>(close());
@@ -225,7 +232,6 @@ Status JsonReader::init(RuntimeState* state) {
     _fuzzy_parse = attributes.__isset.fuzzy_parse && attributes.fuzzy_parse;
     _openx_json_ignore_malformed = attributes.__isset.openx_json_ignore_malformed &&
                                    attributes.openx_json_ignore_malformed;
-    _is_hive_table = _range.table_format_params.table_format_type == "hive";
     _file_compress_type = _range_compress_type != TFileCompressType::UNKNOWN
                                   ? _range_compress_type
                                   : _scan_params->compress_type;
@@ -252,15 +258,15 @@ Status JsonReader::init(RuntimeState* state) {
 
 Status JsonReader::infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) {
     RETURN_IF_ERROR(init(state));
-    _reader_range = _json_range();
+    _reset_reader_range();
     RETURN_IF_ERROR(_open_file_reader(/*need_schema=*/true));
     RETURN_IF_ERROR(_create_decompressor());
     if (_read_json_by_line) {
         RETURN_IF_ERROR(_create_line_reader());
     }
     RETURN_IF_ERROR(_parse_jsonpath_and_json_root());
-    if (_reader_range.size <= 0 && _scan_params->file_type != TFileType::FILE_STREAM) {
-        _reader_range.size = cast_set<int64_t>(_physical_file_reader->size()) - _current_offset;
+    if (_range_size <= 0 && _scan_params->file_type != TFileType::FILE_STREAM) {
+        _range_size = cast_set<int64_t>(_physical_file_reader->size()) - _current_offset;
     }
     size_t size = 0;
     bool eof = false;
@@ -361,7 +367,7 @@ Status JsonReader::open(std::shared_ptr<FileScanRequest> request) {
         }
     }
     _previous_positions.clear();
-    _reader_range = _json_range();
+    _reset_reader_range();
     RETURN_IF_ERROR(_open_file_reader());
     RETURN_IF_ERROR(_create_decompressor());
     if (_read_json_by_line) {
@@ -482,8 +488,8 @@ Status JsonReader::_read_batch_documents(MutableColumns& columns, size_t batch_s
     size_t block_bytes = 0;
     while (_logical_rows < batch_size && !_reader_eof && block_bytes < max_block_bytes) {
         if (_read_json_by_line && _skip_first_line) {
-            RETURN_IF_ERROR(_line_reader->skip_split_prefix(
-                    _reader_range.start_offset, _line_delimiter, &_reader_eof, _io_ctx.get()));
+            RETURN_IF_ERROR(_line_reader->skip_split_prefix(_range_start, _line_delimiter,
+                                                            &_reader_eof, _io_ctx.get()));
             _skip_first_line = false;
             continue;
         }
@@ -610,29 +616,13 @@ Status JsonReader::_build_requested_columns(const FileScanRequest& request,
     return Status::OK();
 }
 
-TFileRangeDesc JsonReader::_json_range() const {
-    auto range = _range;
-    range.__set_path(_file_description->path);
-    range.__set_start_offset(_file_description->range_start_offset);
-    range.__set_size(_file_description->range_size);
-    if (_file_description->file_size >= 0) {
-        range.__set_file_size(_file_description->file_size);
-    }
-    if (!_file_description->fs_name.empty()) {
-        range.__set_fs_name(_file_description->fs_name);
-    }
-    range.__set_file_cache_admission(_file_description->file_cache_admission);
-    if (_range_compress_type != TFileCompressType::UNKNOWN) {
-        range.__set_compress_type(_range_compress_type);
-    }
-    if (_stream_load_id.has_value()) {
-        range.__set_load_id(*_stream_load_id);
-    }
-    return range;
+void JsonReader::_reset_reader_range() {
+    _range_start = _file_description->range_start_offset;
+    _range_size = _file_description->range_size;
 }
 
 Status JsonReader::_open_file_reader(bool need_schema) {
-    _current_offset = _reader_range.start_offset;
+    _current_offset = _range_start;
     if (_current_offset != 0) {
         // Include the whole delimiter when the split starts inside it, so skipping the first
         // partial line cannot discard the next complete JSON record.
@@ -645,16 +635,13 @@ Status JsonReader::_open_file_reader(bool need_schema) {
         RETURN_IF_ERROR(FileFactory::create_pipe_reader(*_stream_load_id, &_physical_file_reader,
                                                         _runtime_state, need_schema));
     } else {
-        _file_description->mtime =
-                _reader_range.__isset.modification_time ? _reader_range.modification_time : 0;
+        _file_description->mtime = _range_mtime;
         auto reader_options = FileFactory::get_reader_options(_runtime_state->query_options(),
                                                               *_file_description);
         // The aligned prefix belongs to this scan, while the original split end bounds
         // asynchronous read-ahead. Shared ownership keeps cancellation state alive for workers.
-        const auto range_end =
-                _reader_range.size > 0
-                        ? static_cast<size_t>(_reader_range.start_offset + _reader_range.size)
-                        : std::numeric_limits<size_t>::max();
+        const auto range_end = _range_size > 0 ? static_cast<size_t>(_range_start + _range_size)
+                                               : std::numeric_limits<size_t>::max();
         auto file_reader = DORIS_TRY(io::DelegateReader::create_file_reader(
                 _profile, *_system_properties, *_file_description, reader_options,
                 io::DelegateReader::AccessMode::SEQUENTIAL,
@@ -676,10 +663,10 @@ Status JsonReader::_create_decompressor() {
 }
 
 Status JsonReader::_create_line_reader() {
-    int64_t size = _reader_range.size;
-    if (_reader_range.start_offset != 0) {
+    int64_t size = _range_size;
+    if (_range_start != 0) {
         // Preserve the original range end after moving the start backwards.
-        size += _reader_range.start_offset - _current_offset;
+        size += _range_start - _current_offset;
         _skip_first_line = true;
     } else {
         _skip_first_line = false;
@@ -758,9 +745,11 @@ Status JsonReader::_read_one_document(size_t* size, bool* eof) {
     }
     _single_document_read = true;
 
-    auto read_size = _reader_range.size;
-    if (read_size <= 0 && _reader_range.__isset.file_size) {
-        read_size = _reader_range.file_size - _current_offset;
+    auto read_size = _range_size;
+    if (read_size <= 0 && (_file_description->file_size >= 0 || _range_file_size.has_value())) {
+        read_size = (_file_description->file_size >= 0 ? _file_description->file_size
+                                                       : *_range_file_size) -
+                    _current_offset;
     }
     if (read_size <= 0) {
         *eof = true;

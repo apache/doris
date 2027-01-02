@@ -23,6 +23,7 @@
 #include "format_v2/file_format.h"
 #include "format_v2/file_reader.h"
 namespace doris {
+class MemTrackerLimiter;
 class SlotDescriptor;
 class ShardedKVCache;
 } // namespace doris
@@ -66,6 +67,7 @@ struct FileReaderServices {
     RuntimeProfile* profile = nullptr;
     parquet::ParquetProfileCache* parquet_profile_cache = nullptr;
     ShardedKVCache* encrypted_file_cache = nullptr;
+    std::shared_ptr<MemTrackerLimiter> footer_tracker = nullptr;
 };
 struct FileDecodeOptions {
     bool mapping_timestamp_tz = false;
@@ -86,7 +88,7 @@ public:
         return format == FileFormat::PARQUET || format == FileFormat::ORC;
     }
 
-    static Status create(FileFormat format, const FileReadResource& resource,
+    static Status create(FileFormat format, FileReadResource resource,
                          const FileReadSemantics& semantics, const FileReaderServices& services,
                          const FileDecodeOptions& decode, const TextFileReadOptions& text,
                          std::unique_ptr<FileReader>* reader);

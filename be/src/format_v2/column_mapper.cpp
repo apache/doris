@@ -55,6 +55,7 @@
 #include "format_v2/expr/cast.h"
 #include "format_v2/expr/evolution_cast.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/file_scan_context.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/schema_projection.h"
 #include "gen_cpp/Exprs_types.h"
@@ -2834,10 +2835,14 @@ void TableColumnMapper::collect_output_bindings(const std::vector<ColumnDefiniti
     }
 }
 
-Status TableColumnMapper::create_mapping(const std::vector<ColumnDefinition>& projected_columns,
-                                         const std::map<std::string, Field>& partition_values,
-                                         const std::vector<ColumnDefinition>& file_schema) {
+Status TableColumnMapper::create_mapping(
+        const std::vector<ColumnDefinition>& projected_columns,
+        const std::map<std::string, Field>& partition_values,
+        const std::vector<ColumnDefinition>& file_schema,
+        const std::shared_ptr<SplitPayloadCharge>& partition_charge) {
     clear();
+    // Hidden filter columns and late predicate refreshes keep independent maps alive.
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(partition_charge, &_partition_charge));
     _partition_values = partition_values;
     _file_schema = file_schema;
     for (size_t column_idx = 0; column_idx < projected_columns.size(); ++column_idx) {

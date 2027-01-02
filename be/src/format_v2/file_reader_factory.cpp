@@ -17,6 +17,8 @@
 
 #include "format_v2/file_reader_factory.h"
 
+#include <utility>
+
 #include "format_v2/avro/avro_reader.h"
 #include "format_v2/delimited_text/csv_reader.h"
 #include "format_v2/delimited_text/text_reader.h"
@@ -24,7 +26,7 @@
 #include "format_v2/orc/orc_reader.h"
 #include "format_v2/parquet/parquet_reader.h"
 namespace doris::format {
-Status FileReaderFactory::create(FileFormat format, const FileReadResource& resource,
+Status FileReaderFactory::create(FileFormat format, FileReadResource resource,
                                  const FileReadSemantics& semantics,
                                  const FileReaderServices& services,
                                  const FileDecodeOptions& decode, const TextFileReadOptions& text,
@@ -35,16 +37,20 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
         // Reject before I/O: encrypted unsupported-format bytes must never be parsed as plaintext.
         return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
     }
-    auto properties = resource.properties;
-    auto file = std::make_unique<io::FileDescription>(resource.file);
+    // Transfer each per-open key map to the physical reader without another deep copy.
+    auto properties = std::move(resource.properties);
+    auto file = std::make_unique<io::FileDescription>(std::move(resource.file));
     switch (format) {
     case FileFormat::PARQUET:
         *reader = std::make_unique<parquet::ParquetReader>(
                 properties, file, services.io_ctx, services.profile, decode.global_rowid_context,
                 decode.mapping_timestamp_tz, decode.int96_timezone,
                 semantics.uuid == UuidRepresentation::BINARY, services.parquet_profile_cache,
-                resource.encryption, resource.context, resource.split_begin, resource.split_end,
-                semantics.spatial == SpatialRepresentation::BINARY);
+                std::move(resource.encryption), resource.context, resource.split_begin,
+                resource.split_end,
+                // Initial data and delete slices have no parent context. Reuse is scoped to the scan.
+                semantics.spatial == SpatialRepresentation::BINARY, services.encrypted_file_cache,
+                services.footer_tracker);
         return Status::OK();
     case FileFormat::ORC:
         *reader = std::make_unique<orc::OrcReader>(properties, file, services.io_ctx,
@@ -55,7 +61,7 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
     case FileFormat::AVRO:
         *reader = std::make_unique<avro::AvroReader>(
                 properties, file, services.io_ctx, services.profile, decode.mapping_timestamp_tz,
-                true, decode.global_rowid_context, semantics.schema, resource.encryption,
+                true, decode.global_rowid_context, semantics.schema, std::move(resource.encryption),
                 services.encrypted_file_cache);
         return Status::OK();
     case FileFormat::CSV:

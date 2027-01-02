@@ -34,6 +34,7 @@
 
 namespace doris {
 class RuntimeState;
+class SplitPayloadCharge;
 } // namespace doris
 
 namespace doris::format {
@@ -245,9 +246,11 @@ public:
     // The resulting ColumnMapping describes how each table column is produced from a file column,
     // a constant, or an expression. Later projection, filter localization, and table-block
     // finalization should all reuse the same mapping.
-    virtual Status create_mapping(const std::vector<ColumnDefinition>& projected_columns,
-                                  const std::map<std::string, Field>& partition_values,
-                                  const std::vector<ColumnDefinition>& file_schema);
+    virtual Status create_mapping(
+            const std::vector<ColumnDefinition>& projected_columns,
+            const std::map<std::string, Field>& partition_values,
+            const std::vector<ColumnDefinition>& file_schema,
+            const std::shared_ptr<SplitPayloadCharge>& partition_charge = nullptr);
 
     // Convert a table-level scan request into a file-local scan request. table_filters preserve
     // row-level filtering semantics and are rewritten as file-local conjuncts. File-layer pruning
@@ -278,6 +281,7 @@ public:
         _filter_entries.clear();
         _file_schema.clear();
         _partition_values.clear();
+        _partition_charge.reset();
     }
     const std::vector<ColumnMapping>& mappings() const { return _mappings; }
     const std::map<GlobalIndex, FilterEntry>& filter_entries() const { return _filter_entries; }
@@ -331,6 +335,7 @@ protected:
     // Split-local schema state retained from create_mapping() so create_scan_request() can build
     // hidden mappings for top-level filter slots that are absent from projected_columns.
     std::vector<ColumnDefinition> _file_schema;
+    std::shared_ptr<SplitPayloadCharge> _partition_charge;
     std::map<std::string, Field> _partition_values;
 };
 

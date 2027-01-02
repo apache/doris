@@ -50,6 +50,7 @@
 #include "exec/scan/split_source_connector.h"
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/writer/maxcompute/vmc_table_writer.h"
+#include "format_v2/file_scan_context.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/HeartbeatService.h"
 #include "gen_cpp/TPaloBrokerService.h"
@@ -57,6 +58,7 @@
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
@@ -67,6 +69,7 @@
 #include "util/debug/leak_annotations.h"
 #include "util/defer_op.h"
 #include "util/dns_cache.h"
+#include "util/mem_info.h"
 #include "util/private_rpc_tls.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/thrift_server.h"
@@ -351,6 +354,7 @@ public:
 class DelayedSplitService final : public FrontendServiceNull {
 public:
     static constexpr int64_t FE_UUID = (1LL << 40) + 100;
+    static constexpr int64_t CONSTRAINED_SOURCE = 9;
 
     DelayedSplitService() : _released(_release.get_future().share()) {}
 
@@ -366,15 +370,20 @@ public:
             // Hold a consumed batch until the first caller times out. Its response must never
             // become the next query's batch, even though the FE process has not restarted.
             _released.wait();
-        } else {
-            EXPECT_EQ(8, request.split_source_id);
+        } else if (request.split_source_id == 8) {
             second_calls.fetch_add(1);
+        } else {
+            EXPECT_EQ(CONSTRAINED_SOURCE, request.split_source_id);
         }
         TFileRangeDesc range;
         range.__set_path(request.split_source_id == 7 ? "first-query.parquet"
                                                       : "second-query.parquet");
         TFileScanRange files;
         files.__set_ranges({range});
+        if (request.split_source_id == CONSTRAINED_SOURCE) {
+            range.__set_columns_from_path({std::string(128 * 1024, 'x')});
+            files.ranges.push_back(std::move(range));
+        }
         TExternalScanRange external;
         external.__set_file_scan_range(files);
         TScanRange scan;
@@ -396,7 +405,7 @@ private:
 };
 
 Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool* has_next,
-                         TFileRangeDesc* range) {
+                         TFileRangeDesc* range, bool process_pressure = false) {
     TQueryOptions options;
     options.__set_query_type(TQueryType::SELECT);
     options.__set_mem_limit(128L * 1024 * 1024);
@@ -410,9 +419,34 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
     auto query = QueryContext::create_shared(query_id, env, options, address, true, address,
                                              QuerySource::INTERNAL_FRONTEND);
     RuntimeState state(query_id, 0, options, TQueryGlobals(), env, query.get());
+    if (source_id == DelayedSplitService::CONSTRAINED_SOURCE) {
+        state.set_query_mem_tracker(MemTrackerLimiter::create_shared(
+                MemTrackerLimiter::Type::QUERY, "constrained-batch", 64 * 1024));
+    }
     RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
     std::atomic_bool scanner_stop {false};
-    return source.get_next(has_next, range, &scanner_stop);
+    FileScanSplit split;
+    if (process_pressure) {
+        // Set the process limit after query creation, which otherwise caps the query at that limit.
+        const auto previous_limit = MemInfo::mem_limit();
+        Defer restore_limit {[&] { MemInfo::set_mem_limit_for_test(previous_limit); }};
+        MemInfo::set_mem_limit_for_test(1);
+        return source.get_next(has_next, &split, &scanner_stop);
+    }
+    const auto status = source.get_next(has_next, &split, &scanner_stop);
+    if (source_id == DelayedSplitService::CONSTRAINED_SOURCE) {
+        // Rejecting the second range must unwind the admitted first range before source teardown.
+        EXPECT_GT(state.query_mem_tracker()->peak_consumption(), 0);
+        EXPECT_EQ(state.query_mem_tracker()->consumption(), 0);
+    }
+    RETURN_IF_ERROR(status);
+    if (*has_next) {
+        // Verify real RPC admission before the helper moves the descriptor out of its owner.
+        EXPECT_TRUE(split.payload_charge &&
+                    split.payload_charge->tracker() == state.query_mem_tracker());
+    }
+    *range = std::move(split.range);
+    return Status::OK();
 }
 
 void expect_late_response_isolation(const TNetworkAddress& address, DelayedSplitService* handler) {
@@ -904,6 +938,17 @@ TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
     address.__set_hostname("127.0.0.1");
     address.__set_port(server._server_socket->getPort());
     expect_late_response_isolation(address, handler.get());
+    bool has_next = true;
+    TFileRangeDesc range;
+    const auto status =
+            fetch_test_source(address, DelayedSplitService::CONSTRAINED_SOURCE, &has_next, &range);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_FALSE(has_next);
+
+    has_next = true;
+    const auto pressure = fetch_test_source(address, 8, &has_next, &range, true);
+    EXPECT_TRUE(pressure.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << pressure;
+    EXPECT_FALSE(has_next);
 }
 
 // Gtest assertion/exception macros inflate the complexity of this acquire/reopen fault matrix.

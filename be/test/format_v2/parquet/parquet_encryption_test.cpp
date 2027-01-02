@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +51,7 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "format/format_common.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_file_context.h"
@@ -62,6 +64,8 @@
 #include "io/fs/file_meta_cache.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
@@ -69,7 +73,9 @@
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/coding.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
+#include "util/lru_cache.h"
 #include "util/thrift_util.h"
 
 namespace doris::format::parquet {
@@ -181,7 +187,9 @@ std::vector<uint8_t> encrypted_file(
 
 class EncryptionMemoryReader final : public io::FileReader {
 public:
-    explicit EncryptionMemoryReader(std::vector<uint8_t> bytes) : _bytes(std::move(bytes)) {}
+    explicit EncryptionMemoryReader(std::vector<uint8_t> bytes,
+                                    CountDownLatch* first_reads = nullptr)
+            : _bytes(std::move(bytes)), _first_reads(first_reads) {}
     Status close() override {
         _closed = true;
         return Status::OK();
@@ -200,6 +208,13 @@ protected:
             return Status::IOError("Synthetic encryption fixture read exceeds file");
         }
         ++_read_count;
+        if (_read_count == 1 && _first_reads != nullptr) {
+            // A first read happens after the cache miss and before this reader can publish.
+            _first_reads->count_down();
+            if (!_first_reads->wait_for(std::chrono::seconds(5))) {
+                return Status::TimedOut("Expected overlapping footer reads");
+            }
+        }
         _max_read_size = std::max(_max_read_size, result.size);
         memcpy(result.data, _bytes.data() + offset, result.size);
         *bytes_read = result.size;
@@ -208,6 +223,7 @@ protected:
 
 private:
     std::vector<uint8_t> _bytes;
+    CountDownLatch* _first_reads;
     io::Path _path {"synthetic-encrypted.parquet"};
     bool _closed = false;
     size_t _read_count = 0;
@@ -1163,6 +1179,447 @@ TEST(ParquetEncryptionTest, SharedMetadataCacheCannotAuthorizeAnotherKey) {
     wrong.key[0] ^= 1;
     EXPECT_FALSE(native_rows(bytes, wrong, &rows).ok());
     EXPECT_TRUE(native_rows(bytes, parameters(), &rows).ok());
+}
+
+TEST(ParquetEncryptionTest, ScanFooterCachePreservesDescriptorAndStorageIdentity) {
+    const std::string column_key(16, 'c');
+    const auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, false, 4,
+                                      ::parquet::ParquetCipher::AES_GCM_V1, column_key);
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+    ShardedKVCache cache(1);
+    auto open = [&](const TFileEncryptionInfo& descriptor, const std::string& fs,
+                    int64_t expected_reads) {
+        ParquetFileContext context;
+        io::FileDescription description;
+        description.fs_name = fs;
+        auto status = context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
+                                   description, false, false, &descriptor, nullptr, false, &cache);
+        EXPECT_TRUE(status.ok()) << status;
+        EXPECT_EQ(context.native_footer_read_calls, expected_reads);
+        ASSERT_NE(context.shared_file_context, nullptr);
+        ASSERT_EQ(context.native_metadata->to_thrift().row_groups.size(), 2);
+        EXPECT_FALSE(context.shared_file_context->has_stable_identity);
+        EXPECT_FALSE(context.native_page_cache_enabled);
+        EXPECT_TRUE(context.close().ok());
+    };
+    open(info, "fixture-storage", 1);
+    open(info, "fixture-storage", 0);
+    open(info, "another-storage", 1);
+    for (int failure = 0; failure < 8; ++failure) {
+        auto bad = info;
+        switch (failure) {
+        case 0:
+            bad.key[0] ^= 1;
+            break;
+        case 1:
+            bad.aad_prefix[0] ^= 1;
+            break;
+        case 2:
+            bad.column_keys[0][0] ^= 1;
+            break;
+        case 3:
+            bad.column_keys.erase(1 << 16);
+            break;
+        case 4:
+            bad.__isset.version = false;
+            break;
+        case 5:
+            bad.__isset.key = false;
+            break;
+        case 6:
+            bad.__isset.aad_prefix = false;
+            break;
+        case 7:
+            bad.version = 9;
+            break;
+        }
+        ParquetFileContext rejected;
+        io::FileDescription description;
+        description.fs_name = "fixture-storage";
+        EXPECT_FALSE(rejected.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
+                                   description, false, false, &bad, nullptr, false, &cache)
+                             .ok());
+        EXPECT_EQ(rejected.native_footer_cache_hits, 0);
+        EXPECT_TRUE(rejected.close().ok());
+    }
+    open(info, "fixture-storage", 0);
+    ShardedKVCache other_query(1);
+    ParquetFileContext fresh;
+    io::FileDescription description;
+    description.fs_name = "fixture-storage";
+    ASSERT_TRUE(fresh.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
+                           description, false, false, &info, nullptr, false, &other_query)
+                        .ok());
+    EXPECT_EQ(fresh.native_footer_read_calls, 1);
+    ASSERT_TRUE(fresh.close().ok());
+}
+
+TEST(ParquetEncryptionTest, ScanFooterCacheEvictsAndReleasesKeyOwners) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    auto cache = std::make_unique<ShardedKVCache>(1);
+    std::weak_ptr<const ParquetFileCrypto> first;
+    for (int index = 0; index < 9; ++index) {
+        ParquetFileContext context;
+        io::FileDescription description;
+        description.fs_name = "fixture-" + std::to_string(index);
+        ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                                 description, false, false, &info, nullptr, false, cache.get())
+                            .ok());
+        EXPECT_EQ(context.native_footer_read_calls, 1);
+        if (index == 0) {
+            first = context.native_metadata->encryption();
+        }
+        ASSERT_TRUE(context.close().ok());
+        EXPECT_EQ(first.expired(), index == 8);
+    }
+    io::FileDescription description;
+    description.fs_name = "fixture-8";
+    ParquetFileContext last;
+    ASSERT_TRUE(last.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                          description, false, false, &info, nullptr, false, cache.get())
+                        .ok());
+    EXPECT_EQ(last.native_footer_cache_hits, 1);
+    std::weak_ptr<const ParquetFileCrypto> retained = last.native_metadata->encryption();
+    ASSERT_TRUE(last.close().ok());
+    EXPECT_FALSE(retained.expired());
+    cache.reset();
+    EXPECT_TRUE(retained.expired());
+}
+
+TEST(ParquetEncryptionTest, FooterByteLimitEvictsBeforeEntryLimitAndSkipsOversize) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    ShardedKVCache cache(1);
+    auto open = [&](const std::string& fs, int hits) {
+        io::FileDescription description;
+        description.fs_name = fs;
+        ParquetFileContext context;
+        EXPECT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                                 description, false, false, &info, nullptr, false, &cache)
+                            .ok());
+        EXPECT_EQ(context.native_footer_cache_hits, hits);
+        auto owner = context.shared_file_context;
+        EXPECT_TRUE(context.close().ok());
+        return owner;
+    };
+    // Equal-length identities may differ only after an embedded zero.
+    const std::string first("fs\0a", 4);
+    const std::string second("fs\0b", 4);
+    auto reader = open(first, 0);
+    ASSERT_NE(reader, nullptr);
+    auto lru = cache.get<LRUCache>("parquet-authenticated-footers", [] { return nullptr; });
+    ASSERT_NE(lru, nullptr);
+    ASSERT_EQ(lru->get_capacity(), 64ULL << 20);
+    // Scale the cache to two real footers without allocating a large synthetic file.
+    const auto capacity = lru->get_usage() * 2;
+    lru->set_capacity(capacity);
+    open(second, 0);
+    open(std::string(capacity, 'x'), 0);
+    EXPECT_EQ(lru->get_element_count(), 2);
+    open(second, 1);
+    open("fs-c", 0);
+    open(second, 1);
+    std::weak_ptr<const NativeParquetMetadata> evicted = reader->metadata_owner;
+    open(first, 0);
+    EXPECT_FALSE(evicted.expired());
+    reader.reset();
+    EXPECT_TRUE(evicted.expired());
+}
+
+TEST(ParquetEncryptionTest, FullFooterCacheWithPinnedHandlesSkipsAdmission) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    ShardedKVCache cache(1);
+    std::shared_ptr<LRUCache> lru;
+    std::vector<Cache::Handle*> handles;
+    Defer release {[&] {
+        for (auto* handle : handles) {
+            lru->release(handle);
+        }
+    }};
+    for (int i = 0; i < 9; ++i) {
+        io::FileDescription description;
+        description.fs_name = std::to_string(i);
+        ParquetFileContext context;
+        ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                                 description, false, false, &info, nullptr, false, &cache)
+                            .ok());
+        if (!lru) {
+            lru = cache.get<LRUCache>("parquet-authenticated-footers", [] { return nullptr; });
+            ASSERT_NE(lru, nullptr);
+        }
+        if (i < 8) {
+            // Simulate concurrent lookups between acquiring and releasing their handles.
+            const CacheKey key(context.shared_file_context->file_identity);
+            auto* handle = lru->lookup(key, key.hash(key.data(), key.size(), 0));
+            ASSERT_NE(handle, nullptr);
+            handles.push_back(handle);
+        }
+        ASSERT_TRUE(context.close().ok());
+    }
+    EXPECT_EQ(lru->get_element_count(), 8);
+}
+
+TEST(ParquetEncryptionTest, QueryChargeFollowsLastAuthenticatedFooterOwner) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    for (auto type : {MemTrackerLimiter::Type::QUERY, MemTrackerLimiter::Type::LOAD}) {
+        auto tracker = MemTrackerLimiter::create_shared(type, "footer-owner");
+        SCOPED_ATTACH_TASK(tracker);
+        auto consumption = [&]() {
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+            return tracker->consumption();
+        };
+        const auto baseline = consumption();
+        std::shared_ptr<const NativeParquetMetadata> owner;
+        {
+            ShardedKVCache cache(1);
+            io::FileDescription description;
+            description.fs_name = "query-storage";
+            for (int i = 0; i < 2; ++i) {
+                ParquetFileContext context;
+                ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr,
+                                         false, description, false, false, &info, nullptr, false,
+                                         &cache)
+                                    .ok());
+                EXPECT_EQ(context.native_footer_cache_hits, i);
+                owner = context.shared_file_context->metadata_owner;
+                ASSERT_TRUE(context.close().ok());
+            }
+        }
+        ASSERT_NE(owner, nullptr);
+        EXPECT_GE(consumption() - baseline, owner->estimated_cache_bytes());
+        owner.reset();
+        EXPECT_EQ(consumption(), baseline);
+        tracker->set_limit(baseline + 1);
+        NativeParquetMetadata metadata(tparquet::FileMetaData {}, 1024);
+        EXPECT_FALSE(metadata.charge_encrypted_footer(info).ok());
+        EXPECT_EQ(consumption(), baseline);
+    }
+}
+
+TEST(ParquetEncryptionTest, ReopenedFooterUsesOriginalQueryBudgetOnRpcWorker) {
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fetch-footer", 1);
+    auto info = parameters();
+    auto bytes = encrypted_file();
+    io::FileDescription description;
+    ParquetFileContext context;
+    auto open = [&] {
+        return context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                            description, false, false, &info, nullptr, false, nullptr, query);
+    };
+    EXPECT_TRUE(open().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(query->consumption(), 0);
+    query->set_limit(1 << 20);
+    ASSERT_TRUE(open().ok());
+    EXPECT_GT(query->consumption(), 0);
+    ASSERT_TRUE(context.close().ok());
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, ReopenedColumnKeyMapCountsAgainstTheOriginalQuery) {
+    const std::string column_key(16, 'c');
+    const auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, false, 4,
+                                      ::parquet::ParquetCipher::AES_GCM_V1, column_key);
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "column-query");
+    auto worker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::GLOBAL, "column-worker");
+    auto open = [&](ParquetFileContext& context) {
+        return context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                            io::FileDescription {}, false, false, &info, nullptr, false, nullptr,
+                            query);
+    };
+    int64_t direct;
+    {
+        SCOPED_ATTACH_TASK(query);
+        ParquetFileContext context;
+        ASSERT_TRUE(open(context).ok());
+        direct = context.native_metadata->_query_charge.bytes;
+        ASSERT_TRUE(context.close().ok());
+    }
+    EXPECT_EQ(query->consumption(), 0);
+    SCOPED_ATTACH_TASK(worker);
+    ParquetFileContext reopened;
+    // The worker owns the allocator charge for the two tree nodes. The query still
+    // needs room for them in addition to the direct reader's explicit reservation.
+    query->set_limit(direct);
+    EXPECT_TRUE(open(reopened).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    ASSERT_TRUE(reopened.close().ok());
+    EXPECT_EQ(query->consumption(), 0);
+    query->set_limit(-1);
+    ASSERT_TRUE(open(reopened).ok());
+    EXPECT_GT(query->consumption(), direct);
+    ASSERT_TRUE(reopened.close().ok());
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, FooterReservationOutlivesNestedKeyOwners) {
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "footer-teardown");
+    int64_t during_release = 0;
+    {
+        // Observe the last crypto handle during metadata destruction, before the
+        // next scanner can use the bytes occupied by the schema and Thrift tree.
+        std::shared_ptr<const ParquetFileCrypto> handle(
+                nullptr, [&](const ParquetFileCrypto*) { during_release = query->consumption(); });
+        NativeParquetMetadata metadata(tparquet::FileMetaData {}, 1024, std::move(handle));
+        ASSERT_TRUE(metadata.charge_encrypted_footer(parameters(), query).ok());
+    }
+    EXPECT_GT(during_release, 0);
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, SplitAdmissionIncludesBufferedColumnAllocation) {
+    constexpr int64_t columns = 128 * 1024;
+    constexpr int64_t index = 256 * 1024;
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-index");
+    query->set_limit(300 * 1024);
+    {
+        SCOPED_ATTACH_TASK(query);
+        auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+        manager->consume(columns);
+        ASSERT_EQ(manager->untracked_mem(), columns);
+        std::shared_ptr<SplitPayloadCharge> charge;
+        EXPECT_TRUE(SplitPayloadCharge::reserve(index, query, &charge)
+                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_EQ(charge, nullptr);
+        manager->consume(-columns);
+    }
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, NextSplitSeesDeferredColumnRefundAcrossScannerTasks) {
+    constexpr int64_t limit = 512 * 1024;
+    for (bool footer : {false, true}) {
+        auto query =
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-refund");
+        query->set_limit(limit);
+        {
+            SCOPED_ATTACH_TASK(query);
+            thread_context()->thread_mem_tracker_mgr->consume(limit);
+        }
+        ASSERT_EQ(query->consumption(), limit);
+        {
+            SCOPED_ATTACH_TASK(query);
+            const auto info = parameters();
+            ASSERT_TRUE(info.column_keys.empty());
+            auto admit = [&] {
+                if (footer) {
+                    NativeParquetMetadata metadata(tparquet::FileMetaData {}, 1024, nullptr);
+                    return metadata.charge_encrypted_footer(info, query);
+                }
+                std::shared_ptr<SplitPayloadCharge> charge;
+                return SplitPayloadCharge::reserve(limit, query, &charge);
+            };
+            EXPECT_TRUE(admit().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+            // A private delete column freed at EOF can stay in the scanner's
+            // thread-local delta until the scheduler detaches the second task.
+            thread_context()->thread_mem_tracker_mgr->consume(-limit);
+            EXPECT_TRUE(admit().ok()) << "footer=" << footer;
+            EXPECT_EQ(query->consumption(), 0);
+        }
+    }
+}
+
+TEST(ParquetEncryptionTest, ScanCacheChargesParsedChunkAndNestedVectorCapacity) {
+    tparquet::FileMetaData footer;
+    footer.schema.resize(16);
+    footer.row_groups.resize(1);
+    auto& group = footer.row_groups.front();
+    group.columns.resize(16);
+    group.columns.back().meta_data.size_statistics.definition_level_histogram.resize(4096);
+    NativeParquetMetadata without_path(footer, 1024);
+    group.columns.front().meta_data.path_in_schema.resize(128);
+    NativeParquetMetadata metadata(std::move(footer), 1024);
+    // A fixed schema allowance must not hide a missing nested path allocation.
+    EXPECT_GE(metadata.estimated_cache_bytes(),
+              without_path.estimated_cache_bytes() + 128 * sizeof(std::string));
+    EXPECT_GE(metadata.estimated_cache_bytes(),
+              metadata.get_mem_size() +
+                      16 * (sizeof(NativeFieldSchema) + sizeof(tparquet::ColumnChunk)) +
+                      128 * sizeof(std::string) + 4096 * sizeof(int64_t));
+}
+
+TEST(ParquetEncryptionTest, FailedFooterChargeDoesNotPopulateScanCache) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "retry", 1);
+    {
+        ShardedKVCache cache(1);
+        auto open = [&](ParquetFileContext* context) {
+            return context->open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                                 {}, false, false, &info, nullptr, false, &cache, query);
+        };
+        ParquetFileContext rejected;
+        EXPECT_TRUE(open(&rejected).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_TRUE(rejected.close().ok());
+        EXPECT_EQ(query->consumption(), 0);
+        query->set_limit(1 << 20);
+        for (int hits = 0; hits < 2; ++hits) {
+            ParquetFileContext context;
+            ASSERT_TRUE(open(&context).ok());
+            EXPECT_EQ(context.native_footer_cache_hits, hits);
+            EXPECT_EQ(context.native_footer_read_calls, 1 - hits);
+            EXPECT_TRUE(context.close().ok());
+        }
+    }
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "overlap");
+    {
+        ShardedKVCache cache(1);
+        CountDownLatch first_reads(2);
+        auto open = [&](CountDownLatch* barrier) {
+            SCOPED_INIT_THREAD_CONTEXT();
+            ParquetFileContext context;
+            auto reader = std::make_shared<EncryptionMemoryReader>(bytes, barrier);
+            auto status = context.open(reader, nullptr, false, {}, false, false, &info, nullptr,
+                                       false, &cache, query);
+            EXPECT_TRUE(status.ok()) << status;
+            EXPECT_EQ(context.native_footer_read_calls, barrier ? 1 : 0);
+            EXPECT_EQ(context.native_footer_cache_hits, barrier ? 0 : 1);
+            auto shared = context.shared_file_context;
+            EXPECT_TRUE(context.close().ok());
+            return shared;
+        };
+        auto worker = std::async(std::launch::async, open, &first_reads);
+        auto first = open(&first_reads);
+        auto second = worker.get();
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        ASSERT_NE(first->metadata, nullptr);
+        ASSERT_NE(second->metadata, nullptr);
+        EXPECT_NE(first->metadata, second->metadata);
+        EXPECT_EQ(first->metadata->to_thrift().num_rows, 8);
+        EXPECT_EQ(second->metadata->to_thrift().num_rows, 8);
+        auto lru = cache.get<LRUCache>("parquet-authenticated-footers", [] { return nullptr; });
+        ASSERT_NE(lru, nullptr);
+        EXPECT_EQ(lru->get_element_count(), 1);
+        const auto both = query->consumption();
+        auto warm = open(nullptr);
+        ASSERT_NE(warm, nullptr);
+        EXPECT_TRUE(warm->metadata == first->metadata || warm->metadata == second->metadata);
+        EXPECT_NE(warm->adaptive_scan_context, first->adaptive_scan_context);
+        EXPECT_NE(warm->adaptive_scan_context, second->adaptive_scan_context);
+        EXPECT_EQ(query->consumption(), both);
+        // The replaced footer loses its last owner. The cached one remains charged.
+        first.reset();
+        second.reset();
+        EXPECT_GT(query->consumption(), 0);
+        EXPECT_LT(query->consumption(), both);
+    }
+    EXPECT_EQ(query->consumption(), 0);
 }
 
 void verify_concurrent_file_reads(const std::vector<std::vector<uint8_t>>& files,

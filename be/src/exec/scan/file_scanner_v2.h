@@ -42,6 +42,7 @@
 
 namespace doris {
 
+class IdFileMap;
 class RuntimeState;
 class SlotDescriptor;
 class TFileRangeDesc;
@@ -132,7 +133,8 @@ public:
     }
 
     Status read_by_rows(const TFileRangeDesc& range, const std::list<int64_t>& row_ids,
-                        Block* result_block, int64_t* init_reader_ms, int64_t* get_block_ms);
+                        Block* result_block, int64_t* init_reader_ms, int64_t* get_block_ms,
+                        const std::shared_ptr<SplitPayloadCharge>& payload_charge);
 
     Status init(RuntimeState* state);
     Status _open_impl(RuntimeState* state) override;
@@ -157,6 +159,7 @@ private:
     Status _read_by_rows_wrapped(const TFileRangeDesc& range, const std::list<int64_t>& row_ids,
                                  Block* result_block, int64_t* init_reader_ms,
                                  int64_t* get_block_ms);
+    void _release_current_range();
     Status _get_next_scan_range(bool* has_next);
     Status _retire_current_source_split(std::vector<FileScanSplit> generated_splits = {});
     Status _complete_current_split();
@@ -169,8 +172,11 @@ private:
     Status _init_table_reader(const TFileRangeDesc& range);
     Status _create_table_reader_for_format(const TFileRangeDesc& range,
                                            std::unique_ptr<format::ITableReader>* reader) const;
-    Status _prepare_table_reader_split(const TFileRangeDesc& range,
-                                       std::map<std::string, Field> partition_values);
+    Status _prepare_table_reader_split(
+            const TFileRangeDesc& range, std::map<std::string, Field> partition_values,
+            std::shared_ptr<SplitPayloadCharge> partition_charge = nullptr);
+    Status _reserve_partition_values(const TFileRangeDesc& range,
+                                     std::shared_ptr<SplitPayloadCharge>* charge) const;
     // On success the failed split has been skipped and the caller can fetch the next one.
     Status _handle_split_error(const Status& status);
     void _observe_not_found(const Status& status, bool ignored) const;
@@ -182,8 +188,11 @@ private:
             const io::FileReaderStats& stats, int64_t* reported_bytes, int64_t* reported_calls,
             int64_t* reported_time);
     bool _should_enable_file_meta_cache() const;
-    std::optional<format::GlobalRowIdContext> _create_global_rowid_context(
-            const TFileRangeDesc& range) const;
+    static Status _register_external_range(IdFileMap& mappings, int plan_node_id,
+                                           const FileScanSplit& split, bool enable_file_meta_cache,
+                                           uint32_t* file_id,
+                                           const std::shared_ptr<MemTrackerLimiter>& tracker);
+    Status _create_global_rowid_context(std::optional<format::GlobalRowIdContext>* context) const;
     Status _generate_partition_values(const TFileRangeDesc& range,
                                       std::map<std::string, Field>* partition_values) const;
     Status _parse_partition_value(const SlotDescriptor* slot_desc, const std::string& value,
@@ -226,8 +235,11 @@ private:
     int _table_reader_rf_num = 0;
     int _predicate_snapshot_rf_num = -1;
     std::shared_ptr<const format::PredicateSnapshot> _predicate_snapshot;
-    TFileRangeDesc _current_range;
+    // A cancelled scanner can destroy the materialized child without another fetch.
+    std::shared_ptr<SplitPayloadCharge> _child_payload_charge;
     FileScanSplit _current_split;
+    // A raw FE split already owns its complete Thrift range. Only refined children need a copy.
+    TFileRangeDesc& _current_range = _current_split.range;
 
     std::unique_ptr<format::ITableReader> _table_reader;
     std::vector<format::ColumnDefinition> _projected_columns;

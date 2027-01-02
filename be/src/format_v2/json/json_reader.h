@@ -134,7 +134,7 @@ private:
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
     // Reconciles NativeTableReader's split/range descriptor with FileReader's concrete file description.
-    TFileRangeDesc _json_range() const;
+    void _reset_reader_range();
     Status _open_file_reader(bool need_schema = false);
     Status _filter_rows(Block* block, size_t* rows);
     Status _create_decompressor();
@@ -182,8 +182,10 @@ private:
     bool _is_root_path_for_column(const RequestedColumn& column) const;
 
     const TFileScanRangeParams* _scan_params = nullptr;
-    TFileRangeDesc _range;
-    TFileRangeDesc _reader_range;
+    int64_t _range_mtime = 0;
+    std::optional<int64_t> _range_file_size;
+    int64_t _range_start = 0;
+    int64_t _range_size = 0;
     std::vector<SlotDescriptor*> _source_file_slot_descs;
     DataTypeSerDeSPtrs _source_serdes;
     std::vector<ColumnDefinition> _file_schema;

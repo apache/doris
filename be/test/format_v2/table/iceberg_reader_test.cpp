@@ -86,6 +86,7 @@
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/avro/avro_encryption_test_util.h"
+#include "format_v2/expr/equality_delete_hash_index.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -671,7 +672,8 @@ void write_iceberg_null_equality_delete_parquet_file(const std::string& file_pat
 void write_single_int_parquet_file(
         const std::string& file_path, const std::string& field_name,
         const std::vector<int32_t>& values, std::optional<int32_t> field_id,
-        std::shared_ptr<::parquet::FileEncryptionProperties> encryption = nullptr) {
+        std::shared_ptr<::parquet::FileEncryptionProperties> encryption = nullptr,
+        int64_t* group_boundary = nullptr) {
     auto field = arrow::field(field_name, arrow::int32(), false);
     if (field_id.has_value()) {
         field = field->WithMetadata(
@@ -690,6 +692,17 @@ void write_single_int_parquet_file(
     builder.version(::parquet::ParquetVersion::PARQUET_2_6);
     builder.data_page_version(::parquet::ParquetDataPageVersion::V2);
     builder.compression(::parquet::Compression::UNCOMPRESSED);
+    if (group_boundary != nullptr) {
+        auto writer = ::parquet::arrow::FileWriter::Open(
+                              *table->schema(), arrow::default_memory_pool(), out, builder.build())
+                              .ValueOrDie();
+        const int64_t half = table->num_rows() / 2;
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table->Slice(0, half), half));
+        *group_boundary = out->Tell().ValueOrDie();
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table->Slice(half), half));
+        PARQUET_THROW_NOT_OK(writer->Close());
+        return;
+    }
     PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out,
                                                       static_cast<int64_t>(values.size()),
                                                       builder.build()));
@@ -3531,10 +3544,15 @@ TEST(IcebergV2ReaderTest, IcebergTableReaderAppliesDeletionVectorFile) {
     split_options.cache = &cache;
     split_options.current_range.__set_table_format_params(make_iceberg_table_format_desc(
             file_path, {make_iceberg_deletion_vector(dv_path, 0, dv_size)}));
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-dv");
+    ASSERT_TRUE(SplitPayloadCharge::acquire(split_options.current_range, tracker,
+                                            &split_options.payload_charge)
+                        .ok());
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
 
     EXPECT_EQ(read_iceberg_ids(&reader, projected_columns), std::vector<int32_t>({2, 3, 4}));
 
+    EXPECT_EQ(reader._deletion_vector, nullptr);
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(test_dir);
 }
@@ -4886,7 +4904,8 @@ TEST(IcebergV2ReaderTest, MissingNestedEqualityKeyOpensStructTraversal) {
 
     doris::format::iceberg::IcebergTableReader reader;
     reader._scan_params = &scan_params;
-    reader._iceberg_params.emplace().__set_original_file_path("nested-key.parquet");
+    reader._current_file_range_desc.__set_table_format_params(
+            make_iceberg_table_format_desc("nested-key.parquet", {}));
     const auto key_type = make_nullable(std::make_shared<DataTypeInt64>());
     // Compare an INT default with a BIGINT tombstone below two nullable structs.
     const iceberg::IcebergTableReader::EqualityDeleteKey key {
@@ -10341,12 +10360,17 @@ void verify_encrypted_delete_combination(const std::filesystem::path& directory,
     split.cache = &cache;
     iceberg::IcebergTableReader reader;
     init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "delete-split");
     for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge)
+                            .ok());
         std::vector<int32_t> rows;
         auto status = scan_delete_encryption_split(&reader, split, columns, &rows);
         ASSERT_TRUE(status.ok()) << suffix << ": " << status;
+        EXPECT_TRUE(reader._equality_delete_filters.empty());
         EXPECT_EQ(rows, (std::vector<int32_t> {1, 3, 4, 6, 8}));
     }
+    split.payload_charge.reset();
     verify_delete_key_rejections(&reader, split, columns, position_encrypted, equality_encrypted);
     std::vector<int32_t> retry_rows;
     const auto retry = scan_delete_encryption_split(&reader, split, columns, &retry_rows);
@@ -10644,6 +10668,267 @@ TEST(IcebergEncryptionTest, PhysicalCountWithOnlyEncryptedPositionDelete) {
     }
 }
 
+TEST(IcebergEncryptionTest, RemotePartitionCopyRespectsQueryLimitAndReleasesOnAbort) {
+    auto params = make_local_parquet_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("remote_partition_copy");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    SplitReadOptions split;
+    split.current_range.__set_path("data.parquet");
+    split.current_range.__set_table_format_params(
+            make_iceberg_table_format_desc("data.parquet", {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_partition_data_json(
+            std::string(96 * 1024, 'a'));
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "remote-partition", 128 * 1024);
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge).ok());
+    const auto bytes = tracker->consumption();
+    ASSERT_GE(bytes, 96 * 1024);
+    EXPECT_TRUE(reader.prepare_split(split).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    EXPECT_LT(reader._current_file_range_desc.table_format_params.iceberg_params.partition_data_json
+                      .capacity(),
+              96 * 1024);
+    tracker->set_limit(2 * bytes);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    EXPECT_LT(reader._current_file_range_desc.table_format_params.iceberg_params.partition_data_json
+                      .capacity(),
+              96 * 1024);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    ASSERT_TRUE(reader.close().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    EXPECT_LT(reader._current_file_range_desc.table_format_params.iceberg_params.partition_data_json
+                      .capacity(),
+              96 * 1024);
+}
+
+TEST(IcebergEncryptionTest, OversizedRemoteDeleteListDoesNotPopulateScanCache) {
+    test::ScopedTempDirectory directory("large-remote-deletes");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto pos = (directory.path() / "pos.parquet").string();
+    const auto eq = (directory.path() / "eq.parquet").string();
+    const std::string data_name(256, 'k');
+    write_single_int_parquet_file(path, data_name, {1, 2, 3, 4, 5}, 0);
+    // The foreign position is in bounds and would remove ID 4 if the path were ignored.
+    write_position_delete_parquet_file(pos, {path, path, path, "other.parquet"}, {0, 1, 4, 3});
+    write_iceberg_equality_delete_parquet_file(eq, 0, 3);
+    auto position = make_iceberg_position_delete_file(pos);
+    auto equality = make_iceberg_equality_delete_file(eq, {0});
+    position.__set_position_lower_bound(1);
+    position.__set_position_upper_bound(3);
+    auto split = build_split_options(path);
+    // A large identity partition can make even a short delete list arrive in its own batch.
+    split.current_range.__set_columns_from_path_keys({"part"});
+    split.current_range.__set_columns_from_path({std::string(8 << 20, 'x')});
+    split.current_range.__set_table_format_params(
+            make_iceberg_table_format_desc(path, {position, equality}));
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-deletes");
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge).ok());
+    const auto bytes = tracker->consumption();
+    auto params = make_local_parquet_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("remote_delete_cache");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, data_name, std::make_shared<DataTypeInt32>())};
+    ShardedKVCache cache(1);
+    split.cache = &cache;
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    tracker->set_limit(2 * bytes);
+    EXPECT_TRUE(reader.prepare_split(split).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    tracker->set_limit(-1);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    ASSERT_EQ(reader._equality_delete_filters.size(), 1);
+    ASSERT_NE(reader._delete_charge, nullptr);
+    const auto& filter = reader._equality_delete_filters.front();
+    const auto& headers = filter.delete_block.get_columns_with_type_and_name();
+    ASSERT_EQ(headers.size(), 1);
+    const auto header_bytes = sizeof(ColumnWithTypeAndName) + headers.front().name.size();
+    const auto filter_bytes = sizeof(filter) + sizeof(filter.keys.front()) +
+                              filter.keys.front().field_name.size() + header_bytes;
+    EXPECT_GE(reader._delete_charge->bytes(), cast_set<int64_t>(filter_bytes + sizeof(int64_t)));
+    const auto active = tracker->consumption();
+    EXPECT_EQ(active, 2 * bytes + reader._delete_charge->bytes() +
+                              cast_set<int64_t>(filter.hash_index->memory_usage()));
+    bool eof = false;
+    ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+    ASSERT_FALSE(eof);
+    // The data slot owns the long name even though the matching delete field is short.
+    const auto short_slot =
+            VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "id");
+    const auto short_bytes = iceberg::IcebergTableReader::_equality_predicate_bytes(
+            filter.delete_block, {short_slot});
+    EXPECT_GE(short_bytes, header_bytes + sizeof(VSlotRef) + sizeof(VExprSPtr));
+    EXPECT_GE(tracker->consumption(),
+              active + cast_set<int64_t>(short_bytes + data_name.size() -
+                                         short_slot->expr_name().capacity()));
+    EXPECT_EQ(read_iceberg_ids(&reader, columns), (std::vector<int32_t> {1, 4, 5}));
+    EXPECT_EQ(tracker->consumption(), bytes);
+    ASSERT_TRUE(std::filesystem::remove(pos));
+    ASSERT_TRUE(std::filesystem::remove(eq));
+    // Each ordinary lookup must reopen the removed file instead of hitting the earlier split.
+    split.payload_charge.reset();
+    for (const auto& file : {position, equality}) {
+        split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {file}));
+        EXPECT_FALSE(reader.prepare_split(split).ok());
+        ASSERT_TRUE(reader.abort_split().ok());
+    }
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergEncryptionTest, ReopenedPhysicalReaderHonorsTheOriginalQueryLimit) {
+    test::ScopedTempDirectory directory("iceberg-fetch-budget");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto key = synthetic_delete_key('d');
+    ASSERT_NO_FATAL_FAILURE(
+            write_single_int_parquet_file(path, "id", {1, 2}, 1, delete_writer_encryption(key)));
+    auto split = build_split_options(path);
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fetch-query");
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(split.current_range, query, &split.payload_charge).ok());
+    const auto bytes = query->consumption();
+    auto params = make_local_parquet_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("fetch_budget");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    // The worker can afford the read but the originating query can only afford both descriptors.
+    query->set_limit(2 * bytes);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    bool eof = false;
+    const auto status = reader.create_next_reader(&eof);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_NE(status.to_string().find("encrypted Parquet metadata"), std::string::npos);
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(query->consumption(), bytes);
+    query->set_limit(-1);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(read_iceberg_ids(&reader, columns), (std::vector<int32_t> {1, 2}));
+    ASSERT_TRUE(reader.close().ok());
+    EXPECT_EQ(query->consumption(), bytes);
+}
+
+void verify_slice_footer_reuse(bool column_keys) {
+    test::ScopedTempDirectory directory("iceberg-encrypted-footer-slices");
+    const auto path = (directory.path() / "data.parquet").string();
+    auto key = synthetic_delete_key('d');
+    auto writer = delete_writer_encryption(key);
+    if (column_keys) {
+        const std::string column_key(16, 'c');
+        key.__set_version(2);
+        key.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+        ::parquet::ColumnEncryptionProperties::Builder column;
+        column.key(::arrow::util::SecureString(std::string(column_key)))
+                ->key_metadata("synthetic-column-reference");
+        ::parquet::FileEncryptionProperties::Builder builder {
+                ::arrow::util::SecureString(std::string(key.key))};
+        writer = builder.aad_prefix(key.aad_prefix)
+                         ->disable_aad_prefix_storage()
+                         ->encrypted_columns({{"id", column.build()}})
+                         ->build();
+    }
+    int64_t boundary = 0;
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1,
+                                                          writer, &boundary));
+    auto split = build_split_options(path);
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
+    auto params = make_local_parquet_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_footer_slices");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    ShardedKVCache cache(1);
+    split.cache = &cache;
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    const int64_t size = split.current_range.file_size;
+    std::vector<int32_t> rows;
+    for (int index = 0; index < 2; ++index) {
+        split.current_range.__set_start_offset(index == 0 ? 0 : boundary);
+        split.current_range.__set_size(index == 0 ? boundary : size - boundary);
+        ASSERT_EQ(split.file_context, nullptr);
+        ASSERT_TRUE(scan_delete_encryption_split(&reader, split, columns, &rows).ok());
+        ASSERT_EQ(rows.size(), 4 * (index + 1));
+    }
+    EXPECT_EQ(rows, (std::vector<int32_t> {1, 2, 3, 4, 5, 6, 7, 8}));
+    const auto* reads = profile.get_counter("FileFooterReadCalls");
+    ASSERT_NE(reads, nullptr);
+    EXPECT_EQ(reads->value(), 1) << "Initial FE slices must share successful footer authentication";
+    const auto* hits = profile.get_counter("FileFooterHitCache");
+    ASSERT_NE(hits, nullptr);
+    EXPECT_EQ(hits->value(), 1);
+
+    // A warm footer adds no metadata charge. Both open paths must return the temporary
+    // key buffers before reading rows, while the rest of the range stays live.
+    // Thrift copies strings by assignment, so the reader copy can have spare capacity.
+    const TFileEncryptionInfo reader_keys =
+            split.current_range.table_format_params.iceberg_params.encryption_info;
+    auto buffer_bytes = [](const std::string& s) {
+        return s.capacity() > std::string {}.capacity() ? s.capacity() + 1 : 0;
+    };
+    size_t key_bytes = buffer_bytes(reader_keys.key) + buffer_bytes(reader_keys.aad_prefix);
+    for (const auto& entry : reader_keys.column_keys) {
+        key_bytes += sizeof(entry) + 4 * sizeof(void*) + buffer_bytes(entry.second);
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "warm-range");
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge).ok());
+    const auto bytes = tracker->consumption();
+    for (bool planning : {false, true}) {
+        ASSERT_TRUE(reader.prepare_split(split).ok());
+        EXPECT_EQ(tracker->consumption(), 2 * bytes);
+        if (planning) {
+            FileScanSplit source;
+            source.range = split.current_range;
+            auto result = reader.build_physical_splits(source);
+            ASSERT_TRUE(result.has_value());
+            EXPECT_FALSE(result.value().has_value());
+        } else {
+            bool eof = false;
+            ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+            ASSERT_FALSE(eof);
+        }
+        EXPECT_EQ(tracker->consumption(), 2 * bytes - cast_set<int64_t>(key_bytes));
+        ASSERT_TRUE(reader.abort_split().ok());
+        EXPECT_EQ(tracker->consumption(), bytes);
+    }
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) {
+    ASSERT_NO_FATAL_FAILURE(verify_slice_footer_reuse(false));
+    ASSERT_NO_FATAL_FAILURE(verify_slice_footer_reuse(true));
+}
+
 TEST(IcebergEncryptionTest, DataPositionAndEqualityDeletesUseIndependentKeysAcrossSplits) {
     test::ScopedTempDirectory directory("iceberg-encrypted-deletes");
     for (bool data : {false, true}) {
@@ -10685,7 +10970,35 @@ TEST(IcebergEncryptionTest, ConvertedEqualityDeletesDoNotShareDecryptedCacheEntr
             make_iceberg_table_format_desc(data_path, deletes, 3));
     iceberg::IcebergTableReader reader;
     init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
-    for (int repeat = 0; repeat < 2; ++repeat) {
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "converted-index");
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        if (repeat == 2) {
+            split.current_range.__set_columns_from_path_keys({"part"});
+            split.current_range.__set_columns_from_path({std::string(8 << 20, 'x')});
+            ASSERT_TRUE(
+                    SplitPayloadCharge::acquire(split.current_range, query, &split.payload_charge)
+                            .ok());
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            // Leave room for both bound predicates, but not the BIGINT indexes.
+            // Omitting the converted-index charge would let this open succeed.
+            ASSERT_EQ(reader._equality_delete_filters.size(), 2);
+            const std::vector<VExprSPtr> keys {
+                    VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt64>(), "id")};
+            int64_t predicates = 0;
+            for (const auto& filter : reader._equality_delete_filters) {
+                ASSERT_EQ(filter.delete_block.columns(), 1);
+                predicates +=
+                        cast_set<int64_t>(iceberg::IcebergTableReader::_equality_predicate_bytes(
+                                filter.delete_block, keys));
+            }
+            query->set_limit(query->consumption() + predicates);
+            bool eof = false;
+            EXPECT_TRUE(reader.create_next_reader(&eof).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+            ASSERT_TRUE(reader.abort_split().ok());
+            EXPECT_EQ(query->consumption(), split.payload_charge->bytes());
+            query->set_limit(-1);
+        }
         ASSERT_TRUE(reader.prepare_split(split).ok());
         std::vector<int64_t> rows;
         bool eof = false;
@@ -10698,6 +11011,9 @@ TEST(IcebergEncryptionTest, ConvertedEqualityDeletesDoNotShareDecryptedCacheEntr
             }
         }
         EXPECT_EQ(rows, (std::vector<int64_t> {1, 3, 4, 6, 7, 8}));
+        if (split.payload_charge) {
+            EXPECT_EQ(query->consumption(), split.payload_charge->bytes());
+        }
     }
     ASSERT_TRUE(reader.close().ok());
 }
@@ -11847,7 +12163,8 @@ TEST(IcebergV2ReaderTest, CanonicalPhysicalLocationKeepsRawManifestFallbackIdent
     ASSERT_TRUE(reader.prepare_split(split).ok());
     EXPECT_EQ(reader._current_task->data_file->path, "viewfs:///warehouse/data.avro");
     EXPECT_EQ(reader._data_file_path(), "viewfs:/warehouse/data.avro");
-    reader._iceberg_params->__set_original_file_path("manifest-original.avro");
+    reader._current_file_range_desc.table_format_params.iceberg_params.__set_original_file_path(
+            "manifest-original.avro");
     EXPECT_EQ(reader._data_file_path(), "manifest-original.avro");
     EXPECT_TRUE(reader.close().ok());
 }

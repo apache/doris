@@ -735,8 +735,10 @@ MongoFileReader::MongoFileReader(std::shared_ptr<io::FileSystemProperties>& prop
                                  std::unique_ptr<io::FileDescription>& description,
                                  std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                                  TFileRangeDesc range, std::vector<SlotDescriptor*> slots,
-                                 MongoStreamFactory factory, int32_t scan_tuple_id)
+                                 MongoStreamFactory factory, int32_t scan_tuple_id,
+                                 std::shared_ptr<SplitPayloadCharge> range_charge)
         : FileReader(properties, description, std::move(io_ctx), profile),
+          _range_charge(std::move(range_charge)),
           _range(std::move(range)),
           _slots(std::move(slots)),
           _factory(std::move(factory)),
@@ -968,9 +970,12 @@ Status MongoReader::prepare_split(const SplitReadOptions& options) {
     return NativeTableReader::prepare_split(options);
 }
 Status MongoReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
-    *reader = std::make_unique<MongoFileReader>(
-            _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-            _current_file_range_desc, *_file_slot_descs, _factory, _scan_params->dest_tuple_id);
+    std::shared_ptr<SplitPayloadCharge> charge;
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_range_charge, &charge));
+    *reader = std::make_unique<MongoFileReader>(_system_properties, _current_task->data_file,
+                                                _io_ctx, _scanner_profile, _current_file_range_desc,
+                                                *_file_slot_descs, _factory,
+                                                _scan_params->dest_tuple_id, std::move(charge));
     return Status::OK();
 }
 
