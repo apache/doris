@@ -1070,6 +1070,19 @@ void TabletMeta::to_meta_pb(TabletMetaPB* tablet_meta_pb, bool cloud_get_rowset_
             bitmap.write(bitmap_data.data());
             *(delete_bitmap_pb->add_segment_delete_bitmaps()) = std::move(bitmap_data);
         }
+    } else if (is_changelog_tablet() && !delete_bitmap().empty()) {
+        // A cloned changelog has no local publish record for its bitmap. Keep masks
+        // for retained stale rowsets too, since they can serve incremental snapshots.
+        DeleteBitmap retained(tablet_id());
+        auto copy_masks = [&](const auto& rowsets) {
+            for (const auto& [_, rs] : rowsets) {
+                delete_bitmap().subset({rs->rowset_id(), 0, 0},
+                                       {rs->rowset_id(), UINT32_MAX, INT64_MAX}, &retained);
+            }
+        };
+        copy_masks(_rs_metas);
+        copy_masks(_stale_rs_metas);
+        *tablet_meta_pb->mutable_delete_bitmap() = retained.to_pb();
     }
     _binlog_config.to_pb(tablet_meta_pb->mutable_binlog_config());
     if (_row_ttl_config.duration_us() >= 0) {
