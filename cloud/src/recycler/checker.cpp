@@ -216,17 +216,19 @@ int Checker::start() {
                 pending_instance_queue_.pop_front();
                 enqueue_time_s = pending_instance_map_[instance.instance_id()];
                 pending_instance_map_.erase(instance.instance_id());
-            }
-            const auto& instance_id = instance.instance_id();
-            {
-                std::lock_guard lock(mtx_);
-                // skip instance in recycling
-                if (working_instance_map_.count(instance_id)) {
+                // skip instance already in-flight or working
+                if (!inflight_instance_set_.insert(instance.instance_id()).second) {
                     LOG(INFO) << "checker skip instance already working, instance_id="
-                              << instance_id;
+                              << instance.instance_id();
                     continue;
                 }
             }
+            const auto& instance_id = instance.instance_id();
+            DORIS_CLOUD_DEFER {
+                std::lock_guard lock(mtx_);
+                auto erased = inflight_instance_set_.erase(instance_id);
+                DCHECK_EQ(erased, 1);
+            };
             auto checker = std::make_shared<InstanceChecker>(txn_kv_, instance.instance_id(),
                                                              resource_mgr_,
                                                              std::move(shared_storage_index));
@@ -246,11 +248,20 @@ int Checker::start() {
                 LOG(WARNING) << "checker prepare job failed, instance_id=" << instance.instance_id()
                              << " ret=" << ret;
                 continue;
-            } else {
-                std::lock_guard lock(mtx_);
-                working_instance_map_.emplace(instance_id, checker);
             }
-            if (stopped()) return;
+            TEST_SYNC_POINT("Checker::checker_func::before_emplace");
+            {
+                std::lock_guard lock(mtx_);
+                if (stopped()) return;
+                auto [_, inserted] = working_instance_map_.emplace(instance_id, checker);
+                DCHECK(inserted) << "instance is already in checking, instance_id=" << instance_id;
+            }
+            DORIS_CLOUD_DEFER {
+                std::lock_guard lock(mtx_);
+                auto it = working_instance_map_.find(instance_id);
+                DCHECK(it != working_instance_map_.end() && it->second == checker);
+                working_instance_map_.erase(it);
+            };
             using namespace std::chrono;
             auto ctime_ms =
                     duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -363,10 +374,6 @@ int Checker::start() {
             }
             LOG(INFO) << "checker finished instance, instance_id=" << instance.instance_id()
                       << " success=" << success;
-            {
-                std::lock_guard lock(mtx_);
-                working_instance_map_.erase(instance.instance_id());
-            }
         }
     };
     int num_threads = config::recycle_concurrency; // FIXME: use a new config entry?
@@ -377,15 +384,15 @@ int Checker::start() {
 }
 
 void Checker::stop() {
-    stopped_ = true;
-    notifier_.notify_all();
-    pending_instance_cond_.notify_all();
     {
         std::lock_guard lock(mtx_);
+        stopped_ = true;
         for (auto& [_, checker] : working_instance_map_) {
             checker->stop();
         }
     }
+    notifier_.notify_all();
+    pending_instance_cond_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
@@ -394,9 +401,9 @@ void Checker::stop() {
 void Checker::lease_check_jobs() {
     while (!stopped()) {
         std::vector<std::string> instances;
-        instances.reserve(working_instance_map_.size());
         {
             std::lock_guard lock(mtx_);
+            instances.reserve(working_instance_map_.size());
             for (auto& [id, _] : working_instance_map_) {
                 instances.push_back(id);
             }

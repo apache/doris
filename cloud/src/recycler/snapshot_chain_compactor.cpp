@@ -20,9 +20,12 @@
 #include <gen_cpp/cloud.pb.h>
 
 #include "common/config.h"
+#include "common/defer.h"
+#include "common/logging.h"
 #include "common/stopwatch.h"
 #include "common/thread_name.h"
 #include "common/util.h"
+#include "cpp/sync_point.h"
 #include "meta-store/keys.h"
 #include "mock_accessor.h"
 #include "recycler/hdfs_accessor.h"
@@ -55,15 +58,15 @@ int SnapshotChainCompactor::start() {
 }
 
 void SnapshotChainCompactor::stop() {
-    stopped_ = true;
-    notifier_.notify_all();
-    pending_instance_cond_.notify_all();
     {
         std::lock_guard lock(mtx_);
+        stopped_ = true;
         for (auto& [_, compactor] : compacting_instance_map_) {
             compactor->stop();
         }
     }
+    notifier_.notify_all();
+    pending_instance_cond_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }
@@ -84,13 +87,17 @@ void SnapshotChainCompactor::compaction_loop() {
             instance = std::move(pending_instance_queue_.front());
             pending_instance_queue_.pop_front();
             pending_instance_set_.erase(instance.instance_id());
+            // skip instance already in-flight or compacting
+            if (!inflight_instance_set_.insert(instance.instance_id()).second) {
+                continue;
+            }
         }
         const auto& instance_id = instance.instance_id();
-        {
+        DORIS_CLOUD_DEFER {
             std::lock_guard lock(mtx_);
-            // skip instance in compacting
-            if (compacting_instance_map_.count(instance_id)) continue;
-        }
+            auto erased = inflight_instance_set_.erase(instance_id);
+            DCHECK_EQ(erased, 1);
+        };
 
         auto compactor = std::make_shared<InstanceChainCompactor>(txn_kv_, instance);
         if (compactor->init() != 0) {
@@ -104,17 +111,22 @@ void SnapshotChainCompactor::compaction_loop() {
                                                ip_port_, config::recycle_job_lease_expired_ms);
         if (ret != 0) { // Prepare failed
             continue;
-        } else {
-            std::lock_guard lock(mtx_);
-            compacting_instance_map_.emplace(instance_id, compactor);
         }
-        if (stopped()) return;
-
-        compactor->do_compact();
+        TEST_SYNC_POINT("SnapshotChainCompactor::compaction_loop::before_emplace");
         {
             std::lock_guard lock(mtx_);
-            compacting_instance_map_.erase(instance.instance_id());
+            if (stopped()) return;
+            auto [_, inserted] = compacting_instance_map_.emplace(instance_id, compactor);
+            DCHECK(inserted) << "instance is already in compacting, instance_id=" << instance_id;
         }
+        DORIS_CLOUD_DEFER {
+            std::lock_guard lock(mtx_);
+            auto it = compacting_instance_map_.find(instance_id);
+            DCHECK(it != compacting_instance_map_.end() && it->second == compactor);
+            compacting_instance_map_.erase(it);
+        };
+
+        compactor->do_compact();
     }
 }
 
@@ -149,9 +161,9 @@ void SnapshotChainCompactor::scan_instance_loop() {
 void SnapshotChainCompactor::lease_compaction_jobs() {
     while (!stopped()) {
         std::vector<std::string> instances;
-        instances.reserve(compacting_instance_map_.size());
         {
             std::lock_guard lock(mtx_);
+            instances.reserve(compacting_instance_map_.size());
             for (auto& [id, _] : compacting_instance_map_) {
                 instances.push_back(id);
             }

@@ -33,6 +33,7 @@
 #include <exception>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
@@ -12465,6 +12466,433 @@ TEST(RecyclerTest, enable_recycler_skip_recycle_callback) {
     EXPECT_TRUE(recycler.pending_instance_queue_.empty());
     EXPECT_TRUE(recycler.pending_instance_set_.empty());
     EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+}
+
+TEST(RecyclerTest, recycle_callback_skip_duplicate_inflight) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    bool old_enable_recycler = config::enable_recycler;
+    config::enable_recycler = true;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycler = old_enable_recycler;
+    };
+
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->clear_trace();
+        sp->disable_processing();
+    };
+
+    Recycler recycler(txn_kv);
+
+    const std::string test_instance_id = "test_instance_duplicate_inflight";
+    InstanceInfoPB instance;
+    instance.set_instance_id(test_instance_id);
+    instance.set_status(InstanceInfoPB::DELETED);
+    instance.set_recycle_state(InstanceRecycleState::INSTANCE_RECYCLE_STATE_CLEANUP_COMPLETED);
+    auto* obj_info = instance.add_obj_info();
+    obj_info->set_id("duplicate_inflight_test");
+    obj_info->set_ak(config::test_s3_ak);
+    obj_info->set_sk(config::test_s3_sk);
+    obj_info->set_endpoint(config::test_s3_endpoint);
+    obj_info->set_region(config::test_s3_region);
+    obj_info->set_bucket(config::test_s3_bucket);
+    obj_info->set_prefix("duplicate_inflight_test");
+
+    std::atomic<int> before_emplace_count {0};
+    std::atomic<int> do_recycle_count {0};
+
+    std::promise<void> before_emplace_reached;
+    auto before_emplace_reached_future = before_emplace_reached.get_future();
+    std::promise<void> release_before_emplace;
+    auto release_before_emplace_future = release_before_emplace.get_future().share();
+    std::once_flag release_before_emplace_once;
+
+    std::promise<void> do_recycle_reached;
+    auto do_recycle_reached_future = do_recycle_reached.get_future();
+    std::promise<void> release_do_recycle;
+    auto release_do_recycle_future = release_do_recycle.get_future().share();
+    std::once_flag release_do_recycle_once;
+
+    auto wait_until_queue_empty = [&]() {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lock(recycler.mtx_);
+                if (recycler.pending_instance_queue_.empty()) {
+                    return true;
+                }
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    };
+
+    sp->set_call_back("Recycler::recycle_callback::before_emplace", [&](auto&&) {
+        if (before_emplace_count.fetch_add(1) == 0) {
+            before_emplace_reached.set_value();
+        }
+        release_before_emplace_future.wait();
+    });
+    sp->set_call_back("InstanceRecycler.do_recycle", [&](auto&&) {
+        if (do_recycle_count.fetch_add(1) == 0) {
+            do_recycle_reached.set_value();
+        }
+        release_do_recycle_future.wait();
+    });
+    sp->enable_processing();
+
+    {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.pending_instance_queue_.push_back(instance);
+        recycler.pending_instance_set_.insert(test_instance_id);
+    }
+
+    std::thread t1([&]() { recycler.recycle_callback(); });
+    std::thread t2([&]() { recycler.recycle_callback(); });
+    DORIS_CLOUD_DEFER {
+        recycler.stop();
+        std::call_once(release_before_emplace_once, [&]() { release_before_emplace.set_value(); });
+        std::call_once(release_do_recycle_once, [&]() { release_do_recycle.set_value(); });
+        if (t1.joinable()) {
+            t1.join();
+        }
+        if (t2.joinable()) {
+            t2.join();
+        }
+    };
+
+    ASSERT_EQ(before_emplace_reached_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        EXPECT_EQ(recycler.inflight_instance_set_.count(test_instance_id), 1);
+        EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+        // Re-enqueue the same instance while worker 1 is still in-flight before emplace().
+        recycler.pending_instance_queue_.push_back(instance);
+        recycler.pending_instance_set_.insert(test_instance_id);
+    }
+    recycler.pending_instance_cond_.notify_all();
+
+    ASSERT_TRUE(wait_until_queue_empty());
+    EXPECT_EQ(before_emplace_count.load(), 1);
+    EXPECT_EQ(do_recycle_count.load(), 0);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        EXPECT_TRUE(recycler.pending_instance_queue_.empty());
+        EXPECT_TRUE(recycler.pending_instance_set_.empty());
+        EXPECT_EQ(recycler.inflight_instance_set_.count(test_instance_id), 1);
+        EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+    }
+
+    std::call_once(release_before_emplace_once, [&]() { release_before_emplace.set_value(); });
+    ASSERT_EQ(do_recycle_reached_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    std::shared_ptr<InstanceRecycler> active_recycler;
+    {
+        std::lock_guard lock(recycler.mtx_);
+        ASSERT_EQ(recycler.recycling_instance_map_.size(), 1);
+        auto it = recycler.recycling_instance_map_.find(test_instance_id);
+        ASSERT_NE(it, recycler.recycling_instance_map_.end());
+        active_recycler = it->second;
+        ASSERT_NE(active_recycler, nullptr);
+        // Re-enqueue again while worker 1 is actively running do_recycle().
+        recycler.pending_instance_queue_.push_back(instance);
+        recycler.pending_instance_set_.insert(test_instance_id);
+    }
+    EXPECT_EQ(g_bvar_recycler_instance_recycle_task_active.get({test_instance_id}), 1);
+    recycler.pending_instance_cond_.notify_all();
+
+    ASSERT_TRUE(wait_until_queue_empty());
+    EXPECT_EQ(before_emplace_count.load(), 1);
+    EXPECT_EQ(do_recycle_count.load(), 1);
+    EXPECT_EQ(g_bvar_recycler_instance_recycle_task_active.get({test_instance_id}), 1);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        ASSERT_EQ(recycler.recycling_instance_map_.size(), 1);
+        auto it = recycler.recycling_instance_map_.find(test_instance_id);
+        ASSERT_NE(it, recycler.recycling_instance_map_.end());
+        EXPECT_EQ(it->second, active_recycler);
+    }
+
+    std::call_once(release_do_recycle_once, [&]() { release_do_recycle.set_value(); });
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard lock(recycler.mtx_);
+            if (recycler.inflight_instance_set_.empty()) {
+                break;
+            }
+        }
+        std::this_thread::yield();
+    }
+
+    recycler.stop();
+    t1.join();
+    t2.join();
+
+    EXPECT_EQ(before_emplace_count.load(), 1);
+    EXPECT_EQ(do_recycle_count.load(), 1);
+    EXPECT_EQ(g_bvar_recycler_instance_recycle_task_active.get({test_instance_id}), 0);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        EXPECT_TRUE(recycler.pending_instance_queue_.empty());
+        EXPECT_TRUE(recycler.pending_instance_set_.empty());
+        EXPECT_TRUE(recycler.inflight_instance_set_.empty());
+        EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+    }
+}
+
+TEST(RecyclerTest, recycle_callback_stop_before_emplace_no_leak) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    bool old_enable_recycler = config::enable_recycler;
+    config::enable_recycler = true;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycler = old_enable_recycler;
+    };
+
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->clear_trace();
+        sp->disable_processing();
+    };
+
+    Recycler recycler(txn_kv);
+
+    const std::string test_instance_id = "test_instance_stop_before_emplace";
+    InstanceInfoPB instance;
+    instance.set_instance_id(test_instance_id);
+    auto* obj_info = instance.add_obj_info();
+    obj_info->set_id("stop_before_emplace_test");
+    obj_info->set_ak(config::test_s3_ak);
+    obj_info->set_sk(config::test_s3_sk);
+    obj_info->set_endpoint(config::test_s3_endpoint);
+    obj_info->set_region(config::test_s3_region);
+    obj_info->set_bucket(config::test_s3_bucket);
+    obj_info->set_prefix("stop_before_emplace_test");
+
+    std::atomic<int> before_emplace_count {0};
+    std::atomic<int> do_recycle_count {0};
+
+    sp->set_call_back("Recycler::recycle_callback::before_emplace", [&](auto&&) {
+        before_emplace_count.fetch_add(1);
+        {
+            std::lock_guard lock(recycler.mtx_);
+            EXPECT_EQ(recycler.inflight_instance_set_.count(test_instance_id), 1);
+            EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+            recycler.stopped_ = true;
+        }
+        recycler.pending_instance_cond_.notify_all();
+    });
+    sp->set_call_back("InstanceRecycler.do_recycle",
+                      [&](auto&&) { do_recycle_count.fetch_add(1); });
+    sp->enable_processing();
+
+    {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.pending_instance_queue_.push_back(instance);
+        recycler.pending_instance_set_.insert(test_instance_id);
+    }
+
+    std::thread t([&]() { recycler.recycle_callback(); });
+    DORIS_CLOUD_DEFER {
+        recycler.stop();
+        if (t.joinable()) {
+            t.join();
+        }
+    };
+    t.join();
+
+    EXPECT_EQ(before_emplace_count.load(), 1);
+    EXPECT_EQ(do_recycle_count.load(), 0);
+    EXPECT_EQ(g_bvar_recycler_instance_recycle_task_active.get({test_instance_id}), 0);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        EXPECT_TRUE(recycler.pending_instance_queue_.empty());
+        EXPECT_TRUE(recycler.pending_instance_set_.empty());
+        EXPECT_TRUE(recycler.inflight_instance_set_.empty());
+        EXPECT_TRUE(recycler.recycling_instance_map_.empty());
+    }
+}
+
+TEST(RecyclerTest, snapshot_workers_skip_duplicate_inflight_and_stop_no_leak) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->clear_trace();
+        sp->disable_processing();
+    };
+
+    const std::string compactor_instance_id = "test_compactor_inflight";
+    InstanceInfoPB compactor_instance;
+    compactor_instance.set_instance_id(compactor_instance_id);
+    compactor_instance.add_obj_info()->set_id("compactor_obj");
+
+    {
+        SnapshotChainCompactor compactor(txn_kv);
+        std::atomic<int> before_emplace_count {0};
+        std::promise<void> before_emplace_reached;
+        auto before_emplace_reached_future = before_emplace_reached.get_future();
+        std::promise<void> release_before_emplace;
+        auto release_before_emplace_future = release_before_emplace.get_future().share();
+        std::once_flag release_once;
+
+        sp->set_call_back("SnapshotChainCompactor::compaction_loop::before_emplace", [&](auto&&) {
+            if (before_emplace_count.fetch_add(1) == 0) {
+                before_emplace_reached.set_value();
+            }
+            release_before_emplace_future.wait();
+        });
+        sp->enable_processing();
+
+        {
+            std::lock_guard lock(compactor.mtx_);
+            compactor.pending_instance_queue_.push_back(compactor_instance);
+            compactor.pending_instance_set_.insert(compactor_instance_id);
+        }
+
+        std::thread t1([&]() { compactor.compaction_loop(); });
+        std::thread t2([&]() { compactor.compaction_loop(); });
+        DORIS_CLOUD_DEFER {
+            compactor.stop();
+            std::call_once(release_once, [&]() { release_before_emplace.set_value(); });
+            if (t1.joinable()) {
+                t1.join();
+            }
+            if (t2.joinable()) {
+                t2.join();
+            }
+        };
+
+        ASSERT_EQ(before_emplace_reached_future.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        {
+            std::lock_guard lock(compactor.mtx_);
+            EXPECT_EQ(compactor.inflight_instance_set_.count(compactor_instance_id), 1);
+            EXPECT_TRUE(compactor.compacting_instance_map_.empty());
+            compactor.pending_instance_queue_.push_back(compactor_instance);
+            compactor.pending_instance_set_.insert(compactor_instance_id);
+        }
+        compactor.pending_instance_cond_.notify_all();
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool popped = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lock(compactor.mtx_);
+                if (compactor.pending_instance_queue_.empty()) {
+                    popped = true;
+                    break;
+                }
+            }
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(popped);
+        EXPECT_EQ(before_emplace_count.load(), 1);
+
+        // Stop before releasing before_emplace to verify no leak in compacting_instance_map_
+        // or inflight_instance_set_.
+        compactor.stop();
+        std::call_once(release_once, [&]() { release_before_emplace.set_value(); });
+        t1.join();
+        t2.join();
+
+        EXPECT_EQ(before_emplace_count.load(), 1);
+        std::lock_guard lock(compactor.mtx_);
+        EXPECT_TRUE(compactor.inflight_instance_set_.empty());
+        EXPECT_TRUE(compactor.compacting_instance_map_.empty());
+    }
+
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+
+    const std::string migrator_instance_id = "test_migrator_inflight";
+    InstanceInfoPB migrator_instance;
+    migrator_instance.set_instance_id(migrator_instance_id);
+    migrator_instance.add_obj_info()->set_id("migrator_obj");
+
+    {
+        SnapshotDataMigrator migrator(txn_kv);
+        std::atomic<int> before_emplace_count {0};
+        std::promise<void> before_emplace_reached;
+        auto before_emplace_reached_future = before_emplace_reached.get_future();
+        std::promise<void> release_before_emplace;
+        auto release_before_emplace_future = release_before_emplace.get_future().share();
+        std::once_flag release_once;
+
+        sp->set_call_back("SnapshotDataMigrator::migration_loop::before_emplace", [&](auto&&) {
+            if (before_emplace_count.fetch_add(1) == 0) {
+                before_emplace_reached.set_value();
+            }
+            release_before_emplace_future.wait();
+        });
+        sp->enable_processing();
+
+        {
+            std::lock_guard lock(migrator.mtx_);
+            migrator.pending_instance_queue_.push_back(migrator_instance);
+            migrator.pending_instance_set_.insert(migrator_instance_id);
+        }
+
+        std::thread t1([&]() { migrator.migration_loop(); });
+        std::thread t2([&]() { migrator.migration_loop(); });
+        DORIS_CLOUD_DEFER {
+            migrator.stop();
+            std::call_once(release_once, [&]() { release_before_emplace.set_value(); });
+            if (t1.joinable()) {
+                t1.join();
+            }
+            if (t2.joinable()) {
+                t2.join();
+            }
+        };
+
+        ASSERT_EQ(before_emplace_reached_future.wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        {
+            std::lock_guard lock(migrator.mtx_);
+            EXPECT_EQ(migrator.inflight_instance_set_.count(migrator_instance_id), 1);
+            EXPECT_TRUE(migrator.migrating_instance_map_.empty());
+            migrator.pending_instance_queue_.push_back(migrator_instance);
+            migrator.pending_instance_set_.insert(migrator_instance_id);
+        }
+        migrator.pending_instance_cond_.notify_all();
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool popped = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard lock(migrator.mtx_);
+                if (migrator.pending_instance_queue_.empty()) {
+                    popped = true;
+                    break;
+                }
+            }
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(popped);
+        EXPECT_EQ(before_emplace_count.load(), 1);
+
+        migrator.stop();
+        std::call_once(release_once, [&]() { release_before_emplace.set_value(); });
+        t1.join();
+        t2.join();
+
+        EXPECT_EQ(before_emplace_count.load(), 1);
+        std::lock_guard lock(migrator.mtx_);
+        EXPECT_TRUE(migrator.inflight_instance_set_.empty());
+        EXPECT_TRUE(migrator.migrating_instance_map_.empty());
+    }
 }
 
 TEST(RecyclerTest, RecycleInstanceFilterReadsConfigDynamically) {

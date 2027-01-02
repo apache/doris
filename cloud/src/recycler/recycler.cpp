@@ -378,14 +378,18 @@ void Recycler::recycle_callback() {
             instance = std::move(pending_instance_queue_.front());
             pending_instance_queue_.pop_front();
             pending_instance_set_.erase(instance.instance_id());
+            // skip instance already in-flight or recycling
+            if (!inflight_instance_set_.insert(instance.instance_id()).second) {
+                continue;
+            }
+            g_bvar_recycler_instance_recycle_task_active.put({instance.instance_id()}, 0);
         }
         auto& instance_id = instance.instance_id();
-        {
+        DORIS_CLOUD_DEFER {
             std::lock_guard lock(mtx_);
-            // skip instance in recycling
-            if (recycling_instance_map_.count(instance_id)) continue;
-            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
-        }
+            auto erased = inflight_instance_set_.erase(instance_id);
+            DCHECK_EQ(erased, 1);
+        };
         if (!config::enable_recycler) {
             LOG(WARNING) << "Skip recycle instance_id=" << instance_id
                          << " since enable_recycler is false";
@@ -407,11 +411,21 @@ void Recycler::recycle_callback() {
             LOG(WARNING) << "failed to prepare recycle_job, instance_id=" << instance_id
                          << " ret=" << ret;
             continue;
-        } else {
-            std::lock_guard lock(mtx_);
-            recycling_instance_map_.emplace(instance_id, instance_recycler);
         }
-        if (stopped()) return;
+        TEST_SYNC_POINT("Recycler::recycle_callback::before_emplace");
+        {
+            std::lock_guard lock(mtx_);
+            if (stopped()) return;
+            auto [_, inserted] = recycling_instance_map_.emplace(instance_id, instance_recycler);
+            DCHECK(inserted) << "instance is already in recycling, instance_id=" << instance_id;
+        }
+        DORIS_CLOUD_DEFER {
+            std::lock_guard lock(mtx_);
+            auto it = recycling_instance_map_.find(instance_id);
+            DCHECK(it != recycling_instance_map_.end() && it->second == instance_recycler);
+            recycling_instance_map_.erase(it);
+            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
+        };
         LOG_WARNING("begin to recycle instance").tag("instance_id", instance_id);
         auto ctime_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         g_bvar_recycler_instance_recycle_start_ts.put({instance_id}, ctime_ms);
@@ -426,11 +440,6 @@ void Recycler::recycle_callback() {
         }
         if (instance_recycler->stopped() || ret != 0) {
             g_bvar_recycler_instance_recycle_task_status.put({"error"}, 1);
-        }
-        {
-            std::lock_guard lock(mtx_);
-            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
-            recycling_instance_map_.erase(instance_id);
         }
 
         auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -455,9 +464,9 @@ void Recycler::recycle_callback() {
 void Recycler::lease_recycle_jobs() {
     while (!stopped()) {
         std::vector<std::string> instances;
-        instances.reserve(recycling_instance_map_.size());
         {
             std::lock_guard lock(mtx_);
+            instances.reserve(recycling_instance_map_.size());
             for (auto& [id, _] : recycling_instance_map_) {
                 instances.push_back(id);
             }
@@ -561,15 +570,15 @@ int Recycler::start(brpc::Server* server) {
 }
 
 void Recycler::stop() {
-    stopped_ = true;
-    notifier_.notify_all();
-    pending_instance_cond_.notify_all();
     {
         std::lock_guard lock(mtx_);
+        stopped_ = true;
         for (auto& [_, recycler] : recycling_instance_map_) {
             recycler->stop();
         }
     }
+    notifier_.notify_all();
+    pending_instance_cond_.notify_all();
     for (auto& w : workers_) {
         if (w.joinable()) w.join();
     }

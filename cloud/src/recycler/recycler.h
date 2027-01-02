@@ -120,6 +120,7 @@ private:
     std::condition_variable pending_instance_cond_;
     std::deque<InstanceInfoPB> pending_instance_queue_;
     std::unordered_set<std::string> pending_instance_set_;
+    std::unordered_set<std::string> inflight_instance_set_;
     std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>> recycling_instance_map_;
     // notify instance scanner and lease thread
     std::condition_variable notifier_;

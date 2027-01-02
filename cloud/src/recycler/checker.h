@@ -194,6 +194,7 @@ private:
     std::deque<PendingInstance> pending_instance_queue_;
     // instance_id -> enqueue_timestamp
     std::unordered_map<std::string, long> pending_instance_map_;
+    std::unordered_set<std::string> inflight_instance_set_;
     std::unordered_map<std::string, std::shared_ptr<InstanceChecker>> working_instance_map_;
     // notify instance scanner and lease thread
     std::condition_variable notifier_;
