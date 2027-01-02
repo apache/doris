@@ -304,10 +304,11 @@ Status CloudTablet::sync_rowsets(const SyncOptions& options, SyncRowsetStats* st
             if (target_tablet_id == tablet_id() && stale_version >= 0) {
                 std::unique_lock wlock(_meta_lock);
                 LOG(INFO) << "override cloud tablet local max_version for query_version sync"
-                          << ", tablet_id=" << tablet_id() << ", old_max_version=" << _max_version
+                          << ", tablet_id=" << tablet_id()
+                          << ", old_max_version=" << max_version_unlocked()
                           << ", stale_version=" << stale_version
                           << ", query_version=" << options.query_version;
-                _max_version = stale_version;
+                _max_version.store(stale_version, std::memory_order_relaxed);
             }
         });
         auto lock_start = std::chrono::steady_clock::now();
@@ -317,7 +318,7 @@ Status CloudTablet::sync_rowsets(const SyncOptions& options, SyncRowsetStats* st
                                                 std::chrono::steady_clock::now() - lock_start)
                                                 .count();
         }
-        if (_max_version >= options.query_version) {
+        if (max_version_unlocked() >= options.query_version) {
             return Status::OK();
         }
     }
@@ -338,7 +339,7 @@ Status CloudTablet::sync_rowsets(const SyncOptions& options, SyncRowsetStats* st
                                                 std::chrono::steady_clock::now() - lock_start)
                                                 .count();
         }
-        if (_max_version >= options.query_version) {
+        if (max_version_unlocked() >= options.query_version) {
             return Status::OK();
         }
     }
@@ -410,7 +411,7 @@ Status CloudTablet::sync_if_not_running(SyncRowsetStats* stats) {
         std::swap(_timestamped_version_tracker, empty_tracker);
         _tablet_meta->clear_rowsets();
         _tablet_meta->clear_stale_rowset();
-        _max_version = -1;
+        _max_version.store(-1, std::memory_order_relaxed);
     }
 
     st = _engine.meta_mgr().sync_tablet_rowsets_unlocked(this, lock, {}, stats);
@@ -485,7 +486,7 @@ void CloudTablet::add_rowsets(std::vector<RowsetSharedPtr> to_add, bool version_
         std::vector<RowsetSharedPtr> to_delete;
         Version to_add_v = to_add_rs->version();
         // if start_version  > max_version, we can skip checking overlap here.
-        if (to_add_v.first > _max_version) {
+        if (to_add_v.first > max_version_unlocked()) {
             // if start_version  > max_version, we can skip checking overlap here.
             to_add_directly.push_back(to_add_rs);
         } else {
@@ -2174,7 +2175,8 @@ void CloudTablet::_add_rowsets_directly(std::vector<RowsetSharedPtr>& rowsets,
         }
         _rs_version_map.emplace(rs->version(), rs);
         _timestamped_version_tracker.add_version(rs->version());
-        _max_version = std::max(rs->end_version(), _max_version);
+        _max_version.store(std::max(rs->end_version(), max_version_unlocked()),
+                           std::memory_order_relaxed);
         update_base_size(*rs);
     }
     _tablet_meta->add_rowsets_unchecked(rowsets);
@@ -2248,7 +2250,7 @@ void CloudTablet::try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t 
     {
         std::unique_lock lock {_sync_meta_lock};
         std::unique_lock meta_wlock {_meta_lock};
-        if (_max_version + 1 != visible_version) {
+        if (max_version_unlocked() + 1 != visible_version) {
             return;
         }
         if (is_empty_rowset) {
@@ -2291,10 +2293,11 @@ void CloudTablet::apply_visible_pending_rowsets() {
 
     std::unique_lock lock(_sync_meta_lock);
     std::unique_lock meta_wlock(_meta_lock);
-    int64_t next_version = _max_version + 1;
+    const int64_t current_max_version = max_version_unlocked();
+    int64_t next_version = current_max_version + 1;
     std::vector<RowsetSharedPtr> to_add;
     std::lock_guard<std::mutex> pending_lock(_visible_pending_rs_lock);
-    for (auto it = _visible_pending_rs_map.upper_bound(_max_version);
+    for (auto it = _visible_pending_rs_map.upper_bound(current_max_version);
          it != _visible_pending_rs_map.end(); ++it) {
         int64_t version = it->first;
         if (version != next_version) break;
@@ -2341,7 +2344,7 @@ void CloudTablet::apply_visible_pending_rowsets() {
         LOG_INFO(
                 "applied_visible_pending_rowsets, tablet_id={}, new_max_version={}, "
                 "count={}, new_rowsets={}",
-                tablet_id(), _max_version, to_add.size(),
+                tablet_id(), max_version_unlocked(), to_add.size(),
                 fmt::join(to_add | std::views::transform([](const RowsetSharedPtr& rs) {
                               return fmt::format("{}{}", rs->rowset_id().to_string(),
                                                  rs->version().to_string());

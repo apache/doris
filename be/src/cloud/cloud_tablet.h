@@ -200,7 +200,9 @@ public:
     int64_t get_cloud_base_compaction_score() const;
     int64_t get_cloud_cumu_compaction_score() const;
 
-    int64_t max_version_unlocked() const override { return _max_version; }
+    int64_t max_version_unlocked() const override {
+        return _max_version.load(std::memory_order_relaxed);
+    }
     int64_t base_compaction_cnt() const { return _base_compaction_cnt; }
     int64_t cumulative_compaction_cnt() const { return _cumulative_compaction_cnt; }
     int64_t full_compaction_cnt() const { return _full_compaction_cnt; }
@@ -546,7 +548,9 @@ private:
     int64_t _base_compaction_cnt = 0;
     int64_t _cumulative_compaction_cnt = 0;
     int64_t _full_compaction_cnt = 0;
-    int64_t _max_version = -1;
+    // Delete bitmap tasks read this scalar without _meta_lock. Writers and readers
+    // that need a consistent view of the rowsets still take _meta_lock.
+    std::atomic<int64_t> _max_version {-1};
     int64_t _base_size = 0;
     std::atomic<int64_t> _alter_version {-1};
     std::atomic<bool> _has_active_alter_job {true};
