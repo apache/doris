@@ -44,6 +44,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.PointQueryExecutor;
 import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.ShortCircuitQueryContext;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.base.Preconditions;
@@ -218,8 +219,9 @@ public class ExecuteCommand extends Command {
                 LOG.debug("refresh prepared statement plan for short-circuit query, stmtName={}",
                         currentCommand.getName());
             }
-            List<StatementBase> reparsedStatements = new NereidsParser().parseSQL(
-                    currentCommand.getOriginalStmt().originStmt, executor.getContext().getSessionVariable());
+            List<StatementBase> reparsedStatements = SqlModeHelper.withSqlMode(preparedStmtCtx.getAuditSqlMode(),
+                    () -> new NereidsParser().parseSQL(currentCommand.getOriginalStmt().originStmt,
+                            executor.getContext().getSessionVariable()));
             if (reparsedStatements.size() <= currentCommand.getOriginalStmt().idx) {
                 throw new AnalysisException("Nereids parse failed. Parser get " + reparsedStatements.size()
                         + " statements, but we need at least " + (currentCommand.getOriginalStmt().idx + 1)
@@ -261,7 +263,8 @@ public class ExecuteCommand extends Command {
             executor.setStatementContext(reparsedStatementContext);
             executor.setParsedStmt(reparsedAdapter);
             PrepareCommand refreshedCommand = new PrepareCommand(currentCommand.getName(),
-                    reparsedAdapter.getLogicalPlan(), refreshedPlaceholders, currentCommand.getOriginalStmt());
+                    reparsedAdapter.getLogicalPlan(), refreshedPlaceholders, currentCommand.getOriginalStmt(),
+                    preparedStmtCtx.getAuditSqlMode());
             preparedStmtCtx.command = refreshedCommand;
             preparedStmtCtx.setStatementContext(reparsedStatementContext);
             refreshed = true;

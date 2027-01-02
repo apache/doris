@@ -78,6 +78,17 @@ public class ShortCircuitQueryContextTest {
     }
 
     @Test
+    public void testReusableRequiresShortCircuitQueryEnabled() {
+        ConnectContext ctx = connectContext(-1);
+        ShortCircuitQueryContext context =
+                new ShortCircuitQueryContext(table("tbl", 10), "tbl", 10, -1, "en_US");
+
+        Assertions.assertTrue(context.isReusable(ctx));
+        ctx.getSessionVariable().setEnableShortCircuitQuery(false);
+        Assertions.assertFalse(context.isReusable(ctx));
+    }
+
+    @Test
     public void testReusableStillChecksTableMetadata() {
         ShortCircuitQueryContext context =
                 new ShortCircuitQueryContext(table("tbl", 11), "tbl", 10, 0, "en_US");

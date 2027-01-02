@@ -142,7 +142,8 @@ public class ShortCircuitQueryContext {
     }
 
     public boolean isReusable(ConnectContext ctx) {
-        return !this.tbl.isDropped
+        return ctx.getSessionVariable().isEnableShortCircuitQuery()
+                && !this.tbl.isDropped
                 && this.tbl.getBaseSchemaVersion() == this.schemaVersion
                 && Objects.equals(this.tableName, this.tbl.getName())
                 && this.fileCacheQueryLimitBytes == ctx.getSessionVariable().fileCacheQueryLimitBytes
