@@ -27,6 +27,7 @@
 #include "exprs/aggregate/aggregate_function_state_combine.h"
 #include "exprs/aggregate/aggregate_function_state_merge.h"
 #include "exprs/aggregate/aggregate_function_state_union.h"
+#include "exprs/aggregate/helpers.h"
 #include "testutil/column_helper.h"
 
 namespace doris {
@@ -202,6 +203,21 @@ protected:
         }
     }
 
+    // Both state layouts should preserve a nonzero sum, a valid zero and an empty group.
+    static void check_grouped_sums(const AggregateFunctionPtr& reader, const Places& groups,
+                                   size_t offset) {
+        auto results = reader->get_return_type()->create_column();
+        for (auto* group : groups) {
+            reader->insert_result_into(group + offset, *results);
+            EXPECT_EQ(std::string(group, offset), std::string(offset, 0x5a));
+        }
+        const auto& sums = assert_cast<const ColumnNullable&>(*results);
+        EXPECT_EQ(sums.get_null_map_data(), ColumnUInt8::Container({0, 0, 1}));
+        const auto& values = assert_cast<const ColumnInt64&>(sums.get_nested_column());
+        EXPECT_EQ(values.get_element(0), 7);
+        EXPECT_EQ(values.get_element(1), 0);
+    }
+
     static void check_scratch_requirement(const std::string& name, const DataTypes& arguments,
                                           const Columns& inputs, bool needs_scratch,
                                           bool result_nullable = false, bool null_v2 = false) {
@@ -235,6 +251,83 @@ TEST_F(AggregateStateUnionTest, AllNullSum) {
     check("sum", make_nullable(std::make_shared<DataTypeInt64>()),
           ColumnHelper::create_nullable_column<DataTypeInt64>({0, 0, 0, 0, 0, 0},
                                                               {1, 1, 1, 1, 1, 1}));
+}
+
+TEST_F(AggregateStateUnionTest, NullableStateInputKeepsGroupedMergeBatched) {
+    const int version = BeExecVersionManager::get_newest_version();
+    auto type = std::make_shared<DataTypeInt64>();
+    auto state = std::make_shared<DataTypeAggState>(DataTypes {make_nullable(type)}, true, "sum",
+                                                    version, type);
+    auto nested = state->get_nested_function();
+    Arena arena;
+    auto input = ColumnHelper::create_nullable_column<DataTypeInt64>({2, 0, 5}, {0, 0, 0});
+    const IColumn* columns[] = {input.get()};
+    auto payload = state->create_column();
+    nested->streaming_agg_serialize_to_column(columns, payload, input->size(), arena);
+    // The SQL NULL has no encoded state. Reading its empty String would be invalid.
+    payload->insert_default();
+    auto nulls = ColumnUInt8::create(4, 0);
+    nulls->get_data()[3] = 1;
+    auto states = ColumnNullable::create(std::move(payload), std::move(nulls));
+    const IColumn* state_columns[] = {states.get()};
+    const AggregateFunctionAttr attr {.column_names = {}, .be_exec_version = version};
+    const DataTypes arguments {make_nullable(state)};
+    for (bool merge : {false, true}) {
+        SCOPED_TRACE(merge ? "merge" : "union");
+        auto reader = std::make_shared<ScratchCheckingAggregateFunction>(nested, state,
+                                                                         DataTypes {state});
+        // Nullable SUM tracks validity inside the serialized state, as in AggFnEvaluator.
+        auto fn = merge ? creator_without_type::create_unary_arguments<AggregateStateMerge>(
+                                  arguments, false, attr, reader, nested->get_return_type())
+                        : creator_without_type::create_unary_arguments<AggregateStateUnion>(
+                                  arguments, false, attr, reader, make_nullable(state));
+        const auto offset = 2 * fn->align_of_data();
+        auto groups = create_places(fn, arena, offset);
+        DEFER({
+            for (auto* group : groups) {
+                fn->destroy(group + offset);
+            }
+        });
+        std::array<AggregateDataPtr, 4> rows {groups[0], groups[1], groups[0], groups[2]};
+        const auto original = rows;
+        fn->add_batch(rows.size(), rows.data(), offset, state_columns, arena, false);
+        EXPECT_EQ(rows, original);
+        EXPECT_EQ(reader->selected_batch_calls, 1);
+        EXPECT_EQ(reader->batch_calls, 0);
+
+        auto all_null = states->clone_empty();
+        all_null->insert_many_defaults(rows.size());
+        const IColumn* empty_columns[] = {all_null.get()};
+        fn->add_batch(rows.size(), rows.data(), offset, empty_columns, arena, false);
+        EXPECT_EQ(reader->selected_batch_calls, 1);
+
+        check_grouped_sums(nested, groups, offset);
+    }
+}
+
+TEST_F(AggregateStateUnionTest, NullableStateInputMarksOnlySelectedNativeGroups) {
+    const int version = BeExecVersionManager::get_newest_version();
+    auto type = std::make_shared<DataTypeInt64>();
+    auto state = std::make_shared<DataTypeAggState>(DataTypes {type}, false, "sum", version, type);
+    auto nested = state->get_nested_function();
+    // For native SUM the outer adapter owns the validity flag and the nested state follows it.
+    const AggregateFunctionAttr attr {.column_names = {}, .be_exec_version = version};
+    auto fn = creator_without_type::create_unary_arguments<AggregateStateMerge>(
+            {make_nullable(state)}, true, attr, nested, nested->get_return_type());
+    Arena arena;
+    auto input = ColumnHelper::create_column<DataTypeInt64>({99, 0, 7});
+    const IColumn* columns[] = {input.get()};
+    auto payload = state->create_column();
+    nested->streaming_agg_serialize_to_column(columns, payload, input->size(), arena);
+    auto nulls = ColumnUInt8::create(3, 0);
+    nulls->get_data()[0] = 1;
+    auto states = ColumnNullable::create(std::move(payload), std::move(nulls));
+    const IColumn* state_columns[] = {states.get()};
+    AggregateFunctionGuard empty(fn.get()), zero(fn.get()), sum(fn.get());
+    Places groups {empty.data(), zero.data(), sum.data()};
+    fn->add_batch(groups.size(), groups.data(), 0, state_columns, arena, false);
+
+    check_grouped_sums(fn, {sum.data(), zero.data(), empty.data()}, 0);
 }
 
 TEST_F(AggregateStateUnionTest, NullableResultDistinguishesEmptyPayloadFromZero) {

@@ -478,11 +478,12 @@ private:
         return false;
     }
 
+protected:
     template <bool selected>
-    void merge_null_serialized(const AggregateDataPtr* places, size_t offset, AggregateDataPtr rhs,
-                               const ColumnNullable& nullable, Arena& arena,
-                               size_t num_rows) const {
-        const auto& nested_column = nullable.get_nested_column();
+    static DorisVector<AggregateDataPtr> select_non_null_places(const AggregateDataPtr* places,
+                                                                size_t offset,
+                                                                const ColumnNullable& nullable,
+                                                                size_t num_rows) {
         const auto& null_map = nullable.get_null_map_data();
         // A NULL partial can have an unreadable nested payload. Skip it before
         // invoking the nested reader, including when all destinations are skipped.
@@ -500,7 +501,20 @@ private:
                 has_selected = true;
             }
         }
-        if (has_selected) {
+        if (!has_selected) {
+            valid_places.clear();
+        }
+        return valid_places;
+    }
+
+private:
+    template <bool selected>
+    void merge_null_serialized(const AggregateDataPtr* places, size_t offset, AggregateDataPtr rhs,
+                               const ColumnNullable& nullable, Arena& arena,
+                               size_t num_rows) const {
+        const auto& nested_column = nullable.get_nested_column();
+        auto valid_places = select_non_null_places<selected>(places, offset, nullable, num_rows);
+        if (!valid_places.empty()) {
             nested_function->deserialize_and_merge_vec_selected(valid_places.data(),
                                                                 offset + prefix_size, rhs,
                                                                 &nested_column, arena, num_rows);
@@ -682,6 +696,21 @@ public:
                 assert_cast<const ColumnNullable*, TypeCheckOnRelease::DISABLE>(columns[0]);
         const IColumn* nested_column = &column->get_nested_column();
         if (column->has_null()) {
+            if constexpr (requires { requires NestFuction::prefer_selected_batch_for_nulls; }) {
+                // An all-NULL batch needs neither a pointer array nor a reader.
+                if (column->only_null()) {
+                    return;
+                }
+                // Keep the original row indices so skipped states need no readable payload.
+                auto valid_places = this->template select_non_null_places<false>(
+                        places, place_offset, *column, batch_size);
+                if (!valid_places.empty()) {
+                    this->nested_function->add_batch_selected(batch_size, valid_places.data(),
+                                                              place_offset + this->prefix_size,
+                                                              &nested_column, arena);
+                }
+                return;
+            }
             const auto* __restrict null_map_data = column->get_null_map_data().data();
             for (int i = 0; i < batch_size; ++i) {
                 if (!null_map_data[i]) {

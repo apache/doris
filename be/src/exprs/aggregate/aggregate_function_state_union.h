@@ -79,6 +79,10 @@ public:
         add_batch_impl<false>(batch_size, places, place_offset, columns, arena);
     }
 
+    // Even one SQL NULL can otherwise turn a batch into one range read and scratch
+    // allocation per valid String state. MERGE inherits the same batch reader.
+    static constexpr bool prefer_selected_batch_for_nulls = true;
+
     void add_batch_selected(size_t batch_size, AggregateDataPtr* places, size_t place_offset,
                             const IColumn** columns, Arena& arena) const override {
         add_batch_impl<true>(batch_size, places, place_offset, columns, arena);
