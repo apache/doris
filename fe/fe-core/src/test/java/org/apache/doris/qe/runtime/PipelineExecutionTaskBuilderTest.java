@@ -93,14 +93,15 @@ class PipelineExecutionTaskBuilderTest {
             task.cancelExecute(reason);
             receiver.createFuture(null);
             receiver.createFuture(null);
-            task.removeProxy();
+            BackendServiceClient client = Mockito.mock(BackendServiceClient.class);
+            task.removeProxy(client);
             TNetworkAddress address = backend.getBrpcAddress();
             Mockito.verify(selected).execPlanFragmentsAsync(address, ByteString.EMPTY, false);
             Mockito.verify(selected).execPlanFragmentStartAsync(Mockito.eq(address), Mockito.any());
             Mockito.verify(selected).cancelPipelineXPlanFragmentAsync(address, context.queryId, reason);
             Mockito.verify(selected, Mockito.times(2)).fetchDataAsyncWithCallback(
                     Mockito.eq(address), Mockito.any(), Mockito.isNull());
-            Mockito.verify(selected).removeProxy(address);
+            Mockito.verify(selected).removeProxy(address, client);
             factory.verify(BackendServiceProxy::getInstance, Mockito.times(1));
         }
     }
@@ -225,8 +226,9 @@ class PipelineExecutionTaskBuilderTest {
             factory.verifyNoInteractions();
         }
         Mockito.verify(selected).cancelPipelineXPlanFragmentAsync(backend.getBrpcAddress(), context.queryId, reason);
-        task.removeProxy();
-        Mockito.verify(selected).removeProxy(backend.getBrpcAddress());
+        BackendServiceClient client = Mockito.mock(BackendServiceClient.class);
+        task.removeProxy(client);
+        Mockito.verify(selected).removeProxy(backend.getBrpcAddress(), client);
     }
 
     @Test

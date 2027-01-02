@@ -18,15 +18,23 @@
 package org.apache.doris.qe.runtime;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.DNSCache;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
 import org.apache.doris.qe.CoordinatorContext;
+import org.apache.doris.qe.JobProcessor;
+import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.rpc.BackendServiceClient;
 import org.apache.doris.rpc.BackendServiceProxy;
+import org.apache.doris.rpc.BackendServiceProxy.BackendRpcTarget;
 import org.apache.doris.rpc.NativeFileEncryptionSupport;
+import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
@@ -43,16 +51,27 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
+import java.lang.reflect.Constructor;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 class PipelineExecutionTaskTest {
@@ -231,6 +250,191 @@ class PipelineExecutionTaskTest {
         // afterSetPipelineExecutionTask creating the latch must not throw out of the coordinator cleanup.
         Assertions.assertDoesNotThrow(() ->
                 processor.cancel(new Status(TStatusCode.TIMEOUT, "cancel during publication")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"EXECUTION", "INTERRUPTED", "TIMEOUT"})
+    void latePhaseOneFailureOnReplacedClientDoesNotEvictReplacement(String lateFailureKind) throws Exception {
+        assertLateFailureDoesNotEvictReplacement(false, lateFailureKind);
+    }
+
+    @Test
+    void latePhaseTwoFailureOnReplacedClientDoesNotEvictReplacement() throws Exception {
+        assertLateFailureDoesNotEvictReplacement(true, "EXECUTION");
+    }
+
+    private void assertLateFailureDoesNotEvictReplacement(boolean twoPhase, String lateFailureKind) throws Exception {
+        MetricRepo.init();
+        String host = "be-host.example.com";
+        String sameIp = "10.0.0.1";
+        Backend backend = new Backend(twoPhase ? 10002L : 10001L, host, 9050);
+        backend.setBrpcPort(8060);
+        TNetworkAddress address = backend.getBrpcAddress();
+
+        BackendServiceProxy proxy = new BackendServiceProxy();
+        BackendServiceClient c1 = Mockito.mock(BackendServiceClient.class);
+        BackendServiceClient c2 = Mockito.mock(BackendServiceClient.class);
+        Mockito.when(c1.isNormalState()).thenReturn(true);
+        Mockito.when(c2.isNormalState()).thenReturn(true);
+
+        CompletableFuture<PExecPlanFragmentResult> firstC1Future = new CompletableFuture<>();
+        CountDownLatch releaseSecondC1 = new CountDownLatch(1);
+        Future<PExecPlanFragmentResult> secondC1Future = gatedFailingFuture(releaseSecondC1, lateFailureKind);
+        Future<PExecPlanFragmentResult> c2ControlFailure = gatedFailingFuture(new CountDownLatch(0), lateFailureKind);
+        CountDownLatch firstDispatched = new CountDownLatch(1);
+        CountDownLatch secondDispatched = new CountDownLatch(1);
+        AtomicInteger c1Calls = new AtomicInteger();
+        Answer<Future<PExecPlanFragmentResult>> c1Dispatch = invocation -> {
+            if (c1Calls.getAndIncrement() == 0) {
+                firstDispatched.countDown();
+                return firstC1Future;
+            }
+            secondDispatched.countDown();
+            return secondC1Future;
+        };
+
+        if (twoPhase) {
+            Mockito.when(c1.execPlanFragmentPrepareAsync(Mockito.any()))
+                    .thenReturn(CompletableFuture.completedFuture(PExecPlanFragmentResult.getDefaultInstance()));
+            Mockito.when(c2.execPlanFragmentPrepareAsync(Mockito.any()))
+                    .thenReturn(CompletableFuture.completedFuture(PExecPlanFragmentResult.getDefaultInstance()));
+            Mockito.when(c1.execPlanFragmentStartAsync(Mockito.any())).thenAnswer(c1Dispatch);
+            Mockito.when(c2.execPlanFragmentStartAsync(Mockito.any())).thenReturn(c2ControlFailure);
+        } else {
+            Mockito.when(c1.execPlanFragmentAsync(Mockito.any())).thenAnswer(c1Dispatch);
+            Mockito.when(c2.execPlanFragmentAsync(Mockito.any())).thenReturn(c2ControlFailure);
+        }
+
+        Env env = Mockito.mock(Env.class);
+        DNSCache dnsCache = Mockito.mock(DNSCache.class);
+        Mockito.when(env.getDnsCache()).thenReturn(dnsCache);
+        Mockito.when(dnsCache.get(host)).thenReturn(sameIp);
+        installClient(proxy, address, sameIp, c1);
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<SimpleScheduler> mockedScheduler = Mockito.mockStatic(SimpleScheduler.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            PipelineExecutionTask firstQuery = createExecutionTask(backend, proxy, twoPhase);
+            PipelineExecutionTask secondQuery = createExecutionTask(backend, proxy, twoPhase);
+            Future<Throwable> firstOutcome = executor.submit(() -> runAndCapture(firstQuery, env));
+            Assertions.assertTrue(firstDispatched.await(5, TimeUnit.SECONDS));
+
+            Future<Throwable> secondOutcome = executor.submit(() -> runAndCapture(secondQuery, env));
+            Assertions.assertTrue(secondDispatched.await(5, TimeUnit.SECONDS));
+
+            firstC1Future.completeExceptionally(new RuntimeException("c1 rpc 1 failed"));
+            Assertions.assertInstanceOf(RpcException.class, firstOutcome.get(5, TimeUnit.SECONDS));
+            Mockito.verify(c1, Mockito.times(1)).shutdown();
+
+            installClient(proxy, address, sameIp, c2);
+            releaseSecondC1.countDown();
+
+            Class<? extends Throwable> expectedError =
+                    "INTERRUPTED".equals(lateFailureKind) ? UserException.class : RpcException.class;
+            Assertions.assertInstanceOf(expectedError, secondOutcome.get(5, TimeUnit.SECONDS));
+            Assertions.assertSame(c2, Deencapsulation.invoke(proxy, "getProxy", address));
+            Mockito.verify(c2, Mockito.never()).shutdown();
+            Mockito.verify(c1, Mockito.times(1)).shutdown();
+
+            PipelineExecutionTask controlQuery = createExecutionTask(backend, proxy, twoPhase);
+            Assertions.assertThrows(expectedError, controlQuery::execute);
+            Mockito.verify(c2, Mockito.times(1)).shutdown();
+            Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(proxy, "serviceMap");
+            Assertions.assertTrue(serviceMap.isEmpty());
+        } finally {
+            releaseSecondC1.countDown();
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static PipelineExecutionTask createExecutionTask(
+            Backend backend, BackendServiceProxy proxy, boolean twoPhase) throws Exception {
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        TQueryOptions queryOptions = new TQueryOptions();
+        queryOptions.setExecutionTimeout(30);
+        queryOptions.setQueryTimeout(30);
+        Deencapsulation.setField(context, "queryOptions", queryOptions);
+        Deencapsulation.setField(context, "queryId", new TUniqueId(1, 2));
+        Deencapsulation.setField(context, "timeoutDeadline",
+                (Supplier<Long>) () -> System.currentTimeMillis() + 30_000L);
+        Mockito.when(context.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        Mockito.when(context.readCloneStatus()).thenReturn(Status.OK);
+        Mockito.when(context.twoPhaseExecution()).thenReturn(twoPhase);
+        Mockito.when(context.getJobProcessor()).thenReturn(Mockito.mock(JobProcessor.class));
+
+        BackendRpcTarget target = new BackendRpcTarget(backend.getBrpcAddress(), proxy);
+        MultiFragmentsPipelineTask fragmentTask = new MultiFragmentsPipelineTask(
+                context, backend, target, ByteString.copyFromUtf8("fixture-fragment"), Collections.emptyMap());
+        BackendWorker worker = new BackendWorker(InternalCatalog.INTERNAL_CATALOG_ID, backend);
+        return new PipelineExecutionTask(context, Collections.singletonMap(worker, fragmentTask));
+    }
+
+    private static void installClient(
+            BackendServiceProxy proxy, TNetworkAddress address, String realIp, BackendServiceClient client)
+            throws Exception {
+        Class<?> entryClass = Class.forName("org.apache.doris.rpc.BackendServiceProxy$BackendServiceClientExtIp");
+        Constructor<?> constructor = entryClass.getDeclaredConstructor(
+                BackendServiceProxy.class, String.class, BackendServiceClient.class);
+        constructor.setAccessible(true);
+        Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(proxy, "serviceMap");
+        serviceMap.put(address, constructor.newInstance(proxy, realIp, client));
+    }
+
+    private static Future<PExecPlanFragmentResult> gatedFailingFuture(CountDownLatch release, String failureKind) {
+        return new Future<PExecPlanFragmentResult>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                return false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return false;
+            }
+
+            @Override
+            public boolean isDone() {
+                return release.getCount() == 0;
+            }
+
+            @Override
+            public PExecPlanFragmentResult get() throws InterruptedException, ExecutionException {
+                try {
+                    return get(5, TimeUnit.SECONDS);
+                } catch (TimeoutException e) {
+                    throw new ExecutionException(e);
+                }
+            }
+
+            @Override
+            public PExecPlanFragmentResult get(long timeout, TimeUnit unit)
+                    throws InterruptedException, ExecutionException, TimeoutException {
+                Assertions.assertTrue(release.await(5, TimeUnit.SECONDS));
+                switch (failureKind) {
+                    case "INTERRUPTED":
+                        throw new InterruptedException("rpc interrupted");
+                    case "TIMEOUT":
+                        throw new TimeoutException("rpc timed out");
+                    default:
+                        throw new ExecutionException(new RuntimeException("rpc failed"));
+                }
+            }
+        };
+    }
+
+    private static Throwable runAndCapture(PipelineExecutionTask task, Env env) {
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
+                MockedStatic<SimpleScheduler> mockedScheduler = Mockito.mockStatic(SimpleScheduler.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            task.execute();
+            return null;
+        } catch (Throwable t) {
+            return t;
+        }
     }
 
     private static MultiFragmentsPipelineTask mockFragmentTask(long backendId) {

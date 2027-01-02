@@ -28,6 +28,7 @@ import org.apache.doris.proto.Types.PUniqueId;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.SimpleScheduler;
+import org.apache.doris.rpc.BackendServiceClient;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.BackendServiceProxy.BackendRpcTarget;
 import org.apache.doris.rpc.RpcException;
@@ -104,9 +105,9 @@ public class MultiFragmentsPipelineTask extends AbstractRuntimeTask<Integer, Sin
         this.cancelInProcess = new AtomicBoolean();
     }
 
-    void removeProxy() {
-        // Failed remote calls must evict the same endpoint policy used for prepare/start/cancel.
-        target.remove();
+    void removeProxy(BackendServiceClient expectedClient) {
+        // Failed remote calls must evict only the sending client on the same endpoint policy.
+        target.remove(expectedClient);
     }
 
     public Future<PExecPlanFragmentResult> sendPhaseOneRpc(boolean twoPhaseExecution) {

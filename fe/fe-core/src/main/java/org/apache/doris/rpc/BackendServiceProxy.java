@@ -55,8 +55,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -149,8 +152,48 @@ public class BackendServiceProxy {
             return proxy.fetchDataAsyncWithCallback(address, request, callback);
         }
 
-        public void remove() {
-            proxy.removeProxy(address);
+        public void remove(BackendServiceClient expectedClient) {
+            proxy.removeProxy(address, expectedClient);
+        }
+    }
+
+    public static BackendServiceClient getRpcClient(Future<?> future) {
+        return future instanceof ClientRpcFuture<?> ? ((ClientRpcFuture<?>) future).client : null;
+    }
+
+    private static final class ClientRpcFuture<V> implements Future<V> {
+        private final Future<V> delegate;
+        private final BackendServiceClient client;
+
+        private ClientRpcFuture(Future<V> delegate, BackendServiceClient client) {
+            this.delegate = Objects.requireNonNull(delegate, "delegate can not be null");
+            this.client = Objects.requireNonNull(client, "client can not be null");
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return delegate.cancel(mayInterruptIfRunning);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return delegate.isCancelled();
+        }
+
+        @Override
+        public boolean isDone() {
+            return delegate.isDone();
+        }
+
+        @Override
+        public V get() throws InterruptedException, ExecutionException {
+            return delegate.get();
+        }
+
+        @Override
+        public V get(long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            return delegate.get(timeout, unit);
         }
     }
 
@@ -179,6 +222,30 @@ public class BackendServiceProxy {
 
         if (serviceClientExtIp != null) {
             serviceClientExtIp.client.shutdown();
+        }
+    }
+
+    public void removeProxy(TNetworkAddress address, BackendServiceClient expectedClient) {
+        if (expectedClient == null) {
+            return;
+        }
+        BackendServiceClient removedClient = null;
+        lock.lock();
+        try {
+            BackendServiceClientExtIp serviceClientExtIp = serviceMap.get(address);
+            if (serviceClientExtIp != null && serviceClientExtIp.client == expectedClient) {
+                serviceMap.remove(address);
+                removedClient = serviceClientExtIp.client;
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        if (removedClient != null) {
+            LOG.warn("begin to remove proxy: {}", address);
+            // The RPC failed, and the BE may have come back under a new IP: let the next channel dial the current one.
+            refreshAddressAsync(address.hostname);
+            removedClient.shutdown();
         }
     }
 
@@ -314,11 +381,10 @@ public class BackendServiceProxy {
         MetricRepo.BE_COUNTER_QUERY_RPC_SIZE.getOrAdd(address.hostname).increase((long) pRequest.getSerializedSize());
         try {
             final BackendServiceClient client = getProxy(address);
-            if (twoPhaseExecution) {
-                return client.execPlanFragmentPrepareAsync(pRequest);
-            } else {
-                return client.execPlanFragmentAsync(pRequest);
-            }
+            Future<InternalService.PExecPlanFragmentResult> future = twoPhaseExecution
+                    ? client.execPlanFragmentPrepareAsync(pRequest)
+                    : client.execPlanFragmentAsync(pRequest);
+            return new ClientRpcFuture<>(future, client);
         } catch (Throwable e) {
             LOG.warn("Execute plan fragment catch a exception, address={}:{}", address.getHostname(), address.getPort(),
                     e);
@@ -330,7 +396,7 @@ public class BackendServiceProxy {
             PExecPlanFragmentStartRequest request) throws RpcException {
         try {
             final BackendServiceClient client = getProxy(address);
-            return client.execPlanFragmentStartAsync(request);
+            return new ClientRpcFuture<>(client.execPlanFragmentStartAsync(request), client);
         } catch (Exception e) {
             throw new RpcException(address.hostname, e.getMessage(), e);
         }

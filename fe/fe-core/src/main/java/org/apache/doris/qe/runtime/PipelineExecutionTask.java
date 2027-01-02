@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.SimpleScheduler;
+import org.apache.doris.rpc.BackendServiceClient;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.Backend;
@@ -231,11 +232,11 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             } catch (ExecutionException e) {
                 exception = e;
                 code = TStatusCode.THRIFT_RPC_ERROR;
-                rpc.task.removeProxy();
+                rpc.task.removeProxy(rpc.client);
             } catch (InterruptedException e) {
                 exception = e;
                 code = TStatusCode.INTERNAL_ERROR;
-                rpc.task.removeProxy();
+                rpc.task.removeProxy(rpc.client);
             } catch (TimeoutException e) {
                 exception = e;
                 errMsg = String.format(
@@ -243,7 +244,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                         operation, queryOptions.getExecutionTimeout(), timeoutMs / 1000);
                 LOG.warn("Query {} {}", DebugUtil.printId(queryId), errMsg);
                 code = TStatusCode.TIMEOUT;
-                rpc.task.removeProxy();
+                rpc.task.removeProxy(rpc.client);
             }
 
             if (code != TStatusCode.OK) {
@@ -275,11 +276,13 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
         public final MultiFragmentsPipelineTask task;
         public final long startTime;
         public final Future<PExecPlanFragmentResult> future;
+        public final BackendServiceClient client;
 
         public RpcInfo(MultiFragmentsPipelineTask task, long startTime, Future<PExecPlanFragmentResult> future) {
             this.task = task;
             this.startTime = startTime;
             this.future = future;
+            this.client = BackendServiceProxy.getRpcClient(future);
         }
     }
 }
